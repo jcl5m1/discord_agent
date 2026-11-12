@@ -77,6 +77,8 @@ store = InstanceManager()
 wa: "WhatsAppBridge | None" = None
 
 # Serialize turns within a channel; cap total concurrent turns globally.
+# Take the channel lock BEFORE the global slot, so messages queued behind a
+# busy channel don't hold global slots and starve other channels.
 _channel_locks: dict[int, asyncio.Lock] = {}
 _global_semaphore = asyncio.Semaphore(config.MAX_CONCURRENT_TURNS)
 
@@ -479,8 +481,8 @@ async def _process_user_message(inst: Instance, message: discord.Message) -> Non
     if wa:
         _wa_task(wa.send_text(inst, f"💬 *{message.author.display_name}* (Discord):\n{message.content}"))
     try:
-        async with _global_semaphore:
-            async with _channel_lock(message.channel.id):
+        async with _channel_lock(message.channel.id):
+            async with _global_semaphore:
                 async with message.channel.typing():
                     status_msg = await message.channel.send("🤔 …")
                     await _run_turn(inst, message.content, status_msg)
@@ -514,8 +516,8 @@ async def _process_whatsapp_message(inst: Instance, text: str, sender: str) -> N
         log.exception("[%s] could not mirror whatsapp message to Discord", inst.name)
         mirror = None
     try:
-        async with _global_semaphore:
-            async with _channel_lock(channel.id):
+        async with _channel_lock(channel.id):
+            async with _global_semaphore:
                 async with channel.typing():
                     status_msg = await channel.send("🤔 …")
                     await _run_turn(inst, text, status_msg)
@@ -692,8 +694,8 @@ async def on_message_simple(channel: discord.TextChannel, prompt: str) -> None:
     _last_channel_id = channel.id
     if wa:
         _wa_task(wa.send_text(inst, f"💬 (Discord prompt):\n{prompt}"))
-    async with _global_semaphore:
-        async with _channel_lock(channel.id):
+    async with _channel_lock(channel.id):
+        async with _global_semaphore:
             async with channel.typing():
                 status_msg = await channel.send("🤔 …")
                 await _run_turn(inst, prompt, status_msg)
