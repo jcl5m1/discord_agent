@@ -393,6 +393,7 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .todo-item a { color: var(--blue); font-weight: 700; text-decoration: none; font-variant-numeric: tabular-nums; }
 .todo-item a:hover { text-decoration: underline; }
 .todo-action { overflow-wrap: anywhere; }
+.todo-area { display: inline-block; padding: 0 7px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 11px; font-weight: 650; vertical-align: 1px; }
 .todo-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .area-link { flex: none; padding: 2px 9px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 12px; font-weight: 650; text-decoration: none; }
 .area-link:hover { background: rgba(52, 105, 145, .2); }
@@ -1240,6 +1241,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         link.title = 'Open the task with its full status, notes and messages';
         link.addEventListener('click', event => { event.preventDefault(); showTask(item.num); });
         line.append(link);
+        if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.area));
         linkify(line, ' ' + item.action, item.num);
         li.title = item.reason;
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));

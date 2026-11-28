@@ -271,6 +271,7 @@ class TodoTests(unittest.TestCase):
         self.assertIn("link.href = '#task-' + item.num", html)
         self.assertIn("details.id = 'task-' + task.num", html)
         self.assertIn("if (item.command) li.append(copyBlock(item.command));", html)
+        self.assertIn("if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.area));", html)
         self.assertIn("hashchange", html)
 
     def test_page_has_drop_button_next_to_reply(self):
