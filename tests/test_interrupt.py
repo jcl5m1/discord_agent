@@ -21,9 +21,19 @@ def alive(pid: int) -> bool:
         return False
     # a zombie still answers kill(0); check it's really running
     try:
-        return Path(f"/proc/{pid}/stat").read_text().split()[2] != "Z"
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
     except OSError:
         return False
+
+
+def describe(pid: int) -> str:
+    """The process's state, parent and command line, for a failure message."""
+    try:
+        state, ppid = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[:2]
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        return f"pid {pid} state {state} ppid {ppid} cmd {cmd.strip()[:120]}"
+    except OSError:
+        return f"pid {pid} gone"
 
 
 # A fake CLI with: a plain child; a tool command in its own process group (how
@@ -54,11 +64,16 @@ class KillTreeTests(unittest.IsolatedAsyncioTestCase):
         child, tool, server = map(int, (await proc.stdout.readline()).split())
         self.addCleanup(lambda: alive(server) and os.kill(server, 9))
         await kill_process_tree(proc, grace=1)
-        await asyncio.sleep(0.2)
+        # Killed processes leave on the kernel's schedule: under load that can take
+        # longer than a fixed sleep (#239), so wait for them up to a limit.
+        deadline = asyncio.get_running_loop().time() + 5
+        while (alive(child) or alive(tool)) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
         self.assertIsNotNone(proc.returncode)
-        self.assertFalse(alive(child), "the CLI's child should be killed with it")
-        self.assertFalse(alive(tool), "a tool command in its own process group should be killed too")
-        self.assertTrue(alive(server), "a server started with setsid nohup ... & should survive")
+        self.assertFalse(alive(child), "the CLI's child should be killed with it: " + describe(child))
+        self.assertFalse(alive(tool), "a tool command in its own process group should be killed too: "
+                         + describe(tool))
+        self.assertTrue(alive(server), "a server started with setsid nohup ... & should survive: " + describe(server))
 
     async def test_noop_after_exit(self):
         proc = await asyncio.create_subprocess_exec(sys.executable, "-c", "pass", **SPAWN_KWARGS)
