@@ -23,7 +23,7 @@ def _entry(item: tuple[float, str, str]) -> dict:
 TODO_GROUPS: list[tuple[str, str, str]] = [
     ("approve", "Give a go-ahead", r"go-ahead|approv|\buser ok\b|needs user ok"),
     ("run", "Run a command", r"\bsudo\b|administrator|\badmin\b|powershell|\brun this\b|\brun:|authorized_keys"),
-    ("device", "Test on the phone", r"\bphone\b|pixel|\bapk\b|on-device|\bdevice\b|\badb\b"),
+    ("device", "Phone check needed", r"\bphone\b|pixel|\bapk\b|on-device|\bdevice\b|\badb\b"),
     ("hardware", "Turn on or connect hardware", r"\bps5\b|console|awake|powered|plug"),
     ("accounts", "Set up accounts or credentials", r"account|credential|\btoken\b|sign-in|api key|\.env\b"),
     ("decide", "Decide or review", r"decision|decide|review|\bpick\b|choose|approval"),
@@ -531,19 +531,19 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <div>
     <p class="eyebrow">Operations · live view</p>
     <h1>Worklog dashboard</h1>
-    <p class="subtitle">Tasks, ownership, leases, and recent activity across projects.</p>
+    <p class="subtitle">Work items, owners, leases and recent activity across projects.</p>
   </div>
   <div class="live-meta">
     <div class="machine"><span class="live-dot"></span><span id="machine">Machine: —</span></div>
     <div id="generated">Waiting for state</div>
   </div>
 </header>
-<section id="todo" class="todo" aria-label="To do for you" hidden>
-  <div class="section-head"><h2>To do for you</h2><span id="todo-count" class="section-count"></span></div>
+<section id="todo" class="todo" aria-label="Work items for you" hidden>
+  <div class="section-head"><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></div>
   <div id="todo-groups" class="todo-groups"></div>
 </section>
 <section class="controls" aria-label="Dashboard controls">
-  <label class="control-label search-control">Search tasks
+  <label class="control-label search-control">Search work items
     <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
   </label>
   <button id="refresh" class="refresh" type="button">Refresh</button>
@@ -551,12 +551,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 </section>
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
-<section id="stats" class="stats" aria-label="Task counts. Tap a status to show or hide its tasks. Tap Total to show all."></section>
+<section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
 <div class="content">
   <main>
-    <div class="section-head"><h2>Tasks by area</h2><span id="visible-count" class="section-count"></span></div>
+    <div class="section-head"><h2>Work items by area</h2><span id="visible-count" class="section-count"></span></div>
     <div id="areas"></div>
-    <p id="no-matches" class="empty" hidden>No tasks match the current search and the selected statuses.</p>
+    <p id="no-matches" class="empty" hidden>No work items match the current search and the selected statuses.</p>
   </main>
   <aside class="aside">
     <section class="side-section">
@@ -943,7 +943,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       textarea.name = 'reply';
       textarea.required = true;
       textarea.maxLength = 2000;
-      textarea.setAttribute('aria-label', 'Reply about task #' + task.num);
+      textarea.setAttribute('aria-label', 'Reply about work item #' + task.num);
       const label = draftBox('task:' + task.num, textarea);
       textarea.addEventListener('input', () => replyFeedback.delete(task.num));
       const actions = node('div', 'reply-actions');
@@ -956,7 +956,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       replyForms.set(task.num, f);
     }
     // Only attributes and the buttons change: the text box keeps its text, focus and cursor.
-    const placeholder = task.owner ? 'Write a reply for ' + task.owner + '…' : 'No agent is assigned to this task.';
+    const placeholder = task.owner ? 'Write a reply for ' + task.owner + '…' : 'No agent is assigned to this work item.';
     if (f.textarea.placeholder !== placeholder) f.textarea.placeholder = placeholder;
     const disabled = !task.owner || replyPending.has(task.num);
     if (f.textarea.disabled !== disabled) f.textarea.disabled = disabled;
@@ -985,7 +985,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function dropButton(task, status) {
-    const button = node('button', 'drop-task', dropPending.has(task.num) ? 'Dropping…' : 'Drop task');
+    const button = node('button', 'drop-task', dropPending.has(task.num) ? 'Dropping…' : 'Drop work item');
     button.type = 'button';
     button.disabled = dropPending.has(task.num);
     button.title = 'Drop #' + task.num + (task.owner ? ' and tell ' + task.owner + ' to stop work on it' : '');
@@ -1021,7 +1021,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     } finally {
       dropPending.delete(task.num);
       button.disabled = false;
-      button.textContent = 'Drop task';
+      button.textContent = 'Drop work item';
     }
   }
 
@@ -1110,7 +1110,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       richText(task.desc || 'No description.', 'description', task.num)));
     if (task.result) {
       sections.push(section(task, 'result', 'Status report', true,
-        node('p', 'section-hint', 'What the owner wrote when it last finished or blocked this task.'),
+        node('p', 'section-hint', 'What the owner wrote when it last finished or blocked this work item.'),
         richText(task.result, 'description', task.num)));
     }
     sections.push(section(task, 'reply', ['done', 'dropped'].includes(task.status) ? 'Reply' : 'Reply or drop',
@@ -1122,7 +1122,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       .sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0));
     const entries = [];
     if (!timeline.length) {
-      entries.push(empty('No notes or messages for this task.'));
+      entries.push(empty('No notes or messages for this work item.'));
     } else {
       const list = node('ol', 'notes');
       timeline.forEach(entry => {
@@ -1147,7 +1147,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       entries.push(list);
     }
     sections.push(section(task, 'timeline', 'Activity · ' + timeline.length, true,
-      node('p', 'section-hint', 'Newest first. Log: what agents recorded on the task (check-ins, notes, ' +
+      node('p', 'section-hint', 'Newest first. Log: what agents recorded on the work item (check-ins, notes, ' +
         'status changes). Message: sent between you and the agents; use Reply to add one.'),
       ...entries));
 
@@ -1203,7 +1203,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         card.title = all ? 'Show the default statuses (open and blocked)' : 'Show all statuses';
       } else {
         card.setAttribute('aria-pressed', shownStatuses.has(key) ? 'true' : 'false');
-        card.title = (shownStatuses.has(key) ? 'Hide ' : 'Show ') + label.toLowerCase() + ' tasks';
+        card.title = (shownStatuses.has(key) ? 'Hide ' : 'Show ') + label.toLowerCase() + ' work items';
       }
       card.append(node('span', 'stat-value', count), node('span', 'stat-label', label));
       card.addEventListener('click', () => toggleStatus(key));
@@ -1224,7 +1224,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const answered = groups.filter(group => group.key === 'answered').reduce((sum, group) => sum + group.items.length, 0);
     const waiting = total - answered;
     section.hidden = !total;
-    document.getElementById('todo-count').textContent = waiting + (waiting === 1 ? ' task waits' : ' tasks wait') +
+    document.getElementById('todo-count').textContent = waiting + (waiting === 1 ? ' work item waits' : ' work items wait') +
       ' for you' + (answered ? ' · ' + answered + ' answered' : '');
     groups.forEach(group => {
       const details = node('details', 'todo-group');
@@ -1242,7 +1242,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         const line = node('div', 'todo-action');
         const link = node('a', '', '#' + item.num);
         link.href = '#task-' + item.num;
-        link.title = 'Open the task with its full status, notes and messages';
+        link.title = 'Open the work item with its full status, notes and messages';
         link.addEventListener('click', event => { event.preventDefault(); showTask(item.num); });
         line.append(link);
         if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.area));
@@ -1509,7 +1509,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     document.getElementById('visible-count').textContent = visible.length + ' of ' + tasks.length + ' shown';
     noMatches.hidden = !(tasks.length && !visible.length);
     if (!tasks.length) {
-      areas.replaceChildren(empty('No tasks in this worklog.'));
+      areas.replaceChildren(empty('No work items in this worklog.'));
       return;
     }
     const groups = new Map();
@@ -1536,7 +1536,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         summary = node('summary');
         summary.append(node('span', 'disclosure', '▶'), node('span', 'area-name', area || 'Unassigned'));
         Object.entries(info.links).forEach(([label, url]) => summary.append(linkChip(label, url)));
-        summary.append(node('span', 'area-total', groupTasks.length + (groupTasks.length === 1 ? ' task' : ' tasks')));
+        summary.append(node('span', 'area-total', groupTasks.length + (groupTasks.length === 1 ? ' work item' : ' work items')));
         g.sig = sig;
       }
       const children = (area ? [areaDetails(area, info)] : []).concat(groupTasks.map(taskNode));

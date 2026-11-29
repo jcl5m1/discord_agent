@@ -154,7 +154,7 @@ class AreaTests(unittest.TestCase):
         log.wl(0, "a", 'add "harness work" --area harness')
         log.wl(0, "a", 'add "app work" --area app')
         log.wl(1, "pf@m", "register")
-        self.assertIn("no open task", run_command(log.state, "next", "pf@m", set())[0])
+        self.assertIn("no open work item", run_command(log.state, "next", "pf@m", set())[0])
         self.assertTrue(log.wl(2, "pf@m", "areas app,maps")[0])
         self.assertIn("#2", run_command(log.state, "next", "pf@m", set())[0])
         self.assertIn("app", run_command(log.state, "areas", "pf@m", set())[0])
@@ -268,7 +268,7 @@ class BusyStatusTests(unittest.TestCase):
         text = run_command(log.state, "status", "", set(), now=T0 + 60,
                            busy={"a@m": activity})[0]
         self.assertIn(activity, text)
-        self.assertIn("Ready tasks waiting on active turns:", text)
+        self.assertIn("Ready work items waiting on active turns:", text)
         self.assertIn("a@m: " + activity + "; ready: #1", text)
 
 

@@ -481,37 +481,39 @@ _WORKLOG_BRIEF = """\
 [shared worklog — persistent for this session]
 Every agent on this Discord server, on every machine, coordinates through one
 shared worklog with the `wl` command (on your PATH; you are worker {worker}).
+The worklog is a list of work items. Each work item has a number (#<id>).
 - Before starting a piece of work: `wl list`, then `wl claim <id> "<what you're
   starting, up to 10 words>"`. If it isn't listed, `wl add "<title>" --files
   a.py,b.py` first. A claim held by someone else is refused: message them.
 - While you hold a claim, check in at least every 30 minutes:
   `wl checkin <id> "<up to 10 words of progress>"`. It updates the shared
   dashboard, not your Discord channel. A claim with no check-in for 30 minutes
-  is released, however long the task, and you show as stale; claim it again if
-  you're still on it.
+  is released, however long the work item takes, and you show as stale. Claim
+  it again if you're still on it.
 - Finish with `wl done <id> "<result, commits>"`, `wl block <id> "<what you need>"`
   or `wl release <id>`. Use `wl note <id> "..."` for longer progress notes.
-- If a task waits for the user to run a command that needs sudo or admin
+- If a work item waits for the user to run a command that needs sudo or admin
   rights, put the command in the `wl block` message, so the latest status
   holds it. Give one line that the user can copy and run. If the command needs
   more than one line, write a script in your repo and give the one-line
   command that runs it (e.g. `sudo bash /full/path/fix.sh`). Say on which
   machine to run it. Write the command after "run:" or in backticks; the
   dashboard then shows it with a Copy button.
-- Open tasks in your project are your work. When you finish a task and hold no
-  claim, run `wl next` and take the task it shows (or give it to a subagent).
-  When you are idle, the harness also offers you the best open task in your
-  areas. Your areas are your folder's name and your name; add the other areas
-  of your project once: `wl areas <a,b,c>` (see the areas in `wl list`). Give
-  every new task an area: `wl add "..." --area <project or part>`. If a task is
-  not yours to do, say why: `wl pass <id> "<why>"`. If it waits on other tasks:
-  `wl depends <id> --on <ids>`. Add new work with `--after <ids>` when it waits.
+- Open work items in your project are your work. When you finish a work item
+  and hold no claim, run `wl next` and take the work item it shows (or give it
+  to a subagent). When you are idle, the harness also offers you the best open
+  work item in your areas. Your areas are your folder's name and your name; add
+  the other areas of your project once: `wl areas <a,b,c>` (see the areas in
+  `wl list`). Give every new work item an area: `wl add "..." --area <project
+  or part>`. If a work item is not yours to do, say why: `wl pass <id> "<why>"`.
+  If it waits on other work items: `wl depends <id> --on <ids>`. Add a new work
+  item with `--after <ids>` when it waits.
 - Shared resources (the GPU, a repo during a rebase, a service restart):
   `wl lease <name> --ttl 3600 --why "..."`, then `wl unlease <name>`.
 - Messages: `wl send <worker|all> "text" [--task <id>]`. The harness delivers
   messages sent to you as they arrive; never block waiting for one.
 - Subagents: have each use `--as {worker}/sub-1` (sub-2, ...) on its `wl` commands.
-`wl status` shows workers, tasks and leases; `wl help` lists every command.
+`wl status` shows workers, work items and leases; `wl help` lists every command.
 [end of shared worklog]
 """
 
@@ -526,7 +528,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 10
+BRIEF_VERSION = 11
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -1358,7 +1360,7 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     if sender == "harness":
         prompt, shown = f"[Worklog reminder] {text}", f"⏰ {text}"
     elif sender == "harness:offer":
-        prompt, shown = f"[Worklog: open task for you]\n{text}", f"📥 **worklog**: {text.splitlines()[0]}"
+        prompt, shown = f"[Worklog: open work item for you]\n{text}", f"📥 **worklog**: {text.splitlines()[0]}"
     else:
         prompt = (f"[Worklog message from {sender}]\n{text}\n"
                   f'(Reply with `wl send {sender} "..."` if it needs an answer; don\'t reply to acks.)')

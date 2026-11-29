@@ -111,8 +111,8 @@ def prompt(record: dict) -> str:
     return (
         f"[usage limit] The Claude usage limit stopped your last turn at {started}. The limit has reset "
         "now. Your session is kept, so you remember the work. Check the state of the work (wl status and "
-        "your claims, files, git, background jobs), then continue it where it stopped. Re-claim worklog "
-        "tasks that dropped. If the work was already finished, say so in one line.\n\n"
+        "your claims, files, git, background jobs), then continue it where it stopped. Re-claim work "
+        "items that dropped. If the work was already finished, say so in one line.\n\n"
         f"The request of the stopped turn was:\n{(record.get('prompt') or '').strip()}"
     )
 

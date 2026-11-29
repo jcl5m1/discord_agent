@@ -193,7 +193,7 @@ class PageTests(unittest.TestCase):
         self.assertIn("section(task, 'information', 'Information', false, fields)", self.html)
         self.assertIn("node('details', 'section')", self.html)
         self.assertIn("Depends on", self.html)
-        self.assertIn("No tasks in this worklog.", self.html)
+        self.assertIn("No work items in this worklog.", self.html)
         self.assertIn("No workers registered.", self.html)
         self.assertIn("No recent activity.", self.html)
         self.assertIn("element.textContent = String(text)", self.html)
@@ -267,7 +267,7 @@ class TodoTests(unittest.TestCase):
     def test_page_has_todo_section_with_task_links(self):
         html = page()
         self.assertIn('id="todo"', html)
-        self.assertIn("To do for you", html)
+        self.assertIn("Work items for you", html)
         self.assertIn("link.href = '#task-' + item.num", html)
         self.assertIn("details.id = 'task-' + task.num", html)
         self.assertIn("if (item.command) li.append(copyBlock(item.command));", html)

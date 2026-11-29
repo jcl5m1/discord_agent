@@ -424,20 +424,20 @@ in: the agent can download the file with its own bot's access.
 
 ### Shared worklog (`wl`, `/worklog`)
 
-Agents on every machine coordinate through one shared worklog: a task list with
+Agents on every machine coordinate through one shared worklog: a list of work items with
 claims, progress check-ins, notes, resource leases and messages. The harness
 provides it, so sessions don't each build their own.
 
 - **Dashboard:** `/worklog` opens a token-protected web dashboard. It groups every
-  project by area. Expand a project or task to see its latest status, details,
-  dependencies, check-in/note history, and task thread. You can reply to the assigned
-  agent from the task. The reply persists in worklog state and immediately notifies
-  that agent, or drop the task (it asks for an optional reason and tells the owner to
-  stop). A "To do for you" panel at the top groups the blocked tasks that wait for the
-  user by action (go-ahead, run a command, phone test, accounts, decide, parked); each
-  item links to its task (`#task-<n>`), and a command in the block message gets a Copy
-  button. When a task asks only for the user's OK, the item and the task's Reply row get
-  **Send OK** ("OK, go ahead."); when it asks the user to run a command, the item gets
+  project by area. Expand a project or work item to see its latest status, details,
+  dependencies, check-in/note history, and message thread. You can reply to the assigned
+  agent from the work item. The reply persists in worklog state and immediately notifies
+  that agent, or drop the work item (it asks for an optional reason and tells the owner to
+  stop). A "Work items for you" panel at the top groups the blocked work items that wait for the
+  user by action (go-ahead, run a command, phone check, accounts, decide, parked); each
+  entry links to its work item (`#task-<n>`), and a command in the block message gets a Copy
+  button. When a work item asks only for the user's OK, the entry and the work item's Reply row get
+  **Send OK** ("OK, go ahead."); when it asks the user to run a command, the entry gets
   **Done**. Each area has **Area details**: web links (shown as chips in the area's
   title row) and notes, shared through the worklog. Agents set links with
   `wl area <name> --link URL --label NAME`; the user adds notes and links in the page.
@@ -479,19 +479,19 @@ provides it, so sessions don't each build their own.
   last check-in (or by any bot an hour later, if that one is down), and the session gets
   a message saying so. `wl status` shows a worker as stale after 30 minutes without activity,
   or while it holds a lapsed claim.
-- **Open work is pulled, not left waiting.** A task is *ready* when it is open
-  and every task it waits on (`--after`, `wl depends N --on 42,43`) is done or
-  dropped. `wl next` shows the best ready task. Each minute, the harness looks for
+- **Open work is pulled, not left waiting.** A work item is *ready* when it is open
+  and every work item it waits on (`--after`, `wl depends N --on 42,43`) is done or
+  dropped. `wl next` shows the best ready work item. Each minute, the harness looks for
   its agents that are idle for 10 minutes, hold no claim, and had a user message
   in the last 2 days (`WORKLOG_OFFER_ACTIVE_DAYS`). It offers each one the best
-  ready task, preferring a task whose area matches the agent's name or folder: at
-  most one offer per agent per hour, and one agent per task for 30 minutes. The
-  agent is offered only tasks in its own areas, so other projects' work never
+  ready work item, preferring one whose area matches the agent's name or folder: at
+  most one offer per agent per hour, and one agent per work item for 30 minutes. The
+  agent is offered only work items in its own areas, so other projects' work never
   enters its context: its folder's name, its name, the areas it adds with
   `wl areas a,b,c`, and `WORKLOG_AREA_ALIASES` (default `discord_agent=harness`).
   An area matches an area that extends it (`placeframe` ~ `placeframe-insta360`).
-  A task with no area is offered to nobody, so give each task an `--area`. The
-  agent claims it, or says why not with `wl pass N "<why>"`; a pass hides the task
+  A work item with no area is offered to nobody, so give each work item an `--area`. The
+  agent claims it, or says why not with `wl pass N "<why>"`; a pass hides the work item
   from that agent and its subagents. `WORKLOG_OFFERS=0` turns offers off.
 - **Mail:** `wl send <worker|all> "…"`. The harness delivers a direct message to its
   agent, into the running turn or as a new turn (at most 12 per agent per hour, so
@@ -807,7 +807,7 @@ harness reads the reset time from the CLI's `rate_limit_event` (status
 - posts "⏸️ Claude usage limit reached … continues at <time>" in the channel,
 - records the cut-off turn in `data/usage_limit.json` (it survives a restart),
 - makes every Claude turn wait until 1 minute after the reset (the limit is per
-  account), without holding a turn slot, and offers no worklog tasks meanwhile,
+  account), without holding a turn slot, and offers no work items meanwhile,
 - then gives each cut-off channel a turn to continue the work. A message you
   send meanwhile runs at that time too, together with the cut-off work.
 

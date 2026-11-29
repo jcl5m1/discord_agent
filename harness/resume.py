@@ -72,7 +72,7 @@ def prompt(record: dict, now: float | None = None) -> str:
         "Background subagents, tasks and commands of that turn were stopped too; servers started "
         "with setsid nohup and systemd units keep running. Check the state of the work (wl status "
         "and your claims, files, git, rented instances), then continue it where it stopped. "
-        "Re-claim worklog tasks that dropped. If the work was already finished, say so in one line.\n\n"
+        "Re-claim work items that dropped. If the work was already finished, say so in one line.\n\n"
         f"The request of the stopped turn was:\n{request}"
     )
 

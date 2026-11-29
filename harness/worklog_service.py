@@ -356,7 +356,7 @@ class WorklogService:
                 "The harness restarted, and that stopped your background subagents. "
                 f"They still hold these claims:\n{lines}\n"
                 "For each one, start a new subagent on it at once, with the same `--as` name, and tell it to "
-                "read the task notes and continue. If you don't continue a task, release it: "
+                "read the work item notes and continue. If you don't continue a work item, release it: "
                 '`wl release <id> --as <name>`. Run long jobs as systemd units, not inside a subagent, '
                 "so a restart does not stop them."))
 
@@ -406,12 +406,12 @@ class WorklogService:
             log.info("worklog: offering #%d to idle %s", task.num, worker)
             desc = f"\n{task.desc[:600]}" if task.desc else ""
             await self.deliver(worker, "harness:offer", (
-                f"You have no claimed task, and #{task.num} (p{task.prio}"
+                f"You have no claimed work item, and #{task.num} (p{task.prio}"
                 + (f", {task.area}" if task.area else "") + f") is open: {task.title}{desc}\n"
                 f'If you can do it, claim it (`wl claim {task.num} "<what you start>"`) and work on it, '
                 "or give it to a subagent. If it isn't yours to do (other project, needs the user, "
                 f'waits on other work), say why: `wl pass {task.num} "<why>"`, or '
-                f"`wl depends {task.num} --on <tasks>`. Then stop; don't start other work."))
+                f"`wl depends {task.num} --on <work items>`. Then stop; don't start other work."))
 
     def _orphans(self, now: float) -> list:
         """Lapsed claims of workers no harness bot runs (e.g. terminal sessions)
@@ -534,12 +534,12 @@ class WorklogService:
         text = body.get("text", "") if isinstance(body, dict) else ""
         text = text.strip() if isinstance(text, str) else ""
         if type(num) is not int or not 1 <= len(text) <= 2000:
-            return web.json_response({"ok": False, "text": "task and 1-2000 characters of text required"}, status=400)
+            return web.json_response({"ok": False, "text": "work item and 1-2000 characters of text required"}, status=400)
         task = self.state.tasks.get(num)
         if task is None:
-            return web.json_response({"ok": False, "text": f"no task #{num}"}, status=400)
+            return web.json_response({"ok": False, "text": f"no work item #{num}"}, status=400)
         if not task.owner:
-            return web.json_response({"ok": False, "text": f"task #{num} has no assigned agent"}, status=409)
+            return web.json_response({"ok": False, "text": f"work item #{num} has no assigned agent"}, status=409)
         user = self._dashboard_user(request)
         ok, outcome = await self.run(["send", task.owner, text, "--task", str(num)], user)
         latest = next((m for m in reversed(self.state.messages)
@@ -567,13 +567,13 @@ class WorklogService:
         reason = body.get("reason", "") if isinstance(body, dict) else ""
         reason = reason.strip() if isinstance(reason, str) else None
         if type(num) is not int or reason is None or len(reason) > 2000:
-            return web.json_response({"ok": False, "text": "task and at most 2000 characters of reason required"},
+            return web.json_response({"ok": False, "text": "work item and at most 2000 characters of reason required"},
                                      status=400)
         task = self.state.tasks.get(num)
         if task is None:
-            return web.json_response({"ok": False, "text": f"no task #{num}"}, status=400)
+            return web.json_response({"ok": False, "text": f"no work item #{num}"}, status=400)
         if task.status in ("done", "dropped"):
-            return web.json_response({"ok": False, "text": f"task #{num} is already {task.status}"}, status=409)
+            return web.json_response({"ok": False, "text": f"work item #{num} is already {task.status}"}, status=409)
         owner, user = task.owner, self._dashboard_user(request)
         ok, outcome = await self.run(
             ["drop", str(num), reason or "Dropped from the dashboard", "--force"], user
@@ -720,7 +720,7 @@ class WorklogService:
         if not args:
             return False, "usage: wl import-legacy PATH [--map old=new ...]"
         if self.state.tasks:
-            return False, "the shared worklog already has tasks; import only into an empty one"
+            return False, "the shared worklog already has work items; import only into an empty one"
         rename = dict(a.split("=", 1) for a in args[args.index("--map") + 1:] if "=" in a) \
             if "--map" in args else {}
         name = lambda n: rename.get(n, n) if n else ""  # noqa: E731
@@ -760,7 +760,7 @@ class WorklogService:
             ok, text = await self.post(ev, settle=0)
             if not ok:
                 refused.append(f"{ev['op']} by {ev['by']}: {text}")
-        return not refused, (f"imported {len(events)} events: {len(tasks)} tasks"
+        return not refused, (f"imported {len(events)} events: {len(tasks)} work items"
                              + "".join(f"\n  refused: {r}" for r in refused))
 
     def _overlaps(self, num: int) -> str:

@@ -177,7 +177,7 @@ class Worklog:
     def _op_claim(self, by, t, ev):
         task = self._task(ev)
         if task is None:
-            return False, f"no task #{ev.get('task')}"
+            return False, f"no work item #{ev.get('task')}"
         if task.status in ("done", "dropped"):
             return False, f"#{task.num} is {task.status}"
         if task.owner and task.owner != by and task.status == "claimed" and not task.lapsed(t):
@@ -196,7 +196,7 @@ class Worklog:
         task = self._task(ev)
         text = str(ev.get("text", "")).strip()
         if task is None:
-            return False, f"no task #{ev.get('task')}"
+            return False, f"no work item #{ev.get('task')}"
         if task.owner != by or task.status != "claimed":
             return False, f"#{task.num} isn't claimed by {by}"
         if not text or words(text) > CHECKIN_WORDS:
@@ -209,7 +209,7 @@ class Worklog:
     def _op_note(self, by, t, ev):
         task = self._task(ev)
         if task is None:
-            return False, f"no task #{ev.get('task')}"
+            return False, f"no work item #{ev.get('task')}"
         task.notes.append((t, by, str(ev.get("text", ""))))
         task.updated = t
         return True, f"noted #{task.num}"
@@ -217,7 +217,7 @@ class Worklog:
     def _status(self, by, t, ev, status, verb):
         task = self._task(ev)
         if task is None:
-            return False, f"no task #{ev.get('task')}"
+            return False, f"no work item #{ev.get('task')}"
         allowed = {task.owner, task.created_by, ""} | ({by} if ev.get("harness") else set())
         if task.owner and by not in allowed and not ev.get("force"):
             return False, f"#{task.num} is held by {task.owner}"
@@ -248,7 +248,7 @@ class Worklog:
     def _op_reopen(self, by, t, ev):
         task = self._task(ev)
         if task is None:
-            return False, f"no task #{ev.get('task')}"
+            return False, f"no work item #{ev.get('task')}"
         task.status, task.owner, task.updated = "open", "", t
         return True, f"#{task.num} reopened"
 
@@ -274,11 +274,11 @@ class Worklog:
     def _op_depends(self, by, t, ev):
         task = self._task(ev)
         if task is None:
-            return False, f"no task #{ev.get('task')}"
+            return False, f"no work item #{ev.get('task')}"
         after = [n for n in _nums(ev.get("after")) if n != task.num]
         missing = [n for n in after if n not in self.tasks]
         if missing:
-            return False, f"no task #{missing[0]}"
+            return False, f"no work item #{missing[0]}"
         task.after, task.updated = after, t
         task.notes.append((t, by, "[depends] " + (", ".join(f"#{n}" for n in after) or "nothing")))
         return True, f"#{task.num} waits on " + (", ".join(f"#{n}" for n in after) or "nothing")
@@ -287,7 +287,7 @@ class Worklog:
         task = self._task(ev)
         text = str(ev.get("text", "")).strip()
         if task is None:
-            return False, f"no task #{ev.get('task')}"
+            return False, f"no work item #{ev.get('task')}"
         if not text:
             return False, "say why you don't take it"
         task.passes[by] = text
@@ -505,11 +505,11 @@ def _parser() -> _Parser:
 
 
 HELP = f"""wl — the shared worklog for every agent on this Discord server (all machines).
-  wl status                         workers, open tasks, leases, your unread messages
+  wl status                         workers, open work items, leases, your unread messages
   wl list [--all] | show N | log [-n 30] | workers [--all]
   wl add "title" [--desc ..] [--area ..] [--files a.py,b.py] [--prio 1-3] [--after 42,43]
-  wl next                           the best open task in your areas
-  wl areas [a,b,c]                  show or set the extra task areas you take work in
+  wl next                           the best open work item in your areas
+  wl areas [a,b,c]                  show or set the extra areas you take work in
   wl area NAME [--link URL --label L] [--unlink L] [--note ".."]   an area's web links and notes
   wl pass N "why you don't take it"  |  wl depends N --on 42,43  (N waits until they are done)
   wl claim N ["what you're starting, ≤{CHECKIN_WORDS} words"]
@@ -576,7 +576,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
             w = state.workers.get(who)
             from . import config
             keys = sorted(area_keys(w, config.WORKLOG_AREA_ALIASES)) if w else []
-            return f"{who} takes tasks in: " + (", ".join(keys) or "(none)"), None, []
+            return f"{who} takes work items in: " + (", ".join(keys) or "(none)"), None, []
         return "", {"op": "register", "by": who, "areas": [x for x in a.list.replace(",", " ").split()]}, []
     if cmd == "area":
         if not (a.link or a.unlink or a.note):
@@ -594,7 +594,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         keys = area_keys(w, config.WORKLOG_AREA_ALIASES) if w else set()
         ready = [t for t in state.ready(who) if area_matches(t.area, keys)]
         if not ready:
-            return "(no open task you can take now)", None, []
+            return "(no open work item you can take now)", None, []
         t = ready[0]
         return (_task_line(t, now) + (f"\n  {t.desc}" if t.desc else "")
                 + f"\nClaim it: wl claim {t.num} \"<what you start>\"   Or say why not: "
@@ -633,11 +633,11 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
     if cmd == "list":
         shown = [t for t in sorted(state.tasks.values(), key=lambda t: (t.status == "done", t.prio, t.num))
                  if a.all or t.status not in ("done", "dropped")]
-        return "\n".join(_task_line(t, now) for t in shown) or "(no tasks)", None, []
+        return "\n".join(_task_line(t, now) for t in shown) or "(no work items)", None, []
     if cmd == "show":
         t = state.tasks.get(a.task)
         if t is None:
-            raise CommandError(f"no task #{a.task}")
+            raise CommandError(f"no work item #{a.task}")
         rows = [("title", t.title), ("status", t.status), ("owner", t.owner),
                 ("progress", t.progress if t.status == "claimed" else ""), ("prio", t.prio),
                 ("area", t.area), ("files", t.files), ("created_by", t.created_by),
@@ -667,7 +667,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         out.append("Leases:")
         live = [l for l in state.leases.values() if l.expires > now]
         out += [f"  {l.resource:<14} {l.owner} until {fmt_time(l.expires)}  {l.why}" for l in live] or ["  (none)"]
-        out.append("Open tasks:")
+        out.append("Open work items:")
         open_ = [t for t in sorted(state.tasks.values(), key=lambda t: (t.prio, t.num))
                  if t.status not in ("done", "dropped")]
         out += [_task_line(t, now) for t in open_] or ["  (none)"]
@@ -684,7 +684,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
                 if tasks:
                     held.append(f"  {name}: {activity}; ready: " + ", ".join(f"#{t.num}" for t in tasks))
         if held:
-            out.append("Ready tasks waiting on active turns:")
+            out.append("Ready work items waiting on active turns:")
             out += held
         if who:
             out.append(f"Unread for {who}: {len(state.inbox(who, read))}")
