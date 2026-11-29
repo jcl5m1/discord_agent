@@ -663,6 +663,11 @@ the journal that it has not logged yet.
 Each new session starts with the harness onboarding (`_HARNESS_BRIEF` and
 `_WORKLOG_BRIEF` in `harness/bot.py`): output formats, files, sessions, the
 shared worklog, and the writing style (ASD-STE100 Simplified Technical English).
+It also makes each channel's main agent a coordinator: it stays free to answer the
+user and other agents, and gives real work (code, research, builds, tests) to
+background subagents. A CLI without background subagents keeps turns short and
+runs long work as detached jobs. Messages sent while subagents run reach the
+main agent at once (live input), so the channel stays responsive.
 When you change it, raise `BRIEF_VERSION`: every existing session then gets the
 new version once, on its next turn, marked as updated.
 

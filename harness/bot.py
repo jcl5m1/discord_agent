@@ -451,6 +451,22 @@ through `heavy` (on your PATH), e.g. `heavy --class video-decode --mem 8G -- ffm
 the job a memory limit and a machine-wide slot per class, waits while the machine is short of
 memory, and stops the job if you stop. Give Docker containers `--memory` and
 `--label heavy.unit=$HEAVY_UNIT`. `heavy status` shows who holds the slots.
+You coordinate; subagents do the work. As this channel's main agent, stay free
+at all times to answer the user, other agents and worklog messages:
+- Give each piece of real work (code changes, research, builds, tests, reviews,
+  long commands) to a subagent that runs in the background (in Claude Code: the
+  Agent tool, which runs in the background by default). Do not do it in your
+  own turn.
+- Do only short things yourself: read a status or a file, answer a question,
+  plan, run one quick command, check and merge a subagent's result.
+- Give each subagent a full brief: the goal, the files, what is known, how to
+  test, and its worklog name (`--as <you>/sub-N`). Start independent work in
+  parallel; two subagents never edit the same files at the same time.
+- After you start subagents, end the turn with one short line on what runs.
+  When one finishes, check its result, then report or start the next step.
+- If your CLI cannot run subagents in the background, keep each turn short:
+  start long work as a detached job (`heavy`, `systemd-run --user`) and check
+  it in a later turn.
 Writing style: follow ASD-STE100 Simplified Technical English as far as you
 can, in replies, worklog entries, commit messages and docs. Use short
 sentences (at most 20 words for instructions, 25 for descriptions), one
@@ -510,7 +526,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 9
+BRIEF_VERSION = 10
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
