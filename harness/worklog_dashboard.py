@@ -383,7 +383,8 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .stat-label { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
 .todo { margin: 0 0 18px; padding: 16px; border: 1px solid #3c7d6e; border-radius: var(--radius); background: rgba(22, 48, 44, .45); }
 .todo .section-head { margin: 0 0 12px; }
-.todo-groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; align-items: start; }
+.todo-groups { display: flex; gap: 12px; align-items: flex-start; }
+.todo-col { display: flex; flex: 1 1 0; flex-direction: column; gap: 12px; min-width: 0; }
 .todo-group { border: 1px solid var(--line); border-radius: 11px; background: rgba(14, 22, 35, .85); }
 .todo-group > summary { display: flex; align-items: center; gap: 8px; padding: 10px 13px; cursor: pointer; list-style: none; font-weight: 720; }
 .todo-group > summary::-webkit-details-marker { display: none; }
@@ -1218,7 +1219,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       nums.map(num => replyPending.has(num))])) return;
     const section = document.getElementById('todo');
     const container = document.getElementById('todo-groups');
-    container.replaceChildren();
+    const panels = [];
     const total = groups.reduce((sum, group) => sum + group.items.length, 0);
     const answered = groups.filter(group => group.key === 'answered').reduce((sum, group) => sum + group.items.length, 0);
     const waiting = total - answered;
@@ -1228,7 +1229,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     groups.forEach(group => {
       const details = node('details', 'todo-group');
       details.open = openTodoGroups.has(group.key) ? openTodoGroups.get(group.key) : group.key !== 'later';
-      details.addEventListener('toggle', () => openTodoGroups.set(group.key, details.open));
+      details.addEventListener('toggle', () => {
+        openTodoGroups.set(group.key, details.open);
+        keepView(packTodo);  // its height changed: balance the columns again
+      });
       const summary = node('summary');
       summary.append(node('span', 'disclosure', '▶'), node('span', '', group.title),
         node('span', 'area-total', String(group.items.length)));
@@ -1267,9 +1271,45 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         list.append(li);
       });
       details.append(summary, list);
-      container.append(details);
+      panels.push(details);
     });
+    todoPanels = panels;
+    packTodo();
   }
+
+  // The to-do panels in columns of about the same length: as many columns of at
+  // least 320 px as fit; the panels go, tallest first, each into the shortest column.
+  const TODO_MIN_COLUMN = 320;
+  const TODO_GAP = 12;
+  let todoPanels = [];
+
+  function packTodo() {
+    const container = document.getElementById('todo-groups');
+    if (!todoPanels.length) { container.replaceChildren(); return; }
+    const width = container.clientWidth || TODO_MIN_COLUMN;
+    const count = Math.max(1, Math.min(todoPanels.length, Math.floor((width + TODO_GAP) / (TODO_MIN_COLUMN + TODO_GAP))));
+    // Measure each panel at the column width, in one column.
+    const measure = node('div', 'todo-col');
+    measure.style.width = ((width - TODO_GAP * (count - 1)) / count) + 'px';
+    measure.style.flex = 'none';
+    container.replaceChildren(measure);
+    todoPanels.forEach(panel => measure.append(panel));
+    const heights = new Map(todoPanels.map(panel => [panel, panel.offsetHeight]));
+    const columns = Array.from({length: count}, () => ({el: node('div', 'todo-col'), height: 0}));
+    todoPanels.slice().sort((a, b) => heights.get(b) - heights.get(a)).forEach(panel => {
+      const shortest = columns.reduce((low, column) => column.height < low.height ? column : low);
+      shortest.el.append(panel);
+      shortest.height += heights.get(panel) + TODO_GAP;
+    });
+    container.replaceChildren(...columns.map(column => column.el));
+  }
+
+  // A new width can fit more or fewer columns.
+  let packTimer = null;
+  window.addEventListener('resize', () => {
+    window.clearTimeout(packTimer);
+    packTimer = window.setTimeout(() => keepView(packTodo), 150);
+  });
 
   function showTask(num) {
     const task = (currentState && Array.isArray(currentState.tasks) ? currentState.tasks : []).find(t => t.num === num);
