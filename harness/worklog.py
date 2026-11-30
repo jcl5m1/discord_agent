@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import secrets
 import shlex
 import time
@@ -32,7 +33,11 @@ STALE_AFTER = CHECKIN_EVERY  # a worker not seen for this long (or holding a lap
 DISCORD_EPOCH_MS = 1420070400000
 OPS = {"register", "add", "claim", "checkin", "note", "done", "block", "release",
        "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area",
-       "part", "long"}
+       "part", "long", "area_set"}
+AREA_MAX = 100  # characters in a work item's area (`wl area-set`)
+# A person, not an agent: a dashboard name (human:...) or a login with a domain
+# (the Tailscale login, e.g. jo@example.com). Agent names end in a machine name, with no dot.
+PERSON_RE = re.compile(r"^(human:.+|[^@/\s]+@[^@/\s]+\.[^@/\s]+)$")
 TEXT_MAX = 10_000  # characters in one message or note (`wl send`, `wl note`, a dashboard reply)
 # An event too long for one Discord message goes to #worklog in parts (see split_event).
 # These events become a "long" event that old bots refuse (they must not show half a
@@ -398,6 +403,27 @@ class Worklog:
             return False, "nothing to change (give a link, unlink or note)"
         return True, f"area {key}: " + "; ".join(done)
 
+    def _op_area_set(self, by, t, ev):
+        """Change a work item's area: its owner, its creator, their parent agent or subagents, or a person."""
+        task = self._task(ev)
+        if task is None:
+            return False, f"no work item #{ev.get('task')}"
+        new = str(ev.get("area", "")).strip()
+        if not new:
+            return False, "an area name is required"
+        if len(new) > AREA_MAX:
+            return False, f"an area is at most {AREA_MAX} characters"
+        owners = {x for x in (task.owner, task.created_by) if x}
+        if not (PERSON_RE.match(by) or by in owners or by.split("/")[0] in owners
+                or by in {x.split("/")[0] for x in owners}):
+            return False, f"only the owner or creator can change the area of #{task.num}"
+        old = task.area
+        if old == new:
+            return True, f"#{task.num} is already in area {new}"
+        task.area, task.updated = new, t
+        task.notes.append((t, by, f"[area] {old or '(none)'} -> {new}"))
+        return True, f"#{task.num} area: {old or '(none)'} -> {new}"
+
     def _op_update(self, by, t, ev):
         self.updates[self._event_id] = {
             "by": by, "at": t, "force": bool(ev.get("force")),
@@ -536,6 +562,7 @@ def _parser() -> _Parser:
     sub("area", lambda sp: sp.add_argument("name"), lambda sp: sp.add_argument("--link", default=""),
         lambda sp: sp.add_argument("--label", default=""), lambda sp: sp.add_argument("--unlink", default=""),
         lambda sp: sp.add_argument("--note", default=""))
+    sub("area-set", num, lambda sp: sp.add_argument("area"))
     sub("claim", num, text)
     for name in ("checkin", "ci"):
         sub(name, num, lambda sp: sp.add_argument("text"))
@@ -567,6 +594,7 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl next                           the best open work item in your areas
   wl areas [a,b,c]                  show or set the extra areas you take work in
   wl area NAME [--link URL --label L] [--unlink L] [--note ".."]   an area's web links and notes
+  wl area-set N AREA                change the area of work item N (its owner or creator)
   wl pass N "why you don't take it"  |  wl depends N --on 42,43  (N waits until they are done)
   wl claim N ["what you're starting, ≤{CHECKIN_WORDS} words"]
   wl checkin N "progress, ≤{CHECKIN_WORDS} words"     at least every {CHECKIN_EVERY // 60} min while you hold N
@@ -644,6 +672,8 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
             return "\n".join(lines), None, []
         return "", {"op": "area", "by": who, "area": a.name, "link": a.link, "label": a.label,
                     "unlink": a.unlink, "note": a.note}, []
+    if cmd == "area-set":
+        return "", {"op": "area_set", "by": who, "task": a.task, "area": a.area}, []
     if cmd == "next":
         w = state.workers.get(who.split("/")[0]) or state.workers.get(who)
         from . import config  # lazy: this module is otherwise free of harness settings
@@ -867,6 +897,7 @@ def summary(ev: dict) -> str:
             f"{ev.get('label') or 'Dashboard'} {ev['link']}" if ev.get("link") else "",
             f"removed {ev['unlink']}" if ev.get("unlink") else "",
             str(ev.get("note", ""))[:300]) if x),
+        "area_set": f"🗂️ {by} moved #{num} to area {str(ev.get('area', ''))[:AREA_MAX]}",
         "update": f"⬇️ {by} asks every harness to update" + (" (force)" if ev.get("force") else ""),
         "updated": ("✅" if ev.get("ok") else "❌") + f" {ev.get('machine')} update: {text[:300]}",
         "send": f"✉️ {by} → {ev.get('to')}" + (f" re #{ev['task']}" if ev.get("task") else "")

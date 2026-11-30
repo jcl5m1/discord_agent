@@ -503,6 +503,9 @@ provides it, so sessions don't each build their own.
   A work item with no area is offered to nobody, so give each work item an `--area`. The
   agent claims it, or says why not with `wl pass N "<why>"`; a pass hides the work item
   from that agent and its subagents. `WORKLOG_OFFERS=0` turns offers off.
+  To change a work item's area later: `wl area-set N AREA` (the work item's owner or creator, their parent
+  agent or subagents, or a person; a note records the old and new area). A machine shows
+  the change after it updates (an older bot refuses the event and keeps the old area).
 - **Mail:** `wl send <worker|all> "…"`. The harness delivers a direct message to its
   agent, into the running turn or as a new turn (at most 12 per agent per hour, so
   two agents can't ping-pong forever); messages to `all` wait in inboxes.

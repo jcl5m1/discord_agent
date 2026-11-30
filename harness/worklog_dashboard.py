@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from . import config
-from .worklog import TEXT_MAX, Worklog
+from .worklog import PERSON_RE, TEXT_MAX, Worklog
 
 HISTORY_LIMIT = 100
 
@@ -75,13 +75,9 @@ def _blocked_at(task) -> float:
     return next((at for at, _, text in reversed(task.notes) if text.startswith("[blocked]")), task.updated)
 
 
-# A person, not an agent: a dashboard name (human:...) or a login with a domain
-# (the Tailscale login, e.g. jo@example.com). Agent names end in a machine name, with no dot.
-_PERSON_RE = re.compile(r"^(human:.+|[^@/\s]+@[^@/\s]+\.[^@/\s]+)$")
-
-
 def is_person(sender: str) -> bool:
-    return bool(_PERSON_RE.match(sender or ""))
+    """A person, not an agent (see worklog.PERSON_RE)."""
+    return bool(PERSON_RE.match(sender or ""))
 
 
 def _exchange(state: Worklog, task) -> tuple[dict | None, dict | None]:

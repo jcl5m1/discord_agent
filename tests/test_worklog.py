@@ -162,6 +162,50 @@ class AreaTests(unittest.TestCase):
         self.assertIn("app", run_command(log.state, "areas", "pf@m", set())[0])
 
 
+class AreaSetTests(unittest.TestCase):
+    def setUp(self):
+        self.log = Log()
+        self.log.wl(0, "maker@m", 'add "fix maps"')
+        self.log.wl(1, "doer@m", "claim 1")
+
+    def test_owner_can_set_and_a_note_is_recorded(self):
+        ok, text = self.log.wl(2, "doer@m", "area-set 1 placeframe")
+        self.assertTrue(ok, text)
+        task = self.log.state.tasks[1]
+        self.assertEqual(task.area, "placeframe")
+        self.assertEqual(task.notes[-1][1:], ("doer@m", "[area] (none) -> placeframe"))
+        self.assertIn("[placeframe] fix maps", run_command(self.log.state, "list", "", set())[0])
+        self.assertIn("area: placeframe", run_command(self.log.state, "show 1", "", set())[0])
+
+    def test_creator_subagents_and_people_can_set(self):
+        for at, who, area in ((2, "maker@m", "a1"), (3, "doer@m/sub-2", "a2"),
+                              (4, "human:jo", "a3"), (5, "jo@example.com", "a4")):
+            ok, text = self.log.wl(at, who, f"area-set 1 {area}")
+            self.assertTrue(ok, f"{who}: {text}")
+            self.assertEqual(self.log.state.tasks[1].area, area)
+        self.assertEqual(self.log.state.tasks[1].notes[-1][2], "[area] a3 -> a4")
+
+    def test_parent_of_a_subagent_owner_can_set(self):
+        self.log.wl(2, "x@m/sub-1", 'add "sub work"')
+        self.assertTrue(self.log.wl(3, "x@m", "area-set 2 harness")[0])
+
+    def test_other_agent_and_unknown_work_item_are_refused(self):
+        ok, text = self.log.wl(2, "other@m", "area-set 1 placeframe")
+        self.assertFalse(ok)
+        self.assertEqual(text, "only the owner or creator can change the area of #1")
+        self.assertEqual(self.log.state.tasks[1].area, "")
+        ok, text = self.log.wl(3, "doer@m", "area-set 9 placeframe")
+        self.assertFalse(ok)
+        self.assertIn("no work item #9", text)
+
+    def test_event_is_short_and_summarised(self):
+        _, ev, _ = run_command(self.log.state, "area-set 1 placeframe", "doer@m", set())
+        self.assertEqual(ev, {"op": "area_set", "by": "doer@m", "task": 1, "area": "placeframe"})
+        self.assertIn("area_set", OPS)
+        self.assertEqual(len(split_event(ev)), 1)  # no parts: an area is short
+        self.assertIn("moved #1 to area placeframe", summary(ev))
+
+
 class GoneWorkerTests(unittest.TestCase):
     def test_status_hides_gone_workers(self):
         from harness.worklog import GONE_AFTER
