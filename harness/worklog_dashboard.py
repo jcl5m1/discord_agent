@@ -432,6 +432,19 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .entry-kind.message { border: 1px solid #3d7f73; color: var(--accent-strong); }
 .note-meta { margin-bottom: 4px; }
 .copy { flex: none; padding: 4px 9px; cursor: pointer; font-size: 11px; }
+.preview { margin: 0 0 18px; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: rgba(20, 34, 54, .7); box-shadow: 0 14px 40px rgba(0, 0, 0, .16); }
+.preview-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 10px; }
+.preview-head h2 { margin-right: auto; }
+.preview-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.preview-button { padding: 5px 12px; cursor: pointer; font-size: 12px; font-weight: 700; }
+.preview-button:hover { background: #172234; }
+.preview-button:disabled { cursor: not-allowed; opacity: .5; }
+.preview-meta { margin: 0 0 10px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.preview .task { border-color: var(--line); }
+.preview .task > summary { cursor: default; }
+.preview-here { padding: 9px 14px; border: 1px dashed #3f6e91; border-radius: 10px; color: var(--muted); font-size: 12px; }
+.preview-here + .task, .task + .preview-here { margin-top: 8px; }
+.preview-here a { color: var(--blue); font-weight: 700; }
 .task.flash { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(112, 215, 189, .35); }
 .content { display: grid; grid-template-columns: minmax(0, 1fr) 330px; align-items: start; gap: 18px; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 8px 2px 12px; }
@@ -560,6 +573,19 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
   <div id="todo-groups" class="todo-groups"></div>
 </details>
+<section id="preview" class="preview" aria-label="Work item preview" hidden>
+  <div class="preview-head">
+    <h2 id="preview-title">Preview</h2>
+    <span id="preview-count" class="section-count"></span>
+    <span class="preview-buttons">
+      <button id="preview-next" class="preview-button" type="button">Next waiting ▶</button>
+      <button id="preview-list" class="preview-button" type="button" title="Close the preview and show this work item in the topic list">Show in list</button>
+      <button id="preview-close" class="preview-button" type="button" title="Close the preview. The work item goes back to the topic list.">Close ✕</button>
+    </span>
+  </div>
+  <p id="preview-meta" class="preview-meta"></p>
+  <div id="preview-body"></div>
+</section>
 <section class="controls" aria-label="Dashboard controls">
   <label class="control-label search-control">Search work items
     <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
@@ -685,13 +711,25 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   // Give a details element its stored state, and store each change the user makes.
   // A change to the state it has without a stored value (dflt) is not stored.
+  // Not stored: a change in the preview panel, and a change the page made (setQuiet).
   function remember(details, id, dflt = false, onToggle) {
     details.open = isOpen(id, dflt);
     details.addEventListener('toggle', () => {
-      if (isOpen(id, dflt) !== details.open) setOpen(id, details.open);
+      const quiet = details.closest('#preview') ||
+        (details.quietUntil > performance.now() && details.quietOpen === details.open);
+      if (!quiet && isOpen(id, dflt) !== details.open) setOpen(id, details.open);
       if (onToggle) onToggle(details.open);
     });
     return details;
+  }
+
+  // Open or close a details element for the preview, without storing the change.
+  // (The toggle event comes later, when the element can be back in the list.)
+  function setQuiet(details, open) {
+    if (details.open === open) return;
+    details.quietUntil = performance.now() + 300;
+    details.quietOpen = open;
+    details.open = open;
   }
 
   // Make parent's children equal list. The child that holds the focus never moves
@@ -922,6 +960,13 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function docLink(label, target, task) {
+    const own = /^#task-(\d+)$/.exec(target);
+    if (own) {  // a link to a work item: open it in the preview
+      const link = node('a', 'doc-link', label);
+      link.href = target;
+      link.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); showTask(Number(own[1])); });
+      return link;
+    }
     const link = node('a', 'doc-link', label);
     link.href = /^https?:\/\//i.test(target) ? target : fileHref(target, task);
     link.target = '_blank';
@@ -1194,6 +1239,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       details = node('details', 'section');
       details.dataset.section = key;
       remember(details, 'task:' + id, openByDefault);
+      if (task.num === previewNum && key !== 'information') setQuiet(details, true);
       sectionEls.set(id, details);
     }
     const summary = node('summary', 'section-title');
@@ -1431,8 +1477,147 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     packTimer = window.setTimeout(() => keepView(packTodo), 150);
   });
 
-  function showTask(num) {
-    const task = (currentState && Array.isArray(currentState.tasks) ? currentState.tasks : []).find(t => t.num === num);
+  // The preview panel, below "Work items for you": a work item link (a to-do "#N",
+  // a #task-N link, the #task-N address) shows the work item there, not in the list.
+  // The work item has one element (taskNode) and one reply form: while it is in the
+  // preview, that element moves into the panel and the list shows a short line in
+  // its place. It moves only when the user opens, changes or closes the preview,
+  // never at a live update. The preview's open sections are not stored.
+  const PREVIEW_KEY = 'worklog-preview';
+  const previewPanel = document.getElementById('preview');
+  const previewBody = document.getElementById('preview-body');
+  const previewNext = document.getElementById('preview-next');
+  let previewNum = null;   // the work item in the preview, or null
+  let previewTask = null;  // its last data: kept when it goes from the state
+  const placeholders = new Map();  // num -> the line in the list while it is in the preview
+
+  function storedPreview() {
+    try {
+      const value = Number(localStorage.getItem(PREVIEW_KEY));
+      return Number.isInteger(value) && value > 0 ? value : null;
+    } catch (err) { return null; }
+  }
+
+  function setHash(num) {
+    const base = window.location.pathname + window.location.search;
+    const want = num === null ? '' : '#task-' + num;
+    if (window.location.hash !== want) history.replaceState(null, '', base + want);
+  }
+
+  function findTask(num) {
+    return (currentState && Array.isArray(currentState.tasks) ? currentState.tasks : []).find(t => t.num === num) || null;
+  }
+
+  // The work items that wait for the user, in the order of "Work items for you" (not the answered ones).
+  function waitingNums() {
+    return ((currentState && currentState.todo) || []).filter(group => group.key !== 'answered')
+      .flatMap(group => (group.items || []).map(item => item.num));
+  }
+
+  function nextWaiting() {
+    const nums = waitingNums();
+    const at = nums.indexOf(previewNum);
+    if (!nums.length || (at >= 0 && nums.length === 1)) return null;
+    return nums[(at + 1) % nums.length];  // at -1 (not waiting): the first one
+  }
+
+  // The element in the list for a work item: the line "is open in the preview above" while it is there.
+  function listNode(task) {
+    if (task.num !== previewNum) return taskNode(task);
+    let line = placeholders.get(task.num);
+    if (!line) {
+      line = node('div', 'preview-here');
+      const link = node('a', '', '#' + task.num);
+      link.href = '#task-' + task.num;
+      link.addEventListener('click', event => { event.preventDefault(); showPreviewPanel(true); });
+      line.append(link, document.createTextNode(' is open in the preview above.'));
+      placeholders.set(task.num, line);
+    }
+    return line;
+  }
+
+  function sectionDefault(id) {
+    return id.endsWith(':reply') && !!drafts.get('task:' + id.split(':')[0]);
+  }
+
+  // The work item's element goes back to the list: closed, its sections as stored.
+  function releasePreview(num) {
+    const t = taskEls.get(num);
+    if (t) setQuiet(t.el, false);
+    sectionEls.forEach((el, id) => { if (Number(id.split(':')[0]) === num) setQuiet(el, isOpen('task:' + id, sectionDefault(id))); });
+    changeOpen(stored => { delete stored['task:' + num]; });
+  }
+
+  function renderPreview() {
+    if (previewNum === null) { previewPanel.hidden = true; previewBody.replaceChildren(); return; }
+    const task = findTask(previewNum) || previewTask;
+    if (!task) return;
+    previewTask = task;
+    const el = taskNode(task);
+    const t = taskEls.get(task.num);
+    if (t) setQuiet(t.el, true);
+    reconcile(previewBody, [el]);
+    previewPanel.hidden = false;
+    document.getElementById('preview-title').textContent = 'Preview · #' + task.num;
+    const nums = waitingNums();
+    const at = nums.indexOf(task.num);
+    document.getElementById('preview-count').textContent = !nums.length ? 'No work items wait for you' :
+      (at >= 0 ? (at + 1) + ' of ' + nums.length + ' waiting' : 'Not waiting for you · ' + nums.length + ' waiting');
+    document.getElementById('preview-meta').textContent = 'Topic: ' + (task.topic_path || task.area || 'Unassigned') +
+      (findTask(task.num) ? '' : ' · This work item is no longer in the worklog.');
+    const next = nextWaiting();
+    previewNext.disabled = next === null;
+    previewNext.title = next !== null ? 'Open #' + next + ', the next work item that waits for you' :
+      (nums.length ? 'No other work item waits for you' : 'No work item waits for you');
+  }
+
+  // Show a work item in the preview. False when it is not in the worklog.
+  function showTask(num, scroll = true) {
+    const task = findTask(num);
+    if (!task) return false;
+    const old = previewNum;
+    if (old !== null && old !== num) releasePreview(old);
+    previewNum = num;
+    previewTask = task;
+    try { localStorage.setItem(PREVIEW_KEY, String(num)); } catch (err) { /* in memory only */ }
+    setHash(num);
+    renderTasks();  // the old one goes back to the list; the new one leaves a line there
+    const t = taskEls.get(num);
+    renderPreview();
+    if (old !== num) {
+      sectionEls.forEach((el, id) => {
+        if (Number(id.split(':')[0]) === num && !id.endsWith(':information')) setQuiet(el, true);
+      });
+    }
+    if (t) {
+      t.el.classList.add('flash');
+      window.setTimeout(() => t.el.classList.remove('flash'), 2000);
+    }
+    if (scroll) showPreviewPanel(false);
+    return true;
+  }
+
+  // Scroll only when the top of the preview is not in the view.
+  function showPreviewPanel(always) {
+    const top = previewPanel.getBoundingClientRect().top;
+    if (always || top < 0 || top > window.innerHeight * 0.6) previewPanel.scrollIntoView({behavior: 'smooth', block: 'start'});
+  }
+
+  function closePreview() {
+    const num = previewNum;
+    previewNum = null;
+    previewTask = null;
+    try { localStorage.removeItem(PREVIEW_KEY); } catch (err) { /* nothing stored */ }
+    setHash(null);
+    if (num !== null) releasePreview(num);
+    renderTasks();  // the work item goes back to the list
+    renderPreview();
+    return num;
+  }
+
+  // The old link behaviour: open the work item in the topic list and go to it.
+  function showInList(num) {
+    const task = findTask(num);
     if (!task) return;
     if (STATUSES.includes(task.status) && !shownStatuses.has(task.status)) shownStatuses.add(task.status);
     if (search.value && !searchText(task).includes(search.value.trim().toLowerCase())) search.value = '';
@@ -1448,12 +1633,28 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (made) made.el.open = true;
     const reply = sectionEls.get(num + ':reply');
     if (reply) reply.open = true;
-    if (window.location.hash !== '#task-' + num) history.replaceState(null, '', window.location.pathname + window.location.search + '#task-' + num);
     const el = document.getElementById('task-' + num);
     if (!el) return;
     el.scrollIntoView({behavior: 'smooth', block: 'start'});
     el.classList.add('flash');
     window.setTimeout(() => el.classList.remove('flash'), 2000);
+  }
+
+  function initPreview() {
+    document.getElementById('preview-close').addEventListener('click', () => closePreview());
+    document.getElementById('preview-list').addEventListener('click', () => {
+      const num = closePreview();
+      if (num !== null) window.setTimeout(() => showInList(num), 0);  // after the quiet close
+    });
+    previewNext.addEventListener('click', () => {
+      const next = nextWaiting();
+      if (next !== null) keepView(() => showTask(next, false));
+    });
+    // In the preview the work item stays open: its title row does not close it.
+    previewBody.addEventListener('click', event => {
+      const summary = event.target.closest('summary');
+      if (summary && summary.parentNode && summary.parentNode.classList.contains('task')) event.preventDefault();
+    });
   }
 
   function hashTask() {
@@ -1680,7 +1881,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       g.sig = sig;
     }
     const children = (topic.name ? [areaDetails(topic.name, info)] : [])
-      .concat(topic.tasks.sort((a, b) => Number(a.num) - Number(b.num)).map(taskNode))
+      .concat(topic.tasks.sort((a, b) => Number(a.num) - Number(b.num)).map(listNode))
       .concat(sortedTopics(topic.children).map(child => topicBox(child)));
     reconcile(g.list, children);
     reconcile(g.el, [summary, g.list]);
@@ -1693,7 +1894,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const query = search.value.trim().toLowerCase();
     // A task whose box holds the focus stays shown, so a status change does not take the box away.
     const active = document.activeElement;
-    const holding = num => { const t = taskEls.get(num); return !!(t && active && t.el.contains(active)); };
+    const holding = num => { const t = taskEls.get(num); return num !== previewNum && !!(t && active && t.el.contains(active)); };
     const visible = tasks.filter(task => holding(task.num) ||
       (statusShown(task) && (!query || searchText(task).includes(query))));
     const areas = document.getElementById('areas');
@@ -1734,8 +1935,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     });
     areaGroups.forEach(g => { g.el.open = false; });
     areaEls.forEach(a => { a.el.open = false; });
-    taskEls.forEach(t => { t.el.open = false; });
-    sectionEls.forEach((el, id) => { el.open = isOpen('task:' + id, id.endsWith(':reply') && !!drafts.get('task:' + id.split(':')[0])); });
+    taskEls.forEach((t, num) => { if (num !== previewNum) t.el.open = false; });
+    sectionEls.forEach((el, id) => { if (Number(id.split(':')[0]) !== previewNum) el.open = isOpen('task:' + id, sectionDefault(id)); });
     topicsPanel.open = false;
   }
 
@@ -1819,6 +2020,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderTodo(Array.isArray(data.todo) ? data.todo : []);
       renderStats(Array.isArray(data.tasks) ? data.tasks : []);
       renderTasks();
+      renderPreview();
       renderWorkers(Array.isArray(data.workers) ? data.workers : []);
       renderLeases(Array.isArray(data.leases) ? data.leases : []);
       renderHistory(Array.isArray(data.history) ? data.history : []);
@@ -1826,8 +2028,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     });
     if (!hashHandled) {
       hashHandled = true;
-      const num = hashTask();
-      if (num !== null) showTask(num);
+      const num = hashTask() !== null ? hashTask() : storedPreview();
+      if (num !== null && !showTask(num)) closePreview();  // a stored work item that is gone
     }
   }
 
@@ -1981,6 +2183,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   window.addEventListener('beforeunload', saveDrafts);
   search.addEventListener('input', () => keepView(renderTasks));
   window.addEventListener('hashchange', () => { const num = hashTask(); if (num !== null) showTask(num); });
+  initPreview();
   refreshButton.addEventListener('click', () => { void refresh(); });
   // Only while the live stream is down: get the state each minute.
   window.setInterval(() => { if (!live || live.readyState !== 1) void refresh(); }, 60000);

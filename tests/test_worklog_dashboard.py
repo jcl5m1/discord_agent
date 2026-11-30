@@ -445,6 +445,35 @@ class TopicTests(unittest.TestCase):
         for old in ("openTasks", "openAreas", "openSections", "openTodoGroups", "group.key !== 'later'"):
             self.assertNotIn(old, html)
 
+    def test_page_previews_a_work_item_below_the_todo_panel(self):
+        html = page()
+        # The panel is between "Work items for you" and the controls.
+        self.assertLess(html.index('<details id="todo"'), html.index('<section id="preview"'))
+        self.assertLess(html.index('<section id="preview"'), html.index('<section class="controls"'))
+        for piece in ('id="preview-next"', 'id="preview-close"', 'id="preview-list"', 'id="preview-body"',
+                      ">Next waiting", ">Close", ">Show in list<"):
+            self.assertIn(piece, html)
+        # One element and one reply form per work item: it moves into the panel; the list shows a line.
+        for piece in ("const PREVIEW_KEY = 'worklog-preview';", "function listNode(task)",
+                      "' is open in the preview above.'", ".map(listNode))", "reconcile(previewBody, [el]);",
+                      "function releasePreview(num)", "function closePreview()", "function showInList(num)",
+                      "localStorage.removeItem(PREVIEW_KEY)", "localStorage.setItem(PREVIEW_KEY, String(num))",
+                      "setHash(null);", "setHash(num);", "renderPreview();",
+                      "keepView(() => showTask(next, false))"):
+            self.assertIn(piece, html)
+        # Next waiting: the to-do order without the answered group, with wrap-around.
+        self.assertIn("filter(group => group.key !== 'answered')", html)
+        self.assertIn("return nums[(at + 1) % nums.length];", html)
+        self.assertIn("' of ' + nums.length + ' waiting'", html)
+        self.assertIn("previewNext.disabled = next === null;", html)
+        # Sections in the panel open (not Information); the change is not stored.
+        self.assertIn("!id.endsWith(':information')) setQuiet(el, true);", html)
+        self.assertIn("const quiet = details.closest('#preview') ||", html)
+        # The work item stays in the panel when it goes from the state.
+        self.assertIn("const task = findTask(previewNum) || previewTask;", html)
+        # #task-N links in text open the preview.
+        self.assertIn("const own = /^#task-(\\d+)$/.exec(target);", html)
+
     def test_page_groups_work_items_by_top_topic(self):
         html = page()
         for piece in ("function topicTree(tasks)", "node('details', topic.depth ? 'area subtopic' : 'area')",
