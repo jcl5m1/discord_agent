@@ -387,10 +387,12 @@ def _block(el: dict, doc: dict, images: dict[str, str]):
 def _para(el: dict, doc: dict, images: dict[str, str]) -> Para:
     p = el["paragraph"]
     text, runs, imgs, atomic = "", [], [], False
+    named = _named_text_style(doc, p.get("paragraphStyle", {}).get("namedStyleType"))
     for e in p.get("elements", []):
         if "textRun" in e:
             t = e["textRun"]["content"]
-            runs.append((_u16(text), _u16(text) + _u16(t), _style(e["textRun"].get("textStyle", {}), TEXT_KEYS)))
+            ts = {k: v for k, v in e["textRun"].get("textStyle", {}).items() if named.get(k) != v}
+            runs.append((_u16(text), _u16(text) + _u16(t), _style(ts, TEXT_KEYS)))
             text += t
         elif "inlineObjectElement" in e:
             props = doc.get("inlineObjects", {})[e["inlineObjectElement"]["inlineObjectId"]]["inlineObjectProperties"]
@@ -410,6 +412,16 @@ def _para(el: dict, doc: dict, images: dict[str, str]) -> Para:
         style = {k: v for k, v in style.items() if k not in ("indentFirstLine", "indentStart")}
     return Para(el["startIndex"], el["endIndex"], text, _merge(_breaks_unstyled(runs, text)),
                 _style(style, PARA_KEYS), bullet, imgs, atomic)
+
+
+def _named_text_style(doc: dict, name: str | None) -> dict:
+    # The text style of a named paragraph style (HEADING_3: bold, 14 pt). A run that sets the same value shows the
+    # same; the Docs API drops such a value when it is set on a run (inline code in a heading), so the sync compares
+    # runs without them and does not set them again on every pass.
+    for st in doc.get("namedStyles", {}).get("styles", []):
+        if st.get("namedStyleType") == name:
+            return st.get("textStyle", {})
+    return {}
 
 
 def _breaks_unstyled(runs: list[tuple[int, int, str]], text: str) -> list[tuple[int, int, str]]:
