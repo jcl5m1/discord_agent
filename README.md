@@ -732,6 +732,64 @@ logs it at startup):
    (Drive folder, default `agent-reports`), `GDOC_REGISTRY` (report → Doc map,
    default `data/gdocs.json`), `GDOC_SHARE_FILE`, `GDOC_WEB_REGISTRY`.
 
+## Gmail drafts (`gmail`)
+
+Agents write emails for the user as **Gmail drafts**. They never send email. The
+user reviews each draft in Gmail and sends it there. `bin/gmail` is on every
+agent's PATH; the onboarding tells agents to use it when the user asks for an
+email.
+
+```
+gmail draft --to a@b.com --subject "Subject" --body-file body.txt   # prints the draft link
+gmail draft ... [--cc ..] [--bcc ..] [--html] [--attach FILE ...] [--reply-to-thread ID [--in-reply-to '<message-id>']]
+gmail drafts                 # recent drafts: id, to, subject
+gmail delete-draft ID
+gmail check                  # what setup is missing
+```
+
+**Scope and safety.** Google has no scope for "drafts only". The tool uses
+`https://www.googleapis.com/auth/gmail.compose`, which permits drafts and also
+send. The tool has no send code: it calls only `users.getProfile` and
+`users.drafts` create, list, get and delete, and it refuses every other Gmail
+endpoint (`tests/test_gmail.py` checks this). The scope does not give read
+access to the mailbox, so `--reply-to-thread` needs the thread ID (and, for
+correct threading, `--in-reply-to` with the Message-ID of the mail to answer).
+
+**Token.** `~/.config/discord-agent/gmail_token.json` (mode 0600, outside the
+repo; `GMAIL_CONFIG_DIR` changes the folder). The tool refreshes it
+automatically and never prints it. Delete the file, or remove the app at
+<https://myaccount.google.com/permissions>, to stop the access.
+
+**Setup** (once; the phone is sufficient). The tool uses the OAuth client of
+the `gdoc` rclone remote (`gdrive`), so the steps are in the same Google Cloud
+project. `gmail check` gives the links with your project number.
+
+1. In the Google Cloud console of the `gdoc` client's project, enable the
+   **Gmail API** (APIs & Services > Library > Gmail API > Enable).
+2. In Google Auth Platform > Data access (the OAuth consent screen), add the
+   scope `.../auth/gmail.compose`.
+3. In Google Auth Platform > Audience: if the app is in **Testing**, add your
+   Google account as a test user. Tokens of a Testing app expire after 7 days
+   (then run the setup again). To stop that, select **Publish app** (In
+   production). For personal use, Google does not need to verify the app; the
+   consent page then shows "Google hasn't verified this app": select
+   Advanced > Go to ... (unsafe).
+4. Run `gmail setup` (or ask an agent to run it). It prints a consent URL and
+   keeps the PKCE verifier in `~/.config/discord-agent/gmail_pending.json`.
+5. Open the URL on the phone, sign in, and approve "Manage drafts and send
+   emails".
+6. The browser then shows an error page at `http://127.0.0.1:53682/?state=...&code=...`.
+   That is correct. Copy the full address of that page.
+7. Give the address to an agent, or run `gmail setup --finish '<address>'`.
+   Do it within some minutes: the code expires soon, works one time, and works
+   only with the verifier on this machine.
+8. Run `gmail check`. It says `ok: Gmail drafts work for <your address>`.
+
+At the desktop of this machine, `gmail setup --listen` receives the redirect
+itself (no copy step). For a different OAuth client, use
+`gmail setup --client-file client.json` (a *Desktop app* client JSON from the
+Cloud console).
+
 ## Shared files (`/files`)
 
 Every instance has a persistent folder for the files its discussion produces:
@@ -862,6 +920,7 @@ harness/
 ├── whatsapp.py         # optional WhatsApp mirror: one group per instance (neonize)
 ├── worklog.py          # shared worklog: event rules and the `wl` commands
 ├── gdoc.py            # `gdoc`: Markdown reports as Google Docs; gdoc_sync.py edits Docs in place
+├── gmail.py           # `gmail`: Gmail drafts for the owner (never sends)
 ├── worklog_service.py  # its #worklog transport, local API for `wl`, check-ins, mail delivery
 ├── workdirs.py         # folder-by-folder workdir suggestions for /new
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
@@ -875,6 +934,7 @@ harness/
 setup.sh                # Linux one-line installer and setup wizard
 setup.ps1               # Windows one-line installer and setup wizard
 bin/wl, bin/wl.cmd      # the `wl` command agents use (stdlib Python)
+bin/gdoc, bin/gmail     # the `gdoc` and `gmail` commands agents use
 run.sh                  # starts the harness and the watchdog on Linux
 run.ps1                 # starts the harness and the watchdog on Windows
 ```

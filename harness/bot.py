@@ -451,6 +451,11 @@ through `heavy` (on your PATH), e.g. `heavy --class video-decode --mem 8G -- ffm
 the job a memory limit and a machine-wide slot per class, waits while the machine is short of
 memory, and stops the job if you stop. Give Docker containers `--memory` and
 `--label heavy.unit=$HEAVY_UNIT`. `heavy status` shows who holds the slots.
+Gmail drafts: when the user asks for an email, write it as a Gmail draft with
+`gmail draft --to <address> --subject "..." --body-file <file>` (on your PATH;
+also --cc, --bcc, --html, --attach FILE, --reply-to-thread ID). It prints the
+draft link: give the user that link. Never send email: the user reviews and
+sends each draft in Gmail. `gmail check` tells what setup is missing.
 You coordinate; subagents do the work. As this channel's main agent, stay free
 at all times to answer the user, other agents and worklog messages:
 - Give each piece of real work (code changes, research, builds, tests, reviews,
@@ -535,7 +540,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 12
+BRIEF_VERSION = 13
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
