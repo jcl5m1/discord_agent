@@ -103,8 +103,8 @@ def blocks(doc: dict) -> list[tuple[str, str]]:
         style = p.get("paragraphStyle", {})
         named = style.get("namedStyleType", "NORMAL_TEXT")
         runs = [r["textRun"] for r in p["elements"] if "textRun" in r]
-        mono = runs and all("Courier" in (r.get("textStyle", {}).get("weightedFontFamily", {}) or {}).get("fontFamily", "")
-                            or "Mono" in (r.get("textStyle", {}).get("weightedFontFamily", {}) or {}).get("fontFamily", "")
+        mono = runs and all("courier" in (r.get("textStyle", {}).get("weightedFontFamily", {}) or {}).get("fontFamily", "").lower()
+                            or "mono" in (r.get("textStyle", {}).get("weightedFontFamily", {}) or {}).get("fontFamily", "").lower()
                             for r in runs)
         if "bullet" in p:
             level = p["bullet"].get("nestingLevel", 0)
