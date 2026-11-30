@@ -276,7 +276,7 @@ class TodoTests(unittest.TestCase):
         self.assertIn("if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.topic_path || item.area));", html)
         self.assertIn("function packTodo()", html)
         self.assertIn("todoPanels.slice().sort((a, b) => heights.get(b) - heights.get(a))", html)
-        self.assertIn("keepView(packTodo);  // its height changed", html)
+        self.assertIn("() => keepView(packTodo));  // its height changed", html)
         self.assertIn("hashchange", html)
 
     def test_page_has_drop_button_next_to_reply(self):
@@ -418,6 +418,32 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(data["topic_parents"], {"app": "placeframe", "ui": "app"})
         self.assertEqual([(t["area"], t["topic_path"]) for t in data["tasks"]],
                          [("app", "placeframe/app"), ("ui", "placeframe/app/ui"), ("harness", "harness")])
+
+    def test_page_sections_are_collapsed_and_remembered(self):
+        html = page()
+        # Panels in the page HTML are details elements, closed in the HTML.
+        for piece in ('<details id="todo" class="todo"', '<details id="topics" class="topics">',
+                      '<details id="side-workers" class="side-section">', '<details id="side-leases" class="side-section">',
+                      '<details id="side-history" class="side-section">', 'id="collapse-all"', 'id="expand-all"',
+                      ">Collapse all<", ">Expand all<"):
+            self.assertIn(piece, html)
+        self.assertNotIn("<details open", html)
+        self.assertNotIn('class="side-section">\n      <div class="section-head">', html)
+        # The open state is kept in localStorage; anything not stored is closed.
+        for piece in ("const OPEN_KEY = 'worklog-open';", "localStorage.setItem(OPEN_KEY, JSON.stringify(stored))",
+                      "function remember(details, id, dflt = false, onToggle)",
+                      "remember(details, 'task:' + task.num, false,", "remember(details, 'task:' + id, openByDefault);",
+                      "remember(details, 'topic:' + topic.key);", "remember(el, 'topicdetails:' + area);",
+                      "remember(details, 'todo:' + group.key, false,", "remember(document.getElementById('todo'), 'todo'",
+                      "'side:' + name", "setOpen('new', open);"):
+            self.assertIn(piece, html)
+        for piece in ("'Description', false,", "'Status report', false,", "'Activity · ' + timeline.length, false,",
+                      "!!drafts.get('task:' + task.num), replyForm(task)"):
+            self.assertIn(piece, html)
+        # A #task-N link opens and stores the work item, its topics and its reply.
+        self.assertIn("const ids = ['topics', 'task:' + num, 'task:' + num + ':reply']", html)
+        for old in ("openTasks", "openAreas", "openSections", "openTodoGroups", "group.key !== 'later'"):
+            self.assertNotIn(old, html)
 
     def test_page_groups_work_items_by_top_topic(self):
         html = page()

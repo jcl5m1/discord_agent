@@ -382,7 +382,15 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .stat.status-chip[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .16); }
 .stat-label { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
 .todo { margin: 0 0 18px; padding: 16px; border: 1px solid #3c7d6e; border-radius: var(--radius); background: rgba(22, 48, 44, .45); }
-.todo .section-head { margin: 0 0 12px; }
+.todo .section-head { margin: 0; }
+.todo[open] > .section-head { margin: 0 0 12px; }
+summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style: none; }
+.panel-summary::-webkit-details-marker { display: none; }
+.panel-summary > .disclosure { flex: none; align-self: center; }
+.panel-summary > .section-count { margin-left: auto; }
+.bulk { display: flex; gap: 6px; }
+.bulk-button { padding: 3px 10px; cursor: pointer; font-size: 11px; font-weight: 650; }
+.bulk-button:hover { background: #172234; }
 .todo-groups { display: flex; gap: 12px; align-items: flex-start; }
 .todo-col { display: flex; flex: 1 1 0; flex-direction: column; gap: 12px; min-width: 0; }
 .todo-group { border: 1px solid var(--line); border-radius: 11px; background: rgba(14, 22, 35, .85); }
@@ -495,7 +503,8 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .new-item input:disabled, .new-item select:disabled { cursor: not-allowed; opacity: .6; }
 .aside { display: grid; gap: 14px; }
 .side-section { padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
-.side-section .section-head { margin: 0 0 11px; }
+.side-section .section-head { margin: 0; }
+.side-section[open] > .section-head { margin: 0 0 11px; }
 .worker, .lease, .history-item { padding: 11px 0; border-top: 1px solid var(--line); }
 .worker:first-child, .lease:first-child, .history-item:first-child { border-top: 0; padding-top: 2px; }
 .worker-name, .lease-name { font-weight: 680; overflow-wrap: anywhere; }
@@ -547,10 +556,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <div id="generated">Waiting for state</div>
   </div>
 </header>
-<section id="todo" class="todo" aria-label="Work items for you" hidden>
-  <div class="section-head"><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></div>
+<details id="todo" class="todo" aria-label="Work items for you" hidden>
+  <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
   <div id="todo-groups" class="todo-groups"></div>
-</section>
+</details>
 <section class="controls" aria-label="Dashboard controls">
   <label class="control-label search-control">Search work items
     <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
@@ -589,23 +598,26 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 <section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
 <div class="content">
   <main>
-    <div class="section-head"><h2>Work items by topic</h2><span id="visible-count" class="section-count"></span></div>
-    <div id="areas"></div>
-    <p id="no-matches" class="empty" hidden>No work items match the current search and the selected statuses.</p>
+    <details id="topics" class="topics">
+      <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items by topic</h2><span id="visible-count" class="section-count"></span>
+        <span class="bulk"><button id="collapse-all" class="bulk-button" type="button" title="Close the topic list, every topic and every work item">Collapse all</button><button id="expand-all" class="bulk-button" type="button" title="Open the topic list and every topic and subtopic">Expand all</button></span></summary>
+      <div id="areas"></div>
+      <p id="no-matches" class="empty" hidden>No work items match the current search and the selected statuses.</p>
+    </details>
   </main>
   <aside class="aside">
-    <section class="side-section">
-      <div class="section-head"><h2>Workers</h2><span id="worker-count" class="section-count"></span></div>
+    <details id="side-workers" class="side-section">
+      <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Workers</h2><span id="worker-count" class="section-count"></span></summary>
       <div id="workers"></div>
-    </section>
-    <section class="side-section">
-      <div class="section-head"><h2>Leases</h2><span id="lease-count" class="section-count"></span></div>
+    </details>
+    <details id="side-leases" class="side-section">
+      <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Leases</h2><span id="lease-count" class="section-count"></span></summary>
       <div id="leases"></div>
-    </section>
-    <section class="side-section">
-      <div class="section-head"><h2>Recent history</h2><span id="history-count" class="section-count"></span></div>
+    </details>
+    <details id="side-history" class="side-section">
+      <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Recent history</h2><span id="history-count" class="section-count"></span></summary>
       <div id="history"></div>
-    </section>
+    </details>
   </aside>
 </div>
 <footer>Same-origin state · Dynamic text is rendered without HTML interpretation.</footer>
@@ -624,8 +636,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const replyPending = new Set();
   const replyFeedback = new Map();
   const dropPending = new Set();
-  const openTasks = new Set();
-  const openAreas = new Map();
   let currentState = null;
   let inFlight = false;
   let hashHandled = false;
@@ -639,6 +649,49 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   function empty(text) {
     return node('p', 'empty', text);
+  }
+
+  // Open or closed: every section of the page is closed until the user opens it.
+  // The state the user set is kept in this browser (localStorage 'worklog-open': a
+  // JSON map of ids such as 'todo', 'topic:placeframe/app', 'task:12', 'task:12:timeline',
+  // 'side:workers' -> true or false). Live updates read it; only the user changes it
+  // (and a #task-N link, which opens that work item).
+  const OPEN_KEY = 'worklog-open';
+  let openState = readOpen();
+
+  function readOpen() {
+    try {
+      const value = JSON.parse(localStorage.getItem(OPEN_KEY) || '{}');
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    } catch (err) { return {}; }
+  }
+
+  // Change the stored map. Read it again first: another tab can have changed it.
+  function changeOpen(fn) {
+    const stored = readOpen();
+    fn(stored);
+    openState = stored;
+    try { localStorage.setItem(OPEN_KEY, JSON.stringify(stored)); } catch (err) { /* in memory only */ }
+  }
+
+  function isOpen(id, dflt = false) {
+    return Object.prototype.hasOwnProperty.call(openState, id) ? openState[id] === true : dflt;
+  }
+
+  function setOpen(id, open) {
+    if (openState[id] === open) return;
+    changeOpen(stored => { stored[id] = open; });
+  }
+
+  // Give a details element its stored state, and store each change the user makes.
+  // A change to the state it has without a stored value (dflt) is not stored.
+  function remember(details, id, dflt = false, onToggle) {
+    details.open = isOpen(id, dflt);
+    details.addEventListener('toggle', () => {
+      if (isOpen(id, dflt) !== details.open) setOpen(id, details.open);
+      if (onToggle) onToggle(details.open);
+    });
+    return details;
   }
 
   // Make parent's children equal list. The child that holds the focus never moves
@@ -670,7 +723,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function keepView(fn) {
     const active = document.activeElement;
     const focused = active && active !== document.body && active !== search ? active : null;
-    const anchor = focused || Array.from(document.querySelectorAll('.todo-item, .stat, .area > summary, .task, .side-section'))
+    const anchor = focused || Array.from(document.querySelectorAll('.todo-item, .stat, .panel-summary, .area > summary, .task, .side-section'))
       .find(el => el.getBoundingClientRect().bottom > 0);
     const top = anchor ? anchor.getBoundingClientRect().top : 0;
     const selection = focused && 'selectionStart' in focused ? [focused.selectionStart, focused.selectionEnd] : null;
@@ -1132,7 +1185,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
   }
 
-  const openSections = new Map();  // 'num:key' -> open
   const sectionEls = new Map();   // 'num:key' -> the section element, made once
 
   function section(task, key, title, openByDefault, ...content) {
@@ -1141,8 +1193,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!details) {
       details = node('details', 'section');
       details.dataset.section = key;
-      details.open = openSections.has(id) ? openSections.get(id) : openByDefault;
-      details.addEventListener('toggle', () => openSections.set(id, details.open));
+      remember(details, 'task:' + id, openByDefault);
       sectionEls.set(id, details);
     }
     const summary = node('summary', 'section-title');
@@ -1161,10 +1212,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!t) {
       const details = node('details', 'task');
       details.id = 'task-' + task.num;
-      details.open = openTasks.has(task.num);
-      details.addEventListener('toggle', () => {
-        if (details.open) openTasks.add(task.num);
-        else openTasks.delete(task.num);
+      remember(details, 'task:' + task.num, false, open => {
+        // Closed: a #task-N in the address does not open it again at the next reload.
+        if (!open && window.location.hash === '#task-' + task.num) {
+          history.replaceState(null, '', window.location.pathname + window.location.search);
+        }
       });
       t = {el: details, body: node('div', 'task-body'), sig: ''};
       taskEls.set(task.num, t);
@@ -1180,15 +1232,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     summary.append(node('p', 'latest', latestStatus(task)));
 
     const sections = [];
-    sections.push(section(task, 'description', 'Description', true,
+    sections.push(section(task, 'description', 'Description', false,
       richText(task.desc || 'No description.', 'description', task.num)));
     if (task.result) {
-      sections.push(section(task, 'result', 'Status report', true,
+      sections.push(section(task, 'result', 'Status report', false,
         node('p', 'section-hint', 'What the owner wrote when it last finished or blocked this work item.'),
         richText(task.result, 'description', task.num)));
     }
     sections.push(section(task, 'reply', ['done', 'dropped'].includes(task.status) ? 'Reply' : 'Reply or drop',
-      true, replyForm(task)));
+      !!drafts.get('task:' + task.num), replyForm(task)));  // a saved draft: open the reply
 
     // Notes and task messages in one timeline, the most recent on top.
     const timeline = notesFor(task).map(note => ({at: note.at, kind: 'note', note}))
@@ -1220,7 +1272,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       });
       entries.push(list);
     }
-    sections.push(section(task, 'timeline', 'Activity · ' + timeline.length, true,
+    sections.push(section(task, 'timeline', 'Activity · ' + timeline.length, false,
       node('p', 'section-hint', 'Newest first. Log: what agents recorded on the work item (check-ins, notes, ' +
         'status changes). Message: sent between you and the agents; use Reply to add one.'),
       ...entries));
@@ -1285,8 +1337,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     });
   }
 
-  const openTodoGroups = new Map();
-
   function renderTodo(groups) {
     const nums = groups.flatMap(group => (group.items || []).map(item => item.num));
     if (!changed('todo', [groups, nums.map(num => replyFeedback.get(num) || null),
@@ -1302,11 +1352,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       ' for you' + (answered ? ' · ' + answered + ' answered' : '');
     groups.forEach(group => {
       const details = node('details', 'todo-group');
-      details.open = openTodoGroups.has(group.key) ? openTodoGroups.get(group.key) : group.key !== 'later';
-      details.addEventListener('toggle', () => {
-        openTodoGroups.set(group.key, details.open);
-        keepView(packTodo);  // its height changed: balance the columns again
-      });
+      remember(details, 'todo:' + group.key, false, () => keepView(packTodo));  // its height changed: balance the columns again
       const summary = node('summary');
       summary.append(node('span', 'disclosure', '▶'), node('span', '', group.title),
         node('span', 'area-total', String(group.items.length)));
@@ -1390,14 +1436,18 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!task) return;
     if (STATUSES.includes(task.status) && !shownStatuses.has(task.status)) shownStatuses.add(task.status);
     if (search.value && !searchText(task).includes(search.value.trim().toLowerCase())) search.value = '';
-    openTasks.add(num);
-    topicKeys(task).forEach(key => openAreas.set(key, true));
+    // Open (and store as open) the topic list, the topic boxes, the work item and its reply.
+    const ids = ['topics', 'task:' + num, 'task:' + num + ':reply'].concat(topicKeys(task).map(key => 'topic:' + key));
+    changeOpen(stored => ids.forEach(id => { stored[id] = true; }));
+    topicsPanel.open = true;
     renderStats(currentState.tasks);
     renderTasks();
     // The elements are made once: open the existing ones, too.
     topicKeys(task).forEach(key => { const group = areaGroups.get(key); if (group) group.el.open = true; });
     const made = taskEls.get(num);
     if (made) made.el.open = true;
+    const reply = sectionEls.get(num + ':reply');
+    if (reply) reply.open = true;
     if (window.location.hash !== '#task-' + num) history.replaceState(null, '', window.location.pathname + window.location.search + '#task-' + num);
     const el = document.getElementById('task-' + num);
     if (!el) return;
@@ -1461,9 +1511,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     let a = areaEls.get(area);
     if (!a) {
       const el = node('details', 'section area-details');
-      const id = 'area:' + area;
-      el.open = openSections.has(id) ? openSections.get(id) : false;
-      el.addEventListener('toggle', () => openSections.set(id, el.open));
+      remember(el, 'topicdetails:' + area);
       const linkForm = node('form', 'area-link-form');
       const label = node('input');
       label.placeholder = 'Label (e.g. Dashboard)';
@@ -1610,12 +1658,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return n + (n === 1 ? ' work item' : ' work items');
   }
 
-  function topicBox(topic, first) {
+  function topicBox(topic) {
     let g = areaGroups.get(topic.key);
     if (!g) {
       const details = node('details', topic.depth ? 'area subtopic' : 'area');
-      details.open = openAreas.has(topic.key) ? openAreas.get(topic.key) : topic.depth === 0 && first;
-      details.addEventListener('toggle', () => openAreas.set(topic.key, details.open));
+      remember(details, 'topic:' + topic.key);
       g = {el: details, list: node('div', 'area-tasks'), sig: ''};
       areaGroups.set(topic.key, g);
     }
@@ -1634,7 +1681,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
     const children = (topic.name ? [areaDetails(topic.name, info)] : [])
       .concat(topic.tasks.sort((a, b) => Number(a.num) - Number(b.num)).map(taskNode))
-      .concat(sortedTopics(topic.children).map(child => topicBox(child, false)));
+      .concat(sortedTopics(topic.children).map(child => topicBox(child)));
     reconcile(g.list, children);
     reconcile(g.el, [summary, g.list]);
     return g.el;
@@ -1658,7 +1705,51 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       return;
     }
     const tops = sortedTopics(topicTree(visible).children);
-    reconcile(areas, tops.map((topic, i) => topicBox(topic, i === 0)));
+    reconcile(areas, tops.map(topic => topicBox(topic)));
+  }
+
+  // The panels in the page HTML: closed until the user opens them.
+  const topicsPanel = document.getElementById('topics');
+
+  function initPanels() {
+    remember(document.getElementById('todo'), 'todo', false, () => keepView(packTodo));
+    remember(topicsPanel, 'topics');
+    ['workers', 'leases', 'history'].forEach(name => remember(document.getElementById('side-' + name), 'side:' + name));
+    const bulk = (id, fn) => document.getElementById(id).addEventListener('click', event => {
+      event.preventDefault();  // a button in the summary: do not also toggle the list
+      event.stopPropagation();
+      keepView(fn);
+    });
+    bulk('collapse-all', collapseAll);
+    bulk('expand-all', expandAll);
+  }
+
+  // Collapse all: forget the stored state of every topic and work item (closed is the default).
+  function collapseAll() {
+    changeOpen(stored => {
+      Object.keys(stored).forEach(id => {
+        if (/^(topic|topicdetails|task):/.test(id)) delete stored[id];
+      });
+      stored.topics = false;
+    });
+    areaGroups.forEach(g => { g.el.open = false; });
+    areaEls.forEach(a => { a.el.open = false; });
+    taskEls.forEach(t => { t.el.open = false; });
+    sectionEls.forEach((el, id) => { el.open = isOpen('task:' + id, id.endsWith(':reply') && !!drafts.get('task:' + id.split(':')[0])); });
+    topicsPanel.open = false;
+  }
+
+  // Expand all: open the topic list and every topic and subtopic box (not the work items).
+  function expandAll() {
+    const keys = new Set();
+    ((currentState && currentState.tasks) || []).forEach(task => topicKeys(task).forEach(key => keys.add(key)));
+    areaGroups.forEach((g, key) => keys.add(key));
+    changeOpen(stored => {
+      stored.topics = true;
+      keys.forEach(key => { stored['topic:' + key] = true; });
+    });
+    areaGroups.forEach(g => { g.el.open = true; });
+    topicsPanel.open = true;
   }
 
   function renderWorkers(workers) {
@@ -1770,9 +1861,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }));
   }
 
-  function showNewForm(open) {
+  function showNewForm(open, user = true) {
     newBox.hidden = !open;
     newToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (!user) return;  // shown at load: no focus, nothing stored
+    setOpen('new', open);
     if (open) newTitle.focus();
   }
 
@@ -1785,7 +1878,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const saved = draftBox('new:item', newDesc);
     draftBox('new:title', newTitle);
     document.getElementById('new-actions').append(saved);
-    if (newTitle.value || newDesc.value) showNewForm(true);  // a saved draft: show it
+    if (isOpen('new') || newTitle.value || newDesc.value) showNewForm(true, false);  // stored open, or a saved draft
     newToggle.addEventListener('click', () => showNewForm(newBox.hidden));
     document.getElementById('new-cancel').addEventListener('click', () => {
       showNewForm(false);
@@ -1882,6 +1975,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   loadDrafts();
+  initPanels();
   initNewForm();
   window.setInterval(saveDrafts, DRAFT_EVERY);
   window.addEventListener('beforeunload', saveDrafts);
