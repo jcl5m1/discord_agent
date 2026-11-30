@@ -227,6 +227,37 @@ class PictureIdTests(unittest.TestCase):
         self.assertNotEqual(a, gs._picture_id(self.jpeg(img.resize((200, 150)), 95), cache))  # other size
 
 
+class ImageSizeTests(unittest.TestCase):
+    """gdoc_sync: Google stores an image 467 pt wide when 468 pt is asked for; that is the same image (#341)."""
+
+    @staticmethod
+    def para(width: float, height: float):
+        from harness import gdoc_sync as gs
+        props = {"embeddedObject": {"imageProperties": {"contentUri": "u"},
+                                    "size": {"width": {"magnitude": width, "unit": "PT"},
+                                             "height": {"magnitude": height, "unit": "PT"}}}}
+        el = {"startIndex": 1, "endIndex": 3, "paragraph": {"elements": [
+            {"startIndex": 1, "endIndex": 2, "inlineObjectElement": {"inlineObjectId": "o"}},
+            {"startIndex": 2, "endIndex": 3, "textRun": {"content": "\n", "textStyle": {}}}]}}
+        doc = {"inlineObjects": {"o": {"inlineObjectProperties": props}}}
+        return gs._para(el, doc, {"u": "pic"})
+
+    def test_small_difference_is_the_same(self):
+        from harness import gdoc_sync as gs
+        self.assertEqual(gs.ImageKey("pic", 467.2, 350.6), gs.ImageKey("pic", 468, 351))
+        old, new = self.para(467.2, 350.6), self.para(468, 351)
+        self.assertEqual(old.sig, new.sig)
+        self.assertEqual(gs.plan([old], [new], {}, 3), [])
+
+    def test_real_change_is_not_the_same(self):
+        from harness import gdoc_sync as gs
+        self.assertNotEqual(gs.ImageKey("pic", 300, 225), gs.ImageKey("pic", 468, 351))
+        self.assertNotEqual(gs.ImageKey("pic", 468, 300), gs.ImageKey("pic", 468, 351))
+        self.assertNotEqual(gs.ImageKey("other", 468, 351), gs.ImageKey("pic", 468, 351))
+        reqs = gs.plan([self.para(300, 225)], [self.para(468, 351)], {}, 3)
+        self.assertTrue(any("insertInlineImage" in r for r in reqs))
+
+
 class ListGroupTests(unittest.TestCase):
     """gdoc_sync._list_items: Drive's import makes each nested run a list of its own (task #99)."""
 

@@ -45,7 +45,7 @@ class Para:
     runs: list[tuple[int, int, str]]  # (offset, end offset, text style as JSON)
     style: str
     bullet: tuple | None
-    images: list[tuple[int, str, dict]] = field(default_factory=list)  # (offset, content hash, object properties)
+    images: list[tuple[int, ImageKey, dict]] = field(default_factory=list)  # (offset, picture and size, properties)
     atomic: bool = False  # holds an element that cannot be partly deleted (an equation)
 
     @property
@@ -454,7 +454,7 @@ def _style(style: dict, keys: tuple[str, ...]) -> str:
     return json.dumps(out, sort_keys=True)
 
 
-def _image_hash(props: dict, cache: dict[str, str]) -> str:
+def _image_hash(props: dict, cache: dict[str, str]) -> ImageKey:
     emb = props.get("embeddedObject", {})
     uri = emb.get("imageProperties", {}).get("contentUri", "")
     if uri and uri not in cache:
@@ -462,8 +462,29 @@ def _image_hash(props: dict, cache: dict[str, str]) -> str:
             data = r.read()
         cache[uri] = _picture_id(data, cache)
     size = emb.get("size", {})
-    dims = tuple(round(size.get(k, {}).get("magnitude", 0)) for k in ("width", "height"))
-    return f"{cache.get(uri, '')}:{dims}"
+    return ImageKey(cache.get(uri, ""), *(size.get(k, {}).get("magnitude", 0) for k in ("width", "height")))
+
+
+SIZE_TOL_PT, SIZE_TOL_REL = 2.0, 0.01  # two sizes of an image are the same when each side differs by at most this
+
+
+@dataclass(frozen=True, eq=False)
+class ImageKey:
+    """The picture and size of an inline image. Google can store a size a little different from the size asked for
+    (467 pt for 468 pt), so two sizes are the same when each side differs by at most SIZE_TOL_PT or SIZE_TOL_REL of
+    the side, the larger of the two. The hash uses only the picture, so keys that are equal have the same hash."""
+    pid: str
+    width: float
+    height: float
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, ImageKey):
+            return NotImplemented
+        return self.pid == other.pid and all(abs(a - b) <= max(SIZE_TOL_PT, SIZE_TOL_REL * max(a, b))
+                                             for a, b in ((self.width, other.width), (self.height, other.height)))
+
+    def __hash__(self) -> int:
+        return hash(self.pid)
 
 
 THUMB = 32  # side of the grey thumbnail two copies of a picture are compared on
