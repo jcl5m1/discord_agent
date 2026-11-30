@@ -36,8 +36,8 @@ import discord
 from aiohttp import web
 
 from . import config, worklog_dashboard
-from .worklog import (CHECKIN_EVERY, GONE_AFTER, CommandError, Worklog, area_keys, area_matches, decode, encode, fmt_time,
-                      run_command, summary)
+from .worklog import (CHECKIN_EVERY, GONE_AFTER, TEXT_MAX, CommandError, Worklog, area_keys, area_matches, decode,
+                      encode, fmt_time, run_command, split_event)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -54,6 +54,20 @@ OFFER_AFTER = 10 * 60  # an agent idle this long with no claim is offered the be
 OFFER_WAIT = 30 * 60  # a task offered to one agent isn't offered to another for this long
 OFFER_GAP = 60 * 60  # at most one offer per agent per this long
 OFFER_NEW_AFTER = 120  # a task is offered only this long after it was added (time to add its dependencies)
+
+
+@web.middleware
+async def _json_errors(request: web.Request, handler):
+    """An error in a POST handler answers JSON, so the dashboard can show it."""
+    try:
+        return await handler(request)
+    except web.HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 - the page must get an answer it can read
+        if request.method != "POST":
+            raise
+        log.exception("worklog: %s %s failed", request.method, request.path)
+        return web.json_response({"ok": False, "text": f"the worklog failed: {e}"}, status=500)
 
 
 class WorklogService:
@@ -231,7 +245,12 @@ class WorklogService:
         if ev is None:
             return
         if msg.id < self.state.last_id:  # arrived out of order: replay everything
+            before = {m.id for m in self.state.messages}
             self._rebuild()
+            # Deliver messages the replay made (a long message whose last part came late).
+            new = [m for m in self.state.messages if m.id > self.live_from and m.id not in before]
+            if new:
+                await self._side_effects(ev, new)
             return
         before = len(self.state.messages)
         ok, _ = self.state.apply(msg.id, ev)
@@ -267,14 +286,23 @@ class WorklogService:
     async def post(self, ev: dict, settle: float = SETTLE) -> tuple[bool, str]:
         """Post an event, wait for it to settle, and report its outcome."""
         assert self.channel is not None
-        async with self._post_lock:
-            msg = await self.channel.send(encode(ev, summary(ev)))
-        await self.ingest(msg)
+        sent = []
+        try:
+            async with self._post_lock:  # a long event's parts go out together, in order
+                for part, line in split_event(ev):
+                    sent.append((await self.channel.send(encode(part, line)), part, line))
+        except discord.HTTPException as e:
+            # Parts sent before this are not used: no event follows them.
+            log.warning("worklog: Discord refused a %s event: %s", ev.get("op"), e)
+            return False, f"Discord refused the event: {e}"
+        for msg, _, _ in sent:
+            await self.ingest(msg)
         await asyncio.sleep(settle)
+        msg, last, line = sent[-1]
         ok, text = self.state.results.get(msg.id, (False, "not applied"))
         if not ok:
             try:  # so the #worklog line doesn't read as if it happened
-                await msg.edit(content=encode(ev, f"❌ refused: {summary(ev)} ({text})"))
+                await msg.edit(content=encode(last, f"❌ refused: {line} ({text})"))
             except discord.HTTPException:
                 pass
         return ok, text
@@ -534,8 +562,9 @@ class WorklogService:
         num = body.get("task") if isinstance(body, dict) else None
         text = body.get("text", "") if isinstance(body, dict) else ""
         text = text.strip() if isinstance(text, str) else ""
-        if type(num) is not int or not 1 <= len(text) <= 2000:
-            return web.json_response({"ok": False, "text": "work item and 1-2000 characters of text required"}, status=400)
+        if type(num) is not int or not 1 <= len(text) <= TEXT_MAX:
+            return web.json_response({"ok": False, "text": f"work item and 1-{TEXT_MAX} characters of text required"},
+                                     status=400)
         task = self.state.tasks.get(num)
         if task is None:
             return web.json_response({"ok": False, "text": f"no work item #{num}"}, status=400)
@@ -684,7 +713,7 @@ class WorklogService:
         return response
 
     async def _serve(self) -> None:
-        app = web.Application()
+        app = web.Application(middlewares=[_json_errors])
         app.router.add_get("/", self._dashboard_page)
         app.router.add_get("/state", self._dashboard_state)
         app.router.add_get("/events", self._dashboard_events)

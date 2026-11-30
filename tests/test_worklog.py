@@ -4,9 +4,11 @@
 """
 
 import unittest
+import unittest.mock
 
 from harness.worklog import (
-    CHECKIN_EVERY, CommandError, Worklog, decode, encode, event_time, run_command, summary,
+    CHECKIN_EVERY, OPS, TEXT_MAX, CommandError, Worklog, decode, encode, event_time, run_command,
+    split_event, summary,
 )
 
 EPOCH_MS = 1420070400000
@@ -240,6 +242,131 @@ class EncodingTests(unittest.TestCase):
     def test_non_events_are_ignored(self):
         self.assertIsNone(decode("just a human message"))
         self.assertIsNone(decode("-# wl `not json`"))
+
+
+class LongMessageTests(unittest.TestCase):
+    """A message longer than one Discord message goes out as parts and one "long" event."""
+
+    TEXT = "".join(f"line {i}: `code` \"quoted\" ünïcode 🧩\n" for i in range(250))  # about 10,000
+
+    def setUp(self):
+        self.log = Log()
+        self.log.wl(0, "a", 'register --desc "x"')
+        self.log.wl(0, "b", 'register --desc "y"')
+        self.log.wl(0, "a", 'add "Debug the thing"')
+
+    def wire(self, ev):
+        """The Discord messages for ev, decoded again as every bot reads them."""
+        out = []
+        for part, line in split_event(ev):
+            content = encode(part, line)
+            self.assertLessEqual(len(content.encode("utf-16-le")) // 2, 2000)
+            out.append(decode(content))
+        return out
+
+    def test_short_message_is_one_unchanged_event(self):
+        ev = {"op": "send", "by": "a", "to": "b", "text": "hi", "task": 1}
+        self.assertEqual(split_event(ev), [(ev, summary(ev))])
+
+    def test_long_send_is_joined_exactly(self):
+        self.assertLessEqual(len(self.TEXT), TEXT_MAX)
+        events = self.wire({"op": "send", "by": "a", "to": "b", "text": self.TEXT, "task": 1})
+        self.assertGreater(len(events), 2)
+        self.assertEqual({e["op"] for e in events[:-1]}, {"part"})
+        self.assertEqual(events[-1]["op"], "long")
+        self.assertNotIn("text", events[-1])
+        for i, ev in enumerate(events):
+            ok, _ = self.log.post(1 + i, ev)
+            self.assertTrue(ok)
+            if i < len(events) - 1:
+                self.assertEqual(self.log.state.messages, [])  # nothing until the last part
+        (m,) = self.log.state.messages
+        self.assertEqual((m.sender, m.to, m.task, m.text), ("a", "b", 1, self.TEXT.strip()))
+        self.assertNotIn("part", " ".join(what for _, _, what in self.log.state.history))
+
+    def test_long_note_and_area_note(self):
+        for ev in self.wire({"op": "note", "by": "a", "task": 1, "text": self.TEXT}):
+            self.log.post(1, ev)
+        for ev in self.wire({"op": "area", "by": "a", "area": "x", "note": "n" * 5000}):
+            self.log.post(2, ev)
+        self.assertEqual(self.log.state.tasks[1].notes[-1][2], self.TEXT)
+        self.assertEqual(self.log.state.areas["x"]["notes"][-1][2], "n" * 4000)  # the area note cut
+
+    def test_missing_part_refuses_the_message_and_replay_continues(self):
+        events = self.wire({"op": "send", "by": "a", "to": "b", "text": self.TEXT})
+        del events[1]  # a lost Discord message
+        results = [self.log.post(1, ev) for ev in events]
+        self.assertFalse(results[-1][0])
+        self.assertIn("incomplete", results[-1][1])
+        self.assertEqual(self.log.state.messages, [])
+        self.assertTrue(self.log.wl(2, "a", 'send b "still works"')[0])
+
+    def test_parts_of_another_sender_or_group_do_not_count(self):
+        events = self.wire({"op": "send", "by": "a", "to": "b", "text": self.TEXT})
+        for ev in events[:-1]:
+            self.log.post(1, dict(ev, by="b"))
+        self.assertFalse(self.log.post(2, events[-1])[0])
+        self.assertFalse(self.log.post(3, {"op": "long", "of": "add", "by": "a", "group": "g", "n": 1})[0])
+
+    def test_old_bot_refuses_both_ops_without_side_effects(self):
+        old = Worklog()
+        events = self.wire({"op": "send", "by": "c", "to": "b", "text": self.TEXT})
+        old_ops = OPS - {"part", "long"}  # the ops an old bot knows
+        for i, ev in enumerate(events):
+            with unittest.mock.patch("harness.worklog.OPS", old_ops):
+                ok, text = old.apply(sid(T0 + i, i), ev)
+            self.assertFalse(ok)
+            self.assertIn("unknown event", text)
+        self.assertEqual((old.messages, old.history, old.workers), ([], [], {}))
+
+    def test_reply_with_symbols_is_split_and_joined(self):
+        text = "\n".join(f"{i}: µ=3° × 2 ± 0.1 ≤ 5 → |a| < b > c, axes (-x, z, y) \"q\" `c`"
+                         for i in range(45))
+        self.assertGreater(len(text), 2700)
+        events = self.wire({"op": "send", "by": "a", "to": "b", "text": text, "task": 1})
+        self.assertGreater(len(events), 1)
+        for ev in events:
+            self.log.post(1, ev)
+        self.assertEqual(self.log.state.messages[-1].text, text)
+
+    def test_long_add_and_drop_keep_their_op_for_old_bots(self):
+        desc, reason = "d" * 4000 + "🧩" * 500, "r" * 3000
+        add = self.wire({"op": "add", "by": "a", "title": "Long", "desc": desc})
+        drop = self.wire({"op": "drop", "by": "a", "task": 2, "text": reason})
+        self.assertEqual((add[-1]["op"], drop[-1]["op"]), ("add", "drop"))
+        old = Worklog()
+        old.apply(sid(T0, 1), {"op": "add", "by": "a", "title": "Debug the thing"})
+        old_ops = OPS - {"part", "long"}
+        for i, ev in enumerate(add + drop):
+            self.log.post(1 + i, ev)
+            with unittest.mock.patch("harness.worklog.OPS", old_ops), \
+                    unittest.mock.patch("harness.worklog.INLINE_FIELDS", {}):  # old code joins nothing
+                old.apply(sid(T0 + 1 + i, 100 + i), ev)
+        task = self.log.state.tasks[2]
+        self.assertEqual((task.desc, task.status), (desc, "dropped"))
+        self.assertEqual(task.notes[-1][2], "[dropped] " + reason)
+        # An old bot has the same work items and states, with the start of the text.
+        self.assertEqual((old.tasks[2].title, old.tasks[2].status), ("Long", "dropped"))
+        self.assertTrue(desc.startswith(old.tasks[2].desc[:-1]))
+
+    def test_inline_event_with_a_missing_part_is_applied_and_says_so(self):
+        events = self.wire({"op": "add", "by": "a", "title": "Long", "desc": "d" * 5000})
+        del events[0]
+        for ev in events:
+            self.log.post(1, ev)
+        self.assertIn("[incomplete: 3 of 4 parts arrived]", self.log.state.tasks[2].desc)
+
+    def test_summary_with_wide_characters_fits_discord(self):
+        ev = {"op": "send", "by": "a", "to": "b", "text": "🧩" * 650}
+        content = encode(ev, summary(ev))
+        self.assertLessEqual(len(content.encode("utf-16-le")) // 2, 2000)
+        self.assertEqual(decode(content), ev)
+
+    def test_wl_send_refuses_more_than_the_limit(self):
+        with self.assertRaises(CommandError):
+            run_command(self.log.state, ["send", "b", "x" * (TEXT_MAX + 1)], "a", set())
+        _, ev, _ = run_command(self.log.state, ["send", "b", "x" * TEXT_MAX], "a", set())
+        self.assertEqual(len(ev["text"]), TEXT_MAX)
 
 
 class CommandTests(unittest.TestCase):

@@ -19,7 +19,7 @@ from aiohttp import ClientSession
 
 from harness import config
 from harness import worklog_service as svc
-from harness.worklog import encode, summary
+from harness.worklog import encode, split_event, summary
 
 EPOCH_MS = 1420070400000
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +52,7 @@ class Channel:
         self.msgs, self.subs = [], []
 
     async def send(self, content, bot_id=0):
+        assert len(content.encode("utf-16-le")) // 2 <= 2000, "Discord refuses a message this long"
         m = Msg(content, bot_id)
         self.msgs.append(m)
         loop = asyncio.get_running_loop()
@@ -196,6 +197,53 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.delivered, [
             (2, "bob@m2", "human:dashboard", "(re #1) Is this still blocked?"),
         ])
+
+    async def test_long_wl_send_is_delivered_once_and_whole(self):
+        text = "".join(f"step {i}: `x` = \"y\" 🧩\n" for i in range(450)).strip()
+        self.assertGreater(len(text), 9000)
+        ok, outcome = await self.a.run(["send", "bob@m2", text], "alice@m1")
+        self.assertTrue(ok, outcome)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.delivered, [(2, "bob@m2", "alice@m1", text)])
+        self.assertGreater(sum("part" in m.content for m in self.channel.msgs), 1)
+        for bot in (self.a, self.b):
+            self.assertEqual(bot.state.messages[-1].text, text)
+
+    async def test_long_message_whose_part_arrives_late_is_delivered_after_replay(self):
+        now = time.time()
+        events = split_event({"op": "send", "by": "alice@m1", "to": "bob@m2", "text": "z" * 4000})
+        msgs = [NS(id=(int(now * 1000) - EPOCH_MS) << 22 | (900 + i), author=NS(bot=True, id=1),
+                   content=encode(ev, line)) for i, (ev, line) in enumerate(events)]
+        for m in msgs[1:] + msgs[:1]:  # the first part arrives last
+            await self.b.ingest(m)
+        self.assertEqual(self.delivered, [(2, "bob@m2", "alice@m1", "z" * 4000)])
+
+    async def test_discord_error_is_an_answer_not_an_exception(self):
+        async def refuse(content):
+            raise svc.discord.HTTPException(NS(status=400, reason="Bad Request"),
+                                            "In content: Must be 2000 or fewer in length.")
+
+        with mock.patch.object(self.a.channel, "send", refuse):
+            ok, text = await self.a.run(["send", "bob@m2", "hi"], "alice@m1")
+        self.assertFalse(ok)
+        self.assertIn("Discord refused", text)
+
+    async def test_long_dashboard_reply_and_limit(self):
+        await self.b.run(["add", "Debug", "--area", "harness"], "bob@m2")
+        await self.b.run(["claim", "1"], "bob@m2")
+        text = "\n".join(f"{i}: µ=3° × 2 ± 0.1 ≤ 5 → |a| < b > c, axes (-x, z, y) `x`"
+                         for i in range(160))  # about 9,000 characters, as pasted from a session
+        headers = {"X-Worklog-Token": self.b.token}
+        async with ClientSession() as client:
+            async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": "x" * 10001},
+                                   headers=headers) as response:
+                self.assertEqual(response.status, 400)
+            async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": text},
+                                   headers=headers) as response:
+                self.assertEqual(response.status, 200)
+                reply = await response.json()
+        self.assertEqual(reply["thread"]["text"], text.strip())
+        self.assertEqual(self.delivered, [(2, "bob@m2", "human:dashboard", "(re #1) " + text.strip())])
 
     async def test_dashboard_drop_drops_task_and_tells_owner(self):
         await self.b.run(["add", "Stale work", "--area", "harness"], "bob@m2")

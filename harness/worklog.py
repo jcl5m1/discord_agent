@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import shlex
 import time
 from dataclasses import dataclass, field
@@ -30,7 +31,18 @@ GONE_AFTER_TERMINAL = 86400  # ... and a worker no harness bot runs (a terminal 
 STALE_AFTER = CHECKIN_EVERY  # a worker not seen for this long (or holding a lapsed claim) is stale
 DISCORD_EPOCH_MS = 1420070400000
 OPS = {"register", "add", "claim", "checkin", "note", "done", "block", "release",
-       "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area"}
+       "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area",
+       "part", "long"}
+TEXT_MAX = 10_000  # characters in one message or note (`wl send`, `wl note`, a dashboard reply)
+# An event too long for one Discord message goes to #worklog in parts (see split_event).
+# These events become a "long" event that old bots refuse (they must not show half a
+# message); the value is the field that is split.
+LONG_FIELDS = {"send": "text", "note": "text", "area": "note"}
+# These events keep their op and carry the start of the field, so an old bot applies
+# them too (with the shorter text) and every bot counts work items and states the same.
+INLINE_FIELDS = {"add": "desc", "done": "text", "block": "text", "release": "text",
+                 "drop": "text", "pass": "text"}
+PREVIEW = 500  # wire characters of the field that an inline long event keeps
 
 
 def event_time(event_id: int) -> float:
@@ -120,6 +132,7 @@ class Worklog:
         self.areas: dict[str, dict] = {}
         self.last_id = 0
         self._event_id = 0
+        self._parts: dict[tuple[str, str], dict[int, str]] = {}  # (by, group) -> {k: text}
 
     # ------------------------------------------------------------------ rules
     def apply(self, event_id: int, ev: dict) -> tuple[bool, str]:
@@ -133,8 +146,10 @@ class Worklog:
         w = self.workers.setdefault(by, Worker(by))
         w.seen = max(w.seen, t)
         self._event_id = event_id
+        if op in INLINE_FIELDS and ev.get("group"):
+            ev = self._join_inline(by, op, ev)
         ok, text = getattr(self, f"_op_{op}")(by, t, ev)
-        if ok:
+        if ok and op != "part":
             self.history.append((t, by, text))
         return self._done(event_id, ok, text)
 
@@ -316,6 +331,47 @@ class Worklog:
         task = ev.get("task")
         self.messages.append(Message(self._event_id, by, to, int(task) if task else None, t, text))
         return True, f"sent to {to}"
+
+    def _op_part(self, by, t, ev):
+        """One part of a long event's text; the "long" event that follows joins them."""
+        group = str(ev.get("group", ""))
+        try:
+            k, n = int(ev.get("k")), int(ev.get("n"))
+        except (TypeError, ValueError):
+            return False, "a part needs a group, k and n"
+        if not group or not 0 <= k < n:
+            return False, f"bad part {k} of {n}"
+        self._parts.setdefault((by, group), {})[k] = str(ev.get("text", ""))
+        return True, f"part {k + 1}/{n} of a long message"
+
+    def _op_long(self, by, t, ev):
+        """A long event: its text is in the parts before it (same sender and group)."""
+        of, group = ev.get("of"), str(ev.get("group", ""))
+        name = LONG_FIELDS.get(of)
+        if name is None:
+            return False, f"no long form of {of!r}"
+        try:
+            n = int(ev.get("n"))
+        except (TypeError, ValueError):
+            n = 0
+        parts = self._parts.pop((by, group), {})
+        if n < 1 or sorted(parts) != list(range(n)):
+            return False, f"long {of} is incomplete: {len(parts)} of {n} parts arrived"
+        real = {key: value for key, value in ev.items() if key not in ("op", "of", "group", "n")}
+        real["op"], real[name] = of, "".join(parts[k] for k in range(n))
+        return getattr(self, f"_op_{of}")(by, t, real)
+
+    def _join_inline(self, by: str, op: str, ev: dict) -> dict:
+        """The event with its full field joined from its parts (old bots keep the preview).
+
+        If a part is missing, the event keeps the preview and says so: refusing it
+        would make this bot disagree with old bots about the state."""
+        name = INLINE_FIELDS[op]
+        parts = self._parts.pop((by, str(ev.get("group"))), {})
+        n = _int(ev.get("n"))
+        if n >= 1 and sorted(parts) == list(range(n)):
+            return dict(ev, **{name: "".join(parts[k] for k in range(n))})
+        return dict(ev, **{name: f"{ev.get(name, '')} [incomplete: {len(parts)} of {n} parts arrived]"})
 
     def _op_area(self, by, t, ev):
         key = area_key(ev.get("area", ""))
@@ -608,6 +664,9 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
             raise CommandError(f"a check-in is 1-{CHECKIN_WORDS} words of progress "
                                f"(got {words(a.text)}); use `wl note` for detail")
         return "", {"op": "checkin", "by": who, "task": a.task, "text": a.text}, []
+    long_text = a.desc if cmd == "add" else getattr(a, "text", None)
+    if isinstance(long_text, str) and len(long_text) > TEXT_MAX:
+        raise CommandError(f"the text of `{cmd}` is at most {TEXT_MAX} characters (this one has {len(long_text)})")
     if cmd == "note":
         return "", {"op": "note", "by": who, "task": a.task, "text": a.text}, []
     if cmd in ("done", "block", "release", "drop"):
@@ -699,12 +758,79 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
 # Each event is one Discord message: a readable line, then the event as JSON
 # on a small "-#" line. Backticks are escaped so the JSON can sit in `code`.
 MARKER = "-# wl `"
+PAYLOAD_MAX = 1700  # characters of event JSON in one message (Discord allows 2000 in all)
+
+
+def _payload(ev: dict) -> str:
+    return json.dumps(ev, separators=(",", ":"), ensure_ascii=False).replace("`", "\\u0060")
+
+
+def wire_len(text: str) -> int:
+    """Length as Discord counts it (UTF-16 code units: a character above U+FFFF is 2)."""
+    return len(text) + sum(ord(c) > 0xFFFF for c in text)
+
+
+DISCORD_MAX = 2000
 
 
 def encode(ev: dict, summary: str) -> str:
-    payload = json.dumps(ev, separators=(",", ":"), ensure_ascii=False).replace("`", "\\u0060")
-    summary = summary.replace("\n", " ")[: 1900 - min(len(payload), 1700)]
+    payload = _payload(ev)
+    summary = summary.replace("\n", " ")[: 1900 - min(len(payload), PAYLOAD_MAX)]
+    # Characters above U+FFFF count 2 in Discord: cut more if they make it too long.
+    room = DISCORD_MAX - 10 - wire_len(payload) - len(MARKER) - 2
+    while summary and wire_len(summary) > room:
+        summary = summary[: max(0, len(summary) - max(1, wire_len(summary) - room))]
     return f"{summary}\n{MARKER}{payload}`"
+
+
+def _chunks(text: str, room: int) -> list[str]:
+    """text cut into pieces of at most `room` wire characters each, as JSON in an event."""
+    chunks, chunk, size = [], [], 0
+    for c in text:
+        cost = wire_len(_payload(c)) - 2  # without the quotes
+        if chunk and size + cost > room:
+            chunks.append("".join(chunk))
+            chunk, size = [], 0
+        chunk.append(c)
+        size += cost
+    chunks.append("".join(chunk))
+    return chunks
+
+
+def split_event(ev: dict, max_payload: int = PAYLOAD_MAX) -> list[tuple[dict, str]]:
+    """The #worklog messages for one event, as (event, readable line) pairs.
+
+    An event that fits in one message is posted as it is. A longer one is posted
+    as "part" events that hold the long field in order, then the event itself:
+        {"op":"part","by":B,"group":G,"k":0,"n":N,"text":"<chunk 0>"} ... k=N-1
+    - a send, note or area note becomes a "long" event without the field:
+        {"op":"long","of":"send","by":B,"group":G,"n":N,"to":..,"task":..}
+      A bot with older code refuses "part" and "long" (unknown event), so it does
+      not show or deliver a part of the message.
+    - an add, done, block, release, drop or pass keeps its op and the start of
+      the field, plus "group" and "n". A bot with older code applies it with the
+      start only; a new bot joins the parts.
+    """
+    line = summary(ev)
+    op = ev.get("op")
+    name = LONG_FIELDS.get(op) or INLINE_FIELDS.get(op)
+    if name is None or wire_len(_payload(ev)) <= max_payload:
+        return [(ev, line)]
+    by, group = ev.get("by"), secrets.token_hex(4)
+    room = max_payload - wire_len(_payload({"op": "part", "by": by, "group": group,
+                                            "k": 9999, "n": 9999, "text": ""}))
+    chunks = _chunks(str(ev.get(name, "")), room)
+    n = len(chunks)
+    out = [({"op": "part", "by": by, "group": group, "k": k, "n": n, "text": c},
+            f"🧩 {by}: part {k + 1}/{n} of a long message") for k, c in enumerate(chunks)]
+    if op in LONG_FIELDS:
+        rest = {key: value for key, value in ev.items() if key not in ("op", "by", name)}
+        out.append(({"op": "long", "of": op, "by": by, "group": group, "n": n, **rest},
+                    f"{line} [{n} parts]"))
+    else:
+        preview = _chunks(str(ev[name]), PREVIEW)[0] + "…"
+        out.append((dict(ev, **{name: preview, "group": group, "n": n}), f"{line} [{n} parts]"))
+    return out
 
 
 def decode(content: str) -> dict | None:
@@ -745,4 +871,14 @@ def summary(ev: dict) -> str:
         "updated": ("✅" if ev.get("ok") else "❌") + f" {ev.get('machine')} update: {text[:300]}",
         "send": f"✉️ {by} → {ev.get('to')}" + (f" re #{ev['task']}" if ev.get("task") else "")
                 + f": {text[:300]}",
+        "part": f"🧩 {by}: part {_int(ev.get('k')) + 1}/{ev.get('n')} of a long message",
+        "long": f"📨 {by}: long {ev.get('of')}" + (f" on #{num}" if num else "")
+                + (f" to {ev.get('to')}" if ev.get("to") else "") + f" [{ev.get('n')} parts]",
     }.get(op, f"{op} by {by}")
+
+
+def _int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0

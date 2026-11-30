@@ -1372,7 +1372,9 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         prompt = (f"[Worklog message from {sender}]\n{text}\n"
                   f'(Reply with `wl send {sender} "..."` if it needs an answer; don\'t reply to acks.)')
         shown = f"✉️ **worklog** from `{sender}`: {text}"
-    anchor = await channel.send(shown[:DISCORD_MSG_LIMIT])
+    if len(shown) > DISCORD_MSG_LIMIT:  # the agent gets all of a long message; the channel shows its start
+        shown = shown[:DISCORD_MSG_LIMIT - 60] + f"… ({len(text)} characters; the agent has all of it)"
+    anchor = await channel.send(shown)
     log.info("[%s] worklog message from %s delivered", inst.name, sender)
     if not _steer(inst, anchor, prompt):
         asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))

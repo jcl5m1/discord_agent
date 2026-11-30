@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from . import config
-from .worklog import Worklog
+from .worklog import TEXT_MAX, Worklog
 
 HISTORY_LIMIT = 100
 
@@ -296,7 +296,7 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
 
 
 def page() -> str:
-    return _PAGE
+    return _PAGE.replace("__TEXT_MAX__", str(TEXT_MAX))
 
 
 _PAGE = r"""<!doctype html>
@@ -686,6 +686,24 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // saved in this browser (localStorage), so a reload or a crash does not lose
   // a long message. A draft with no change is not saved again.
   const DRAFT_PREFIX = 'worklog-draft:';
+  const TEXT_MAX = __TEXT_MAX__;  // characters in one reply (the server refuses more)
+
+  // The JSON answer of a request; an answer that is not JSON becomes an error with its HTTP status.
+  async function readJson(response) {
+    try {
+      return await response.json();
+    } catch (error) {
+      return {ok: false, text: 'the server answered HTTP ' + response.status + ' without JSON'};
+    }
+  }
+
+  function overLimit(text) {
+    return text.trim().length > TEXT_MAX;
+  }
+
+  function limitText(text) {
+    return 'The reply has ' + text.trim().length + ' characters; the limit is ' + TEXT_MAX + '.';
+  }
   const DRAFT_EVERY = 5000;
   const drafts = new Map();       // 'task:N' or 'area:NAME' -> the text in the box
   const savedDrafts = new Map();  // the same keys -> {text, at} as last saved
@@ -950,7 +968,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({task: num, text: quick.text})
         });
-        const data = await response.json();
+        const data = await readJson(response);
         if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
         replyFeedback.set(num, {kind: 'success', text: '"' + quick.text + '" sent to ' + owner + '.'});
       } catch (error) {
@@ -974,10 +992,22 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const textarea = node('textarea');
       textarea.name = 'reply';
       textarea.required = true;
-      textarea.maxLength = 2000;
       textarea.setAttribute('aria-label', 'Reply about work item #' + task.num);
       const label = draftBox('task:' + task.num, textarea);
-      textarea.addEventListener('input', () => replyFeedback.delete(task.num));
+      textarea.addEventListener('input', () => {
+        replyFeedback.delete(task.num);
+        // Do not cut a long paste: show the count and stop the send until it is short enough.
+        if (!f.status || !f.submit) return;
+        const over = overLimit(textarea.value);
+        f.submit.disabled = over || !task.owner || replyPending.has(task.num);
+        if (over) {
+          f.status.textContent = limitText(textarea.value);
+          f.status.className = 'reply-status error';
+        } else if (f.status.classList.contains('error')) {
+          f.status.textContent = '';
+          f.status.className = 'reply-status';
+        }
+      });
       const actions = node('div', 'reply-actions');
       form.append(textarea, label, actions);
       f = {form: form, textarea: textarea, actions: actions, submit: null, status: null};
@@ -994,12 +1024,16 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (f.textarea.disabled !== disabled) f.textarea.disabled = disabled;
     const submit = node('button', 'reply-submit', replyPending.has(task.num) ? 'Sending…' : 'Send reply');
     submit.type = 'submit';
-    submit.disabled = disabled;
+    submit.disabled = disabled || overLimit(f.textarea.value);
     const feedback = replyFeedback.get(task.num);
     const status = node('p', 'reply-status' + (feedback ? ' ' + feedback.kind : ''));
     status.setAttribute('aria-live', 'polite');
     status.textContent = replyPending.has(task.num) ? 'Sending to the assigned agent…' :
       (feedback ? feedback.text : (task.owner ? 'The assigned agent is notified immediately.' : 'Assign an agent before sending a reply.'));
+    if (!feedback && !replyPending.has(task.num) && overLimit(f.textarea.value)) {
+      status.textContent = limitText(f.textarea.value);
+      status.className = 'reply-status error';
+    }
     const buttons = [submit];
     const quick = todoItem(task.num);
     if (quick && quick.answered && !feedback && !replyPending.has(task.num)) {
@@ -1040,7 +1074,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({task: task.num, reason: reason.trim()})
       });
-      const data = await response.json();
+      const data = await readJson(response);
       if (!response.ok || !data.ok) throw new Error(data.text || ('Drop request returned HTTP ' + response.status));
       replyFeedback.set(task.num, {kind: 'success', text: '#' + task.num + ' dropped' + (task.owner ? '; ' + task.owner + ' was told.' : '.')});
       dropPending.delete(task.num);
@@ -1064,6 +1098,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       f.status.className = 'reply-status error';
       return;
     }
+    if (overLimit(text)) {
+      f.status.textContent = limitText(text) + ' Your text is kept.';
+      f.status.className = 'reply-status error';
+      return;
+    }
     replyPending.add(num);
     replyFeedback.delete(num);
     f.submit.disabled = true;
@@ -1076,7 +1115,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({task: num, text: text})
       });
-      const data = await response.json();
+      const data = await readJson(response);
       if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
       f.textarea.value = '';
       clearDraft('task:' + num);
@@ -1514,7 +1553,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(Object.assign({area: area}, fields))
       });
-      const data = await response.json();
+      const data = await readJson(response);
       if (!response.ok || !data.ok) throw new Error(data.text || ('Area request returned HTTP ' + response.status));
       if (onSuccess) onSuccess();
       areaFeedback.set(area, {kind: 'success', text: 'Saved.'});
@@ -1732,7 +1771,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({title: title, desc: desc, area: area, prio: Number(newPrio.value)})
       });
-      const data = await response.json();
+      const data = await readJson(response);
       if (!response.ok || !data.ok) throw new Error(data.text || ('Add request returned HTTP ' + response.status));
       created = typeof data.num === 'number' ? data.num : null;
       newTitle.value = '';
@@ -1762,7 +1801,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     try {
       const response = await fetch('state' + window.location.search, {headers: {'Accept': 'application/json'}});
       if (!response.ok) throw new Error('State request returned HTTP ' + response.status);
-      const data = await response.json();
+      const data = await readJson(response);
       errorBox.hidden = true;
       render(data);
     } catch (error) {
