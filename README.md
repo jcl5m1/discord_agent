@@ -668,6 +668,9 @@ user and other agents, and gives real work (code, research, builds, tests) to
 background subagents. A CLI without background subagents keeps turns short and
 runs long work as detached jobs. Messages sent while subagents run reach the
 main agent at once (live input), so the channel stays responsive.
+A work item that waits for the user must say, in its block message, the exact action
+or decision (options, a recommendation, where to act, and what happens next), so the
+user can act from the dashboard alone.
 When you change it, raise `BRIEF_VERSION`: every existing session then gets the
 new version once, on its next turn, marked as updated.
 

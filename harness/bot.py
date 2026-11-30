@@ -492,6 +492,13 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   it again if you're still on it.
 - Finish with `wl done <id> "<result, commits>"`, `wl block <id> "<what you need>"`
   or `wl release <id>`. Use `wl note <id> "..."` for longer progress notes.
+- If a work item waits for the user, the `wl block` message must say plainly
+  what the user must do or decide, so the user can act from that message alone:
+  the action or the question; for a decision, the options with your
+  recommendation and what each one changes; where to do it (machine, link,
+  file); and what you do next after the answer. Write "Needs user OK: ..." when
+  a yes is enough. Put links and file paths in full. Update the block message
+  when the ask changes; never leave "waiting for the user" without the ask.
 - If a work item waits for the user to run a command that needs sudo or admin
   rights, put the command in the `wl block` message, so the latest status
   holds it. Give one line that the user can copy and run. If the command needs
@@ -528,7 +535,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 11
+BRIEF_VERSION = 12
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
