@@ -684,6 +684,38 @@ Each error is also a `gpu_error` event in `data/uptime.jsonl`, and `/uptime`
 lists them. At startup, the monitor adds Xid errors from the last 30 days of
 the journal that it has not logged yet.
 
+### Idle checker (agents and work items)
+
+The bot's health loop records once per minute how many agents are idle and how
+many work items wait (`harness/idlewatch.py`). Each sample is one JSON line in
+`data/idle/<month>.jsonl`: for each agent of this machine, its state (busy,
+background = its turn only waits for subagents, idle, limit, dormant, stopped),
+idle time, the ready work items in its topics, its claims, and why the harness
+does not offer it work now (`gap`, `claim`, `quiet`, ...). For the worklog: open,
+ready, claimed and blocked work items, the work items that wait for the user, the
+topics with ready work items and how many agents take each, and each claim with
+the age of its last real check-in (not an automatic heartbeat).
+
+Every 30 minutes it analyzes the last 30 samples (at least 20) and finds:
+
+- an agent idle for 20 min or more while ready work items waited in its topics,
+  with the cause (offer gap, own claim, short idle stretches, new work items);
+- a topic whose ready work items no agent takes, for the whole window (also work
+  items with no topic);
+- an agent busy for 28 min or more while the ready work items in its topics grew;
+- a claim with no real check-in (lapsed, or only automatic heartbeats for 1 h),
+  and a subagent claim whose agent had no turn for 10 min;
+- work items that wait for the user for 24 h or more.
+
+All agents idle with nothing ready is not a finding. The analysis goes to
+`data/idle/report-latest.json` and `.txt`, and to `data/idle/reports.jsonl`. New
+findings go in one message to the health agent's channel, with a suggestion for
+each; the same finding is not sent again for 2 h (24 h for the work items that
+wait for the user). When the offer gap was the only reason an idle agent got no
+offer, the checker clears that gap, so the next duty check offers it the work.
+`bin/idle-report` shows the latest analysis and the last 30 samples (`-n` for
+more, `--now` to analyze now).
+
 ## Agent onboarding
 
 Each new session starts with the harness onboarding (`_HARNESS_BRIEF` and

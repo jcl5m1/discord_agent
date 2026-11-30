@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""idle-report — the idle checker's latest analysis and its last samples (harness/idlewatch.py).
+
+  idle-report            idle-report -n 120            idle-report --now
+"""
+import sys
+from pathlib import Path
+
+root = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(root))
+from harness.idlewatch import main  # noqa: E402  (stdlib only: any python3 works)
+
+sys.exit(main())

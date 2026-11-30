@@ -1250,11 +1250,18 @@ and the harness). The monitor already cleaned safe caches{moved}. Work quickly:
 
 async def _health_loop() -> None:
     """Tell the health agent to act when system health is warn or critical (harness/health.py)."""
-    from . import diskcare, health, memmon
+    from . import diskcare, health, idlewatch, memmon
     last_level, last_sent = "ok", 0.0
     disk_level, disk_sent = "ok", 0.0
+    watcher, idle_next = idlewatch.Watcher(), 0.0
     while True:
         await asyncio.sleep(20)
+        if time.time() >= idle_next:
+            idle_next = time.time() + idlewatch.EVERY
+            try:
+                await _idlewatch_tick(watcher)
+            except Exception:
+                log.exception("idle check failed")
         try:
             dstate = diskcare.read_state()
             if dstate and time.time() - dstate.get("ts", 0) < 1800:
@@ -1310,6 +1317,44 @@ async def _health_loop() -> None:
                 asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
         except Exception:
             log.exception("health loop failed")
+
+
+def _idlewatch_agents() -> list[dict]:
+    """The state of each agent this bot runs, for the idle checker (harness/idlewatch.py)."""
+    out = []
+    for inst in store.all():
+        worker = _worker(inst)
+        if not worker:
+            continue
+        turn = _active_turns.get(inst.channel_id)
+        lock = _channel_locks.get(inst.channel_id)
+        idle = _worklog_idle_for(worker)
+        if inst.stopped:
+            state = "stopped"
+        elif turn is not None:
+            state = "background" if turn.get("waiting_background") else "busy"
+        elif lock is not None and lock.locked():
+            state = "busy"
+        elif idle is not None:
+            state = "idle"
+        elif inst.provider == "claude" and limits.resume_at() and _secondary_settings(inst) is None:
+            state = "limit"
+        else:
+            state = "dormant"  # its channel was not used lately: the harness does not offer it work
+        out.append({"worker": worker, "state": state, "idle": idle})
+    return out
+
+
+async def _idlewatch_tick(watcher) -> None:
+    """Sample the agents and the worklog; every 30 min post notable findings to the health agent."""
+    if worklog is None or not worklog.ready.is_set():
+        return
+    message = watcher.tick(worklog, _idlewatch_agents())
+    inst = _health_agent() if message else None
+    channel = client.get_channel(inst.channel_id) if inst else None
+    if isinstance(channel, discord.TextChannel):
+        await channel.send(message[:DISCORD_MSG_LIMIT])
+        log.info("[%s] idle check: findings posted", inst.name)
 
 
 def _worklog_active(worker: str) -> bool:
