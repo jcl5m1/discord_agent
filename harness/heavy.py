@@ -10,6 +10,15 @@ Every agent on the machine shares it, so jobs stop colliding:
   default=3). A job waits for a free slot of its class and says who holds them.
 - Health gate: a job waits while system health (memory) is warn or critical, or the disk is full
   (data/health.json, data/disk.json). --force skips the gate, not the slot.
+- Room next to holds: a hold is a slot taken by a program that is not a heavy job (its name starts with
+  "hold:", e.g. the map updater's "hold: big reconstruction 6d515cee (15252 images, up to 21 GiB)").
+  A hold can declare its peak ("up to N GiB" in the name, or "peak_gib" in its slot info). A big job
+  (--mem >= 4G, no --mem limit, or class android-emulator) starts only if
+  --mem + sum(declared peak - used now) of the active holds <= MemAvailable - margin.
+  "Used now" is the memory.current of the hold's "cgroup" (slot info), else 0: the whole peak is kept free.
+  A hold with "big" in its name and no declared peak stops all big jobs. Small jobs are not checked.
+  The margin is HEAVY_MEM_MARGIN_GIB (default 2). Running jobs are never stopped by this rule; --force does
+  not skip it (as with the slot). heavy status and the waiting job say why it waits.
 - Limits: the job runs in its own systemd scope (systemd-run --user --scope) with MemoryMax (--mem),
   MemorySwapMax (--swap) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
   machine. The scope is named heavy-<class>-<pid>; HEAVY_UNIT holds the name.
@@ -140,6 +149,124 @@ def gate() -> str | None:
             reasons = "; ".join(state.get("reasons", [])) or f"{state.get('pct', '?')}% used"
             return f"system health: {what} {state[key]} ({reasons})"
     return None
+
+
+# ------------------------------------------------------------- room next to holds
+GIB = 1024 ** 3
+BIG_MEM = 4 * GIB  # a job with --mem at or above this is "big" for holds that declare no peak
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+BIG_CLASSES = ("android-emulator",)  # always big: an emulator takes several GiB, whatever --mem says
+
+
+def margin_gib() -> float:
+    try:
+        return float(os.environ.get("HEAVY_MEM_MARGIN_GIB", "2"))
+    except ValueError:
+        return 2.0
+
+
+def parse_mem(mem: str) -> int | None:
+    """Bytes of a systemd memory size ("5G", "512M", "1.5G", "2048"); None for "infinity" or nonsense."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([KMGT]?)i?B?\s*", str(mem), re.I)
+    if not m:
+        return None
+    return int(float(m.group(1)) * 1024 ** "_KMGT".index(m.group(2).upper() or "_"))
+
+
+def mem_available() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def holds(held: list[dict] | None = None) -> list[dict]:
+    """The active holds, one per (pid, name) though a hold takes many slots: {reason, peak, used}."""
+    out: dict = {}
+    for h in holders() if held is None else held:
+        name = h.get("name") or ""
+        if not name.startswith("hold:"):
+            continue
+        key = (h.get("pid"), name)
+        if key in out:
+            continue
+        peak = h.get("peak_gib")
+        if peak is None:
+            m = re.search(r"up to (\d+(?:\.\d+)?)\s*GiB", name, re.I)
+            peak = float(m.group(1)) if m else None
+        used = 0
+        if h.get("cgroup"):
+            try:
+                used = int((CGROUP_ROOT / str(h["cgroup"]).lstrip("/") / "memory.current").read_text())
+            except (OSError, ValueError):
+                used = 0
+        out[key] = {"reason": name.removeprefix("hold:").strip(),
+                    "peak": None if peak is None else int(float(peak) * GIB), "used": used}
+    return list(out.values())
+
+
+def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None = None) -> str | None:
+    """Why a job of --mem cannot start next to the active holds now (None: it fits, or there is no hold)."""
+    hs = holds(held)
+    if not hs:
+        return None
+    need = parse_mem(mem)
+    if not (cls in BIG_CLASSES or need is None or need >= BIG_MEM):
+        return None  # a small job: the health gate is enough
+    declared = [h for h in hs if h["peak"] is not None]
+    for h in hs:
+        if h["peak"] is None and "big" in h["reason"].lower():
+            return f"{h['reason']} holds the machine (no declared peak); this job is big (--mem {mem})"
+    if not declared:
+        return None
+    avail = mem_available() if avail is None else avail
+    if avail is None:
+        return None  # no /proc/meminfo: do not block
+    reserved = sum(max(0, h["peak"] - h["used"]) for h in declared)
+    free = avail - margin_gib() * GIB
+    if (need if need is not None else BIG_MEM) + reserved <= free:
+        return None
+    first = declared[0]
+    short = re.sub(r"\s*\(.*\)$", "", first["reason"])  # without "(15252 images, up to 21 GiB)"
+    return (f"{short} holds up to {first['peak'] / GIB:.0f} GiB"
+            + (f" (+{len(declared) - 1} more holds)" if len(declared) > 1 else "")
+            + f"; {avail / GIB:.1f} GiB free, this job needs {mem}"
+            + f" + {reserved / GIB:.1f} GiB kept for holds + {margin_gib():g} GiB margin")
+
+
+# ------------------------------------------------------------- waiting jobs (for heavy status)
+def _wait_path(pid: int) -> Path:
+    return DIR / "wait" / f"{pid}.json"
+
+
+def _say_wait(info: dict, cls: str, why: str | None) -> None:
+    p = _wait_path(info["pid"])
+    try:
+        if why is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({**info, "class": cls, "why": why}))
+    except OSError:
+        pass
+
+
+def waiting() -> list[dict]:
+    """The jobs that wait now, with why (files of dead heavy processes are removed)."""
+    out = []
+    for p in sorted((DIR / "wait").glob("*.json")) if (DIR / "wait").exists() else []:
+        try:
+            w = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        if not Path(f"/proc/{w.get('pid')}").exists():
+            p.unlink(missing_ok=True)
+            continue
+        out.append(w)
+    return out
 
 
 # ------------------------------------------------------------- cleanup
@@ -341,12 +468,14 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
     unit = f"heavy-{cls}-{os.getpid()}"
     info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
-            "since": time.time()}
+            "mem": mem, "since": time.time()}
     sweep()
     started_wait, said = time.time(), ""
     slot = None
     while True:
         why = None if force else gate()
+        if why is None:
+            why = room(cls, mem)  # checked before the slot, so a waiting job does not keep a slot
         if why is None:
             slot = take_slot(cls, info)
             if slot is None:
@@ -355,13 +484,20 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                 why = f"all {slots().get(cls, slots()['default'])} {cls} slots are in use: {busy}"
         if why is None:
             break
-        if why != said:
+        if why.split(";")[0] != said.split(";")[0]:  # not again for each change of the free memory
             print(f"heavy: waiting: {why}", file=sys.stderr, flush=True)
-            said = why
+        said = why
+        _say_wait(info, cls, why)
         if time.time() - started_wait > max_wait:
+            _say_wait(info, cls, None)
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
             return 75
-        time.sleep(POLL)
+        try:
+            time.sleep(POLL)
+        except KeyboardInterrupt:
+            _say_wait(info, cls, None)
+            raise
+    _say_wait(info, cls, None)
     waited = time.time() - started_wait
     props = ["-p", f"MemoryMax={mem}", "-p", f"MemorySwapMax={swap}"]
     if cpus:
@@ -427,6 +563,13 @@ def status() -> str:
             lines.append(f"  {h.get('who')} for {age} min, {h.get('unit')}: {h.get('name') or h.get('cmd', '')[:100]}")
     why = gate()
     lines.append(f"gate: {'closed: ' + why if why else 'open'}")
+    for h in holds():
+        peak = f"up to {h['peak'] / GIB:.0f} GiB" if h["peak"] is not None else "no declared peak"
+        lines.append(f"hold: {h['reason']}: {peak}; jobs start only if they fit next to it")
+    for w in waiting():
+        age = int((time.time() - w.get("since", time.time())) / 60)
+        lines.append(f"waiting: {w.get('who')} ({w.get('class')}, {w.get('mem', '?')}, {age} min) "
+                     f"{w.get('name') or w.get('cmd', '')[:60]}: waits: {w.get('why')}")
     return "\n".join(lines)
 
 

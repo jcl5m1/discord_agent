@@ -115,6 +115,120 @@ class IoTests(unittest.TestCase):
         self.assertEqual((use["read"], use["written"]), (1050, 200))
 
 
+GIB = 1024 ** 3
+HOLD = {"pid": 4242, "who": "map-updater", "name": "hold: big reconstruction 6d515cee (15252 images, up to 21 GiB)"}
+
+
+class RoomNextToHoldsTests(unittest.TestCase):
+    """A big job waits while it would not fit in memory next to the active holds."""
+
+    def test_parse_mem(self):
+        self.assertEqual(heavy.parse_mem("5G"), 5 * GIB)
+        self.assertEqual(heavy.parse_mem("512M"), 512 * 1024 ** 2)
+        self.assertEqual(heavy.parse_mem("1.5G"), int(1.5 * GIB))
+        self.assertIsNone(heavy.parse_mem("infinity"))
+
+    def test_one_hold_over_many_slots_counts_once(self):
+        hs = heavy.holds([{**HOLD, "slot": f"default.{n}"} for n in range(3)] + [{"who": "a", "name": "job"}])
+        self.assertEqual(len(hs), 1)
+        self.assertEqual(hs[0]["peak"], 21 * GIB)
+
+    def test_fits(self):
+        with mock.patch.dict(os.environ, {"HEAVY_MEM_MARGIN_GIB": "2"}):
+            self.assertIsNone(heavy.room("android-emulator", "5G", [HOLD], avail=40 * GIB))  # 5+21 <= 38
+
+    def test_waits_and_says_why(self):
+        with mock.patch.dict(os.environ, {"HEAVY_MEM_MARGIN_GIB": "2"}):
+            why = heavy.room("android-emulator", "5G", [HOLD], avail=int(4.1 * GIB))
+        self.assertIn("big reconstruction 6d515cee holds up to 21 GiB; 4.1 GiB free", why)
+
+    def test_margin_from_env(self):
+        with mock.patch.dict(os.environ, {"HEAVY_MEM_MARGIN_GIB": "10"}):
+            self.assertIsNotNone(heavy.room("default", "5G", [HOLD], avail=30 * GIB))  # 5+21 > 20
+        with mock.patch.dict(os.environ, {"HEAVY_MEM_MARGIN_GIB": "0"}):
+            self.assertIsNone(heavy.room("default", "5G", [HOLD], avail=30 * GIB))
+
+    def test_used_memory_of_the_hold_is_subtracted(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "x").mkdir()
+            (Path(d) / "x" / "memory.current").write_text(str(16 * GIB))
+            with mock.patch.object(heavy, "CGROUP_ROOT", Path(d)):
+                hold = {**HOLD, "cgroup": "x"}
+                self.assertIsNone(heavy.room("android-emulator", "5G", [hold], avail=13 * GIB))  # 5+5 <= 11
+            self.assertIsNotNone(heavy.room("android-emulator", "5G", [HOLD], avail=13 * GIB))
+
+    def test_small_jobs_and_no_hold_are_not_checked(self):
+        self.assertIsNone(heavy.room("default", "1G", [HOLD], avail=1 * GIB))
+        self.assertIsNone(heavy.room("android-emulator", "5G", [], avail=1 * GIB))
+        self.assertIsNone(heavy.room("android-emulator", "5G", [{"who": "a", "name": "ffmpeg"}], avail=GIB))
+
+    def test_no_declared_peak_falls_back_to_big(self):
+        hold = {**HOLD, "name": "hold: big reconstruction 6d515cee"}
+        self.assertIn("no declared peak", heavy.room("android-emulator", "1G", [hold], avail=100 * GIB))
+        self.assertIn("no declared peak", heavy.room("default", "6G", [hold], avail=100 * GIB))
+        self.assertIsNone(heavy.room("default", "2G", [hold], avail=100 * GIB))
+        self.assertIsNone(heavy.room("default", "6G", [{**hold, "name": "hold: a small build"}], avail=GIB))
+
+
+class WaitForHoldTests(unittest.TestCase):
+    """run(): the job waits while the hold is active, status says why, and it starts when the hold ends."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(heavy, "LOG", self.data / "heavy" / "jobs.jsonl"),
+                  mock.patch.object(config, "DATA_DIR", self.data),
+                  mock.patch.object(config, "HEAVY_SLOTS", "android-emulator=1,default=1"),
+                  mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]),
+                  mock.patch.object(heavy, "mem_available", return_value=int(4.1 * GIB))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_waits_then_gives_up_and_status_says_why(self):
+        hold = heavy.take_slot("default", {**HOLD, "pid": os.getpid()})
+        self.addCleanup(hold.release)
+        seen = []
+        real_sleep = time.sleep
+
+        def sleep(s):
+            seen.append(heavy.status())
+            real_sleep(s)
+
+        with mock.patch.object(heavy.time, "sleep", sleep), mock.patch("sys.stderr") as err:
+            rc = heavy.run("android-emulator", ["true"], "5G", "0", None, max_wait=0.2, force=True)
+        self.assertEqual(rc, 75)  # --force does not skip the room rule
+        self.assertIn("waits: big reconstruction 6d515cee holds up to 21 GiB; 4.1 GiB free", seen[0])
+        printed = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertEqual(printed.count("heavy: waiting:"), 1)  # one line, not one per poll
+        self.assertEqual(heavy.waiting(), [])  # the wait file is removed
+        self.assertEqual(heavy.holders("android-emulator"), [])  # a waiting job keeps no slot
+
+    def test_admitted_when_the_hold_ends(self):
+        hold = heavy.take_slot("default", {**HOLD, "pid": os.getpid()})
+        started = []
+        ticks = [0]
+        real_sleep = time.sleep
+
+        def sleep(s):
+            ticks[0] += 1
+            if ticks[0] == 3:
+                hold.release()
+            real_sleep(s)
+
+        def popen(args, **kw):
+            started.append(args)
+            return mock.Mock(wait=mock.Mock(return_value=0), poll=mock.Mock(return_value=0), pid=1)
+
+        with mock.patch.object(heavy.time, "sleep", sleep), mock.patch.object(heavy.subprocess, "Popen", popen), \
+                mock.patch.object(heavy, "_stop_unit"), mock.patch("sys.stderr"):
+            rc = heavy.run("android-emulator", ["true"], "5G", "0", None, max_wait=30, force=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(started), 1)
+        self.assertGreaterEqual(ticks[0], 3)
+
+
 @unittest.skipUnless(HAS_SYSTEMD, "needs a systemd user session")
 class RunTests(unittest.TestCase):
     def heavy(self, *args, **kw):
