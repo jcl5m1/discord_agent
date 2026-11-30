@@ -296,6 +296,32 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(info["links"], {"Worklog": "https://h.ts.net/"})
             self.assertEqual(info["notes"][0][1:], ("jo@example.com", "Use /update all"))
 
+    async def test_dashboard_add_creates_open_work_item_for_area(self):
+        auth = {"X-Worklog-Token": self.b.token, "Tailscale-User-Login": "jo@example.com"}
+        async with ClientSession() as client:
+            async with client.post(f"{self.b.url}/add", json={"title": "x", "area": "a"}) as response:
+                self.assertEqual(response.status, 403)
+            for body in ({"area": "a"}, {"title": " ", "area": "a"}, {"title": "x"}, {"title": "x", "area": " "},
+                         {"title": "x" * 201, "area": "a"}, {"title": "x", "area": "a" * 61},
+                         {"title": "x", "area": "a", "desc": "d" * 4001}, {"title": "x", "area": "a", "prio": 4},
+                         {"title": "x", "area": "a", "prio": "1"}, {"title": 5, "area": "a"}, ["x"]):
+                async with client.post(f"{self.b.url}/add", json=body, headers=auth) as response:
+                    self.assertEqual(response.status, 400, body)
+            async with client.post(f"{self.b.url}/add", headers=auth,
+                                   json={"title": " -Fix the mapper ", "desc": "--see notes", "area": "mapper",
+                                         "prio": 1}) as response:
+                self.assertEqual(response.status, 200)
+                data = await response.json()
+        self.assertTrue(data["ok"], data)
+        num = data["num"]
+        self.assertIsInstance(num, int)
+        self.assertIn(f"added #{num}", data["text"])
+        await asyncio.sleep(0.3)
+        for service in (self.a, self.b):
+            task = service.state.tasks[num]
+            self.assertEqual((task.title, task.desc, task.area, task.prio, task.status, task.owner, task.created_by),
+                             ("-Fix the mapper", "--see notes", "mapper", 1, "open", "", "jo@example.com"))
+
     async def test_dashboard_events_stream_a_notice_after_each_change(self):
         async with ClientSession() as client:
             async with client.get(f"{self.b.url}/events") as response:

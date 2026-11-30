@@ -154,7 +154,9 @@ class PageTests(unittest.TestCase):
         ):
             self.assertIn(f'id="{element_id}"', self.html)
         self.assertIn('type="search"', self.html)
-        self.assertNotIn("<select", self.html)
+        # Status chips, not a status select: the only select is the new work item's priority.
+        self.assertEqual(self.html.count("<select"), 1)
+        self.assertIn('<select id="new-prio">', self.html)
         self.assertIn("const DEFAULT_STATUSES = ['open', 'blocked'];", self.html)
         self.assertIn("node('button', 'stat'", self.html)
         self.assertIn("card.setAttribute('aria-pressed'", self.html)
@@ -432,6 +434,24 @@ class AreaTests(unittest.TestCase):
         self.assertIn("return /^https?:\\/\\//i.test(String(url || ''))", html)
         self.assertIn("link.rel = 'noopener noreferrer';", html)
         self.assertIn("fetch('area' + window.location.search", html)
+
+    def test_page_has_persistent_new_work_item_form(self):
+        html = page()
+        for piece in ('id="new-item-toggle"', '<section id="new-item" class="new-item"', 'id="new-title"',
+                      'maxlength="200" required', 'id="new-desc" maxlength="4000"', 'list="new-area-list"',
+                      '<datalist id="new-area-list"></datalist>', '<option value="2" selected>',
+                      'id="new-submit" class="reply-submit" type="submit">Create<', '>Cancel</button>',
+                      'id="new-status" class="reply-status"'):
+            self.assertIn(piece, html)
+        self.assertIn("fetch('add' + window.location.search", html)
+        self.assertIn("JSON.stringify({title: title, desc: desc, area: area, prio: Number(newPrio.value)})", html)
+        self.assertIn("draftBox('new:item', newDesc)", html)
+        self.assertIn("showTask(created);", html)
+        self.assertIn("renderAreaList(data);", html)
+        # The form is static HTML, outside the containers that live updates rebuild.
+        form = html.index('<section id="new-item"')
+        self.assertLess(html.index('id="todo-groups"'), form)
+        self.assertLess(form, html.index('<div id="areas">'))
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
                 return web.Response(status=302, headers={"Location": "https://docs.google.com/document/d/x/edit"})
             if request.path == "/":
                 return web.Response(text="<html>worklog</html>", content_type="text/html")
-            if request.path in ("/reply", "/drop", "/area"):
+            if request.path in ("/reply", "/drop", "/area", "/add"):
                 self.replies.append((request.headers.get("Content-Type"), await request.json()))
                 return web.json_response({"ok": True, "text": "sent"})
             return web.json_response({"tasks": [], "echo": request.query.get("echo")})
@@ -49,6 +49,7 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
         self.upstream.app.router.add_post("/reply", upstream)
         self.upstream.app.router.add_post("/drop", upstream)
         self.upstream.app.router.add_post("/area", upstream)
+        self.upstream.app.router.add_post("/add", upstream)
         await self.upstream.start_server()
         self.addAsyncCleanup(self.upstream.close)
         self.port_patch = mock.patch.object(config, "WORKLOG_PORT", self.upstream.port)
@@ -108,6 +109,15 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/agents/_worklog/good-token/area", json={"area": "x", "note": "hi"})
         self.assertEqual(response.status, 200)
         self.assertEqual(self.requests, [("/area", "good-token", "")])
+
+    async def test_add_forwards_json_body_and_token(self):
+        body = {"title": "Fix it", "desc": "", "area": "mapper", "prio": 2}
+        response = await self.client.post("/agents/_worklog/good-token/add", json=body)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.requests, [("/add", "good-token", "")])
+        self.assertEqual(self.replies, [("application/json", body)])
+        response = await self.client.get("/agents/_worklog/good-token/add")
+        self.assertEqual(response.status, 405)
 
     async def test_rejects_bad_tokens_methods_and_arbitrary_paths(self):
         response = await self.client.get("/agents/_worklog/wrong/state")

@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -587,6 +588,43 @@ class WorklogService:
             {"ok": ok, "text": outcome}, status=200 if ok else 409, headers={"Cache-Control": "no-store"}
         )
 
+    async def _dashboard_add(self, request: web.Request) -> web.Response:
+        """Add a work item from the dashboard. The harness offers it to an idle
+        agent of its area (see _offer_work)."""
+        if not self._dashboard_authorized(request):
+            return web.json_response({"ok": False, "text": "bad worklog token"}, status=403)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        title, desc, area, prio = (body.get(k) for k in ("title", "desc", "area", "prio"))
+        desc = "" if desc is None else desc
+        prio = 2 if prio is None else prio
+        if not (isinstance(title, str) and isinstance(desc, str) and isinstance(area, str)
+                and type(prio) is int and 1 <= prio <= 3
+                and 1 <= len(title.strip()) <= 200 and len(desc.strip()) <= 4000
+                and 1 <= len(area.strip()) <= 60):
+            return web.json_response(
+                {"ok": False, "text": "title (1-200 characters), area (1-60 characters), "
+                                      "description (at most 4000 characters) and priority 1-3 required"},
+                status=400)
+        user = self._dashboard_user(request)
+        # "--name=value" and "--" so that text that starts with "-" is not read as an option.
+        ok, outcome = await self.run(["add", f"--desc={desc.strip()}", f"--area={area.strip()}",
+                                      f"--prio={prio}", "--", title.strip()], user)
+        num = None
+        if ok:
+            if m := re.search(r"added #(\d+)", outcome):
+                num = int(m.group(1))
+            else:
+                mine = [t.num for t in self.state.tasks.values()
+                        if t.created_by == user and t.title == title.strip()]
+                num = max(mine) if mine else None
+        return web.json_response({"ok": ok, "text": outcome, "num": num}, status=200 if ok else 409,
+                                 headers={"Cache-Control": "no-store"})
+
     async def _dashboard_area(self, request: web.Request) -> web.Response:
         """Add a note or a web link to an area's details from the dashboard."""
         if not self._dashboard_authorized(request):
@@ -654,6 +692,7 @@ class WorklogService:
         app.router.add_post("/reply", self._dashboard_reply)
         app.router.add_post("/drop", self._dashboard_drop)
         app.router.add_post("/area", self._dashboard_area)
+        app.router.add_post("/add", self._dashboard_add)
         app.router.add_post("/wl", self._handle)
         runner = web.AppRunner(app)
         await runner.setup()

@@ -441,6 +441,9 @@ provides it, so sessions don't each build their own.
   **Done**. Each area has **Area details**: web links (shown as chips in the area's
   title row) and notes, shared through the worklog. Agents set links with
   `wl area <name> --link URL --label NAME`; the user adds notes and links in the page.
+  **New work item** (next to Refresh) opens a form: title, optional description, area
+  (pick an existing area or type a new one) and priority. It posts to `add` and makes
+  an open work item created by the user; the harness then offers it to an idle agent of that area.
   The status chips filter the list (default: open and blocked; tap to toggle,
   tap Total for all). Search and worker/lease summaries are included. **Live updates:**
   the page listens on a server-sent event stream (`events`) and, after each worklog

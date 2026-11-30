@@ -357,7 +357,7 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .machine { margin-bottom: 6px; color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
 .controls {
   display: grid;
-  grid-template-columns: minmax(220px, 1fr) auto auto;
+  grid-template-columns: minmax(220px, 1fr) auto auto auto;
   align-items: end;
   gap: 12px;
   padding: 16px;
@@ -484,6 +484,12 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .reply-status { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .reply-status.error { color: var(--red); }
 .reply-status.success { color: var(--accent-strong); }
+.new-item { margin: 14px 0 0; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: var(--panel); }
+.new-item .section-head { margin-top: 0; }
+.new-cancel { padding: 8px 14px; cursor: pointer; }
+.new-item-row { display: grid; grid-template-columns: minmax(160px, 2fr) minmax(120px, 1fr); gap: 12px; }
+.new-item input { width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
+.new-item input:disabled, .new-item select:disabled { cursor: not-allowed; opacity: .6; }
 .aside { display: grid; gap: 14px; }
 .side-section { padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
 .side-section .section-head { margin: 0 0 11px; }
@@ -546,8 +552,34 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <label class="control-label search-control">Search work items
     <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
   </label>
+  <button id="new-item-toggle" class="refresh" type="button" aria-expanded="false" aria-controls="new-item">New work item</button>
   <button id="refresh" class="refresh" type="button">Refresh</button>
   <span id="live-status" class="auto live-status off" title="The page updates in place when the worklog changes">Connecting…</span>
+</section>
+<section id="new-item" class="new-item" aria-label="New work item" hidden>
+  <form id="new-item-form" class="reply-form" novalidate>
+    <div class="section-head"><h2>New work item</h2><span class="section-count">Give it an area. An idle agent of that area takes it.</span></div>
+    <label class="control-label">Title
+      <input id="new-title" type="text" maxlength="200" required autocomplete="off" placeholder="What must be done">
+    </label>
+    <label class="control-label">Description (optional)
+      <textarea id="new-desc" maxlength="4000" placeholder="Details, links, what done looks like…"></textarea>
+    </label>
+    <div class="new-item-row">
+      <label class="control-label">Area
+        <input id="new-area" type="text" list="new-area-list" maxlength="60" required autocomplete="off" placeholder="Pick or type an area">
+      </label>
+      <label class="control-label">Priority
+        <select id="new-prio"><option value="1">1 · high</option><option value="2" selected>2 · normal</option><option value="3">3 · low</option></select>
+      </label>
+    </div>
+    <datalist id="new-area-list"></datalist>
+    <div id="new-actions" class="reply-actions">
+      <button id="new-submit" class="reply-submit" type="submit">Create</button>
+      <button id="new-cancel" class="new-cancel" type="button">Cancel</button>
+    </div>
+    <p id="new-status" class="reply-status" role="status"></p>
+  </form>
 </section>
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
@@ -1617,12 +1649,108 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderWorkers(Array.isArray(data.workers) ? data.workers : []);
       renderLeases(Array.isArray(data.leases) ? data.leases : []);
       renderHistory(Array.isArray(data.history) ? data.history : []);
+      renderAreaList(data);
     });
     if (!hashHandled) {
       hashHandled = true;
       const num = hashTask();
       if (num !== null) showTask(num);
     }
+  }
+
+  // The "New work item" form. It is in the page HTML, outside the parts that
+  // live updates change, so typing in it is never disturbed. Only the list of
+  // area names (the datalist) changes.
+  const newToggle = document.getElementById('new-item-toggle');
+  const newBox = document.getElementById('new-item');
+  const newForm = document.getElementById('new-item-form');
+  const newTitle = document.getElementById('new-title');
+  const newDesc = document.getElementById('new-desc');
+  const newArea = document.getElementById('new-area');
+  const newPrio = document.getElementById('new-prio');
+  const newSubmit = document.getElementById('new-submit');
+  const newStatus = document.getElementById('new-status');
+  let areaListSig = '';
+
+  function renderAreaList(data) {
+    const names = new Set();
+    (Array.isArray(data.tasks) ? data.tasks : []).forEach(t => { if (t.area) names.add(t.area); });
+    Object.values(data.areas || {}).forEach(info => { if (info && info.name) names.add(info.name); });
+    const sorted = Array.from(names).sort((a, b) => a.localeCompare(b));
+    const sig = JSON.stringify(sorted);
+    if (sig === areaListSig) return;
+    areaListSig = sig;
+    document.getElementById('new-area-list').replaceChildren(...sorted.map(name => {
+      const option = node('option');
+      option.value = name;
+      return option;
+    }));
+  }
+
+  function showNewForm(open) {
+    newBox.hidden = !open;
+    newToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) newTitle.focus();
+  }
+
+  function setNewStatus(kind, text) {
+    newStatus.className = 'reply-status' + (kind ? ' ' + kind : '');
+    newStatus.textContent = text;
+  }
+
+  function initNewForm() {
+    const saved = draftBox('new:item', newDesc);
+    draftBox('new:title', newTitle);
+    document.getElementById('new-actions').append(saved);
+    if (newTitle.value || newDesc.value) showNewForm(true);  // a saved draft: show it
+    newToggle.addEventListener('click', () => showNewForm(newBox.hidden));
+    document.getElementById('new-cancel').addEventListener('click', () => {
+      showNewForm(false);
+      setNewStatus('', '');
+      newToggle.focus();
+    });
+    newForm.addEventListener('submit', event => { event.preventDefault(); void createItem(); });
+  }
+
+  async function createItem() {
+    const title = newTitle.value.trim();
+    const area = newArea.value.trim();
+    const desc = newDesc.value.trim();
+    if (!title) { setNewStatus('error', 'Type a title.'); newTitle.focus(); return; }
+    if (!area) { setNewStatus('error', 'Type or pick an area.'); newArea.focus(); return; }
+    if (title.length > 200 || area.length > 60 || desc.length > 4000) {
+      setNewStatus('error', 'Title: at most 200 characters. Area: at most 60. Description: at most 4000.');
+      return;
+    }
+    const fields = [newTitle, newDesc, newArea, newPrio, newSubmit];
+    fields.forEach(f => { f.disabled = true; });
+    setNewStatus('', 'Creating…');
+    let created = null;
+    try {
+      const response = await fetch('add' + window.location.search, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({title: title, desc: desc, area: area, prio: Number(newPrio.value)})
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.text || ('Add request returned HTTP ' + response.status));
+      created = typeof data.num === 'number' ? data.num : null;
+      newTitle.value = '';
+      newDesc.value = '';
+      newArea.value = '';
+      newPrio.value = '2';
+      clearDraft('new:item');
+      clearDraft('new:title');
+      setNewStatus('success', 'Work item ' + (created !== null ? '#' + created + ' ' : '') + 'created in ' + area +
+        '; an idle ' + area + ' agent gets it within a few minutes.');
+    } catch (error) {
+      setNewStatus('error', 'Not created: ' + (error instanceof Error ? error.message : String(error)) + ' (your text is kept)');
+    } finally {
+      fields.forEach(f => { f.disabled = false; });
+    }
+    if (created === null) return;
+    await refresh();
+    showTask(created);
   }
 
   let again = false;  // a change came in while a refresh was running
@@ -1671,6 +1799,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   loadDrafts();
+  initNewForm();
   window.setInterval(saveDrafts, DRAFT_EVERY);
   window.addEventListener('beforeunload', saveDrafts);
   search.addEventListener('input', () => keepView(renderTasks));
