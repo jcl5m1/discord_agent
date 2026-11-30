@@ -173,9 +173,9 @@ class AreaSetTests(unittest.TestCase):
         self.assertTrue(ok, text)
         task = self.log.state.tasks[1]
         self.assertEqual(task.area, "placeframe")
-        self.assertEqual(task.notes[-1][1:], ("doer@m", "[area] (none) -> placeframe"))
+        self.assertEqual(task.notes[-1][1:], ("doer@m", "[topic] (none) -> placeframe"))
         self.assertIn("[placeframe] fix maps", run_command(self.log.state, "list", "", set())[0])
-        self.assertIn("area: placeframe", run_command(self.log.state, "show 1", "", set())[0])
+        self.assertIn("topic: placeframe", run_command(self.log.state, "show 1", "", set())[0])
 
     def test_creator_subagents_and_people_can_set(self):
         for at, who, area in ((2, "maker@m", "a1"), (3, "doer@m/sub-2", "a2"),
@@ -183,7 +183,7 @@ class AreaSetTests(unittest.TestCase):
             ok, text = self.log.wl(at, who, f"area-set 1 {area}")
             self.assertTrue(ok, f"{who}: {text}")
             self.assertEqual(self.log.state.tasks[1].area, area)
-        self.assertEqual(self.log.state.tasks[1].notes[-1][2], "[area] a3 -> a4")
+        self.assertEqual(self.log.state.tasks[1].notes[-1][2], "[topic] a3 -> a4")
 
     def test_parent_of_a_subagent_owner_can_set(self):
         self.log.wl(2, "x@m/sub-1", 'add "sub work"')
@@ -192,7 +192,7 @@ class AreaSetTests(unittest.TestCase):
     def test_other_agent_and_unknown_work_item_are_refused(self):
         ok, text = self.log.wl(2, "other@m", "area-set 1 placeframe")
         self.assertFalse(ok)
-        self.assertEqual(text, "only the owner or creator can change the area of #1")
+        self.assertEqual(text, "only the owner or creator can change the topic of #1")
         self.assertEqual(self.log.state.tasks[1].area, "")
         ok, text = self.log.wl(3, "doer@m", "area-set 9 placeframe")
         self.assertFalse(ok)
@@ -203,7 +203,101 @@ class AreaSetTests(unittest.TestCase):
         self.assertEqual(ev, {"op": "area_set", "by": "doer@m", "task": 1, "area": "placeframe"})
         self.assertIn("area_set", OPS)
         self.assertEqual(len(split_event(ev)), 1)  # no parts: an area is short
-        self.assertIn("moved #1 to area placeframe", summary(ev))
+        self.assertIn("moved #1 to topic placeframe", summary(ev))
+
+
+class TopicTests(unittest.TestCase):
+    """Topics (the old name: areas) with parent topics."""
+
+    def setUp(self):
+        self.log = Log()
+        for i, topic in enumerate(("placeframe", "app", "maps", "harness")):
+            self.log.wl(0, "maker@m", f'add "{topic} work" --topic {topic}')
+
+    def test_new_command_names_and_old_aliases(self):
+        for argv in ("topics a,b", "areas a,b"):
+            _, ev, _ = run_command(self.log.state, argv, "w@m", set())
+            self.assertEqual(ev, {"op": "register", "by": "w@m", "areas": ["a", "b"]})
+        for argv in ("topic x --note hi", "area x --note hi"):
+            self.assertEqual(run_command(self.log.state, argv, "w@m", set())[1]["op"], "area")
+        for argv in ("topic-set 1 x", "area-set 1 x"):
+            self.assertEqual(run_command(self.log.state, argv, "w@m", set())[1],
+                             {"op": "area_set", "by": "w@m", "task": 1, "area": "x"})
+        for flag in ("--topic", "--area"):
+            self.assertEqual(run_command(self.log.state, f'add "t" {flag} x', "w@m", set())[1]["area"], "x")
+        help_text = run_command(self.log.state, "help", "w@m", set())[0]
+        for name in ("wl topics", "wl topic NAME", "wl topic-set", "wl topic-parent", "--topic"):
+            self.assertIn(name, help_text)
+        self.assertNotIn("wl areas", help_text)
+        self.assertNotIn("--area", help_text)
+
+    def test_parent_set_and_clear(self):
+        _, ev, _ = run_command(self.log.state, "topic-parent app placeframe", "w@m", set())
+        self.assertEqual(ev, {"op": "topic_parent", "by": "w@m", "topic": "app", "parent": "placeframe"})
+        self.assertIn("topic_parent", OPS)
+        self.assertIn("app is below placeframe", summary(ev))
+        ok, text = self.log.post(1, ev)
+        self.assertTrue(ok, text)
+        self.assertEqual(self.log.state.topic_parents, {"app": "placeframe"})
+        self.assertEqual(self.log.state.topic_path("app"), "placeframe/app")
+        self.assertIn("[placeframe/app] app work", run_command(self.log.state, "list", "", set())[0])
+        self.assertIn("topic: placeframe/app", run_command(self.log.state, "show 2", "", set())[0])
+        self.assertEqual(self.log.state.subtopics("placeframe"), ["app"])
+        ok, text = self.log.wl(2, "w@m", "topic-parent app -")
+        self.assertTrue(ok, text)
+        self.assertEqual(self.log.state.topic_parents, {})
+        self.assertEqual(self.log.state.topic_path("app"), "app")
+        self.assertIn("is a top topic", summary(run_command(self.log.state, "topic-parent app -", "w@m", set())[1]))
+
+    def test_cycle_is_refused(self):
+        self.assertTrue(self.log.wl(1, "w@m", "topic-parent app placeframe")[0])
+        self.assertTrue(self.log.wl(1, "w@m", "topic-parent ui app")[0])
+        self.assertEqual(self.log.state.topic_path("ui"), "placeframe/app/ui")
+        ok, text = self.log.wl(2, "w@m", "topic-parent placeframe ui")
+        self.assertFalse(ok)
+        self.assertIn("loop", text)
+        ok, text = self.log.wl(2, "w@m", "topic-parent app app")
+        self.assertFalse(ok)
+        self.assertNotIn("placeframe", self.log.state.topic_parents)
+        self.assertEqual(self.log.state.topic_parents["app"], "placeframe")
+
+    def test_descendants_match_and_wl_next(self):
+        from harness.worklog import Worker, area_matches
+        self.log.wl(1, "w@m", "topic-parent app placeframe")
+        self.log.wl(1, "w@m", "topic-parent ui app")
+        parents = self.log.state.topic_parents
+        self.assertTrue(area_matches("app", {"placeframe"}, parents))
+        self.assertTrue(area_matches("ui", {"placeframe"}, parents))  # any depth
+        self.assertFalse(area_matches("placeframe", {"app"}, parents))  # not upward
+        self.assertFalse(area_matches("maps", {"app"}, parents))
+        self.assertFalse(area_matches("app", {"placeframe"}))  # no hierarchy: no match
+        self.log.state.workers["pf@m"] = Worker("pf@m", areas=["placeframe"])
+        self.log.wl(2, "maker@m", "done 1 --force")
+        self.assertIn("#2", run_command(self.log.state, "next", "pf@m", set())[0])
+        self.assertIn("subtopics: placeframe/app", run_command(self.log.state, "topics", "pf@m", set())[0])
+        self.log.state.workers["app@m"] = Worker("app@m")
+        self.assertIn("#2", run_command(self.log.state, "next", "app@m", set())[0])
+        self.log.wl(3, "app@m", "claim 2")
+        self.assertIn("no open work item", run_command(self.log.state, "next", "app@m", set())[0])
+
+    def test_topic_written_as_a_path(self):
+        ok, _ = self.log.wl(1, "maker@m", 'add "path work" --topic placeframe/localizer')
+        self.assertTrue(ok)
+        task = self.log.state.tasks[5]
+        self.assertEqual(task.area, "localizer")
+        self.assertEqual(self.log.state.topic_parents["localizer"], "placeframe")
+        # A topic that has a parent keeps it.
+        self.log.wl(2, "w@m", "topic-parent maps placeframe")
+        self.log.wl(3, "maker@m", 'add "other" --topic harness/maps')
+        self.assertEqual(self.log.state.tasks[6].area, "maps")
+        self.assertEqual(self.log.state.topic_parents["maps"], "placeframe")
+        # topic-set takes a path too.
+        self.assertTrue(self.log.wl(4, "maker@m", "topic-set 4 placeframe/tools/harness")[0])
+        self.assertEqual(self.log.state.tasks[4].area, "harness")
+        self.assertEqual(self.log.state.topic_path("harness"), "placeframe/tools/harness")
+        # Topic details of a path go to the topic itself.
+        self.assertTrue(self.log.wl(5, "w@m", "topic placeframe/app --note hello")[0])
+        self.assertIn("app", self.log.state.areas)
 
 
 class GoneWorkerTests(unittest.TestCase):

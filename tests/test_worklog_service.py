@@ -490,6 +490,19 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.a._offered.clear()
         self.assertEqual(self.a._offer_plan(later), [])
 
+    async def test_idle_agents_are_offered_work_in_subtopics(self):
+        await self.a.run(["add", "Sub work", "--prio", "1", "--topic", "z"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.a.idle_for = lambda w: 20 * 60
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        self.assertEqual(self.a._offer_plan(later), [])  # "z" is not alice's topic
+        await self.a.run(["topic-parent", "z", "x"], "alice@m1")  # "x" (alice's folder) is above it now
+        await asyncio.sleep(0.3)
+        self.assertEqual([(w, t.num) for w, t in self.a._offer_plan(later)], [("alice@m1", 1)])
+        with mock.patch.object(svc.time, "time", return_value=later):
+            await self.a._offer_work()
+        self.assertIn("(p1, x/z)", self.delivered[-1][3])
+
     async def test_after_a_restart_the_agent_hears_of_its_subagents_claims(self):
         await self.b.run(["add", "Long build"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2/sub-1")

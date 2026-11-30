@@ -126,6 +126,7 @@ def todo(state: Worklog) -> list[dict]:
             "num": task.num,
             "title": task.title,
             "area": task.area,
+            "topic_path": state.topic_path(task.area),
             "owner": task.owner,
             "prio": task.prio,
             "action": action,
@@ -249,6 +250,7 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
             "title": task.title,
             "desc": task.desc,
             "area": task.area,
+            "topic_path": state.topic_path(task.area),
             "files": task.files,
             "prio": task.prio,
             "status": task.status,
@@ -285,6 +287,8 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
         "areas": {key: {"name": info["name"], "links": dict(info["links"]),
                         "notes": [_entry(note) for note in info["notes"]]}
                   for key, info in sorted(state.areas.items())},
+        # The parent of each topic that has one (`wl topic-parent`): topic -> parent.
+        "topic_parents": dict(sorted(state.topic_parents.items())),
         "workers": workers,
         "leases": leases,
         "history": [_entry(item) for item in state.history[-HISTORY_LIMIT:]],
@@ -433,6 +437,9 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .area-name { flex: 1; min-width: 0; font-weight: 720; overflow-wrap: anywhere; }
 .area-total { color: var(--muted); font-size: 12px; }
 .area-tasks { padding: 10px; }
+.area.subtopic { margin: 10px 0 0; border-radius: 10px; background: rgba(17, 26, 40, .9); }
+.area.subtopic > summary { padding: 10px 13px; background: rgba(30, 42, 61, .6); }
+.area.subtopic .area-name { font-weight: 680; }
 .task { border: 1px solid transparent; border-radius: 10px; background: #101824; }
 .task + .task { margin-top: 8px; }
 .task[open] { border-color: var(--line); }
@@ -554,7 +561,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 </section>
 <section id="new-item" class="new-item" aria-label="New work item" hidden>
   <form id="new-item-form" class="reply-form" novalidate>
-    <div class="section-head"><h2>New work item</h2><span class="section-count">Give it an area. An idle agent of that area takes it.</span></div>
+    <div class="section-head"><h2>New work item</h2><span class="section-count">Give it a topic. An idle agent of that topic takes it.</span></div>
     <label class="control-label">Title
       <input id="new-title" type="text" maxlength="200" required autocomplete="off" placeholder="What must be done">
     </label>
@@ -562,8 +569,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       <textarea id="new-desc" maxlength="4000" placeholder="Details, links, what done looks like…"></textarea>
     </label>
     <div class="new-item-row">
-      <label class="control-label">Area
-        <input id="new-area" type="text" list="new-area-list" maxlength="60" required autocomplete="off" placeholder="Pick or type an area">
+      <label class="control-label">Topic
+        <input id="new-area" type="text" list="new-area-list" maxlength="60" required autocomplete="off" placeholder="Pick or type a topic (e.g. placeframe/app)">
       </label>
       <label class="control-label">Priority
         <select id="new-prio"><option value="1">1 · high</option><option value="2" selected>2 · normal</option><option value="3">3 · low</option></select>
@@ -582,7 +589,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 <section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
 <div class="content">
   <main>
-    <div class="section-head"><h2>Work items by area</h2><span id="visible-count" class="section-count"></span></div>
+    <div class="section-head"><h2>Work items by topic</h2><span id="visible-count" class="section-count"></span></div>
     <div id="areas"></div>
     <p id="no-matches" class="empty" hidden>No work items match the current search and the selected statuses.</p>
   </main>
@@ -1220,7 +1227,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
     const fields = node('div', 'fields');
     fields.append(
-      field('Area', task.area || 'Unassigned'),
+      field('Topic', task.topic_path || task.area || 'Unassigned'),
       field('Owner', task.owner || 'Unclaimed'),
       field('Created by', task.created_by),
       field('Depends on', (task.after || []).map(num => '#' + num).join(', ') || 'None'),
@@ -1240,7 +1247,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const notes = notesFor(task).map(note => [note.by, note.text]);
     const thread = threadFor(task).map(message => [message.sender, message.to, message.text]);
     return [
-      task.num, task.title, task.desc, task.area, task.files, task.status, task.owner,
+      task.num, task.title, task.desc, task.area, task.topic_path, task.files, task.status, task.owner,
       task.created_by, task.progress, task.result, task.after, notes, thread
     ].flat(3).join(' ').toLowerCase();
   }
@@ -1312,7 +1319,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         link.title = 'Open the work item with its full status, notes and messages';
         link.addEventListener('click', event => { event.preventDefault(); showTask(item.num); });
         line.append(link);
-        if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.area));
+        if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.topic_path || item.area));
         linkify(line, ' ' + item.action, item.num);
         li.title = item.reason;
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
@@ -1384,12 +1391,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (STATUSES.includes(task.status) && !shownStatuses.has(task.status)) shownStatuses.add(task.status);
     if (search.value && !searchText(task).includes(search.value.trim().toLowerCase())) search.value = '';
     openTasks.add(num);
-    openAreas.set(task.area || '', true);
+    topicKeys(task).forEach(key => openAreas.set(key, true));
     renderStats(currentState.tasks);
     renderTasks();
     // The elements are made once: open the existing ones, too.
-    const group = areaGroups.get(task.area || '');
-    if (group) group.el.open = true;
+    topicKeys(task).forEach(key => { const group = areaGroups.get(key); if (group) group.el.open = true; });
     const made = taskEls.get(num);
     if (made) made.el.open = true;
     if (window.location.hash !== '#task-' + num) history.replaceState(null, '', window.location.pathname + window.location.search + '#task-' + num);
@@ -1435,7 +1441,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return /^https?:\/\//i.test(String(url || '')) ? String(url) : null;
   }
 
-  // A link to an area's web page, shown in the area's title row.
+  // A link to a topic's web page, shown in the topic's title row.
   function linkChip(label, url) {
     const href = safeUrl(url);
     if (!href) return node('span');
@@ -1479,7 +1485,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const noteForm = node('form', 'reply-form');
       const textarea = node('textarea');
       textarea.maxLength = 4000;
-      textarea.placeholder = 'Add a note for the ' + area + ' area…';
+      textarea.placeholder = 'Add a note for the ' + area + ' topic…';
       const saved = draftBox('area:' + area, textarea);
       const actions = node('div', 'reply-actions');
       noteForm.append(textarea, saved, actions);
@@ -1499,9 +1505,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     a.sig = sig;
     const summary = node('summary', 'section-title');
     summary.append(node('span', 'disclosure', '▶'),
-      node('span', '', 'Area details · ' + Object.keys(info.links).length + ' links · ' + info.notes.length + ' notes'));
+      node('span', '', 'Topic details · ' + Object.keys(info.links).length + ' links · ' + info.notes.length + ' notes'));
     const parts = [summary, node('p', 'section-hint',
-      'Web pages and notes for the whole area, shared with every agent. Agents add links with: wl area ' +
+      'Web pages and notes for the whole topic, shared with every agent. Agents add links with: wl topic ' +
       area + ' --link URL --label NAME')];
     if (Object.keys(info.links).length) {
       const links = node('ul', 'area-links');
@@ -1531,7 +1537,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       info.notes.slice().reverse().forEach(note => {
         const item = node('li', 'note');
         const meta = node('div', 'note-meta');
-        meta.append(node('span', 'entry-kind log', 'Area note'),
+        meta.append(node('span', 'entry-kind log', 'Topic note'),
           document.createTextNode(' ' + (note.by || 'Unknown') + ' · ' + formatTime(note.at)));
         item.append(meta, richText(note.text, 'note-text'));
         list.append(item);
@@ -1550,7 +1556,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         body: JSON.stringify(Object.assign({area: area}, fields))
       });
       const data = await readJson(response);
-      if (!response.ok || !data.ok) throw new Error(data.text || ('Area request returned HTTP ' + response.status));
+      if (!response.ok || !data.ok) throw new Error(data.text || ('Topic request returned HTTP ' + response.status));
       if (onSuccess) onSuccess();
       areaFeedback.set(area, {kind: 'success', text: 'Saved.'});
     } catch (error) {
@@ -1560,7 +1566,79 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     await refresh();
   }
 
-  const areaGroups = new Map();  // area -> {el, list, sig}: the area's box in the task list
+  const areaGroups = new Map();  // topic path key -> {el, list, sig}: a topic's box in the task list
+
+  // A work item's topic as a path, in parts: ['placeframe', 'app'] (topic app, below placeframe).
+  function topicParts(task) {
+    const path = String(task.topic_path || task.area || '').trim();
+    return path ? path.split('/').map(part => part.trim()).filter(Boolean) : [];
+  }
+
+  // The key of each topic box on the path of a work item's topic: ['placeframe', 'placeframe/app'].
+  function topicKeys(task) {
+    const parts = topicParts(task);
+    if (!parts.length) return [''];
+    return parts.map((part, i) => parts.slice(0, i + 1).join('/').toLowerCase());
+  }
+
+  // The topic tree of the work items: a box per top topic, with a box per subtopic inside it.
+  // total: the work items in the topic and in all its subtopics.
+  function topicTree(tasks) {
+    const root = {children: new Map()};
+    tasks.forEach(task => {
+      const parts = topicParts(task);
+      const keys = topicKeys(task);
+      let at = root;
+      keys.forEach((key, i) => {
+        if (!at.children.has(key)) {
+          at.children.set(key, {key: key, name: parts[i] || '', path: parts.slice(0, i + 1).join('/'),
+            depth: i, tasks: [], children: new Map(), total: 0});
+        }
+        at = at.children.get(key);
+        at.total += 1;
+      });
+      at.tasks.push(task);
+    });
+    return root;
+  }
+
+  function sortedTopics(map) {
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  function countText(n) {
+    return n + (n === 1 ? ' work item' : ' work items');
+  }
+
+  function topicBox(topic, first) {
+    let g = areaGroups.get(topic.key);
+    if (!g) {
+      const details = node('details', topic.depth ? 'area subtopic' : 'area');
+      details.open = openAreas.has(topic.key) ? openAreas.get(topic.key) : topic.depth === 0 && first;
+      details.addEventListener('toggle', () => openAreas.set(topic.key, details.open));
+      g = {el: details, list: node('div', 'area-tasks'), sig: ''};
+      areaGroups.set(topic.key, g);
+    }
+    const info = areaInfo(topic.name);
+    const own = topic.tasks.length;
+    const sig = JSON.stringify([info.links, topic.total, own, topic.path]);
+    let summary = g.el.firstChild && g.el.firstChild.tagName === 'SUMMARY' ? g.el.firstChild : null;
+    if (!summary || g.sig !== sig) {
+      summary = node('summary');
+      summary.append(node('span', 'disclosure', '▶'), node('span', 'area-name', topic.path || 'Unassigned'));
+      Object.entries(info.links).forEach(([label, url]) => summary.append(linkChip(label, url)));
+      const subs = topic.total - own;
+      summary.append(node('span', 'area-total', countText(topic.total) +
+        (subs && own ? ' (' + own + ' here, ' + subs + ' in subtopics)' : '')));
+      g.sig = sig;
+    }
+    const children = (topic.name ? [areaDetails(topic.name, info)] : [])
+      .concat(topic.tasks.sort((a, b) => Number(a.num) - Number(b.num)).map(taskNode))
+      .concat(sortedTopics(topic.children).map(child => topicBox(child, false)));
+    reconcile(g.list, children);
+    reconcile(g.el, [summary, g.list]);
+    return g.el;
+  }
 
   function renderTasks() {
     if (!currentState) return;
@@ -1579,39 +1657,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       areas.replaceChildren(empty('No work items in this worklog.'));
       return;
     }
-    const groups = new Map();
-    visible.forEach(task => {
-      const area = task.area || '';
-      if (!groups.has(area)) groups.set(area, []);
-      groups.get(area).push(task);
-    });
-    const names = [...groups.keys()].sort((a, b) => a.localeCompare(b));
-    const boxes = names.map(area => {
-      const groupTasks = groups.get(area).sort((a, b) => Number(a.num) - Number(b.num));
-      let g = areaGroups.get(area);
-      if (!g) {
-        const details = node('details', 'area');
-        details.open = openAreas.has(area) ? openAreas.get(area) : area === names[0];
-        details.addEventListener('toggle', () => openAreas.set(area, details.open));
-        g = {el: details, list: node('div', 'area-tasks'), sig: ''};
-        areaGroups.set(area, g);
-      }
-      const info = areaInfo(area);
-      const sig = JSON.stringify([info.links, groupTasks.length]);
-      let summary = g.el.firstChild && g.el.firstChild.tagName === 'SUMMARY' ? g.el.firstChild : null;
-      if (!summary || g.sig !== sig) {
-        summary = node('summary');
-        summary.append(node('span', 'disclosure', '▶'), node('span', 'area-name', area || 'Unassigned'));
-        Object.entries(info.links).forEach(([label, url]) => summary.append(linkChip(label, url)));
-        summary.append(node('span', 'area-total', groupTasks.length + (groupTasks.length === 1 ? ' work item' : ' work items')));
-        g.sig = sig;
-      }
-      const children = (area ? [areaDetails(area, info)] : []).concat(groupTasks.map(taskNode));
-      reconcile(g.list, children);
-      reconcile(g.el, [summary, g.list]);
-      return g.el;
-    });
-    reconcile(areas, boxes);
+    const tops = sortedTopics(topicTree(visible).children);
+    reconcile(areas, tops.map((topic, i) => topicBox(topic, i === 0)));
   }
 
   function renderWorkers(workers) {
@@ -1695,7 +1742,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   // The "New work item" form. It is in the page HTML, outside the parts that
   // live updates change, so typing in it is never disturbed. Only the list of
-  // area names (the datalist) changes.
+  // topic names (the datalist) changes.
   const newToggle = document.getElementById('new-item-toggle');
   const newBox = document.getElementById('new-item');
   const newForm = document.getElementById('new-item-form');
@@ -1709,8 +1756,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   function renderAreaList(data) {
     const names = new Set();
-    (Array.isArray(data.tasks) ? data.tasks : []).forEach(t => { if (t.area) names.add(t.area); });
+    (Array.isArray(data.tasks) ? data.tasks : []).forEach(t => { if (t.area) names.add(t.topic_path || t.area); });
     Object.values(data.areas || {}).forEach(info => { if (info && info.name) names.add(info.name); });
+    Object.values(data.topic_parents || {}).forEach(parent => { if (typeof parent === 'string') names.add(parent); });
     const sorted = Array.from(names).sort((a, b) => a.localeCompare(b));
     const sig = JSON.stringify(sorted);
     if (sig === areaListSig) return;
@@ -1752,9 +1800,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const area = newArea.value.trim();
     const desc = newDesc.value.trim();
     if (!title) { setNewStatus('error', 'Type a title.'); newTitle.focus(); return; }
-    if (!area) { setNewStatus('error', 'Type or pick an area.'); newArea.focus(); return; }
+    if (!area) { setNewStatus('error', 'Type or pick a topic.'); newArea.focus(); return; }
     if (title.length > 200 || area.length > 60 || desc.length > 4000) {
-      setNewStatus('error', 'Title: at most 200 characters. Area: at most 60. Description: at most 4000.');
+      setNewStatus('error', 'Title: at most 200 characters. Topic: at most 60. Description: at most 4000.');
       return;
     }
     const fields = [newTitle, newDesc, newArea, newPrio, newSubmit];

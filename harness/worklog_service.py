@@ -401,8 +401,9 @@ class WorklogService:
 
     def _offer_plan(self, now: float) -> list[tuple[str, object]]:
         """(worker, task) offers to make now: each idle agent of this bot with no claim gets the best open,
-        unblocked task in its own areas (folder, name, `wl areas`) that it hasn't passed on, if no other agent
-        was offered that task in the last OFFER_WAIT. Tasks with no area are offered to nobody."""
+        unblocked task in its own topics (folder, name, `wl topics`, and their subtopics) that it hasn't passed
+        on, if no other agent was offered that task in the last OFFER_WAIT. Tasks with no topic are offered to
+        nobody."""
         if self.idle_for is None:
             return []
         idle = []
@@ -414,9 +415,9 @@ class WorklogService:
                 idle.append(w)
         plan, taken = [], set()
         for w in idle:
-            # Only tasks in this agent's own project areas: other projects' work would fill its context.
+            # Only tasks in this agent's own project topics: other projects' work would fill its context.
             keys = area_keys(self.state.workers[w], config.WORKLOG_AREA_ALIASES) if w in self.state.workers else set()
-            choices = [t for t in self.state.ready(w) if t.num not in taken and area_matches(t.area, keys)
+            choices = [t for t in self.state.ready(w) if t.num not in taken and area_matches(t.area, keys, self.state.topic_parents)
                        and now - t.created >= OFFER_NEW_AFTER
                        and not (t.num in self._offers and self._offers[t.num][0] != w
                                 and now - self._offers[t.num][1] < OFFER_WAIT)]
@@ -436,7 +437,7 @@ class WorklogService:
             desc = f"\n{task.desc[:600]}" if task.desc else ""
             await self.deliver(worker, "harness:offer", (
                 f"You have no claimed work item, and #{task.num} (p{task.prio}"
-                + (f", {task.area}" if task.area else "") + f") is open: {task.title}{desc}\n"
+                + (f", {self.state.topic_path(task.area)}" if task.area else "") + f") is open: {task.title}{desc}\n"
                 f'If you can do it, claim it (`wl claim {task.num} "<what you start>"`) and work on it, '
                 "or give it to a subagent. If it isn't yours to do (other project, needs the user, "
                 f'waits on other work), say why: `wl pass {task.num} "<why>"`, or '
@@ -619,7 +620,7 @@ class WorklogService:
 
     async def _dashboard_add(self, request: web.Request) -> web.Response:
         """Add a work item from the dashboard. The harness offers it to an idle
-        agent of its area (see _offer_work)."""
+        agent of its topic (see _offer_work)."""
         if not self._dashboard_authorized(request):
             return web.json_response({"ok": False, "text": "bad worklog token"}, status=403)
         try:
@@ -636,7 +637,7 @@ class WorklogService:
                 and 1 <= len(title.strip()) <= 200 and len(desc.strip()) <= 4000
                 and 1 <= len(area.strip()) <= 60):
             return web.json_response(
-                {"ok": False, "text": "title (1-200 characters), area (1-60 characters), "
+                {"ok": False, "text": "title (1-200 characters), topic (1-60 characters), "
                                       "description (at most 4000 characters) and priority 1-3 required"},
                 status=400)
         user = self._dashboard_user(request)
@@ -655,7 +656,7 @@ class WorklogService:
                                  headers={"Cache-Control": "no-store"})
 
     async def _dashboard_area(self, request: web.Request) -> web.Response:
-        """Add a note or a web link to an area's details from the dashboard."""
+        """Add a note or a web link to a topic's details from the dashboard."""
         if not self._dashboard_authorized(request):
             return web.json_response({"ok": False, "text": "bad worklog token"}, status=403)
         try:
@@ -668,7 +669,7 @@ class WorklogService:
         if not all(isinstance(v, str) for v in fields.values()) or not fields["area"].strip() \
                 or not any(fields[k].strip() for k in ("note", "link", "unlink")) \
                 or len(fields["note"]) > 4000:
-            return web.json_response({"ok": False, "text": "area, and a note (at most 4000 characters), link or unlink required"},
+            return web.json_response({"ok": False, "text": "topic, and a note (at most 4000 characters), link or unlink required"},
                                      status=400)
         argv = ["area", fields["area"].strip()]
         for key in ("note", "link", "label", "unlink"):

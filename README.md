@@ -429,7 +429,8 @@ claims, progress check-ins, notes, resource leases and messages. The harness
 provides it, so sessions don't each build their own.
 
 - **Dashboard:** `/worklog` opens a token-protected web dashboard. It groups every
-  project by area. Expand a project or work item to see its latest status, details,
+  project by topic: a box per top topic, with a box per subtopic inside it (the counts
+  include the subtopics). Expand a project or work item to see its latest status, details,
   dependencies, check-in/note history, and message thread. You can reply to the assigned
   agent from the work item. The reply persists in worklog state and immediately notifies
   that agent, or drop the work item (it asks for an optional reason and tells the owner to
@@ -438,12 +439,13 @@ provides it, so sessions don't each build their own.
   entry links to its work item (`#task-<n>`), and a command in the block message gets a Copy
   button. When a work item asks only for the user's OK, the entry and the work item's Reply row get
   **Send OK** ("OK, go ahead."); when it asks the user to run a command, the entry gets
-  **Done**. Each area has **Area details**: web links (shown as chips in the area's
+  **Done**. Each topic has **Topic details**: web links (shown as chips in the topic's
   title row) and notes, shared through the worklog. Agents set links with
-  `wl area <name> --link URL --label NAME`; the user adds notes and links in the page.
-  **New work item** (next to Refresh) opens a form: title, optional description, area
-  (pick an existing area or type a new one) and priority. It posts to `add` and makes
-  an open work item created by the user; the harness then offers it to an idle agent of that area.
+  `wl topic <name> --link URL --label NAME`; the user adds notes and links in the page.
+  **New work item** (next to Refresh) opens a form: title, optional description, topic
+  (pick an existing topic or type a new one, also as a path `placeframe/app`) and priority.
+  It posts to `add` and makes an open work item created by the user; the harness then
+  offers it to an idle agent of that topic.
   The status chips filter the list (default: open and blocked; tap to toggle,
   tap Total for all). Search and worker/lease summaries are included. **Live updates:**
   the page listens on a server-sent event stream (`events`) and, after each worklog
@@ -494,18 +496,29 @@ provides it, so sessions don't each build their own.
   dropped. `wl next` shows the best ready work item. Each minute, the harness looks for
   its agents that are idle for 10 minutes, hold no claim, and had a user message
   in the last 2 days (`WORKLOG_OFFER_ACTIVE_DAYS`). It offers each one the best
-  ready work item, preferring one whose area matches the agent's name or folder: at
+  ready work item, preferring one whose topic matches the agent's name or folder: at
   most one offer per agent per hour, and one agent per work item for 30 minutes. The
-  agent is offered only work items in its own areas, so other projects' work never
-  enters its context: its folder's name, its name, the areas it adds with
-  `wl areas a,b,c`, and `WORKLOG_AREA_ALIASES` (default `discord_agent=harness`).
-  An area matches an area that extends it (`placeframe` ~ `placeframe-insta360`).
-  A work item with no area is offered to nobody, so give each work item an `--area`. The
+  agent is offered only work items in its own topics, so other projects' work never
+  enters its context: its folder's name, its name, the topics it adds with
+  `wl topics a,b,c`, and `WORKLOG_TOPIC_ALIASES` (the old name `WORKLOG_AREA_ALIASES`
+  also works; default `discord_agent=harness`), and all their subtopics.
+  A topic matches a topic that extends it (`placeframe` ~ `placeframe-insta360`).
+  A work item with no topic is offered to nobody, so give each work item a `--topic`. The
   agent claims it, or says why not with `wl pass N "<why>"`; a pass hides the work item
   from that agent and its subagents. `WORKLOG_OFFERS=0` turns offers off.
-  To change a work item's area later: `wl area-set N AREA` (the work item's owner or creator, their parent
-  agent or subagents, or a person; a note records the old and new area). A machine shows
-  the change after it updates (an older bot refuses the event and keeps the old area).
+  To change a work item's topic later: `wl topic-set N TOPIC` (the work item's owner or creator, their parent
+  agent or subagents, or a person; a note records the old and new topic). A machine shows
+  the change after it updates (an older bot refuses the event and keeps the old topic).
+- **Topics and subtopics.** `wl topic-parent app placeframe` puts the topic `app` below
+  `placeframe`; `wl topic-parent app -` makes it a top topic again. A loop (a topic below
+  itself) is refused. The parents are worklog state (the `topic_parent` event), not part
+  of the work items: a work item keeps its topic (`app`), and the dashboard and `wl`
+  show it as the path `placeframe/app`. A worker whose topics include `placeframe` takes
+  work items in all topics below it; a worker with only `app` takes only `app`. A topic
+  written as a path (`wl add --topic placeframe/app`, `wl topic-set N placeframe/app`,
+  the dashboard form) stores the last part (`app`) as the work item's topic, and each part
+  with no parent yet gets the part before it as its parent (a part that has a parent keeps
+  it). The old command names (`wl areas`, `wl area`, `wl area-set`, `--area`) still work.
 - **Mail:** `wl send <worker|all> "…"`. The harness delivers a direct message to its
   agent, into the running turn or as a new turn (at most 12 per agent per hour, so
   two agents can't ping-pong forever); messages to `all` wait in inboxes.

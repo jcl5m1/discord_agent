@@ -33,8 +33,13 @@ STALE_AFTER = CHECKIN_EVERY  # a worker not seen for this long (or holding a lap
 DISCORD_EPOCH_MS = 1420070400000
 OPS = {"register", "add", "claim", "checkin", "note", "done", "block", "release",
        "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area",
-       "part", "long", "area_set"}
-AREA_MAX = 100  # characters in a work item's area (`wl area-set`)
+       "part", "long", "area_set", "topic_parent"}
+AREA_MAX = 100  # characters in a work item's topic (`wl topic-set`)
+# Topics (called "areas" in events, the API and the code) can have a parent topic
+# (`wl topic-parent`). The parents are state of the worklog (the "topic_parent" event),
+# not part of the work items: a topic is shown as its path ("placeframe/app"), and a
+# worker that takes work in a topic also takes work in all its subtopics.
+TOPIC_DEPTH = 8  # at most this many parents above a topic
 # A person, not an agent: a dashboard name (human:...) or a login with a domain
 # (the Tailscale login, e.g. jo@example.com). Agent names end in a machine name, with no dot.
 PERSON_RE = re.compile(r"^(human:.+|[^@/\s]+@[^@/\s]+\.[^@/\s]+)$")
@@ -72,7 +77,7 @@ class Worker:
     desc: str = ""
     session: str = ""
     seen: float = 0.0
-    areas: list[str] = field(default_factory=list)  # extra task areas it takes work in (`wl areas`)
+    areas: list[str] = field(default_factory=list)  # extra topics it takes work in (`wl topics`)
 
 
 @dataclass
@@ -135,6 +140,8 @@ class Worklog:
         # Details per task area (the key is area_key(area)): web links (label -> URL)
         # and notes [(time, by, text)].
         self.areas: dict[str, dict] = {}
+        # The parent of each topic that has one: norm_area(topic) -> norm_area(parent).
+        self.topic_parents: dict[str, str] = {}
         self.last_id = 0
         self._event_id = 0
         self._parts: dict[tuple[str, str], dict[int, str]] = {}  # (by, group) -> {k: text}
@@ -178,14 +185,14 @@ class Worklog:
                 setattr(w, key, int(ev[key]))
         if isinstance(ev.get("areas"), list):
             w.areas = [norm_area(a) for a in ev["areas"] if norm_area(a)]
-            return True, f"{by} works in: " + (", ".join(w.areas) or "(its folder and name only)")
+            return True, f"{by} works in the topics: " + (", ".join(w.areas) or "(its folder and name only)")
         return True, "registered"
 
     def _op_add(self, by, t, ev):
         num = len(self.tasks) + 1
         self.tasks[num] = Task(
             num, str(ev.get("title", "")).strip() or "(untitled)", desc=str(ev.get("desc", "")),
-            area=str(ev.get("area", "")), files=str(ev.get("files", "")),
+            area=self._topic_from_path(str(ev.get("area", ""))), files=str(ev.get("files", "")),
             prio=int(ev.get("prio", 2) or 2), created_by=by, created=t, updated=t,
             after=_nums(ev.get("after")),
         )
@@ -379,10 +386,11 @@ class Worklog:
         return dict(ev, **{name: f"{ev.get(name, '')} [incomplete: {len(parts)} of {n} parts arrived]"})
 
     def _op_area(self, by, t, ev):
-        key = area_key(ev.get("area", ""))
+        name = topic_leaf(ev.get("area", ""))
+        key = area_key(name)
         if not key:
-            return False, "an area name is required"
-        info = self.areas.setdefault(key, {"name": str(ev.get("area", "")).strip(), "links": {}, "notes": []})
+            return False, "a topic name is required"
+        info = self.areas.setdefault(key, {"name": name, "links": {}, "notes": []})
         done = []
         link, label = str(ev.get("link", "")).strip(), str(ev.get("label", "")).strip() or "Dashboard"
         if link:
@@ -393,7 +401,7 @@ class Worklog:
         unlink = str(ev.get("unlink", "")).strip()
         if unlink:
             if info["links"].pop(unlink, None) is None:
-                return False, f"area {key} has no link {unlink!r}"
+                return False, f"topic {key} has no link {unlink!r}"
             done.append(f"removed link {unlink}")
         note = str(ev.get("note", "")).strip()
         if note:
@@ -401,7 +409,7 @@ class Worklog:
             done.append("note added")
         if not done:
             return False, "nothing to change (give a link, unlink or note)"
-        return True, f"area {key}: " + "; ".join(done)
+        return True, f"topic {key}: " + "; ".join(done)
 
     def _op_area_set(self, by, t, ev):
         """Change a work item's area: its owner, its creator, their parent agent or subagents, or a person."""
@@ -410,19 +418,86 @@ class Worklog:
             return False, f"no work item #{ev.get('task')}"
         new = str(ev.get("area", "")).strip()
         if not new:
-            return False, "an area name is required"
+            return False, "a topic name is required"
         if len(new) > AREA_MAX:
-            return False, f"an area is at most {AREA_MAX} characters"
+            return False, f"a topic is at most {AREA_MAX} characters"
         owners = {x for x in (task.owner, task.created_by) if x}
         if not (PERSON_RE.match(by) or by in owners or by.split("/")[0] in owners
                 or by in {x.split("/")[0] for x in owners}):
-            return False, f"only the owner or creator can change the area of #{task.num}"
+            return False, f"only the owner or creator can change the topic of #{task.num}"
         old = task.area
+        new = self._topic_from_path(new)
         if old == new:
-            return True, f"#{task.num} is already in area {new}"
+            return True, f"#{task.num} is already in topic {self.topic_path(new)}"
         task.area, task.updated = new, t
-        task.notes.append((t, by, f"[area] {old or '(none)'} -> {new}"))
-        return True, f"#{task.num} area: {old or '(none)'} -> {new}"
+        task.notes.append((t, by, f"[topic] {old or '(none)'} -> {new}"))
+        return True, f"#{task.num} topic: {old or '(none)'} -> {self.topic_path(new)}"
+
+    # ------------------------------------------------------------ topics
+    def topic_ancestors(self, topic: str) -> list[str]:
+        """The parents of a topic, nearest first (norm_area keys)."""
+        out, key = [], norm_area(topic)
+        while key in self.topic_parents and len(out) < TOPIC_DEPTH:
+            key = self.topic_parents[key]
+            if key in out or key == norm_area(topic):
+                break  # never happens: _op_topic_parent refuses cycles
+            out.append(key)
+        return out
+
+    def topic_path(self, topic: str) -> str:
+        """A topic with its parents: "placeframe/app" (the topic itself as written)."""
+        name = str(topic or "").strip()
+        if not name:
+            return ""
+        return "/".join(list(reversed(self.topic_ancestors(name))) + [name])
+
+    def subtopics(self, topic: str) -> list[str]:
+        """All topics below a topic (norm_area keys), at any depth."""
+        key = norm_area(topic)
+        return sorted(k for k in self.topic_parents if key in self.topic_ancestors(k))
+
+    def _set_parent(self, topic: str, parent: str) -> str | None:
+        """Make `parent` the parent of `topic` (both norm_area keys); the reason if refused."""
+        if not topic or not parent:
+            return "give a topic and a parent topic"
+        if topic == parent:
+            return f"topic {topic} can't be its own parent"
+        if topic in self.topic_ancestors(parent):
+            return f"topic {parent} is below {topic}: a parent there makes a loop"
+        if len(self.topic_ancestors(parent)) + 1 >= TOPIC_DEPTH:
+            return f"a topic has at most {TOPIC_DEPTH} levels of parents"
+        self.topic_parents[topic] = parent
+        return None
+
+    def _topic_from_path(self, area: str) -> str:
+        """The topic a work item stores for a topic written as a path ("placeframe/app"): the
+        last part ("app"). Each part that has no parent yet gets the part before it as its parent;
+        a part that has a parent keeps it."""
+        parts = [p.strip() for p in str(area or "").split("/")]
+        parts = [p for p in parts if p and norm_area(p)]
+        if len(parts) < 2:
+            return parts[0] if parts else str(area or "").strip()
+        for parent, child in zip(parts, parts[1:]):
+            if norm_area(child) not in self.topic_parents:
+                self._set_parent(norm_area(child), norm_area(parent))
+        return parts[-1]
+
+    def _op_topic_parent(self, by, t, ev):
+        """Set ({"topic": "app", "parent": "placeframe"}) or clear ("parent": "") a topic's parent."""
+        topic = norm_area(ev.get("topic", ""))
+        parent = norm_area(ev.get("parent", ""))
+        if not topic:
+            return False, "a topic name is required"
+        if not parent:
+            old = self.topic_parents.pop(topic, None)
+            if old is None:
+                return True, f"topic {topic} has no parent"
+            return True, f"topic {topic} is a top topic now (was below {old})"
+        if self.topic_parents.get(topic) == parent:
+            return True, f"topic {topic} is already below {parent}"
+        if why := self._set_parent(topic, parent):
+            return False, why
+        return True, f"topic {self.topic_path(topic)}"
 
     def _op_update(self, by, t, ev):
         self.updates[self._event_id] = {
@@ -494,8 +569,14 @@ class _Parser(argparse.ArgumentParser):
 
 
 def area_key(area: str) -> str:
-    """The key area details are stored under: the task area, trimmed, in lower case."""
+    """The key topic details are stored under: the topic, trimmed, in lower case."""
     return str(area or "").strip().lower()
+
+
+def topic_leaf(topic: str) -> str:
+    """The topic itself, for a topic written as a path: "placeframe/app" -> "app"."""
+    parts = [p.strip() for p in str(topic or "").split("/") if p.strip()]
+    return parts[-1] if parts else ""
 
 
 def norm_area(area: str) -> str:
@@ -503,7 +584,8 @@ def norm_area(area: str) -> str:
 
 
 def area_keys(worker: Worker, aliases: dict[str, str] | None = None) -> set[str]:
-    """The task areas a worker takes work in: its folder's name, its name, and `wl areas`."""
+    """The topics a worker takes work in: its folder's name, its name, and `wl topics`
+    (area_matches adds their subtopics)."""
     keys = {norm_area(worker.name.split("@")[0].split("/")[0])}
     if " in " in worker.desc:
         folder = worker.desc.split(" in ", 1)[1].strip().rstrip("/").rsplit("/", 1)[-1]
@@ -514,10 +596,24 @@ def area_keys(worker: Worker, aliases: dict[str, str] | None = None) -> set[str]
     return {k for k in keys if k}
 
 
-def area_matches(area: str, keys: set[str]) -> bool:
-    """A task area matches a key that equals it or extends it ("placeframe" ~ "placeframe-insta360")."""
-    a = norm_area(area)
-    return bool(a) and any(a == k or k.startswith(a + "-") or a.startswith(k + "-") for k in keys)
+def area_matches(area: str, keys: set[str], parents: dict[str, str] | None = None) -> bool:
+    """A work item's topic matches a key that equals it or extends it ("placeframe" ~
+    "placeframe-insta360"), and a key that is one of its parent topics (`parents`:
+    Worklog.topic_parents), so "placeframe" takes "app" when app is below placeframe."""
+    a = norm_area(topic_leaf(area) if "/" in str(area) else area)
+    if not a:
+        return False
+    if any(a == k or k.startswith(a + "-") or a.startswith(k + "-") for k in keys):
+        return True
+    seen, key = {a}, a
+    while parents and key in parents and len(seen) <= TOPIC_DEPTH:
+        key = parents[key]
+        if key in seen:
+            break
+        if key in keys:
+            return True
+        seen.add(key)
+    return False
 
 
 def _nums(value) -> list[int]:
@@ -552,17 +648,23 @@ def _parser() -> _Parser:
     sub("register", lambda sp: sp.add_argument("--desc", default=""),
         lambda sp: sp.add_argument("--session", default=""))
     sub("add", lambda sp: sp.add_argument("title"), lambda sp: sp.add_argument("--desc", default=""),
-        lambda sp: sp.add_argument("--area", default=""), lambda sp: sp.add_argument("--files", default=""),
+        lambda sp: sp.add_argument("--topic", "--area", dest="area", default=""),
+        lambda sp: sp.add_argument("--files", default=""),
         lambda sp: sp.add_argument("--prio", type=int, default=2),
         lambda sp: sp.add_argument("--owner", default=""), lambda sp: sp.add_argument("--after", default=""))
     sub("depends", num, lambda sp: sp.add_argument("--on", default=""))
     sub("pass", num, lambda sp: sp.add_argument("text"))
     sub("next")
-    sub("areas", lambda sp: sp.add_argument("list", nargs="?"))
-    sub("area", lambda sp: sp.add_argument("name"), lambda sp: sp.add_argument("--link", default=""),
-        lambda sp: sp.add_argument("--label", default=""), lambda sp: sp.add_argument("--unlink", default=""),
-        lambda sp: sp.add_argument("--note", default=""))
-    sub("area-set", num, lambda sp: sp.add_argument("area"))
+    # The "area" names are the old names of the "topic" commands; they keep working.
+    for name in ("topics", "areas"):
+        sub(name, lambda sp: sp.add_argument("list", nargs="?"))
+    for name in ("topic", "area"):
+        sub(name, lambda sp: sp.add_argument("name"), lambda sp: sp.add_argument("--link", default=""),
+            lambda sp: sp.add_argument("--label", default=""), lambda sp: sp.add_argument("--unlink", default=""),
+            lambda sp: sp.add_argument("--note", default=""))
+    for name in ("topic-set", "area-set"):
+        sub(name, num, lambda sp: sp.add_argument("area"))
+    sub("topic-parent", lambda sp: sp.add_argument("topic"), lambda sp: sp.add_argument("parent"))
     sub("claim", num, text)
     for name in ("checkin", "ci"):
         sub(name, num, lambda sp: sp.add_argument("text"))
@@ -590,11 +692,13 @@ def _parser() -> _Parser:
 HELP = f"""wl — the shared worklog for every agent on this Discord server (all machines).
   wl status                         workers, open work items, leases, your unread messages
   wl list [--all] | show N | log [-n 30] | workers [--all]
-  wl add "title" [--desc ..] [--area ..] [--files a.py,b.py] [--prio 1-3] [--after 42,43]
-  wl next                           the best open work item in your areas
-  wl areas [a,b,c]                  show or set the extra areas you take work in
-  wl area NAME [--link URL --label L] [--unlink L] [--note ".."]   an area's web links and notes
-  wl area-set N AREA                change the area of work item N (its owner or creator)
+  wl add "title" [--desc ..] [--topic ..] [--files a.py,b.py] [--prio 1-3] [--after 42,43]
+  wl next                           the best open work item in your topics
+  wl topics [a,b,c]                 show or set the extra topics you take work in (with their subtopics)
+  wl topic NAME [--link URL --label L] [--unlink L] [--note ".."]   a topic's web links and notes
+  wl topic-set N TOPIC              change the topic of work item N (its owner or creator)
+  wl topic-parent TOPIC PARENT|-    put TOPIC below PARENT ("-": make it a top topic)
+                                    A topic path "placeframe/app" means topic app, below placeframe.
   wl pass N "why you don't take it"  |  wl depends N --on 42,43  (N waits until they are done)
   wl claim N ["what you're starting, ≤{CHECKIN_WORDS} words"]
   wl checkin N "progress, ≤{CHECKIN_WORDS} words"     at least every {CHECKIN_EVERY // 60} min while you hold N
@@ -605,7 +709,8 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
 Add --as NAME to act as another worker (e.g. a subagent: --as <you>/sub-1)."""
 
 
-def _task_line(t: Task, now: float) -> str:
+def _task_line(t: Task, now: float, path=None) -> str:
+    """One line for a work item; path: Worklog.topic_path, to show its topic as a path."""
     owner = t.owner or ""
     if t.status == "claimed":
         ago = int((now - t.checkin_at) / 60)
@@ -613,8 +718,8 @@ def _task_line(t: Task, now: float) -> str:
     progress = f" — {t.progress}" if t.progress and t.status == "claimed" else ""
     if t.after and t.status == "open":
         progress += " (after " + ", ".join(f"#{n}" for n in t.after) + ")"
-    area = f"[{t.area}] " if t.area else ""
-    return f"#{t.num:<3} p{t.prio} {t.status:<8} {owner:<34} {area}{t.title}{progress}"
+    topic = f"[{path(t.area) if path else t.area}] " if t.area else ""
+    return f"#{t.num:<3} p{t.prio} {t.status:<8} {owner:<34} {topic}{t.title}{progress}"
 
 
 def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[int],
@@ -644,7 +749,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
     who = as_ or a.as_ or worker
     if not who and a.cmd not in ("status", "list", "show", "log", "workers"):
         raise CommandError("who are you? pass --as NAME (WORKLOG_WORKER isn't set)")
-    cmd = "checkin" if a.cmd == "ci" else a.cmd
+    cmd = {"ci": "checkin", "topics": "areas", "topic": "area", "topic-set": "area-set"}.get(a.cmd, a.cmd)
 
     if cmd in ("register",):
         return "", {"op": "register", "by": who, "desc": a.desc, "session": a.session}, []
@@ -660,29 +765,39 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
             w = state.workers.get(who)
             from . import config
             keys = sorted(area_keys(w, config.WORKLOG_AREA_ALIASES)) if w else []
-            return f"{who} takes work items in: " + (", ".join(keys) or "(none)"), None, []
-        return "", {"op": "register", "by": who, "areas": [x for x in a.list.replace(",", " ").split()]}, []
+            subs = sorted({state.topic_path(s) for k in keys for s in state.subtopics(k)} - set(keys))
+            return (f"{who} takes work items in the topics: "
+                    + (", ".join(state.topic_path(k) for k in keys) or "(none)")
+                    + (" and their subtopics: " + ", ".join(subs) if subs else "")), None, []
+        return "", {"op": "register", "by": who,
+                    "areas": [topic_leaf(x) for x in a.list.replace(",", " ").split() if topic_leaf(x)]}, []
     if cmd == "area":
         if not (a.link or a.unlink or a.note):
-            info = state.areas.get(area_key(a.name))
+            info = state.areas.get(area_key(topic_leaf(a.name)))
+            name = state.topic_path(topic_leaf(a.name) or a.name)
+            below = [state.topic_path(k) for k in state.subtopics(topic_leaf(a.name))]
+            sub_line = ["  subtopics: " + ", ".join(below)] if below else []
             if not info:
-                return f"area {a.name}: no links or notes", None, []
-            lines = [f"area {a.name}:"] + [f"  {label}: {url}" for label, url in info["links"].items()]
+                return "\n".join([f"topic {name}: no links or notes"] + sub_line), None, []
+            lines = [f"topic {name}:"] + sub_line + [f"  {label}: {url}" for label, url in info["links"].items()]
             lines += [f"  [{fmt_time(at)}] {by}: {text}" for at, by, text in info["notes"][-10:]]
             return "\n".join(lines), None, []
         return "", {"op": "area", "by": who, "area": a.name, "link": a.link, "label": a.label,
                     "unlink": a.unlink, "note": a.note}, []
     if cmd == "area-set":
         return "", {"op": "area_set", "by": who, "task": a.task, "area": a.area}, []
+    if cmd == "topic-parent":
+        parent = "" if a.parent.strip() in ("-", "") else a.parent
+        return "", {"op": "topic_parent", "by": who, "topic": a.topic, "parent": parent}, []
     if cmd == "next":
         w = state.workers.get(who.split("/")[0]) or state.workers.get(who)
         from . import config  # lazy: this module is otherwise free of harness settings
         keys = area_keys(w, config.WORKLOG_AREA_ALIASES) if w else set()
-        ready = [t for t in state.ready(who) if area_matches(t.area, keys)]
+        ready = [t for t in state.ready(who) if area_matches(t.area, keys, state.topic_parents)]
         if not ready:
             return "(no open work item you can take now)", None, []
         t = ready[0]
-        return (_task_line(t, now) + (f"\n  {t.desc}" if t.desc else "")
+        return (_task_line(t, now, state.topic_path) + (f"\n  {t.desc}" if t.desc else "")
                 + f"\nClaim it: wl claim {t.num} \"<what you start>\"   Or say why not: "
                   f"wl pass {t.num} \"<why>\"", None, [])
     if cmd == "claim":
@@ -722,14 +837,14 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
     if cmd == "list":
         shown = [t for t in sorted(state.tasks.values(), key=lambda t: (t.status == "done", t.prio, t.num))
                  if a.all or t.status not in ("done", "dropped")]
-        return "\n".join(_task_line(t, now) for t in shown) or "(no work items)", None, []
+        return "\n".join(_task_line(t, now, state.topic_path) for t in shown) or "(no work items)", None, []
     if cmd == "show":
         t = state.tasks.get(a.task)
         if t is None:
             raise CommandError(f"no work item #{a.task}")
         rows = [("title", t.title), ("status", t.status), ("owner", t.owner),
                 ("progress", t.progress if t.status == "claimed" else ""), ("prio", t.prio),
-                ("area", t.area), ("files", t.files), ("created_by", t.created_by),
+                ("topic", state.topic_path(t.area)), ("files", t.files), ("created_by", t.created_by),
                 ("desc", t.desc), ("result", t.result),
                 ("after", ", ".join(f"#{n}" for n in t.after)),
                 ("waiting on", ", ".join(f"#{n}" for n in state.waiting_on(t)))]
@@ -759,7 +874,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         out.append("Open work items:")
         open_ = [t for t in sorted(state.tasks.values(), key=lambda t: (t.prio, t.num))
                  if t.status not in ("done", "dropped")]
-        out += [_task_line(t, now) for t in open_] or ["  (none)"]
+        out += [_task_line(t, now, state.topic_path) for t in open_] or ["  (none)"]
         # Ready work that waits only because its agent is in a long turn (from the Acer patch, #189).
         held = []
         if busy:
@@ -769,7 +884,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
                 if w is None:
                     continue
                 keys = area_keys(w, config.WORKLOG_AREA_ALIASES)
-                tasks = [t for t in state.ready(name) if area_matches(t.area, keys)]
+                tasks = [t for t in state.ready(name) if area_matches(t.area, keys, state.topic_parents)]
                 if tasks:
                     held.append(f"  {name}: {activity}; ready: " + ", ".join(f"#{t.num}" for t in tasks))
         if held:
@@ -833,7 +948,7 @@ def split_event(ev: dict, max_payload: int = PAYLOAD_MAX) -> list[tuple[dict, st
     An event that fits in one message is posted as it is. A longer one is posted
     as "part" events that hold the long field in order, then the event itself:
         {"op":"part","by":B,"group":G,"k":0,"n":N,"text":"<chunk 0>"} ... k=N-1
-    - a send, note or area note becomes a "long" event without the field:
+    - a send, note or topic note becomes a "long" event without the field:
         {"op":"long","of":"send","by":B,"group":G,"n":N,"to":..,"task":..}
       A bot with older code refuses "part" and "long" (unknown event), so it does
       not show or deliver a part of the message.
@@ -893,11 +1008,13 @@ def summary(ev: dict) -> str:
         "pass": f"↪️ {by} passes on #{num}: {text[:300]}",
         "lease": f"🔑 {by} leases {ev.get('res')} ({ev.get('ttl')}s): {ev.get('why', '')}",
         "unlease": f"🔓 {by} released lease {ev.get('res')}",
-        "area": f"🗂️ {by} on area {ev.get('area')}: " + "; ".join(x for x in (
+        "area": f"🗂️ {by} on topic {ev.get('area')}: " + "; ".join(x for x in (
             f"{ev.get('label') or 'Dashboard'} {ev['link']}" if ev.get("link") else "",
             f"removed {ev['unlink']}" if ev.get("unlink") else "",
             str(ev.get("note", ""))[:300]) if x),
-        "area_set": f"🗂️ {by} moved #{num} to area {str(ev.get('area', ''))[:AREA_MAX]}",
+        "area_set": f"🗂️ {by} moved #{num} to topic {str(ev.get('area', ''))[:AREA_MAX]}",
+        "topic_parent": f"🗂️ {by}: topic {ev.get('topic')} " + (
+            f"is below {ev['parent']}" if ev.get("parent") else "is a top topic"),
         "update": f"⬇️ {by} asks every harness to update" + (" (force)" if ev.get("force") else ""),
         "updated": ("✅" if ev.get("ok") else "❌") + f" {ev.get('machine')} update: {text[:300]}",
         "send": f"✉️ {by} → {ev.get('to')}" + (f" re #{ev['task']}" if ev.get("task") else "")

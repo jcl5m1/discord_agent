@@ -12,7 +12,7 @@ from harness.worklog import Lease, Message, Task, Worker, Worklog
 from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo
 
 TASK_FIELDS = {
-    "num", "title", "desc", "area", "files", "prio", "status", "owner", "created_by",
+    "num", "title", "desc", "area", "topic_path", "files", "prio", "status", "owner", "created_by",
     "created", "updated", "checkin_at", "progress", "result", "after", "notes", "thread",
 }
 
@@ -129,7 +129,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_empty_state_is_json_safe(self):
         self.assertEqual(snapshot(Worklog(), "none", now=0.0), {
-            "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "areas": {}, "workers": [], "leases": [], "history": [],
+            "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "areas": {}, "topic_parents": {}, "workers": [], "leases": [], "history": [],
         })
 
 
@@ -184,7 +184,7 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("innerHTML", self.html)
 
     def test_page_builds_collapsible_safe_task_views_and_empty_states(self):
-        self.assertIn("node('details', 'area')", self.html)
+        self.assertIn("node('details', topic.depth ? 'area subtopic' : 'area')", self.html)
         self.assertIn("node('details', 'task')", self.html)
         self.assertIn("latestStatus", self.html)
         self.assertIn("'Activity · '", self.html)
@@ -273,7 +273,7 @@ class TodoTests(unittest.TestCase):
         self.assertIn("link.href = '#task-' + item.num", html)
         self.assertIn("details.id = 'task-' + task.num", html)
         self.assertIn("if (item.command) li.append(copyBlock(item.command));", html)
-        self.assertIn("if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.area));", html)
+        self.assertIn("if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.topic_path || item.area));", html)
         self.assertIn("function packTodo()", html)
         self.assertIn("todoPanels.slice().sort((a, b) => heights.get(b) - heights.get(a))", html)
         self.assertIn("keepView(packTodo);  // its height changed", html)
@@ -405,6 +405,27 @@ class FileLinkTests(unittest.TestCase):
         self.assertIn("richText(task.result, 'description', task.num)", html)
 
 
+class TopicTests(unittest.TestCase):
+    def test_snapshot_carries_the_topic_hierarchy(self):
+        from harness.worklog import run_command
+        st = Worklog()
+        base = (int(1.8e12) - 1420070400000) << 22
+        for i, argv in enumerate((["add", "App work", "--topic", "placeframe/app"],
+                                  ["topic-parent", "ui", "app"], ["add", "UI work", "--topic", "ui"],
+                                  ["add", "Other", "--topic", "harness"])):
+            self.assertTrue(st.apply(base + (i << 22), run_command(st, argv, "a@b", set())[1])[0])
+        data = snapshot(st, "m", now=1.0)
+        self.assertEqual(data["topic_parents"], {"app": "placeframe", "ui": "app"})
+        self.assertEqual([(t["area"], t["topic_path"]) for t in data["tasks"]],
+                         [("app", "placeframe/app"), ("ui", "placeframe/app/ui"), ("harness", "harness")])
+
+    def test_page_groups_work_items_by_top_topic(self):
+        html = page()
+        for piece in ("function topicTree(tasks)", "node('details', topic.depth ? 'area subtopic' : 'area')",
+                      "Work items by topic", '<label class="control-label">Topic'):
+            self.assertIn(piece, html)
+
+
 class AreaTests(unittest.TestCase):
     def test_area_links_and_notes_in_snapshot_and_wl(self):
         from harness.worklog import run_command
@@ -430,7 +451,9 @@ class AreaTests(unittest.TestCase):
 
     def test_page_has_area_details_with_safe_links(self):
         html = page()
-        self.assertIn("const children = (area ? [areaDetails(area, info)] : []).concat(groupTasks.map(taskNode));", html)
+        self.assertIn("const children = (topic.name ? [areaDetails(topic.name, info)] : [])", html)
+        self.assertIn("'Topic details · '", html)
+        self.assertNotIn("Area details", html)
         self.assertIn("return /^https?:\\/\\//i.test(String(url || ''))", html)
         self.assertIn("link.rel = 'noopener noreferrer';", html)
         self.assertIn("fetch('area' + window.location.search", html)

@@ -514,10 +514,12 @@ The worklog is a list of work items. Each work item has a number (#<id>).
 - Open work items in your project are your work. When you finish a work item
   and hold no claim, run `wl next` and take the work item it shows (or give it
   to a subagent). When you are idle, the harness also offers you the best open
-  work item in your areas. Your areas are your folder's name and your name; add
-  the other areas of your project once: `wl areas <a,b,c>` (see the areas in
-  `wl list`). Give every new work item an area: `wl add "..." --area <project
-  or part>`. If a work item is not yours to do, say why: `wl pass <id> "<why>"`.
+  work item in your topics. Your topics are your folder's name and your name;
+  add the other topics of your project once: `wl topics <a,b,c>` (see the topics
+  in `wl list`). A topic can have subtopics (shown as a path: placeframe/app);
+  a worker of a topic also takes work items in its subtopics. Give every new
+  work item a topic: `wl add "..." --topic <project or part>`. If a work item is
+  not yours to do, say why: `wl pass <id> "<why>"`.
   If it waits on other work items: `wl depends <id> --on <ids>`. Add a new work
   item with `--after <ids>` when it waits.
 - Shared resources (the GPU, a repo during a rebase, a service restart):
@@ -540,7 +542,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 13
+BRIEF_VERSION = 14
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
