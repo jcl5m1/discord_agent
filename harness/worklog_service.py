@@ -36,8 +36,8 @@ import discord
 from aiohttp import web
 
 from . import config, worklog_dashboard
-from .worklog import (CHECKIN_EVERY, GONE_AFTER, TEXT_MAX, CommandError, Worklog, area_keys, area_matches, decode,
-                      encode, fmt_time, run_command, split_event)
+from .worklog import (CHECKIN_EVERY, GONE_AFTER, TEXT_MAX, CommandError, Worklog, decode,
+                      encode, fmt_time, run_command, split_event, topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -419,8 +419,8 @@ class WorklogService:
         plan, taken = [], set()
         for w in idle:
             # Only tasks in this agent's own project topics: other projects' work would fill its context.
-            keys = area_keys(self.state.workers[w], config.WORKLOG_AREA_ALIASES) if w in self.state.workers else set()
-            choices = [t for t in self.state.ready(w) if t.num not in taken and area_matches(t.area, keys, self.state.topic_parents)
+            keys = topic_keys(self.state.workers[w], config.WORKLOG_TOPIC_ALIASES) if w in self.state.workers else set()
+            choices = [t for t in self.state.ready(w) if t.num not in taken and topic_matches(t.topic, keys, self.state.topic_parents)
                        and now - t.created >= OFFER_NEW_AFTER
                        and not (t.num in self._offers and self._offers[t.num][0] != w
                                 and now - self._offers[t.num][1] < OFFER_WAIT)]
@@ -440,7 +440,7 @@ class WorklogService:
             desc = f"\n{task.desc[:600]}" if task.desc else ""
             await self.deliver(worker, "harness:offer", (
                 f"You have no claimed work item, and #{task.num} (p{task.prio}"
-                + (f", {self.state.topic_path(task.area)}" if task.area else "") + f") is open: {task.title}{desc}\n"
+                + (f", {self.state.topic_path(task.topic)}" if task.topic else "") + f") is open: {task.title}{desc}\n"
                 f'If you can do it, claim it (`wl claim {task.num} "<what you start>"`) and work on it, '
                 "or give it to a subagent. If it isn't yours to do (other project, needs the user, "
                 f'waits on other work), say why: `wl pass {task.num} "<why>"`, or '
@@ -636,20 +636,21 @@ class WorklogService:
             body = {}
         if not isinstance(body, dict):
             body = {}
-        title, desc, area, prio = (body.get(k) for k in ("title", "desc", "area", "prio"))
+        title, desc, prio = body.get("title"), body.get("desc"), body.get("prio")
+        topic = body.get("topic") if "topic" in body else body.get("area")  # "area": the old field name
         desc = "" if desc is None else desc
         prio = 2 if prio is None else prio
-        if not (isinstance(title, str) and isinstance(desc, str) and isinstance(area, str)
+        if not (isinstance(title, str) and isinstance(desc, str) and isinstance(topic, str)
                 and type(prio) is int and 1 <= prio <= 3
                 and 1 <= len(title.strip()) <= 200 and len(desc.strip()) <= 4000
-                and 1 <= len(area.strip()) <= 60):
+                and 1 <= len(topic.strip()) <= 60):
             return web.json_response(
                 {"ok": False, "text": "title (1-200 characters), topic (1-60 characters), "
                                       "description (at most 4000 characters) and priority 1-3 required"},
                 status=400)
         user = self._dashboard_user(request)
         # "--name=value" and "--" so that text that starts with "-" is not read as an option.
-        ok, outcome = await self.run(["add", f"--desc={desc.strip()}", f"--area={area.strip()}",
+        ok, outcome = await self.run(["add", f"--desc={desc.strip()}", f"--topic={topic.strip()}",
                                       f"--prio={prio}", "--", title.strip()], user)
         num = None
         if ok:
@@ -662,7 +663,7 @@ class WorklogService:
         return web.json_response({"ok": ok, "text": outcome, "num": num}, status=200 if ok else 409,
                                  headers={"Cache-Control": "no-store"})
 
-    async def _dashboard_area(self, request: web.Request) -> web.Response:
+    async def _dashboard_topic(self, request: web.Request) -> web.Response:
         """Add a note or a web link to a topic's details from the dashboard."""
         if not self._dashboard_authorized(request):
             return web.json_response({"ok": False, "text": "bad worklog token"}, status=403)
@@ -672,13 +673,15 @@ class WorklogService:
             body = {}
         if not isinstance(body, dict):
             body = {}
-        fields = {k: body.get(k, "") for k in ("area", "note", "link", "label", "unlink")}
-        if not all(isinstance(v, str) for v in fields.values()) or not fields["area"].strip() \
+        fields = {k: body.get(k, "") for k in ("note", "link", "label", "unlink")}
+        # "area": the old field name (and the old endpoint, routed to this handler).
+        fields["topic"] = body.get("topic") if "topic" in body else body.get("area", "")
+        if not all(isinstance(v, str) for v in fields.values()) or not fields["topic"].strip() \
                 or not any(fields[k].strip() for k in ("note", "link", "unlink")) \
                 or len(fields["note"]) > 4000:
             return web.json_response({"ok": False, "text": "topic, and a note (at most 4000 characters), link or unlink required"},
                                      status=400)
-        argv = ["area", fields["area"].strip()]
+        argv = ["topic", fields["topic"].strip()]
         for key in ("note", "link", "label", "unlink"):
             if fields[key].strip():
                 argv += [f"--{key}", fields[key].strip()]
@@ -728,7 +731,8 @@ class WorklogService:
         app.router.add_get("/file", self._dashboard_file)
         app.router.add_post("/reply", self._dashboard_reply)
         app.router.add_post("/drop", self._dashboard_drop)
-        app.router.add_post("/area", self._dashboard_area)
+        app.router.add_post("/topic", self._dashboard_topic)
+        app.router.add_post("/area", self._dashboard_topic)  # the old endpoint
         app.router.add_post("/add", self._dashboard_add)
         app.router.add_post("/wl", self._handle)
         runner = web.AppRunner(app)

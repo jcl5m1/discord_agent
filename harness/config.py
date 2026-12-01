@@ -136,8 +136,8 @@ WORKLOG_PORT: int = int(os.environ.get("WORKLOG_PORT", "8091"))
 # Only agents with user activity in the last WORKLOG_OFFER_ACTIVE_DAYS days are offered work.
 WORKLOG_OFFERS: bool = os.environ.get("WORKLOG_OFFERS", "1").lower() not in ("0", "false", "no", "off")
 # Topics that mean the same project, as folder=topic pairs ("discord_agent=harness").
-# WORKLOG_TOPIC_ALIASES is the new name; WORKLOG_AREA_ALIASES (the old name) is still read.
-WORKLOG_AREA_ALIASES: dict[str, str] = dict(
+# WORKLOG_AREA_ALIASES (the old name) is still read.
+WORKLOG_TOPIC_ALIASES: dict[str, str] = dict(
     pair.split("=", 1)
     for pair in os.environ.get("WORKLOG_TOPIC_ALIASES",
                                os.environ.get("WORKLOG_AREA_ALIASES", "discord_agent=harness")).split(",")

@@ -12,7 +12,7 @@ from harness.worklog import Lease, Message, Task, Worker, Worklog
 from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo
 
 TASK_FIELDS = {
-    "num", "title", "desc", "area", "topic_path", "files", "prio", "status", "owner", "created_by",
+    "num", "title", "desc", "topic", "topic_path", "files", "prio", "status", "owner", "created_by",
     "created", "updated", "checkin_at", "progress", "result", "after", "notes", "thread",
 }
 
@@ -21,29 +21,29 @@ class SnapshotTests(unittest.TestCase):
     def setUp(self):
         self.state = Worklog()
         self.state.tasks[9] = Task(
-            9, "Publish release", desc="Ship the release.", area="project-z", files="release.py",
+            9, "Publish release", desc="Ship the release.", topic="project-z", files="release.py",
             prio=3, status="done", owner="zeta@b", created_by="alpha@a", created=10.0,
             updated=40.0, checkin_at=25.0, progress="Built artifacts", result="Release published",
             after=[3, 1], notes=[(10.0, "alpha@a", "Started planning"), (40.0, "zeta@b", "Published")],
             via=999, passes={"alpha@a": "Other work"},
         )
         self.state.tasks[2] = Task(
-            2, "Build <unsafe> view", desc="Render <script> as text.", area="project-a",
+            2, "Build <unsafe> view", desc="Render <script> as text.", topic="project-a",
             files="view.py, view.css", prio=1, status="claimed", owner="alpha@a",
             created_by="zeta@b", created=5.0, updated=20.0, checkin_at=20.0,
             progress="Half complete", notes=[(20.0, "alpha@a", "[check-in] Half complete")],
         )
         self.state.tasks[5] = Task(
-            5, "Write guide", desc="Document the API.", area="project-a", files="README.md",
+            5, "Write guide", desc="Document the API.", topic="project-a", files="README.md",
             created_by="alpha@a", created=7.0, updated=7.0,
         )
         self.state.workers["zeta@b"] = Worker(
             "zeta@b", machine="b", bot=222, channel=333, desc="Release worker",
-            session="secret-z", seen=40.0, areas=["zeta", "alpha"],
+            session="secret-z", seen=40.0, topics=["zeta", "alpha"],
         )
         self.state.workers["alpha@a"] = Worker(
             "alpha@a", machine="a", bot=111, channel=444, desc="Build worker",
-            session="secret-a", seen=20.0, areas=["build"],
+            session="secret-a", seen=20.0, topics=["build"],
         )
         self.state.leases["gpu"] = Lease("gpu", "zeta@b", "Benchmark", 30.0, 90.0)
         self.state.leases["cache"] = Lease("cache", "alpha@a", "Rebuild", 10.0, 70.0)
@@ -99,10 +99,10 @@ class SnapshotTests(unittest.TestCase):
         data = snapshot(self.state, "a", now=50.0)
         self.assertEqual([worker["name"] for worker in data["workers"]], ["alpha@a", "zeta@b"])
         for worker in data["workers"]:
-            self.assertEqual(set(worker), {"name", "machine", "desc", "seen", "areas"})
+            self.assertEqual(set(worker), {"name", "machine", "desc", "seen", "topics"})
             for private in ("session", "bot", "channel"):
                 self.assertNotIn(private, worker)
-        self.assertEqual(data["workers"][1]["areas"], ["alpha", "zeta"])
+        self.assertEqual(data["workers"][1]["topics"], ["alpha", "zeta"])
         encoded = json.dumps(data["workers"])
         self.assertNotIn("secret-a", encoded)
         self.assertNotIn("secret-z", encoded)
@@ -123,13 +123,13 @@ class SnapshotTests(unittest.TestCase):
             data = snapshot(self.state, "a")
         self.assertEqual(data["generated_at"], 777.0)
         data["tasks"][2]["after"].append(99)
-        data["workers"][0]["areas"].append("new")
+        data["workers"][0]["topics"].append("new")
         self.assertEqual(self.state.tasks[9].after, [3, 1])
-        self.assertEqual(self.state.workers["alpha@a"].areas, ["build"])
+        self.assertEqual(self.state.workers["alpha@a"].topics, ["build"])
 
     def test_empty_state_is_json_safe(self):
         self.assertEqual(snapshot(Worklog(), "none", now=0.0), {
-            "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "areas": {}, "topic_parents": {}, "workers": [], "leases": [], "history": [],
+            "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "topics": {}, "topic_parents": {}, "workers": [], "leases": [], "history": [],
         })
 
 
@@ -149,7 +149,7 @@ class PageTests(unittest.TestCase):
 
     def test_page_has_filters_counts_refresh_and_auto_refresh(self):
         for element_id in (
-            "search", "stats", "refresh", "live-status", "areas", "workers",
+            "search", "stats", "refresh", "live-status", "topic-list", "workers",
             "leases", "history", "error", "no-matches",
         ):
             self.assertIn(f'id="{element_id}"', self.html)
@@ -184,7 +184,7 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("innerHTML", self.html)
 
     def test_page_builds_collapsible_safe_task_views_and_empty_states(self):
-        self.assertIn("node('details', topic.depth ? 'area subtopic' : 'area')", self.html)
+        self.assertIn("node('details', topic.depth ? 'topic subtopic' : 'topic')", self.html)
         self.assertIn("node('details', 'task')", self.html)
         self.assertIn("latestStatus", self.html)
         self.assertIn("'Activity · '", self.html)
@@ -273,7 +273,7 @@ class TodoTests(unittest.TestCase):
         self.assertIn("link.href = '#task-' + item.num", html)
         self.assertIn("details.id = 'task-' + task.num", html)
         self.assertIn("if (item.command) li.append(copyBlock(item.command));", html)
-        self.assertIn("if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.topic_path || item.area));", html)
+        self.assertIn("if (item.topic) line.append(document.createTextNode(' '), node('span', 'todo-topic', item.topic_path || item.topic));", html)
         self.assertIn("function packTodo()", html)
         self.assertIn("todoPanels.slice().sort((a, b) => heights.get(b) - heights.get(a))", html)
         self.assertIn("() => keepView(packTodo));  // its height changed", html)
@@ -416,7 +416,7 @@ class TopicTests(unittest.TestCase):
             self.assertTrue(st.apply(base + (i << 22), run_command(st, argv, "a@b", set())[1])[0])
         data = snapshot(st, "m", now=1.0)
         self.assertEqual(data["topic_parents"], {"app": "placeframe", "ui": "app"})
-        self.assertEqual([(t["area"], t["topic_path"]) for t in data["tasks"]],
+        self.assertEqual([(t["topic"], t["topic_path"]) for t in data["tasks"]],
                          [("app", "placeframe/app"), ("ui", "placeframe/app/ui"), ("harness", "harness")])
 
     def test_page_sections_are_collapsed_and_remembered(self):
@@ -433,7 +433,7 @@ class TopicTests(unittest.TestCase):
         for piece in ("const OPEN_KEY = 'worklog-open';", "localStorage.setItem(OPEN_KEY, JSON.stringify(stored))",
                       "function remember(details, id, dflt = false, onToggle)",
                       "remember(details, 'task:' + task.num, false,", "remember(details, 'task:' + id, openByDefault);",
-                      "remember(details, 'topic:' + topic.key);", "remember(el, 'topicdetails:' + area);",
+                      "remember(details, 'topic:' + topic.key);", "remember(el, 'topicdetails:' + topic);",
                       "remember(details, 'todo:' + group.key, false,", "remember(document.getElementById('todo'), 'todo'",
                       "'side:' + name", "setOpen('new', open);"):
             self.assertIn(piece, html)
@@ -476,13 +476,13 @@ class TopicTests(unittest.TestCase):
 
     def test_page_groups_work_items_by_top_topic(self):
         html = page()
-        for piece in ("function topicTree(tasks)", "node('details', topic.depth ? 'area subtopic' : 'area')",
+        for piece in ("function topicTree(tasks)", "node('details', topic.depth ? 'topic subtopic' : 'topic')",
                       "Work items by topic", '<label class="control-label">Topic'):
             self.assertIn(piece, html)
 
 
-class AreaTests(unittest.TestCase):
-    def test_area_links_and_notes_in_snapshot_and_wl(self):
+class TopicDetailTests(unittest.TestCase):
+    def test_topic_links_and_notes_in_snapshot_and_wl(self):
         from harness.worklog import run_command
         st = Worklog()
         base = (int(1.8e12) - 1420070400000) << 22
@@ -490,46 +490,46 @@ class AreaTests(unittest.TestCase):
         def apply(i, argv, who="a@b"):
             return st.apply(base + (i << 22), run_command(st, argv, who, set())[1])
 
-        self.assertTrue(apply(1, ["area", "Placeframe", "--link", "https://x.ts.net/m", "--label", "Mapper"])[0])
-        self.assertTrue(apply(2, ["area", "placeframe", "--note", "Restart with `mapper/restart.sh`"], "jo@x")[0])
-        self.assertFalse(apply(3, ["area", "placeframe", "--link", "javascript:alert(1)"])[0])
-        self.assertFalse(apply(4, ["area", "placeframe", "--unlink", "Nope"])[0])
-        self.assertTrue(apply(5, ["area", "placeframe", "--link", "https://x.ts.net/v", "--label", "Viewer"])[0])
-        self.assertTrue(apply(6, ["area", "placeframe", "--unlink", "Viewer"])[0])
-        data = snapshot(st, "m", now=1.0)["areas"]
+        self.assertTrue(apply(1, ["topic", "Placeframe", "--link", "https://x.ts.net/m", "--label", "Mapper"])[0])
+        self.assertTrue(apply(2, ["topic", "placeframe", "--note", "Restart with `mapper/restart.sh`"], "jo@x")[0])
+        self.assertFalse(apply(3, ["topic", "placeframe", "--link", "javascript:alert(1)"])[0])
+        self.assertFalse(apply(4, ["topic", "placeframe", "--unlink", "Nope"])[0])
+        self.assertTrue(apply(5, ["area", "placeframe", "--link", "https://x.ts.net/v", "--label", "Viewer"])[0])  # old name
+        self.assertTrue(apply(6, ["topic", "placeframe", "--unlink", "Viewer"])[0])
+        data = snapshot(st, "m", now=1.0)["topics"]
         self.assertEqual(list(data), ["placeframe"])
         self.assertEqual(data["placeframe"]["links"], {"Mapper": "https://x.ts.net/m"})
         self.assertEqual(data["placeframe"]["notes"][0]["by"], "jo@x")
-        shown = run_command(st, ["area", "placeframe"], "a@b", set())[0]
+        shown = run_command(st, ["topic", "placeframe"], "a@b", set())[0]
         self.assertIn("Mapper: https://x.ts.net/m", shown)
         self.assertIn("Restart with", shown)
 
-    def test_page_has_area_details_with_safe_links(self):
+    def test_page_has_topic_details_with_safe_links(self):
         html = page()
-        self.assertIn("const children = (topic.name ? [areaDetails(topic.name, info)] : [])", html)
+        self.assertIn("const children = (topic.name ? [topicDetails(topic.name, info)] : [])", html)
         self.assertIn("'Topic details · '", html)
         self.assertNotIn("Area details", html)
         self.assertIn("return /^https?:\\/\\//i.test(String(url || ''))", html)
         self.assertIn("link.rel = 'noopener noreferrer';", html)
-        self.assertIn("fetch('area' + window.location.search", html)
+        self.assertIn("fetch('topic' + window.location.search", html)
 
     def test_page_has_persistent_new_work_item_form(self):
         html = page()
         for piece in ('id="new-item-toggle"', '<section id="new-item" class="new-item"', 'id="new-title"',
-                      'maxlength="200" required', 'id="new-desc" maxlength="4000"', 'list="new-area-list"',
-                      '<datalist id="new-area-list"></datalist>', '<option value="2" selected>',
+                      'maxlength="200" required', 'id="new-desc" maxlength="4000"', 'list="new-topic-list"',
+                      '<datalist id="new-topic-list"></datalist>', '<option value="2" selected>',
                       'id="new-submit" class="reply-submit" type="submit">Create<', '>Cancel</button>',
                       'id="new-status" class="reply-status"'):
             self.assertIn(piece, html)
         self.assertIn("fetch('add' + window.location.search", html)
-        self.assertIn("JSON.stringify({title: title, desc: desc, area: area, prio: Number(newPrio.value)})", html)
+        self.assertIn("JSON.stringify({title: title, desc: desc, topic: topic, prio: Number(newPrio.value)})", html)
         self.assertIn("draftBox('new:item', newDesc)", html)
         self.assertIn("showTask(created);", html)
-        self.assertIn("renderAreaList(data);", html)
+        self.assertIn("renderTopicList(data);", html)
         # The form is static HTML, outside the containers that live updates rebuild.
         form = html.index('<section id="new-item"')
         self.assertLess(html.index('id="todo-groups"'), form)
-        self.assertLess(form, html.index('<div id="areas">'))
+        self.assertLess(form, html.index('<div id="topic-list">'))
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ from collections import Counter
 from pathlib import Path
 
 from . import config
-from .worklog import (CHECKIN_EVERY, Worklog, area_keys, area_matches, norm_area, topic_leaf)
+from .worklog import (CHECKIN_EVERY, Worklog, norm_topic, topic_keys, topic_leaf, topic_matches)
 
 log = logging.getLogger("idlewatch")
 
@@ -85,8 +85,8 @@ def _blocked_at(task) -> float:
     return next((at for at, _, text in reversed(task.notes) if text.startswith("[blocked]")), task.updated)
 
 
-def _topic(state: Worklog, area: str) -> str:
-    return state.topic_path(area) if area else NO_TOPIC
+def _topic(state: Worklog, topic: str) -> str:
+    return state.topic_path(topic) if topic else NO_TOPIC
 
 
 def sample(service, agents: list[dict], now: float | None = None) -> dict:
@@ -97,11 +97,11 @@ def sample(service, agents: list[dict], now: float | None = None) -> dict:
     now = time.time() if now is None else now
     state: Worklog = service.state
     parents = state.topic_parents
-    aliases = config.WORKLOG_AREA_ALIASES
+    aliases = config.WORKLOG_TOPIC_ALIASES
     live = service.live_workers()
     existing = [w for w, rec in state.workers.items()
                 if rec.bot and "/" not in w and not state.is_gone(w, now, live, service.machine)]
-    keys = {w: area_keys(state.workers[w], aliases) for w in existing}
+    keys = {w: topic_keys(state.workers[w], aliases) for w in existing}
     tasks = list(state.tasks.values())
     ready_all = state.ready()
 
@@ -109,8 +109,8 @@ def sample(service, agents: list[dict], now: float | None = None) -> dict:
     for a in agents:
         w, st = a["worker"], a["state"]
         rec = state.workers.get(w)
-        mine = [t for t in state.ready(w) if rec and area_matches(t.area, keys.get(w) or area_keys(rec, aliases),
-                                                                  parents)]
+        mine = [t for t in state.ready(w) if rec and topic_matches(t.topic, keys.get(w) or topic_keys(rec, aliases),
+                                                                   parents)]
         claims = [t.num for t in state.owned_by(w)]
         gap = max(0, int(OFFER_GAP - (now - service._offered.get(w, 0))))
         offerable = [t for t in mine if now - t.created >= OFFER_NEW_AFTER]
@@ -140,11 +140,11 @@ def sample(service, agents: list[dict], now: float | None = None) -> dict:
 
     by_topic: dict[str, list[int]] = {}
     for t in ready_all:
-        by_topic.setdefault(t.area, []).append(t.num)
+        by_topic.setdefault(t.topic, []).append(t.num)
     topics = []
-    for area, nums in sorted(by_topic.items()):
-        takers = [w for w in existing if area and area_matches(area, keys[w], parents)]
-        topics.append({"topic": _topic(state, area), "ready": len(nums), "nums": nums[:SHOW], "agents": len(takers)})
+    for topic, nums in sorted(by_topic.items()):
+        takers = [w for w in existing if topic and topic_matches(topic, keys[w], parents)]
+        topics.append({"topic": _topic(state, topic), "ready": len(nums), "nums": nums[:SHOW], "agents": len(takers)})
 
     states = {a["w"]: a["s"] for a in rows}
     claims = []
@@ -288,7 +288,7 @@ def analyze(samples: list[dict], now: float | None = None) -> dict:
             suggest = (f'add the topic to an agent: wl topics <its topics>,{topic_leaf(topic)} --as <agent>, '
                        f"or move the work items to a topic an agent takes (wl topic-set)")
             text = f"topic {topic}: {t['ready']} ready work item(s) ({nums}) for {n} min, and no agent takes it."
-        findings.append({"kind": "orphan-topic", "key": f"orphan:{norm_area(topic) or 'none'}",
+        findings.append({"kind": "orphan-topic", "key": f"orphan:{norm_topic(topic) or 'none'}",
                          "topic": topic, "ready": t["ready"], "text": text, "suggest": suggest})
 
     # 3. Agents busy the whole window while their ready queue grows.

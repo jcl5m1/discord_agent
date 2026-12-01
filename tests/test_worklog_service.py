@@ -122,7 +122,7 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(m.content.startswith("❌ refused") for m in self.channel.msgs))
 
     async def test_checkin_updates_dashboard_without_chat_repost_and_mail_delivered(self):
-        await self.b.run(["add", "Rebase", "--area", "harness", "--files", "x.py"], "bob@m2")
+        await self.b.run(["add", "Rebase", "--topic", "harness", "--files", "x.py"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2")
         ok, _ = await self.b.run(["checkin", "1", "rebased onto main, tests running"], "bob@m2")
         self.assertTrue(ok)
@@ -146,7 +146,7 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Cache-Control", response.headers)
                 html = await response.text()
         self.assertEqual(data["tasks"][0]["progress"], "rebased onto main, tests running")
-        self.assertEqual(data["tasks"][0]["area"], "harness")
+        self.assertEqual(data["tasks"][0]["topic"], "harness")
         self.assertIn("WORKLOG", html.upper())
         with mock.patch.object(config, "PUBLIC_BASE_URL", "https://agents.example.com"):
             self.assertEqual(
@@ -154,9 +154,9 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_dashboard_reply_persists_and_immediately_notifies_owner(self):
-        await self.b.run(["add", "Review blocked work", "--area", "harness"], "bob@m2")
+        await self.b.run(["add", "Review blocked work", "--topic", "harness"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2")
-        await self.b.run(["add", "No owner", "--area", "harness"], "bob@m2")
+        await self.b.run(["add", "No owner", "--topic", "harness"], "bob@m2")
 
         async with ClientSession() as client:
             async with client.post(
@@ -229,7 +229,7 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Discord refused", text)
 
     async def test_long_dashboard_reply_and_limit(self):
-        await self.b.run(["add", "Debug", "--area", "harness"], "bob@m2")
+        await self.b.run(["add", "Debug", "--topic", "harness"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2")
         text = "\n".join(f"{i}: µ=3° × 2 ± 0.1 ≤ 5 → |a| < b > c, axes (-x, z, y) `x`"
                          for i in range(160))  # about 9,000 characters, as pasted from a session
@@ -246,9 +246,9 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.delivered, [(2, "bob@m2", "human:dashboard", "(re #1) " + text.strip())])
 
     async def test_dashboard_drop_drops_task_and_tells_owner(self):
-        await self.b.run(["add", "Stale work", "--area", "harness"], "bob@m2")
+        await self.b.run(["add", "Stale work", "--topic", "harness"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2")
-        await self.b.run(["add", "No owner", "--area", "harness"], "bob@m2")
+        await self.b.run(["add", "No owner", "--topic", "harness"], "bob@m2")
         auth = {"X-Worklog-Token": self.b.token}
 
         async with ClientSession() as client:
@@ -324,42 +324,49 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(late, [req])
         self.assertEqual(c.missed_updates(now=time.time() + svc.UPDATE_CATCH_UP + 1), [])
 
-    async def test_dashboard_area_note_and_link_from_tailscale_user(self):
+    async def test_dashboard_topic_note_and_link_from_tailscale_user(self):
         auth = {"X-Worklog-Token": self.b.token, "Tailscale-User-Login": "jo@example.com"}
         async with ClientSession() as client:
-            for body in ({"note": "x"}, {"area": " ", "note": "x"}, {"area": "a", "note": 5},
-                         {"area": "a", "note": "x" * 4001}, {"area": "a"},
-                         {"area": "a", "link": "ftp://nope"}):
-                async with client.post(f"{self.b.url}/area", json=body, headers=auth) as response:
+            for body in ({"note": "x"}, {"topic": " ", "note": "x"}, {"topic": "a", "note": 5},
+                         {"topic": "a", "note": "x" * 4001}, {"topic": "a"},
+                         {"topic": "a", "link": "ftp://nope"}):
+                async with client.post(f"{self.b.url}/topic", json=body, headers=auth) as response:
                     self.assertEqual(response.status, 400, body)
-            async with client.post(f"{self.b.url}/area", json={"area": "Harness", "note": "Use /update all"},
+            async with client.post(f"{self.b.url}/topic", json={"topic": "Harness", "note": "Use /update all"},
                                    headers=auth) as response:
                 self.assertEqual(response.status, 200)
-            async with client.post(f"{self.b.url}/area", json={"area": "harness", "link": "https://h.ts.net/",
-                                                               "label": "Worklog"}, headers=auth) as response:
+            async with client.post(f"{self.b.url}/topic", json={"topic": "harness", "link": "https://h.ts.net/",
+                                                                "label": "Worklog"}, headers=auth) as response:
                 self.assertEqual(response.status, 200)
+            async with client.post(f"{self.b.url}/area", json={"area": "harness", "note": "old endpoint"},
+                                   headers=auth) as response:
+                self.assertEqual(response.status, 200)  # the old endpoint still works
         await asyncio.sleep(0.3)
         for service in (self.a, self.b):
-            info = service.state.areas["harness"]
+            info = service.state.topics["harness"]
             self.assertEqual(info["links"], {"Worklog": "https://h.ts.net/"})
             self.assertEqual(info["notes"][0][1:], ("jo@example.com", "Use /update all"))
+            self.assertEqual(info["notes"][1][1:], ("jo@example.com", "old endpoint"))
 
-    async def test_dashboard_add_creates_open_work_item_for_area(self):
+    async def test_dashboard_add_creates_open_work_item_for_topic(self):
         auth = {"X-Worklog-Token": self.b.token, "Tailscale-User-Login": "jo@example.com"}
         async with ClientSession() as client:
-            async with client.post(f"{self.b.url}/add", json={"title": "x", "area": "a"}) as response:
+            async with client.post(f"{self.b.url}/add", json={"title": "x", "topic": "a"}) as response:
                 self.assertEqual(response.status, 403)
-            for body in ({"area": "a"}, {"title": " ", "area": "a"}, {"title": "x"}, {"title": "x", "area": " "},
-                         {"title": "x" * 201, "area": "a"}, {"title": "x", "area": "a" * 61},
-                         {"title": "x", "area": "a", "desc": "d" * 4001}, {"title": "x", "area": "a", "prio": 4},
-                         {"title": "x", "area": "a", "prio": "1"}, {"title": 5, "area": "a"}, ["x"]):
+            for body in ({"topic": "a"}, {"title": " ", "topic": "a"}, {"title": "x"}, {"title": "x", "topic": " "},
+                         {"title": "x" * 201, "topic": "a"}, {"title": "x", "topic": "a" * 61},
+                         {"title": "x", "topic": "a", "desc": "d" * 4001}, {"title": "x", "topic": "a", "prio": 4},
+                         {"title": "x", "topic": "a", "prio": "1"}, {"title": 5, "topic": "a"}, ["x"]):
                 async with client.post(f"{self.b.url}/add", json=body, headers=auth) as response:
                     self.assertEqual(response.status, 400, body)
             async with client.post(f"{self.b.url}/add", headers=auth,
-                                   json={"title": " -Fix the mapper ", "desc": "--see notes", "area": "mapper",
+                                   json={"title": " -Fix the mapper ", "desc": "--see notes", "topic": "mapper",
                                          "prio": 1}) as response:
                 self.assertEqual(response.status, 200)
                 data = await response.json()
+            async with client.post(f"{self.b.url}/add", headers=auth,
+                                   json={"title": "Legacy body", "area": "mapper"}) as response:
+                self.assertEqual(response.status, 200)  # the old body field still works
         self.assertTrue(data["ok"], data)
         num = data["num"]
         self.assertIsInstance(num, int)
@@ -367,7 +374,7 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.3)
         for service in (self.a, self.b):
             task = service.state.tasks[num]
-            self.assertEqual((task.title, task.desc, task.area, task.prio, task.status, task.owner, task.created_by),
+            self.assertEqual((task.title, task.desc, task.topic, task.prio, task.status, task.owner, task.created_by),
                              ("-Fix the mapper", "--see notes", "mapper", 1, "open", "", "jo@example.com"))
 
     async def test_dashboard_events_stream_a_notice_after_each_change(self):
@@ -378,12 +385,12 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.headers["Content-Type"], "text/event-stream")
                 self.assertEqual(await response.content.readline(), b"retry: 3000\n")
                 await response.content.readline()
-                await self.a.run(["add", "Live task", "--area", "harness"], "alice@m1")
+                await self.a.run(["add", "Live task", "--topic", "harness"], "alice@m1")
                 line = await asyncio.wait_for(response.content.readline(), 5)
                 self.assertTrue(line.startswith(b"data: "), line)
 
     async def test_message_to_a_subagent_reaches_its_parent(self):
-        await self.b.run(["add", "Sub work", "--area", "harness"], "bob@m2/sub-1")
+        await self.b.run(["add", "Sub work", "--topic", "harness"], "bob@m2/sub-1")
         self.delivered.clear()
         ok, _ = await self.a.run(["send", "bob@m2/sub-1", "Is this still blocked?", "--task", "1"], "jo@example.com")
         self.assertTrue(ok)
@@ -414,7 +421,7 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("released", mail[0].text)
 
     async def test_active_overdue_claim_is_kept_without_notice_spam(self):
-        await self.a.run(["add", "Keep active turn", "--area", "x"], "alice@m1")
+        await self.a.run(["add", "Keep active turn", "--topic", "x"], "alice@m1")
         await self.a.run(["claim", "1"], "alice@m1")
         await asyncio.sleep(0.3)
         self.a.active = lambda worker: worker == "alice@m1"
@@ -442,7 +449,7 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.a.state.tasks[1].owner, "alice@m1")
 
     async def test_active_overdue_claim_releases_and_offers_after_cleanup(self):
-        await self.a.run(["add", "Finish active turn", "--area", "x"], "alice@m1")
+        await self.a.run(["add", "Finish active turn", "--topic", "x"], "alice@m1")
         await self.a.run(["claim", "1"], "alice@m1")
         await asyncio.sleep(0.3)
         self.a.active = lambda worker: True
@@ -472,9 +479,9 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.a._offer_plan(later), [])
 
     async def test_idle_agents_are_offered_open_tasks_once(self):
-        await self.a.run(["add", "Fix lists", "--prio", "1", "--area", "x"], "alice@m1")
-        await self.a.run(["add", "Port tool", "--prio", "1"], "alice@m1")  # no area: offered to nobody
-        await self.a.run(["add", "Other project", "--prio", "1", "--area", "y"], "alice@m1")
+        await self.a.run(["add", "Fix lists", "--prio", "1", "--topic", "x"], "alice@m1")
+        await self.a.run(["add", "Port tool", "--prio", "1"], "alice@m1")  # no topic: offered to nobody
+        await self.a.run(["add", "Other project", "--prio", "1", "--topic", "y"], "alice@m1")
         await asyncio.sleep(0.3)
         self.a.idle_for = lambda w: 20 * 60
         self.assertEqual(self.a._offer_plan(time.time()), [])  # just added: its creator may add dependencies

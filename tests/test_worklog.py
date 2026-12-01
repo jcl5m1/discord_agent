@@ -107,10 +107,10 @@ class StaleTests(unittest.TestCase):
 class ReadyTaskTests(unittest.TestCase):
     def setUp(self):
         self.log = Log()
-        self.log.wl(0, "a", 'add "base" --prio 2 --area x')
-        self.log.wl(1, "a", 'add "later" --prio 1 --after 1 --area x')
-        self.log.wl(2, "a", 'add "low" --prio 3 --area x')
-        self.log.wl(2, "c", "areas x")
+        self.log.wl(0, "a", 'add "base" --prio 2 --topic x')
+        self.log.wl(1, "a", 'add "later" --prio 1 --after 1 --topic x')
+        self.log.wl(2, "a", 'add "low" --prio 3 --topic x')
+        self.log.wl(2, "c", "topics x")
 
     def test_dependencies_hold_a_task_back_until_done(self):
         st = self.log.state
@@ -136,78 +136,78 @@ class ReadyTaskTests(unittest.TestCase):
         self.assertFalse(self.log.wl(4, "a", "depends 3 --on 99")[0])
 
 
-class AreaTests(unittest.TestCase):
+class TopicMatchTests(unittest.TestCase):
     def test_keys_and_matching(self):
-        from harness.worklog import Worker, area_keys, area_matches
-        w = Worker("placeframe-compute@m", desc="claude in /home/u/github/placeframe-insta360", areas=["localizer"])
-        keys = area_keys(w)
+        from harness.worklog import Worker, topic_keys, topic_matches
+        w = Worker("placeframe-compute@m", desc="claude in /home/u/github/placeframe-insta360", topics=["localizer"])
+        keys = topic_keys(w)
         self.assertEqual(keys, {"placeframe-compute", "placeframe-insta360", "localizer"})
-        self.assertTrue(area_matches("placeframe", keys))  # extends "placeframe-..."
-        self.assertTrue(area_matches("Localizer", keys))
-        self.assertFalse(area_matches("harness", keys))
-        self.assertFalse(area_matches("", keys))  # no area: nobody's
+        self.assertTrue(topic_matches("placeframe", keys))  # extends "placeframe-..."
+        self.assertTrue(topic_matches("Localizer", keys))
+        self.assertFalse(topic_matches("harness", keys))
+        self.assertFalse(topic_matches("", keys))  # no topic: nobody's
         h = Worker("harness-2@m", desc="claude in /x/discord_agent")
-        self.assertTrue(area_matches("harness", area_keys(h)))
-        self.assertTrue(area_matches("harness", area_keys(Worker("bot@m", desc="claude in /x/discord_agent"),
-                                                           {"discord_agent": "harness"})))
+        self.assertTrue(topic_matches("harness", topic_keys(h)))
+        self.assertTrue(topic_matches("harness", topic_keys(Worker("bot@m", desc="claude in /x/discord_agent"),
+                                                            {"discord_agent": "harness"})))
 
-    def test_wl_areas_and_next(self):
+    def test_wl_topics_and_next(self):
         log = Log()
-        log.wl(0, "a", 'add "harness work" --area harness')
-        log.wl(0, "a", 'add "app work" --area app')
+        log.wl(0, "a", 'add "harness work" --topic harness')
+        log.wl(0, "a", 'add "app work" --topic app')
         log.wl(1, "pf@m", "register")
         self.assertIn("no open work item", run_command(log.state, "next", "pf@m", set())[0])
-        self.assertTrue(log.wl(2, "pf@m", "areas app,maps")[0])
+        self.assertTrue(log.wl(2, "pf@m", "topics app,maps")[0])
         self.assertIn("#2", run_command(log.state, "next", "pf@m", set())[0])
-        self.assertIn("app", run_command(log.state, "areas", "pf@m", set())[0])
+        self.assertIn("app", run_command(log.state, "topics", "pf@m", set())[0])
 
 
-class AreaSetTests(unittest.TestCase):
+class TopicSetTests(unittest.TestCase):
     def setUp(self):
         self.log = Log()
         self.log.wl(0, "maker@m", 'add "fix maps"')
         self.log.wl(1, "doer@m", "claim 1")
 
     def test_owner_can_set_and_a_note_is_recorded(self):
-        ok, text = self.log.wl(2, "doer@m", "area-set 1 placeframe")
+        ok, text = self.log.wl(2, "doer@m", "topic-set 1 placeframe")
         self.assertTrue(ok, text)
         task = self.log.state.tasks[1]
-        self.assertEqual(task.area, "placeframe")
+        self.assertEqual(task.topic, "placeframe")
         self.assertEqual(task.notes[-1][1:], ("doer@m", "[topic] (none) -> placeframe"))
         self.assertIn("[placeframe] fix maps", run_command(self.log.state, "list", "", set())[0])
         self.assertIn("topic: placeframe", run_command(self.log.state, "show 1", "", set())[0])
 
     def test_creator_subagents_and_people_can_set(self):
-        for at, who, area in ((2, "maker@m", "a1"), (3, "doer@m/sub-2", "a2"),
-                              (4, "human:jo", "a3"), (5, "jo@example.com", "a4")):
-            ok, text = self.log.wl(at, who, f"area-set 1 {area}")
+        for at, who, topic in ((2, "maker@m", "a1"), (3, "doer@m/sub-2", "a2"),
+                               (4, "human:jo", "a3"), (5, "jo@example.com", "a4")):
+            ok, text = self.log.wl(at, who, f"topic-set 1 {topic}")
             self.assertTrue(ok, f"{who}: {text}")
-            self.assertEqual(self.log.state.tasks[1].area, area)
+            self.assertEqual(self.log.state.tasks[1].topic, topic)
         self.assertEqual(self.log.state.tasks[1].notes[-1][2], "[topic] a3 -> a4")
 
     def test_parent_of_a_subagent_owner_can_set(self):
         self.log.wl(2, "x@m/sub-1", 'add "sub work"')
-        self.assertTrue(self.log.wl(3, "x@m", "area-set 2 harness")[0])
+        self.assertTrue(self.log.wl(3, "x@m", "topic-set 2 harness")[0])
 
     def test_other_agent_and_unknown_work_item_are_refused(self):
-        ok, text = self.log.wl(2, "other@m", "area-set 1 placeframe")
+        ok, text = self.log.wl(2, "other@m", "topic-set 1 placeframe")
         self.assertFalse(ok)
         self.assertEqual(text, "only the owner or creator can change the topic of #1")
-        self.assertEqual(self.log.state.tasks[1].area, "")
-        ok, text = self.log.wl(3, "doer@m", "area-set 9 placeframe")
+        self.assertEqual(self.log.state.tasks[1].topic, "")
+        ok, text = self.log.wl(3, "doer@m", "topic-set 9 placeframe")
         self.assertFalse(ok)
         self.assertIn("no work item #9", text)
 
     def test_event_is_short_and_summarised(self):
-        _, ev, _ = run_command(self.log.state, "area-set 1 placeframe", "doer@m", set())
-        self.assertEqual(ev, {"op": "area_set", "by": "doer@m", "task": 1, "area": "placeframe"})
+        _, ev, _ = run_command(self.log.state, "topic-set 1 placeframe", "doer@m", set())
+        self.assertEqual(ev, {"op": "area_set", "by": "doer@m", "task": 1, "area": "placeframe"})  # old wire names
         self.assertIn("area_set", OPS)
-        self.assertEqual(len(split_event(ev)), 1)  # no parts: an area is short
+        self.assertEqual(len(split_event(ev)), 1)  # no parts: a topic is short
         self.assertIn("moved #1 to topic placeframe", summary(ev))
 
 
 class TopicTests(unittest.TestCase):
-    """Topics (the old name: areas) with parent topics."""
+    """Topics (the old name in the wire events: areas) with parent topics."""
 
     def setUp(self):
         self.log = Log()
@@ -262,16 +262,16 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(self.log.state.topic_parents["app"], "placeframe")
 
     def test_descendants_match_and_wl_next(self):
-        from harness.worklog import Worker, area_matches
+        from harness.worklog import Worker, topic_matches
         self.log.wl(1, "w@m", "topic-parent app placeframe")
         self.log.wl(1, "w@m", "topic-parent ui app")
         parents = self.log.state.topic_parents
-        self.assertTrue(area_matches("app", {"placeframe"}, parents))
-        self.assertTrue(area_matches("ui", {"placeframe"}, parents))  # any depth
-        self.assertFalse(area_matches("placeframe", {"app"}, parents))  # not upward
-        self.assertFalse(area_matches("maps", {"app"}, parents))
-        self.assertFalse(area_matches("app", {"placeframe"}))  # no hierarchy: no match
-        self.log.state.workers["pf@m"] = Worker("pf@m", areas=["placeframe"])
+        self.assertTrue(topic_matches("app", {"placeframe"}, parents))
+        self.assertTrue(topic_matches("ui", {"placeframe"}, parents))  # any depth
+        self.assertFalse(topic_matches("placeframe", {"app"}, parents))  # not upward
+        self.assertFalse(topic_matches("maps", {"app"}, parents))
+        self.assertFalse(topic_matches("app", {"placeframe"}))  # no hierarchy: no match
+        self.log.state.workers["pf@m"] = Worker("pf@m", topics=["placeframe"])
         self.log.wl(2, "maker@m", "done 1 --force")
         self.assertIn("#2", run_command(self.log.state, "next", "pf@m", set())[0])
         self.assertIn("subtopics: placeframe/app", run_command(self.log.state, "topics", "pf@m", set())[0])
@@ -284,20 +284,37 @@ class TopicTests(unittest.TestCase):
         ok, _ = self.log.wl(1, "maker@m", 'add "path work" --topic placeframe/localizer')
         self.assertTrue(ok)
         task = self.log.state.tasks[5]
-        self.assertEqual(task.area, "localizer")
+        self.assertEqual(task.topic, "localizer")
         self.assertEqual(self.log.state.topic_parents["localizer"], "placeframe")
         # A topic that has a parent keeps it.
         self.log.wl(2, "w@m", "topic-parent maps placeframe")
         self.log.wl(3, "maker@m", 'add "other" --topic harness/maps')
-        self.assertEqual(self.log.state.tasks[6].area, "maps")
+        self.assertEqual(self.log.state.tasks[6].topic, "maps")
         self.assertEqual(self.log.state.topic_parents["maps"], "placeframe")
         # topic-set takes a path too.
         self.assertTrue(self.log.wl(4, "maker@m", "topic-set 4 placeframe/tools/harness")[0])
-        self.assertEqual(self.log.state.tasks[4].area, "harness")
+        self.assertEqual(self.log.state.tasks[4].topic, "harness")
         self.assertEqual(self.log.state.topic_path("harness"), "placeframe/tools/harness")
         # Topic details of a path go to the topic itself.
         self.assertTrue(self.log.wl(5, "w@m", "topic placeframe/app --note hello")[0])
-        self.assertIn("app", self.log.state.areas)
+        self.assertIn("app", self.log.state.topics)
+
+    def test_new_wire_names_are_taken_too(self):
+        """Events with the new op and field names ("topic", "topic_set", "topics") apply."""
+        ok, _ = self.log.post(1, {"op": "register", "by": "n@m", "topics": ["maps"]})
+        self.assertTrue(ok)
+        self.assertEqual(self.log.state.workers["n@m"].topics, ["maps"])
+        ok, _ = self.log.post(2, {"op": "add", "by": "n@m", "title": "new names", "topic": "maps"})
+        self.assertTrue(ok)
+        self.assertEqual(self.log.state.tasks[5].topic, "maps")
+        ok, _ = self.log.post(3, {"op": "topic_set", "by": "n@m", "task": 5, "topic": "app"})
+        self.assertTrue(ok)
+        self.assertEqual(self.log.state.tasks[5].topic, "app")
+        ok, text = self.log.post(4, {"op": "topic", "by": "n@m", "topic": "app", "note": "hi"})
+        self.assertTrue(ok, text)
+        self.assertEqual(self.log.state.topics["app"]["notes"][-1][2], "hi")
+        self.assertIn("moved #5 to topic app",
+                      summary({"op": "topic_set", "by": "n@m", "task": 5, "topic": "app"}))
 
 
 class GoneWorkerTests(unittest.TestCase):
@@ -422,13 +439,13 @@ class LongMessageTests(unittest.TestCase):
         self.assertEqual((m.sender, m.to, m.task, m.text), ("a", "b", 1, self.TEXT.strip()))
         self.assertNotIn("part", " ".join(what for _, _, what in self.log.state.history))
 
-    def test_long_note_and_area_note(self):
+    def test_long_note_and_topic_note(self):
         for ev in self.wire({"op": "note", "by": "a", "task": 1, "text": self.TEXT}):
             self.log.post(1, ev)
-        for ev in self.wire({"op": "area", "by": "a", "area": "x", "note": "n" * 5000}):
+        for ev in self.wire({"op": "area", "by": "a", "area": "x", "note": "n" * 5000}):  # old wire names
             self.log.post(2, ev)
         self.assertEqual(self.log.state.tasks[1].notes[-1][2], self.TEXT)
-        self.assertEqual(self.log.state.areas["x"]["notes"][-1][2], "n" * 4000)  # the area note cut
+        self.assertEqual(self.log.state.topics["x"]["notes"][-1][2], "n" * 4000)  # the topic note cut
 
     def test_missing_part_refuses_the_message_and_replay_continues(self):
         events = self.wire({"op": "send", "by": "a", "to": "b", "text": self.TEXT})
@@ -528,7 +545,7 @@ class BusyStatusTests(unittest.TestCase):
     def test_ready_work_waiting_on_an_active_turn_is_visible(self):
         log = Log()
         log.wl(0, "a@m", 'register --desc "kimi in /x"')
-        log.wl(1, "a@m", 'add "Finish the feature" --area x')
+        log.wl(1, "a@m", 'add "Finish the feature" --topic x')
         activity = "turn running 40m, last output 35m ago, 240 tools"
         text = run_command(log.state, "status", "", set(), now=T0 + 60,
                            busy={"a@m": activity})[0]

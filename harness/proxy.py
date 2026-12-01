@@ -29,7 +29,7 @@ The project-agnostic worklog dashboard uses its own token and fixed upstream:
     GET /agents/_worklog/<token>/file?path=..  (a linked file, or a redirect to its Doc)
     POST /agents/_worklog/<token>/reply
     POST /agents/_worklog/<token>/drop
-    POST /agents/_worklog/<token>/area
+    POST /agents/_worklog/<token>/topic  (the old path /area works too)
     POST /agents/_worklog/<token>/add
 """
 
@@ -192,10 +192,10 @@ async def _files_root_redirect(request: web.Request) -> web.Response:
 
 async def _worklog(request: web.Request) -> web.Response:
     path = request.match_info["path"]
-    if path not in ("", "state", "events", "file", "reply", "drop", "area", "add"):
+    if path not in ("", "state", "events", "file", "reply", "drop", "topic", "area", "add"):
         return web.Response(status=404, text="not found")
     read = request.method in ("GET", "HEAD") and path in ("", "state", "events", "file")
-    post = request.method == "POST" and path in ("reply", "drop", "area", "add")
+    post = request.method == "POST" and path in ("reply", "drop", "topic", "area", "add")
     if not read and not post:
         return web.Response(status=405, text="method not allowed")
     upstream_path = "/" if path == "" else f"/{path}"

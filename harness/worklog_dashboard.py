@@ -125,8 +125,8 @@ def todo(state: Worklog) -> list[dict]:
         items[ANSWERED_GROUP[0] if answered else key].append({
             "num": task.num,
             "title": task.title,
-            "area": task.area,
-            "topic_path": state.topic_path(task.area),
+            "topic": task.topic,
+            "topic_path": state.topic_path(task.topic),
             "owner": task.owner,
             "prio": task.prio,
             "action": action,
@@ -249,8 +249,8 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
             "num": task.num,
             "title": task.title,
             "desc": task.desc,
-            "area": task.area,
-            "topic_path": state.topic_path(task.area),
+            "topic": task.topic,
+            "topic_path": state.topic_path(task.topic),
             "files": task.files,
             "prio": task.prio,
             "status": task.status,
@@ -270,7 +270,7 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
         "machine": worker.machine,
         "desc": worker.desc,
         "seen": worker.seen,
-        "areas": sorted(worker.areas),
+        "topics": sorted(worker.topics),
     } for worker in sorted(state.workers.values(), key=lambda item: item.name)]
     leases = [{
         "resource": lease.resource,
@@ -284,9 +284,9 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
         "machine": machine,
         "tasks": tasks,
         "todo": todo(state),
-        "areas": {key: {"name": info["name"], "links": dict(info["links"]),
-                        "notes": [_entry(note) for note in info["notes"]]}
-                  for key, info in sorted(state.areas.items())},
+        "topics": {key: {"name": info["name"], "links": dict(info["links"]),
+                         "notes": [_entry(note) for note in info["notes"]]}
+                   for key, info in sorted(state.topics.items())},
         # The parent of each topic that has one (`wl topic-parent`): topic -> parent.
         "topic_parents": dict(sorted(state.topic_parents.items())),
         "workers": workers,
@@ -397,22 +397,22 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .todo-group { border: 1px solid var(--line); border-radius: 11px; background: rgba(14, 22, 35, .85); }
 .todo-group > summary { display: flex; align-items: center; gap: 8px; padding: 10px 13px; cursor: pointer; list-style: none; font-weight: 720; }
 .todo-group > summary::-webkit-details-marker { display: none; }
-.todo-group > summary .area-total { margin-left: auto; }
+.todo-group > summary .topic-total { margin-left: auto; }
 .todo-items { margin: 0; padding: 0 13px 10px; list-style: none; }
 .todo-item { padding: 8px 0; border-top: 1px solid rgba(40, 52, 73, .7); }
 .todo-item a { color: var(--blue); font-weight: 700; text-decoration: none; font-variant-numeric: tabular-nums; }
 .todo-item a:hover { text-decoration: underline; }
 .todo-action { overflow-wrap: anywhere; }
-.todo-area { display: inline-block; padding: 0 7px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 11px; font-weight: 650; vertical-align: 1px; }
+.todo-topic { display: inline-block; padding: 0 7px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 11px; font-weight: 650; vertical-align: 1px; }
 .todo-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.area-link { flex: none; padding: 2px 9px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 12px; font-weight: 650; text-decoration: none; }
-.area-link:hover { background: rgba(52, 105, 145, .2); }
-.area-details { margin: 0 4px 12px; padding: 4px 10px 8px; border: 1px dashed #334158; border-radius: 10px; }
-.area-links { margin: 6px 0; padding-left: 18px; }
-.area-links a { color: var(--blue); font-weight: 650; }
+.topic-link { flex: none; padding: 2px 9px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 12px; font-weight: 650; text-decoration: none; }
+.topic-link:hover { background: rgba(52, 105, 145, .2); }
+.topic-details { margin: 0 4px 12px; padding: 4px 10px 8px; border: 1px dashed #334158; border-radius: 10px; }
+.topic-links { margin: 6px 0; padding-left: 18px; }
+.topic-links a { color: var(--blue); font-weight: 650; }
 .link-remove { padding: 1px 7px; cursor: pointer; font-size: 11px; }
-.area-link-form { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(160px, 2fr) auto; gap: 8px; margin: 8px 0; }
-.area-link-form input { padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
+.topic-link-form { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(160px, 2fr) auto; gap: 8px; margin: 8px 0; }
+.topic-link-form input { padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
 .todo-answer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .quick-answer { padding: 5px 12px; }
 .live-status.on { color: var(--accent-strong); }
@@ -451,17 +451,17 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 8px 2px 12px; }
 h2 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
 .section-count { color: var(--muted); font-size: 12px; }
-.area { margin-bottom: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
-.area > summary { display: flex; align-items: center; gap: 10px; padding: 14px 17px; cursor: pointer; list-style: none; background: rgba(26, 36, 53, .75); }
-.area > summary::-webkit-details-marker, .task > summary::-webkit-details-marker { display: none; }
+.topic { margin-bottom: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
+.topic > summary { display: flex; align-items: center; gap: 10px; padding: 14px 17px; cursor: pointer; list-style: none; background: rgba(26, 36, 53, .75); }
+.topic > summary::-webkit-details-marker, .task > summary::-webkit-details-marker { display: none; }
 .disclosure { width: 14px; color: var(--muted); transition: transform .15s ease; }
 details[open] > summary > .disclosure { transform: rotate(90deg); }
-.area-name { flex: 1; min-width: 0; font-weight: 720; overflow-wrap: anywhere; }
-.area-total { color: var(--muted); font-size: 12px; }
-.area-tasks { padding: 10px; }
-.area.subtopic { margin: 10px 0 0; border-radius: 10px; background: rgba(17, 26, 40, .9); }
-.area.subtopic > summary { padding: 10px 13px; background: rgba(30, 42, 61, .6); }
-.area.subtopic .area-name { font-weight: 680; }
+.topic-name { flex: 1; min-width: 0; font-weight: 720; overflow-wrap: anywhere; }
+.topic-total { color: var(--muted); font-size: 12px; }
+.topic-tasks { padding: 10px; }
+.topic.subtopic { margin: 10px 0 0; border-radius: 10px; background: rgba(17, 26, 40, .9); }
+.topic.subtopic > summary { padding: 10px 13px; background: rgba(30, 42, 61, .6); }
+.topic.subtopic .topic-name { font-weight: 680; }
 .task { border: 1px solid transparent; border-radius: 10px; background: #101824; }
 .task + .task { margin-top: 8px; }
 .task[open] { border-color: var(--line); }
@@ -607,13 +607,13 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     </label>
     <div class="new-item-row">
       <label class="control-label">Topic
-        <input id="new-area" type="text" list="new-area-list" maxlength="60" required autocomplete="off" placeholder="Pick or type a topic (e.g. placeframe/app)">
+        <input id="new-topic" type="text" list="new-topic-list" maxlength="60" required autocomplete="off" placeholder="Pick or type a topic (e.g. placeframe/app)">
       </label>
       <label class="control-label">Priority
         <select id="new-prio"><option value="1">1 · high</option><option value="2" selected>2 · normal</option><option value="3">3 · low</option></select>
       </label>
     </div>
-    <datalist id="new-area-list"></datalist>
+    <datalist id="new-topic-list"></datalist>
     <div id="new-actions" class="reply-actions">
       <button id="new-submit" class="reply-submit" type="submit">Create</button>
       <button id="new-cancel" class="new-cancel" type="button">Cancel</button>
@@ -629,7 +629,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <details id="topics" class="topics">
       <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items by topic</h2><span id="visible-count" class="section-count"></span>
         <span class="bulk"><button id="collapse-all" class="bulk-button" type="button" title="Close the topic list, every topic and every work item">Collapse all</button><button id="expand-all" class="bulk-button" type="button" title="Open the topic list and every topic and subtopic">Expand all</button></span></summary>
-      <div id="areas"></div>
+      <div id="topic-list"></div>
       <p id="no-matches" class="empty" hidden>No work items match the current search and the selected statuses.</p>
     </details>
   </main>
@@ -767,7 +767,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function keepView(fn) {
     const active = document.activeElement;
     const focused = active && active !== document.body && active !== search ? active : null;
-    const anchor = focused || Array.from(document.querySelectorAll('.todo-item, .stat, .panel-summary, .area > summary, .task, .side-section'))
+    const anchor = focused || Array.from(document.querySelectorAll('.todo-item, .stat, .panel-summary, .topic > summary, .task, .side-section'))
       .find(el => el.getBoundingClientRect().bottom > 0);
     const top = anchor ? anchor.getBoundingClientRect().top : 0;
     const selection = focused && 'selectionStart' in focused ? [focused.selectionStart, focused.selectionEnd] : null;
@@ -805,7 +805,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return 'The reply has ' + text.trim().length + ' characters; the limit is ' + TEXT_MAX + '.';
   }
   const DRAFT_EVERY = 5000;
-  const drafts = new Map();       // 'task:N' or 'area:NAME' -> the text in the box
+  const drafts = new Map();       // 'task:N' or 'topic:NAME' -> the text in the box
   const savedDrafts = new Map();  // the same keys -> {text, at} as last saved
 
   function loadDrafts() {
@@ -1331,7 +1331,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
     const fields = node('div', 'fields');
     fields.append(
-      field('Topic', task.topic_path || task.area || 'Unassigned'),
+      field('Topic', task.topic_path || task.topic || 'Unassigned'),
       field('Owner', task.owner || 'Unclaimed'),
       field('Created by', task.created_by),
       field('Depends on', (task.after || []).map(num => '#' + num).join(', ') || 'None'),
@@ -1351,7 +1351,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const notes = notesFor(task).map(note => [note.by, note.text]);
     const thread = threadFor(task).map(message => [message.sender, message.to, message.text]);
     return [
-      task.num, task.title, task.desc, task.area, task.topic_path, task.files, task.status, task.owner,
+      task.num, task.title, task.desc, task.topic, task.topic_path, task.files, task.status, task.owner,
       task.created_by, task.progress, task.result, task.after, notes, thread
     ].flat(3).join(' ').toLowerCase();
   }
@@ -1407,7 +1407,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       remember(details, 'todo:' + group.key, false, () => keepView(packTodo));  // its height changed: balance the columns again
       const summary = node('summary');
       summary.append(node('span', 'disclosure', '▶'), node('span', '', group.title),
-        node('span', 'area-total', String(group.items.length)));
+        node('span', 'topic-total', String(group.items.length)));
       const list = node('ul', 'todo-items');
       group.items.forEach(item => {
         const li = node('li', 'todo-item');
@@ -1417,7 +1417,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         link.title = 'Open the work item with its full status, notes and messages';
         link.addEventListener('click', event => { event.preventDefault(); showTask(item.num); });
         line.append(link);
-        if (item.area) line.append(document.createTextNode(' '), node('span', 'todo-area', item.topic_path || item.area));
+        if (item.topic) line.append(document.createTextNode(' '), node('span', 'todo-topic', item.topic_path || item.topic));
         linkify(line, ' ' + item.action, item.num);
         li.title = item.reason;
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
@@ -1569,7 +1569,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const at = nums.indexOf(task.num);
     document.getElementById('preview-count').textContent = !nums.length ? 'No work items wait for you' :
       (at >= 0 ? (at + 1) + ' of ' + nums.length + ' waiting' : 'Not waiting for you · ' + nums.length + ' waiting');
-    document.getElementById('preview-meta').textContent = 'Topic: ' + (task.topic_path || task.area || 'Unassigned') +
+    document.getElementById('preview-meta').textContent = 'Topic: ' + (task.topic_path || task.topic || 'Unassigned') +
       (findTask(task.num) ? '' : ' · This work item is no longer in the worklog.');
     const next = nextWaiting();
     previewNext.disabled = next === null;
@@ -1634,7 +1634,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     renderStats(currentState.tasks);
     renderTasks();
     // The elements are made once: open the existing ones, too.
-    topicKeys(task).forEach(key => { const group = areaGroups.get(key); if (group) group.el.open = true; });
+    topicKeys(task).forEach(key => { const group = topicGroups.get(key); if (group) group.el.open = true; });
     const made = taskEls.get(num);
     if (made) made.el.open = true;
     const reply = sectionEls.get(num + ':reply');
@@ -1688,9 +1688,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return STATUSES.every(s => shownStatuses.has(s));
   }
 
-  function areaInfo(area) {
-    const areas = (currentState && currentState.areas) || {};
-    const info = areas[String(area || '').trim().toLowerCase()] || {};
+  function topicInfo(topic) {
+    const topics = (currentState && currentState.topics) || {};
+    const info = topics[String(topic || '').trim().toLowerCase()] || {};
     return {links: info.links || {}, notes: Array.isArray(info.notes) ? info.notes : []};
   }
 
@@ -1702,7 +1702,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function linkChip(label, url) {
     const href = safeUrl(url);
     if (!href) return node('span');
-    const link = node('a', 'area-link', '↗ ' + label);
+    const link = node('a', 'topic-link', '↗ ' + label);
     link.href = href;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
@@ -1711,15 +1711,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return link;
   }
 
-  const areaFeedback = new Map();
-  const areaEls = new Map();  // area -> {el, linkForm, url, label, noteForm, textarea, actions, sig}
+  const topicFeedback = new Map();
+  const topicEls = new Map();  // topic -> {el, linkForm, url, label, noteForm, textarea, actions, sig}
 
-  function areaDetails(area, info) {
-    let a = areaEls.get(area);
+  function topicDetails(topic, info) {
+    let a = topicEls.get(topic);
     if (!a) {
-      const el = node('details', 'section area-details');
-      remember(el, 'topicdetails:' + area);
-      const linkForm = node('form', 'area-link-form');
+      const el = node('details', 'section topic-details');
+      remember(el, 'topicdetails:' + topic);
+      const linkForm = node('form', 'topic-link-form');
       const label = node('input');
       label.placeholder = 'Label (e.g. Dashboard)';
       label.maxLength = 60;
@@ -1732,7 +1732,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       linkForm.append(label, url, addLink);
       linkForm.addEventListener('submit', event => {
         event.preventDefault();
-        void areaPost(area, {link: url.value.trim(), label: label.value.trim()}, () => {
+        void topicPost(topic, {link: url.value.trim(), label: label.value.trim()}, () => {
           url.value = '';
           label.value = '';
         });
@@ -1740,22 +1740,22 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const noteForm = node('form', 'reply-form');
       const textarea = node('textarea');
       textarea.maxLength = 4000;
-      textarea.placeholder = 'Add a note for the ' + area + ' topic…';
-      const saved = draftBox('area:' + area, textarea);
+      textarea.placeholder = 'Add a note for the ' + topic + ' topic…';
+      const saved = draftBox('topic:' + topic, textarea);
       const actions = node('div', 'reply-actions');
       noteForm.append(textarea, saved, actions);
       noteForm.addEventListener('submit', event => {
         event.preventDefault();
         if (!textarea.value.trim()) return;
-        void areaPost(area, {note: textarea.value.trim()}, () => {
+        void topicPost(topic, {note: textarea.value.trim()}, () => {
           textarea.value = '';
-          clearDraft('area:' + area);
+          clearDraft('topic:' + topic);
         });
       });
       a = {el: el, linkForm: linkForm, noteForm: noteForm, actions: actions, sig: ''};
-      areaEls.set(area, a);
+      topicEls.set(topic, a);
     }
-    const sig = JSON.stringify([info, areaFeedback.get(area) || null]);
+    const sig = JSON.stringify([info, topicFeedback.get(topic) || null]);
     if (a.sig === sig) return a.el;
     a.sig = sig;
     const summary = node('summary', 'section-title');
@@ -1763,9 +1763,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       node('span', '', 'Topic details · ' + Object.keys(info.links).length + ' links · ' + info.notes.length + ' notes'));
     const parts = [summary, node('p', 'section-hint',
       'Web pages and notes for the whole topic, shared with every agent. Agents add links with: wl topic ' +
-      area + ' --link URL --label NAME')];
+      topic + ' --link URL --label NAME')];
     if (Object.keys(info.links).length) {
-      const links = node('ul', 'area-links');
+      const links = node('ul', 'topic-links');
       Object.entries(info.links).forEach(([label, url]) => {
         const li = node('li');
         const href = safeUrl(url);
@@ -1774,7 +1774,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         const remove = node('button', 'link-remove', 'Remove');
         remove.type = 'button';
         remove.addEventListener('click', () => {
-          if (window.confirm('Remove the link "' + label + '" from ' + area + '?')) void areaPost(area, {unlink: label});
+          if (window.confirm('Remove the link "' + label + '" from ' + topic + '?')) void topicPost(topic, {unlink: label});
         });
         li.append(link, node('span', 'note-meta', ' ' + url + ' '), remove);
         links.append(li);
@@ -1784,7 +1784,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     parts.push(a.linkForm, a.noteForm);
     const addNote = node('button', 'reply-submit', 'Add note');
     addNote.type = 'submit';
-    const feedback = areaFeedback.get(area);
+    const feedback = topicFeedback.get(topic);
     a.actions.replaceChildren(addNote,
       node('p', 'reply-status' + (feedback ? ' ' + feedback.kind : ''), feedback ? feedback.text : ''));
     if (info.notes.length) {
@@ -1803,29 +1803,29 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return a.el;
   }
 
-  async function areaPost(area, fields, onSuccess) {
+  async function topicPost(topic, fields, onSuccess) {
     try {
-      const response = await fetch('area' + window.location.search, {
+      const response = await fetch('topic' + window.location.search, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(Object.assign({area: area}, fields))
+        body: JSON.stringify(Object.assign({topic: topic}, fields))
       });
       const data = await readJson(response);
       if (!response.ok || !data.ok) throw new Error(data.text || ('Topic request returned HTTP ' + response.status));
       if (onSuccess) onSuccess();
-      areaFeedback.set(area, {kind: 'success', text: 'Saved.'});
+      topicFeedback.set(topic, {kind: 'success', text: 'Saved.'});
     } catch (error) {
-      areaFeedback.set(area, {kind: 'error', text: 'Failed: ' + (error instanceof Error ? error.message : String(error)) +
+      topicFeedback.set(topic, {kind: 'error', text: 'Failed: ' + (error instanceof Error ? error.message : String(error)) +
         ' (your text is kept)'});
     }
     await refresh();
   }
 
-  const areaGroups = new Map();  // topic path key -> {el, list, sig}: a topic's box in the task list
+  const topicGroups = new Map();  // topic path key -> {el, list, sig}: a topic's box in the task list
 
   // A work item's topic as a path, in parts: ['placeframe', 'app'] (topic app, below placeframe).
   function topicParts(task) {
-    const path = String(task.topic_path || task.area || '').trim();
+    const path = String(task.topic_path || task.topic || '').trim();
     return path ? path.split('/').map(part => part.trim()).filter(Boolean) : [];
   }
 
@@ -1866,27 +1866,27 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function topicBox(topic) {
-    let g = areaGroups.get(topic.key);
+    let g = topicGroups.get(topic.key);
     if (!g) {
-      const details = node('details', topic.depth ? 'area subtopic' : 'area');
+      const details = node('details', topic.depth ? 'topic subtopic' : 'topic');
       remember(details, 'topic:' + topic.key);
-      g = {el: details, list: node('div', 'area-tasks'), sig: ''};
-      areaGroups.set(topic.key, g);
+      g = {el: details, list: node('div', 'topic-tasks'), sig: ''};
+      topicGroups.set(topic.key, g);
     }
-    const info = areaInfo(topic.name);
+    const info = topicInfo(topic.name);
     const own = topic.tasks.length;
     const sig = JSON.stringify([info.links, topic.total, own, topic.path]);
     let summary = g.el.firstChild && g.el.firstChild.tagName === 'SUMMARY' ? g.el.firstChild : null;
     if (!summary || g.sig !== sig) {
       summary = node('summary');
-      summary.append(node('span', 'disclosure', '▶'), node('span', 'area-name', topic.path || 'Unassigned'));
+      summary.append(node('span', 'disclosure', '▶'), node('span', 'topic-name', topic.path || 'Unassigned'));
       Object.entries(info.links).forEach(([label, url]) => summary.append(linkChip(label, url)));
       const subs = topic.total - own;
-      summary.append(node('span', 'area-total', countText(topic.total) +
+      summary.append(node('span', 'topic-total', countText(topic.total) +
         (subs && own ? ' (' + own + ' here, ' + subs + ' in subtopics)' : '')));
       g.sig = sig;
     }
-    const children = (topic.name ? [areaDetails(topic.name, info)] : [])
+    const children = (topic.name ? [topicDetails(topic.name, info)] : [])
       .concat(topic.tasks.sort((a, b) => Number(a.num) - Number(b.num)).map(listNode))
       .concat(sortedTopics(topic.children).map(child => topicBox(child)));
     reconcile(g.list, children);
@@ -1903,16 +1903,16 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const holding = num => { const t = taskEls.get(num); return num !== previewNum && !!(t && active && t.el.contains(active)); };
     const visible = tasks.filter(task => holding(task.num) ||
       (statusShown(task) && (!query || searchText(task).includes(query))));
-    const areas = document.getElementById('areas');
+    const list = document.getElementById('topic-list');
     const noMatches = document.getElementById('no-matches');
     document.getElementById('visible-count').textContent = visible.length + ' of ' + tasks.length + ' shown';
     noMatches.hidden = !(tasks.length && !visible.length);
     if (!tasks.length) {
-      areas.replaceChildren(empty('No work items in this worklog.'));
+      list.replaceChildren(empty('No work items in this worklog.'));
       return;
     }
     const tops = sortedTopics(topicTree(visible).children);
-    reconcile(areas, tops.map(topic => topicBox(topic)));
+    reconcile(list, tops.map(topic => topicBox(topic)));
   }
 
   // The panels in the page HTML: closed until the user opens them.
@@ -1939,8 +1939,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       });
       stored.topics = false;
     });
-    areaGroups.forEach(g => { g.el.open = false; });
-    areaEls.forEach(a => { a.el.open = false; });
+    topicGroups.forEach(g => { g.el.open = false; });
+    topicEls.forEach(a => { a.el.open = false; });
     taskEls.forEach((t, num) => { if (num !== previewNum) t.el.open = false; });
     sectionEls.forEach((el, id) => { if (Number(id.split(':')[0]) !== previewNum) el.open = isOpen('task:' + id, sectionDefault(id)); });
     topicsPanel.open = false;
@@ -1950,12 +1950,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function expandAll() {
     const keys = new Set();
     ((currentState && currentState.tasks) || []).forEach(task => topicKeys(task).forEach(key => keys.add(key)));
-    areaGroups.forEach((g, key) => keys.add(key));
+    topicGroups.forEach((g, key) => keys.add(key));
     changeOpen(stored => {
       stored.topics = true;
       keys.forEach(key => { stored['topic:' + key] = true; });
     });
-    areaGroups.forEach(g => { g.el.open = true; });
+    topicGroups.forEach(g => { g.el.open = true; });
     topicsPanel.open = true;
   }
 
@@ -2043,9 +2043,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       item.append(node('div', 'worker-name', worker.name));
       item.append(node('div', 'item-meta', (worker.machine || 'Unknown machine') + ' · Seen ' + formatTime(worker.seen)));
       if (worker.desc) item.append(node('p', 'worker-desc', worker.desc));
-      if (worker.areas && worker.areas.length) {
+      if (worker.topics && worker.topics.length) {
         const tags = node('div', 'tags');
-        worker.areas.forEach(area => tags.append(node('span', 'tag', area)));
+        worker.topics.forEach(topic => tags.append(node('span', 'tag', topic)));
         item.append(tags);
       }
       container.append(item);
@@ -2101,7 +2101,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderWorkers(Array.isArray(data.workers) ? data.workers : []);
       renderLeases(Array.isArray(data.leases) ? data.leases : []);
       renderHistory(Array.isArray(data.history) ? data.history : []);
-      renderAreaList(data);
+      renderTopicList(data);
     });
     if (!hashHandled) {
       hashHandled = true;
@@ -2118,22 +2118,22 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const newForm = document.getElementById('new-item-form');
   const newTitle = document.getElementById('new-title');
   const newDesc = document.getElementById('new-desc');
-  const newArea = document.getElementById('new-area');
+  const newTopic = document.getElementById('new-topic');
   const newPrio = document.getElementById('new-prio');
   const newSubmit = document.getElementById('new-submit');
   const newStatus = document.getElementById('new-status');
-  let areaListSig = '';
+  let topicListSig = '';
 
-  function renderAreaList(data) {
+  function renderTopicList(data) {
     const names = new Set();
-    (Array.isArray(data.tasks) ? data.tasks : []).forEach(t => { if (t.area) names.add(t.topic_path || t.area); });
-    Object.values(data.areas || {}).forEach(info => { if (info && info.name) names.add(info.name); });
+    (Array.isArray(data.tasks) ? data.tasks : []).forEach(t => { if (t.topic) names.add(t.topic_path || t.topic); });
+    Object.values(data.topics || {}).forEach(info => { if (info && info.name) names.add(info.name); });
     Object.values(data.topic_parents || {}).forEach(parent => { if (typeof parent === 'string') names.add(parent); });
     const sorted = Array.from(names).sort((a, b) => a.localeCompare(b));
     const sig = JSON.stringify(sorted);
-    if (sig === areaListSig) return;
-    areaListSig = sig;
-    document.getElementById('new-area-list').replaceChildren(...sorted.map(name => {
+    if (sig === topicListSig) return;
+    topicListSig = sig;
+    document.getElementById('new-topic-list').replaceChildren(...sorted.map(name => {
       const option = node('option');
       option.value = name;
       return option;
@@ -2169,15 +2169,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   async function createItem() {
     const title = newTitle.value.trim();
-    const area = newArea.value.trim();
+    const topic = newTopic.value.trim();
     const desc = newDesc.value.trim();
     if (!title) { setNewStatus('error', 'Type a title.'); newTitle.focus(); return; }
-    if (!area) { setNewStatus('error', 'Type or pick a topic.'); newArea.focus(); return; }
-    if (title.length > 200 || area.length > 60 || desc.length > 4000) {
+    if (!topic) { setNewStatus('error', 'Type or pick a topic.'); newTopic.focus(); return; }
+    if (title.length > 200 || topic.length > 60 || desc.length > 4000) {
       setNewStatus('error', 'Title: at most 200 characters. Topic: at most 60. Description: at most 4000.');
       return;
     }
-    const fields = [newTitle, newDesc, newArea, newPrio, newSubmit];
+    const fields = [newTitle, newDesc, newTopic, newPrio, newSubmit];
     fields.forEach(f => { f.disabled = true; });
     setNewStatus('', 'Creating…');
     let created = null;
@@ -2185,19 +2185,19 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const response = await fetch('add' + window.location.search, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({title: title, desc: desc, area: area, prio: Number(newPrio.value)})
+        body: JSON.stringify({title: title, desc: desc, topic: topic, prio: Number(newPrio.value)})
       });
       const data = await readJson(response);
       if (!response.ok || !data.ok) throw new Error(data.text || ('Add request returned HTTP ' + response.status));
       created = typeof data.num === 'number' ? data.num : null;
       newTitle.value = '';
       newDesc.value = '';
-      newArea.value = '';
+      newTopic.value = '';
       newPrio.value = '2';
       clearDraft('new:item');
       clearDraft('new:title');
-      setNewStatus('success', 'Work item ' + (created !== null ? '#' + created + ' ' : '') + 'created in ' + area +
-        '; an idle ' + area + ' agent gets it within a few minutes.');
+      setNewStatus('success', 'Work item ' + (created !== null ? '#' + created + ' ' : '') + 'created in ' + topic +
+        '; an idle ' + topic + ' agent gets it within a few minutes.');
     } catch (error) {
       setNewStatus('error', 'Not created: ' + (error instanceof Error ? error.message : String(error)) + ' (your text is kept)');
     } finally {

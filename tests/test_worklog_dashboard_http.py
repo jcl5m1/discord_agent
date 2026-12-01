@@ -28,7 +28,7 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
                 return web.Response(status=302, headers={"Location": "https://docs.google.com/document/d/x/edit"})
             if request.path == "/":
                 return web.Response(text="<html>worklog</html>", content_type="text/html")
-            if request.path in ("/reply", "/drop", "/area", "/add"):
+            if request.path in ("/reply", "/drop", "/topic", "/area", "/add"):
                 self.replies.append((request.headers.get("Content-Type"), await request.json()))
                 return web.json_response({"ok": True, "text": "sent"})
             return web.json_response({"tasks": [], "echo": request.query.get("echo")})
@@ -48,6 +48,7 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
         self.upstream.app.router.add_get("/file", upstream)
         self.upstream.app.router.add_post("/reply", upstream)
         self.upstream.app.router.add_post("/drop", upstream)
+        self.upstream.app.router.add_post("/topic", upstream)
         self.upstream.app.router.add_post("/area", upstream)
         self.upstream.app.router.add_post("/add", upstream)
         await self.upstream.start_server()
@@ -105,13 +106,16 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["Location"], "https://docs.google.com/document/d/x/edit")
         self.assertEqual(self.requests, [("/file", "good-token", "path=a.md")])
 
-    async def test_area_forwards_json_body(self):
-        response = await self.client.post("/agents/_worklog/good-token/area", json={"area": "x", "note": "hi"})
+    async def test_topic_forwards_json_body(self):
+        response = await self.client.post("/agents/_worklog/good-token/topic", json={"topic": "x", "note": "hi"})
         self.assertEqual(response.status, 200)
-        self.assertEqual(self.requests, [("/area", "good-token", "")])
+        self.assertEqual(self.requests, [("/topic", "good-token", "")])
+        response = await self.client.post("/agents/_worklog/good-token/area", json={"area": "x", "note": "hi"})
+        self.assertEqual(response.status, 200)  # the old path still works
+        self.assertEqual(self.requests[-1], ("/area", "good-token", ""))
 
     async def test_add_forwards_json_body_and_token(self):
-        body = {"title": "Fix it", "desc": "", "area": "mapper", "prio": 2}
+        body = {"title": "Fix it", "desc": "", "topic": "mapper", "prio": 2}
         response = await self.client.post("/agents/_worklog/good-token/add", json=body)
         self.assertEqual(response.status, 200)
         self.assertEqual(self.requests, [("/add", "good-token", "")])
