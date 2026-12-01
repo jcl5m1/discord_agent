@@ -20,12 +20,13 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import discord
 
 from . import config, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, uptime, usage, workdirs
-from .worklog_service import WorklogService
+from .worklog_service import REMIND_AT, WorklogService
 from .instances import Instance, InstanceManager, normalize_workdir
 from .pending import PendingTurn, PendingTurns
 from .providers.base import SessionInfo, TurnControl, get_provider, provider_names
@@ -1465,6 +1466,35 @@ def _snowflake_time(message_id: str | int | None) -> float | None:
 _BOOT = time.time()
 
 
+# A check-in reminder queued as its own turn is re-checked when that turn
+# starts: the item may be done or checked in on while the reminder waited.
+_CHECKIN_REMINDER = re.compile(r"Check in on #(\d+)")
+
+
+def _checkin_reminder_stale(worker: str, num: int, now: float | None = None) -> str | None:
+    """Why a queued check-in reminder no longer needs a turn; None if it still does."""
+    if worklog is None or not worklog.ready.is_set():
+        return None
+    now = time.time() if now is None else now
+    task = worklog.state.tasks.get(num)
+    if task is None or task.owner != worker or task.status != "claimed":
+        return f"#{num} is no longer claimed by {worker}"
+    if now - task.checkin_at < REMIND_AT:
+        return f"#{num} was checked in on meanwhile"
+    return None
+
+
+async def _reminder_turn(
+    worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
+) -> None:
+    ran = await on_message_simple(channel, prompt, skip_if=lambda: _checkin_reminder_stale(worker, num))
+    if not ran:
+        await _discord_cosmetic(
+            anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
+            f"obsolete check-in reminder for #{num}",
+        )
+
+
 async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     """Hand a worklog message to the agent: into its running turn, or as a new turn."""
     inst = _instance_for_worker(worker)
@@ -1483,7 +1513,12 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         shown = shown[:DISCORD_MSG_LIMIT - 60] + f"… ({len(text)} characters; the agent has all of it)"
     anchor = await channel.send(shown)
     log.info("[%s] worklog message from %s delivered", inst.name, sender)
-    if not _steer(inst, anchor, prompt):
+    if _steer(inst, anchor, prompt):
+        return
+    if sender == "harness" and (match := _CHECKIN_REMINDER.match(text)):
+        asyncio.get_running_loop().create_task(
+            _reminder_turn(worker, int(match.group(1)), channel, prompt, anchor))
+    else:
         asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
 
 
@@ -2354,19 +2389,33 @@ def _busy_notice(inst: Instance, *, steered: bool) -> str | None:
             f"to go now, {how}.")
 
 
-async def on_message_simple(channel: discord.TextChannel, prompt: str) -> None:
+async def on_message_simple(
+    channel: discord.TextChannel,
+    prompt: str,
+    *,
+    skip_if: Callable[[], str | None] | None = None,
+) -> bool:
+    """Run one turn for a prompt. False when skip_if found the turn obsolete.
+
+    skip_if runs after the channel lock and a global slot are held — the moment
+    the turn would really start — and returns why the turn is no longer needed.
+    """
     global _last_channel_id
     inst = store.get(channel.id)
     if inst is None:
-        return
+        return False
     _last_channel_id = channel.id
     if wa:
         _wa_task(wa.send_text(inst, f"💬 (Discord prompt):\n{prompt}"))
     async with _channel_lock(channel.id):
         async with _global_semaphore:
+            if skip_if is not None and (obsolete := skip_if()):
+                log.info("[%s] turn skipped: %s", inst.name, obsolete)
+                return False
             async with channel.typing():
                 status_msg = await asyncio.wait_for(channel.send("🤔 …"), DISCORD_REPLY_TIMEOUT)
                 await _run_turn_recovering(inst, prompt, status_msg)
+    return True
 
 
 async def fire_trigger(trig: triggers.Trigger, event: dict) -> dict:
