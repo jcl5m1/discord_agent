@@ -24,7 +24,7 @@ from pathlib import Path
 
 import discord
 
-from . import config, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, uptime, workdirs
+from . import config, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, uptime, usage, workdirs
 from .worklog_service import WorklogService
 from .instances import Instance, InstanceManager, normalize_workdir
 from .pending import PendingTurn, PendingTurns
@@ -221,6 +221,61 @@ async def setup_hook() -> None:
             log.exception("whatsapp bridge failed to start; continuing Discord-only")
             wa = None
     asyncio.get_running_loop().create_task(_heartbeat_loop())
+    asyncio.get_running_loop().create_task(_usage_loop())
+
+
+def _usage_providers() -> list[str]:
+    """Providers worth sampling: those a live instance uses, plus the configured ones."""
+    names = {config.DEFAULT_PROVIDER}
+    if config.SECONDARY_PROVIDER:
+        names.add(config.SECONDARY_PROVIDER)
+    for inst in store.all():
+        if inst.stopped:
+            continue
+        names.add(inst.provider)
+        if settings := _secondary_settings(inst):
+            names.add(settings[0])
+    return sorted(names)
+
+
+_usage_failures: dict[str, str] = {}
+
+
+async def _usage_loop() -> None:
+    """Sample each provider's quota report, so the dashboard can show usage and
+    estimate when a limit is hit (harness/usage.py)."""
+    while True:
+        for name in _usage_providers():
+            try:
+                text = await get_provider(name).usage()
+            except Exception as e:
+                msg = str(e)[:300]
+                if _usage_failures.get(name) != msg:
+                    log.warning("usage sample for %s failed: %s", name, msg)
+                _usage_failures[name] = msg
+                usage.record(name, "", error=msg)
+                continue
+            _usage_failures.pop(name, None)
+            usage.record(name, text)
+        await asyncio.sleep(config.USAGE_SAMPLE_EVERY)
+
+
+def _dashboard_usage() -> dict:
+    """The 'Models & usage' section of the dashboard (worklog_service)."""
+    gate = limits.gate()
+    instances = []
+    for inst in sorted(store.all(), key=lambda i: i.name.lower()):
+        if inst.stopped:
+            continue
+        instances.append({
+            "name": inst.name,
+            "provider": inst.provider,
+            "model": _model_label(inst),
+            "secondary": _secondary_label(inst),
+            # Fallback is active while the Claude gate holds and a secondary exists.
+            "fallback": bool(inst.provider == "claude" and gate and _secondary_settings(inst)),
+        })
+    return {"gate": gate, "instances": instances, "providers": usage.provider_summaries()}
 
 
 def _wa_task(coro) -> None:
@@ -1094,7 +1149,7 @@ async def on_ready() -> None:
     if config.WORKLOG_ENABLED and worklog is None and (g := client.get_guild(config.GUILD_ID)):
         worklog = WorklogService(
             client, _worklog_deliver, _worklog_notify, _worklog_idle_for, _worklog_active,
-            on_update=_worklog_update, activity=_worklog_activity,
+            on_update=_worklog_update, activity=_worklog_activity, usage=_dashboard_usage,
         )
         asyncio.get_running_loop().create_task(_start_worklog(g))
     elif worklog is not None and worklog.ready.is_set():

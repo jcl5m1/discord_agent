@@ -104,6 +104,18 @@ class RecordTests(unittest.TestCase):
         self.assertIsNone(limits.resume_at())
         self.assertTrue(limits.pending())  # the resumer still has to run it
 
+    def test_gate_reports_the_reset_and_whether_it_is_known(self):
+        now = time.time()
+        self.assertIsNone(limits.gate(now))
+        at = limits.hit(now + 600, 1, "a", "build the map", now=now)
+        self.assertEqual(limits.gate(now), {"resume_at": at, "known": True})
+        limits.hit(None, 2, "b", "other", now=now)  # unknown reset keeps the known one
+        self.assertEqual(limits.gate(now), {"resume_at": at, "known": True})
+        self.assertIsNone(limits.gate(at + 1))  # the gate has ended
+        limits.take()
+        limits.hit(None, 1, "a", "x", now=now)
+        self.assertEqual(limits.gate(now), {"resume_at": now + limits.RETRY_UNKNOWN, "known": False})
+
 
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
     def test_fable_alias_selects_fable_5_2(self):

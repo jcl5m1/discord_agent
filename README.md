@@ -447,7 +447,13 @@ provides it, so sessions don't each build their own.
   It posts to `add` and makes an open work item created by the user; the harness then
   offers it to an idle agent of that topic.
   The status chips filter the list (default: open and blocked; tap to toggle,
-  tap Total for all). Search and worker/lease summaries are included. **Live updates:**
+  tap Total for all). Search and worker/lease summaries are included. A **Models & usage**
+  panel lists each instance's active provider and model — with a 🔀 and the secondary
+  model while a Claude usage limit has switched the instance to it — and each provider's
+  quota windows: percent used, when the window resets, and an estimate of when it reaches
+  its limit. The bot samples each provider's quota report every 10 minutes
+  (`USAGE_SAMPLE_EVERY`) into `data/usage_samples.jsonl`; the estimate extrapolates the
+  last 24 hours of samples. **Live updates:**
   the page listens on a server-sent event stream (`events`) and, after each worklog
   change, gets the new state and changes only the parts that changed. It never moves
   the text box that has the focus, and it keeps the view in place. A reply or note

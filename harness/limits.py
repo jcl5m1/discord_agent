@@ -90,6 +90,15 @@ def resume_at(now: float | None = None) -> float | None:
     return at if at and at > (now or time.time()) else None
 
 
+def gate(now: float | None = None) -> dict | None:
+    """The account gate, if Claude turns must wait now: {"resume_at", "known"}."""
+    data = _load()
+    at = data.get("resume_at")
+    if not at or at <= (now or time.time()):
+        return None
+    return {"resume_at": at, "known": bool(data.get("known"))}
+
+
 def take(channel_id: int | None = None, clear_gate: bool = True) -> dict[int, dict]:
     """The cut-off turns to resume (all, or one channel's), and forget them."""
     data = _load()

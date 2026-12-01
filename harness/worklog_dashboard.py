@@ -355,6 +355,7 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .live-meta { min-width: 210px; text-align: right; color: var(--muted); font-size: 12px; }
 .live-dot { display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px rgba(112, 215, 189, .6); }
 .machine { margin-bottom: 6px; color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
+.usage-line { margin-top: 6px; }
 .controls {
   display: grid;
   grid-template-columns: minmax(220px, 1fr) auto auto auto;
@@ -567,6 +568,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <div class="live-meta">
     <div class="machine"><span class="live-dot"></span><span id="machine">Machine: —</span></div>
     <div id="generated">Waiting for state</div>
+    <div id="usage-line" class="usage-line"></div>
   </div>
 </header>
 <details id="todo" class="todo" aria-label="Work items for you" hidden>
@@ -632,6 +634,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     </details>
   </main>
   <aside class="aside">
+    <details id="side-usage" class="side-section">
+      <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Models &amp; usage</h2><span id="usage-count" class="section-count"></span></summary>
+      <div id="usage"></div>
+    </details>
     <details id="side-workers" class="side-section">
       <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Workers</h2><span id="worker-count" class="section-count"></span></summary>
       <div id="workers"></div>
@@ -1915,7 +1921,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function initPanels() {
     remember(document.getElementById('todo'), 'todo', false, () => keepView(packTodo));
     remember(topicsPanel, 'topics');
-    ['workers', 'leases', 'history'].forEach(name => remember(document.getElementById('side-' + name), 'side:' + name));
+    ['usage', 'workers', 'leases', 'history'].forEach(name => remember(document.getElementById('side-' + name), 'side:' + name));
     const bulk = (id, fn) => document.getElementById(id).addEventListener('click', event => {
       event.preventDefault();  // a button in the summary: do not also toggle the list
       event.stopPropagation();
@@ -1951,6 +1957,76 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     });
     areaGroups.forEach(g => { g.el.open = true; });
     topicsPanel.open = true;
+  }
+
+  // "2h05m" / "35m" / "3d" for a duration in seconds.
+  function fmtIn(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return null;
+    if (seconds < 3600) return Math.max(1, Math.round(seconds / 60)) + 'm';
+    if (seconds < 86400) return Math.floor(seconds / 3600) + 'h' + String(Math.round((seconds % 3600) / 60)).padStart(2, '0') + 'm';
+    return Math.round(seconds / 8640) / 10 + 'd';
+  }
+
+  function renderUsage(usage) {
+    if (!changed('usage', usage)) return;
+    const container = document.getElementById('usage');
+    container.replaceChildren();
+    const line = document.getElementById('usage-line');
+    line.textContent = '';
+    if (!usage) {
+      document.getElementById('usage-count').textContent = '0';
+      container.append(empty('No usage data: this machine\'s bot does not report it yet.'));
+      return;
+    }
+    const gate = usage.gate || null;
+    const providers = Array.isArray(usage.providers) ? usage.providers : [];
+    const instances = Array.isArray(usage.instances) ? usage.instances : [];
+    document.getElementById('usage-count').textContent = String(providers.length);
+    if (gate && gate.resume_at) {
+      line.textContent = '⏸️ Claude limited · runs again ' + formatTime(gate.resume_at);
+      const item = node('div', 'worker');
+      item.append(node('div', 'worker-name', '⏸️ Claude usage limit'));
+      item.append(node('div', 'item-meta', 'Turns run again at ' + formatTime(gate.resume_at) +
+        (gate.known ? '' : ' (the reset time is a guess)')));
+      container.append(item);
+    } else if (providers.length) {
+      const main = providers.find(p => p.provider === 'claude') || providers[0];
+      const worst = (main.windows || []).reduce((a, b) => (a === null || b.used_pct > a.used_pct ? b : a), null);
+      if (worst) {
+        let text = main.provider + ' · ' + worst.label + ': ' + worst.used_pct + '% used';
+        const eta = worst.limit_at ? worst.limit_at - Date.now() / 1000 : null;
+        if (eta && eta > 0 && eta < 1209600) text += ' · est. limit in ' + fmtIn(eta);
+        else if (worst.resets) text += ' · resets ' + worst.resets;
+        line.textContent = text;
+      }
+    }
+    providers.forEach(provider => {
+      const item = node('div', 'worker');
+      item.append(node('div', 'worker-name', provider.provider));
+      (provider.windows || []).forEach(w => {
+        let text = w.label + ': ' + w.used_pct + '% used';
+        if (w.resets) text += ' · resets ' + w.resets;
+        const eta = w.limit_at ? w.limit_at - Date.now() / 1000 : null;
+        if (eta && eta > 0 && eta < 1209600) text += ' · est. limit in ' + fmtIn(eta);
+        item.append(node('div', 'item-meta', text));
+      });
+      if (provider.error) item.append(node('div', 'item-meta', 'Last sample failed: ' + provider.error));
+      if (!(provider.windows || []).length && !provider.error && provider.raw)
+        item.append(node('div', 'item-meta', provider.raw));
+      if (provider.sampled_at) item.append(node('div', 'item-meta', 'Sampled ' + formatTime(provider.sampled_at)));
+      container.append(item);
+    });
+    instances.forEach(inst => {
+      const item = node('div', 'worker');
+      item.append(node('div', 'worker-name', (inst.fallback ? '🔀 ' : '') + inst.name));
+      const parts = [inst.provider + '/' + inst.model];
+      if (inst.fallback) parts.push('on secondary ' + inst.secondary + ' until the reset');
+      else if (inst.secondary && inst.secondary !== 'off') parts.push('fallback: ' + inst.secondary);
+      item.append(node('div', 'item-meta', parts.join(' · ')));
+      container.append(item);
+    });
+    if (!providers.length && !instances.length && !gate)
+      container.append(empty('No usage samples yet; the first one lands within 10 minutes of a bot restart.'));
   }
 
   function renderWorkers(workers) {
@@ -2021,6 +2097,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderStats(Array.isArray(data.tasks) ? data.tasks : []);
       renderTasks();
       renderPreview();
+      renderUsage(data.usage || null);
       renderWorkers(Array.isArray(data.workers) ? data.workers : []);
       renderLeases(Array.isArray(data.leases) ? data.leases : []);
       renderHistory(Array.isArray(data.history) ? data.history : []);

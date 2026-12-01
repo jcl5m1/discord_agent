@@ -80,15 +80,18 @@ class WorklogService:
         active: Callable[[str], bool] | None = None,
         on_update: Callable[[int, dict], Awaitable[None]] | None = None,
         activity: Callable[[str], str | None] | None = None,
+        usage: Callable[[], dict] | None = None,
     ):
         """deliver(worker, sender, text) hands a message to that worker's agent;
         notify(worker, text) posts a line in that worker's Discord channel;
         idle_for(worker) is how long that worker's agent has been idle, in seconds
         (None: busy, stopped, or not one to offer work to). active(worker) is true
         while its provider process still exists. on_update(request id, request) runs
-        this machine's part of an `/update all` request."""
+        this machine's part of an `/update all` request. usage() supplies the
+        dashboard's "Models & usage" data."""
         self.on_update = on_update
         self.activity = activity  # activity(worker): its active turn, for `wl status`
+        self.usage = usage
         self.idle_for = idle_for
         self.active = active
         self._offers: dict[int, tuple[str, float]] = {}  # task -> (worker, when) it was last offered
@@ -542,9 +545,13 @@ class WorklogService:
     async def _dashboard_state(self, request: web.Request) -> web.Response:
         if not self._dashboard_authorized(request):
             return web.json_response({"error": "bad worklog token"}, status=403)
-        return web.json_response(
-            worklog_dashboard.snapshot(self.state, self.machine), headers={"Cache-Control": "no-store"}
-        )
+        data = worklog_dashboard.snapshot(self.state, self.machine)
+        if self.usage is not None:
+            try:
+                data["usage"] = self.usage()
+            except Exception:
+                log.exception("worklog: usage data for the dashboard failed")
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
 
     @staticmethod
     def _dashboard_user(request: web.Request) -> str:
