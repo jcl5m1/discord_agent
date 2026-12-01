@@ -150,6 +150,8 @@ class LoginSession:
         if not self.url:
             self.cancel()
             await self.proc.wait()
+            if self._reader:
+                await self._reader  # the CLI may have exited before its output was read
             tail = self.output.strip()[-300:] or "no output"
             raise LoginError(f"{self.name} login didn't give a sign-in link: {tail}")
 
