@@ -309,8 +309,26 @@ class AnswerTests(unittest.TestCase):
         html = page()
         self.assertIn("label: 'Send OK', text: 'OK, go ahead.'", html)
         self.assertIn("label: 'Done', text: 'Done: I ran the command.", html)
-        self.assertIn("} else if (quick && QUICK[quick.answer]) {\n      buttons.push(quickButton(", html)
+        self.assertIn("} else if (quick && QUICK[quick.answer]) {\n      const extra = quickInput(", html)
         self.assertIn("if (QUICK[item.answer]) {", html)
+
+    def test_quick_answers_take_an_optional_note(self):
+        html = page()
+        # A small text input next to each one-tap button, kept as a per-item draft.
+        self.assertIn("function quickInput(num, quick)", html)
+        self.assertIn("draftBox('quick:' + num, input)", html)
+        self.assertIn("const note = extra ? extra.value.trim() : '';", html)
+        # Empty note: the canned text goes unchanged (one tap as before).
+        self.assertIn("const text = note ? quick.text + ' ' + note : quick.text;", html)
+        # A note that makes the reply too long stops the send and is kept.
+        self.assertIn("if (overLimit(text)) {  // the note is too long: keep it, send nothing", html)
+        # After a send the note is cleared with its draft.
+        self.assertIn("if (note && extra) { extra.value = ''; clearDraft('quick:' + num); }", html)
+        # Both places with a one-tap button have the input: the to-do row and the reply form.
+        self.assertIn("const extra = quickInput(item.num, QUICK[item.answer]);", html)
+        self.assertIn("const extra = quickInput(task.num, QUICK[quick.answer]);", html)
+        self.assertIn("buttons.push(extra, quickButton(task.num, task.owner, quick.answer, null, extra));", html)
+        self.assertIn(".quick-extra {", html)
 
 
 class AnsweredTests(unittest.TestCase):

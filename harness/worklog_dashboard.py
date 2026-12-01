@@ -415,6 +415,8 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .topic-link-form input { padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
 .todo-answer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .quick-answer { padding: 5px 12px; }
+.quick-extra { flex: 1 1 150px; min-width: 130px; max-width: 340px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
+.quick-extra::placeholder { color: #718299; }
 .live-status.on { color: var(--accent-strong); }
 .live-status.off { color: var(--amber); }
 .draft-saved { min-height: 14px; color: var(--muted); font-size: 11px; }
@@ -1058,7 +1060,21 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return null;
   }
 
-  function quickButton(num, owner, answer, onStatus) {
+  // The optional note next to a one-tap answer ("OK, but only for X"). Its text is a
+  // draft ('quick:N'), so a reload or a live update does not lose it. Empty: the
+  // button sends just its canned text, one tap as before.
+  function quickInput(num, quick) {
+    const input = node('input', 'quick-extra');
+    input.type = 'text';
+    input.autocomplete = 'off';
+    input.placeholder = 'optional note, sent along (e.g. "but only for X")';
+    input.title = 'Optional: a note ' + quick.label + ' sends along with "' + quick.text + '"';
+    input.setAttribute('aria-label', 'Optional note for ' + quick.label + ' on work item #' + num);
+    draftBox('quick:' + num, input);
+    return input;
+  }
+
+  function quickButton(num, owner, answer, onStatus, extra) {
     const quick = QUICK[answer];
     const button = node('button', 'reply-submit quick-answer', quick.label);
     button.type = 'button';
@@ -1067,17 +1083,25 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     button.addEventListener('click', async event => {
       event.preventDefault();
       event.stopPropagation();
+      const note = extra ? extra.value.trim() : '';
+      const text = note ? quick.text + ' ' + note : quick.text;
+      if (overLimit(text)) {  // the note is too long: keep it, send nothing
+        replyFeedback.set(num, {kind: 'error', text: limitText(text)});
+        if (onStatus) onStatus(replyFeedback.get(num));
+        return;
+      }
       button.disabled = true;
       replyPending.add(num);
       try {
         const response = await fetch('reply' + window.location.search, {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({task: num, text: quick.text})
+          body: JSON.stringify({task: num, text: text})
         });
         const data = await readJson(response);
         if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
-        replyFeedback.set(num, {kind: 'success', text: '"' + quick.text + '" sent to ' + owner + '.'});
+        replyFeedback.set(num, {kind: 'success', text: '"' + text + '" sent to ' + owner + '.'});
+        if (note && extra) { extra.value = ''; clearDraft('quick:' + num); }
       } catch (error) {
         replyFeedback.set(num, {kind: 'error', text: quick.label + ' failed: ' +
           (error instanceof Error ? error.message : String(error))});
@@ -1147,7 +1171,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       status.textContent = 'You answered ' + formatTime(quick.answered.at) + '. ' +
         (quick.ack ? quick.ack.by + ' replied ' + formatTime(quick.ack.at) + '.' : 'Waiting for the agent.');
     } else if (quick && QUICK[quick.answer]) {
-      buttons.push(quickButton(task.num, task.owner, quick.answer));
+      const extra = quickInput(task.num, QUICK[quick.answer]);
+      buttons.push(extra, quickButton(task.num, task.owner, quick.answer, null, extra));
     }
     buttons.push(status);
     if (!['done', 'dropped'].includes(task.status)) buttons.push(dropButton(task, status));
@@ -1435,9 +1460,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
           const row = node('div', 'todo-answer');
           const feedback = replyFeedback.get(item.num);
           const note = node('span', 'reply-status' + (feedback ? ' ' + feedback.kind : ''), feedback ? feedback.text : '');
-          row.append(quickButton(item.num, item.owner, item.answer, result => {
+          const extra = quickInput(item.num, QUICK[item.answer]);
+          row.append(extra, quickButton(item.num, item.owner, item.answer, result => {
             if (result) { note.textContent = result.text; note.className = 'reply-status ' + result.kind; }
-          }), note);
+          }, extra), note);
           li.append(row);
         }
         list.append(li);
