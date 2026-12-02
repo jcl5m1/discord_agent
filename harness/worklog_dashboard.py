@@ -1006,7 +1006,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   // Note prefixes the worklog adds, as a label for each activity entry.
   const NOTE_KINDS = {'check-in': 'Check-in', 'blocked': 'Blocked', 'done': 'Done', 'dropped': 'Dropped',
-                      'released': 'Released'};
+                      'released': 'Released', 'comment': 'Comment'};
 
   function noteKind(text) {
     const match = /^\[([a-z-]+)\]\s*/i.exec(String(text || ''));
@@ -1130,7 +1130,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         // Do not cut a long paste: show the count and stop the send until it is short enough.
         if (!f.status || !f.submit) return;
         const over = overLimit(textarea.value);
-        f.submit.disabled = over || !task.owner || replyPending.has(task.num);
+        f.submit.disabled = over || replyPending.has(task.num);
         if (over) {
           f.status.textContent = limitText(textarea.value);
           f.status.className = 'reply-status error';
@@ -1144,23 +1144,27 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       f = {form: form, textarea: textarea, actions: actions, submit: null, status: null};
       form.addEventListener('submit', event => {
         event.preventDefault();
-        void sendReply(task.num, f);
+        void sendReply(task, f);
       });
       replyForms.set(task.num, f);
     }
     // Only attributes and the buttons change: the text box keeps its text, focus and cursor.
-    const placeholder = task.owner ? 'Write a reply for ' + task.owner + '…' : 'No agent is assigned to this work item.';
+    // No owner: the text is a comment, stored on the work item for whoever picks it up.
+    const placeholder = task.owner ? 'Write a reply for ' + task.owner + '…' :
+      'Comment on this work item — whoever picks it up sees it…';
     if (f.textarea.placeholder !== placeholder) f.textarea.placeholder = placeholder;
-    const disabled = !task.owner || replyPending.has(task.num);
-    if (f.textarea.disabled !== disabled) f.textarea.disabled = disabled;
-    const submit = node('button', 'reply-submit', replyPending.has(task.num) ? 'Sending…' : 'Send reply');
+    const pending = replyPending.has(task.num);
+    if (f.textarea.disabled !== pending) f.textarea.disabled = pending;
+    const submit = node('button', 'reply-submit',
+      pending ? (task.owner ? 'Sending…' : 'Saving…') : (task.owner ? 'Send reply' : 'Add comment'));
     submit.type = 'submit';
-    submit.disabled = disabled || overLimit(f.textarea.value);
+    submit.disabled = pending || overLimit(f.textarea.value);
     const feedback = replyFeedback.get(task.num);
     const status = node('p', 'reply-status' + (feedback ? ' ' + feedback.kind : ''));
     status.setAttribute('aria-live', 'polite');
-    status.textContent = replyPending.has(task.num) ? 'Sending to the assigned agent…' :
-      (feedback ? feedback.text : (task.owner ? 'The assigned agent is notified immediately.' : 'Assign an agent before sending a reply.'));
+    status.textContent = pending ? (task.owner ? 'Sending to the assigned agent…' : 'Saving the comment on the work item…') :
+      (feedback ? feedback.text : (task.owner ? 'The assigned agent is notified immediately.' :
+        'The comment is saved on the work item; no agent is notified.'));
     if (!feedback && !replyPending.has(task.num) && overLimit(f.textarea.value)) {
       status.textContent = limitText(f.textarea.value);
       status.className = 'reply-status error';
@@ -1223,10 +1227,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
   }
 
-  async function sendReply(num, f) {
+  async function sendReply(task, f) {
+    task = findTask(task.num) || task;  // the form is made once: use the latest state, not the first task
+    const num = task.num;
     const text = f.textarea.value.trim();
     if (!text) {
-      f.status.textContent = 'Write a reply before sending.';
+      f.status.textContent = task.owner ? 'Write a reply before sending.' : 'Write a comment before saving.';
       f.status.className = 'reply-status error';
       return;
     }
@@ -1238,8 +1244,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     replyPending.add(num);
     replyFeedback.delete(num);
     f.submit.disabled = true;
-    f.submit.textContent = 'Sending…';
-    f.status.textContent = 'Sending to the assigned agent…';
+    f.submit.textContent = task.owner ? 'Sending…' : 'Saving…';
+    f.status.textContent = task.owner ? 'Sending to the assigned agent…' : 'Saving the comment on the work item…';
     f.status.className = 'reply-status';
     try {
       const response = await fetch('reply' + window.location.search, {
@@ -1251,10 +1257,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
       f.textarea.value = '';
       clearDraft('task:' + num);
-      replyFeedback.set(num, {kind: 'success', text: 'Reply sent to the assigned agent.'});
+      replyFeedback.set(num, {kind: 'success', text: task.owner ? 'Reply sent to the assigned agent.' :
+        'Comment saved on #' + num + '.'});
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      replyFeedback.set(num, {kind: 'error', text: 'Reply failed: ' + message + ' (your text is kept)'});
+      replyFeedback.set(num, {kind: 'error', text: (task.owner ? 'Reply' : 'Comment') + ' failed: ' + message +
+        ' (your text is kept)'});
     } finally {
       replyPending.delete(num);
       await refresh();
@@ -1316,7 +1324,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         node('p', 'section-hint', 'What the owner wrote when it last finished or blocked this work item.'),
         richText(task.result, 'description', task.num)));
     }
-    sections.push(section(task, 'reply', ['done', 'dropped'].includes(task.status) ? 'Reply' : 'Reply or drop',
+    sections.push(section(task, 'reply',
+      (task.owner ? 'Reply' : 'Comment') + (['done', 'dropped'].includes(task.status) ? '' : ' or drop'),
       !!drafts.get('task:' + task.num), replyForm(task)));  // a saved draft: open the reply
 
     // Notes and task messages in one timeline, the most recent on top.

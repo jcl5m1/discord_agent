@@ -180,8 +180,22 @@ class PageTests(unittest.TestCase):
         self.assertIn("replyPending.add(num)", self.html)
         self.assertIn("replyFeedback.set(num, {kind: 'success'", self.html)
         self.assertIn("replyFeedback.set(num, {kind: 'error'", self.html)
-        self.assertIn("!task.owner || replyPending.has(task.num)", self.html)
+        self.assertIn("over || replyPending.has(task.num)", self.html)
         self.assertNotIn("innerHTML", self.html)
+
+    def test_page_comments_on_open_items_are_saved_on_the_item(self):
+        # No owner: the reply form is a comment form, enabled, and the text goes on the
+        # work item (as a "[comment]" note) instead of to an agent.
+        self.assertIn("task = findTask(task.num) || task;", self.html)
+        self.assertIn("(task.owner ? 'Send reply' : 'Add comment')", self.html)
+        self.assertIn("task.owner ? 'Write a reply for ' + task.owner + '…' :\n      'Comment on this work item",
+                      self.html)
+        self.assertIn("(task.owner ? 'Reply' : 'Comment') + (['done', 'dropped'].includes(task.status) ? '' : ' or drop')",
+                      self.html)
+        self.assertIn("'The comment is saved on the work item; no agent is notified.'", self.html)
+        self.assertIn("'Comment saved on #' + num + '.'", self.html)
+        self.assertIn("'released': 'Released', 'comment': 'Comment'", self.html)
+        self.assertNotIn("No agent is assigned to this work item.", self.html)
 
     def test_page_builds_collapsible_safe_task_views_and_empty_states(self):
         self.assertIn("node('details', topic.depth ? 'topic subtopic' : 'topic')", self.html)

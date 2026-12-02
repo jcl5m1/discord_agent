@@ -156,7 +156,6 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
     async def test_dashboard_reply_persists_and_immediately_notifies_owner(self):
         await self.b.run(["add", "Review blocked work", "--topic", "harness"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2")
-        await self.b.run(["add", "No owner", "--topic", "harness"], "bob@m2")
 
         async with ClientSession() as client:
             async with client.post(
@@ -171,11 +170,6 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
                     f"{self.b.url}/reply", json=body, headers={"X-Worklog-Token": self.b.token}
                 ) as response:
                     self.assertEqual(response.status, 400)
-            async with client.post(
-                f"{self.b.url}/reply", json={"task": 2, "text": "ping"},
-                headers={"X-Worklog-Token": self.b.token},
-            ) as response:
-                self.assertEqual(response.status, 409)
             async with client.post(
                 f"{self.b.url}/reply", json={"task": 1, "text": "  Is this still blocked?  "},
                 headers={"X-Worklog-Token": self.b.token},
@@ -197,6 +191,31 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.delivered, [
             (2, "bob@m2", "human:dashboard", "(re #1) Is this still blocked?"),
         ])
+
+    async def test_dashboard_reply_to_an_open_item_is_a_note_on_the_item(self):
+        await self.b.run(["add", "Open work", "--topic", "harness"], "bob@m2")
+        headers = {"X-Worklog-Token": self.b.token}
+
+        async with ClientSession() as client:
+            async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": "  Extra context  "},
+                                   headers=headers) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers["Cache-Control"], "no-store")
+                reply = await response.json()
+            async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": "from a person"},
+                                   headers={**headers, "Tailscale-User-Login": "jo@example.com"}) as response:
+                self.assertEqual(response.status, 200)
+            async with client.get(f"{self.b.url}/state", headers=headers) as response:
+                data = await response.json()
+
+        self.assertTrue(reply["ok"])
+        self.assertIsNone(reply["thread"])  # no message: nobody is notified
+        notes = self.b.state.tasks[1].notes
+        self.assertEqual(notes[0][1:], ("human:dashboard", "[comment] Extra context"))
+        self.assertEqual(notes[1][1:], ("jo@example.com", "[comment] from a person"))
+        self.assertEqual(data["tasks"][0]["notes"][0]["text"], "[comment] Extra context")
+        self.assertEqual(self.b.state.tasks[1].status, "open")
+        self.assertEqual(self.delivered, [])
 
     async def test_long_wl_send_is_delivered_once_and_whole(self):
         text = "".join(f"step {i}: `x` = \"y\" 🧩\n" for i in range(450)).strip()

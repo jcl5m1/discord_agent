@@ -576,9 +576,14 @@ class WorklogService:
         task = self.state.tasks.get(num)
         if task is None:
             return web.json_response({"ok": False, "text": f"no work item #{num}"}, status=400)
-        if not task.owner:
-            return web.json_response({"ok": False, "text": f"work item #{num} has no assigned agent"}, status=409)
         user = self._dashboard_user(request)
+        if not task.owner:
+            # No agent to notify: the comment goes on the work item as a note, where the
+            # dashboard timeline and whoever later claims the item see it.
+            ok, outcome = await self.run(["note", str(num), f"[comment] {text}"], user)
+            return web.json_response({"ok": ok, "text": outcome, "thread": None},
+                                     status=200 if ok else 409,
+                                     headers={"Cache-Control": "no-store"})
         ok, outcome = await self.run(["send", task.owner, text, "--task", str(num)], user)
         latest = next((m for m in reversed(self.state.messages)
                        if m.task == num and m.sender == user), None)
