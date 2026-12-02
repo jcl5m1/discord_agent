@@ -10,8 +10,11 @@
   a competing event from another machine has time to arrive first.
 - Harness duties, for the workers this bot runs: register them, deliver messages
   sent to them (into the running turn, or as a new turn), remind them to check in,
-  and release a claim that has gone CHECKIN_EVERY without a check-in. A claim stays
-  assigned while its provider process is active, so release never implies process exit.
+  release a claim that has gone CHECKIN_EVERY without a check-in, and put open work
+  in an idle agent's topics its way: offered (the agent may take it or pass), or,
+  with WORKLOG_DISPATCH, dispatched (claimed for the agent and started as a turn).
+  A claim stays assigned while its provider process is active, so release never
+  implies process exit.
 - Dashboard: the same local API serves a token-protected web view of every
   project. Replies use task-linked mail to notify the assigned agent. Check-ins
   stay in the worklog instead of reposting to agent chat.
@@ -54,6 +57,7 @@ OFFER_AFTER = 10 * 60  # an agent idle this long with no claim is offered the be
 OFFER_WAIT = 30 * 60  # a task offered to one agent isn't offered to another for this long
 OFFER_GAP = 60 * 60  # at most one offer per agent per this long
 OFFER_NEW_AFTER = 120  # a task is offered only this long after it was added (time to add its dependencies)
+DISPATCH_NOTE = "[dispatched]"  # note a dispatch puts on the item: how in-flight dispatches are counted
 
 
 @web.middleware
@@ -121,6 +125,9 @@ class WorklogService:
         db.executescript("""
             create table if not exists events(id integer primary key, json text not null);
             create table if not exists reads(worker text, msg integer, primary key(worker, msg));
+            create table if not exists dispatches(
+                task integer primary key, worker text not null, at real not null,
+                attempts integer not null);
         """)
         return db
 
@@ -397,6 +404,8 @@ class WorklogService:
             await asyncio.sleep(60)
             try:
                 await self._check_claims()
+                if config.WORKLOG_DISPATCH:
+                    await self._dispatch_work()
                 if config.WORKLOG_OFFERS:
                     await self._offer_work()
             except Exception:
@@ -444,6 +453,123 @@ class WorklogService:
                 f'If you can do it, claim it (`wl claim {task.num} "<what you start>"`) and work on it, '
                 "or give it to a subagent. If it isn't yours to do (other project, needs the user, "
                 f'waits on other work), say why: `wl pass {task.num} "<why>"`, or '
+                f"`wl depends {task.num} --on <work items>`. Then stop; don't start other work."))
+
+    # ------------------------------------------------------------- dispatch
+    @staticmethod
+    def _file_set(text: str) -> set[str]:
+        return {f.strip() for f in text.split(",") if f.strip()}
+
+    def _dispatched_in_flight(self, worker: str | None = None) -> list:
+        """Dispatched work items still claimed, i.e. being executed (the DISPATCH_NOTE a
+        dispatch puts on the item marks it). With `worker`: only that worker's and its
+        subagents'; else every machine's, from the shared state."""
+        out = []
+        for t in self.state.tasks.values():
+            if t.status != "claimed":
+                continue
+            if worker is not None and not (t.owner == worker or t.owner.startswith(worker + "/")):
+                continue
+            if any(note.startswith(DISPATCH_NOTE) for _, _, note in t.notes):
+                out.append(t)
+        return out
+
+    def _dispatch_attempts(self, num: int) -> tuple[float, int]:
+        """(when, how often) a work item was last dispatched; (0, 0) when never. Kept in the
+        local db, so a bot restart neither re-dispatches nor forgets a failed attempt."""
+        row = self._db.execute("select at, attempts from dispatches where task=?", (num,)).fetchone()
+        return (row[0], row[1]) if row else (0.0, 0)
+
+    def _dispatch_due(self, num: int, now: float) -> bool:
+        """A failed dispatch (its claim lapsed; the item is open again) is retried with an
+        exponential backoff, at most WORKLOG_DISPATCH_RETRIES times."""
+        at, attempts = self._dispatch_attempts(num)
+        if not attempts:
+            return True
+        if attempts >= config.WORKLOG_DISPATCH_RETRIES:
+            return False
+        return now - at >= config.WORKLOG_DISPATCH_BACKOFF * 2 ** (attempts - 1)
+
+    def _record_dispatch(self, num: int, worker: str, now: float) -> int:
+        _, attempts = self._dispatch_attempts(num)
+        self._db.execute("insert or replace into dispatches values(?, ?, ?, ?)",
+                         (num, worker, now, attempts + 1))
+        self._db.commit()
+        return attempts + 1
+
+    def _dispatch_plan(self, now: float) -> list[tuple[str, object]]:
+        """(worker, task) dispatches to make now: the best open, unblocked task in an idle
+        agent's topics (same matching as _offer_plan), while the limits hold: an agent with
+        a claim gets none, in-flight dispatches stay under WORKLOG_DISPATCH_MAX (all machines)
+        and WORKLOG_DISPATCH_MAX_PER_AGENT, a failed dispatch waits out its backoff
+        (_dispatch_due), and a task whose files overlap a claimed task's files is skipped, so
+        two live workers never edit the same files."""
+        if self.idle_for is None:
+            return []
+        if len(self._dispatched_in_flight()) >= config.WORKLOG_DISPATCH_MAX:
+            return []
+        idle = []
+        for w in sorted(self.my_workers()):
+            if self.state.owned_by(w) or now - self._offered.get(w, 0) < OFFER_GAP:
+                continue
+            quiet = self.idle_for(w)
+            if quiet is not None and quiet >= config.WORKLOG_DISPATCH_AFTER:
+                idle.append(w)
+        busy_files = set()
+        for t in self.state.tasks.values():
+            if t.status == "claimed":
+                busy_files |= self._file_set(t.files)
+        plan, taken = [], set()
+        for w in idle:
+            if len(self._dispatched_in_flight()) + len(plan) >= config.WORKLOG_DISPATCH_MAX:
+                break
+            if len(self._dispatched_in_flight(w)) >= config.WORKLOG_DISPATCH_MAX_PER_AGENT:
+                continue
+            keys = topic_keys(self.state.workers[w], config.WORKLOG_TOPIC_ALIASES) if w in self.state.workers else set()
+            choices = [t for t in self.state.ready(w) if t.num not in taken
+                       and topic_matches(t.topic, keys, self.state.topic_parents)
+                       and now - t.created >= OFFER_NEW_AFTER
+                       and self._dispatch_due(t.num, now)
+                       and not self._file_set(t.files) & busy_files
+                       and not (t.num in self._offers and self._offers[t.num][0] != w
+                                and now - self._offers[t.num][1] < OFFER_WAIT)]
+            if choices:
+                plan.append((w, choices[0]))
+                taken.add(choices[0].num)
+                busy_files |= self._file_set(choices[0].files)
+        return plan
+
+    async def _dispatch_work(self) -> None:
+        """Claim each planned task for its idle worker and start a turn that does it. The
+        claim goes first and is settled, so a task is dispatched exactly once even when two
+        bots plan it at the same time: the loser's claim is refused and no turn starts."""
+        now = time.time()
+        for worker, task in self._dispatch_plan(now):
+            if not self._may_wake(worker):
+                continue
+            ok, outcome = await self.post({"op": "claim", "by": worker, "task": task.num,
+                                           "text": "dispatched by the harness"})
+            if not ok:
+                log.info("worklog: dispatch of #%d to %s skipped: %s", task.num, worker, outcome)
+                continue
+            attempt = self._record_dispatch(task.num, worker, now)
+            await self.post({"op": "note", "by": f"harness@{self.machine}", "task": task.num,
+                             "text": f"{DISPATCH_NOTE} to {worker} (attempt {attempt})"}, settle=0)
+            self._offers[task.num] = (worker, now)
+            self._offered[worker] = now
+            log.info("worklog: dispatched #%d to idle %s (attempt %d)", task.num, worker, attempt)
+            desc = f"\n{task.desc[:600]}" if task.desc else ""
+            await self.deliver(worker, "harness:dispatch", (
+                f"Work item #{task.num} (p{task.prio}"
+                + (f", {self.state.topic_path(task.topic)}" if task.topic else "")
+                + f") is claimed for you: {task.title}{desc}\n"
+                "Do it now: start a subagent on it (its `wl` commands use "
+                f"`--as {worker}/sub-1`), tell it to read the work item first (`wl show {task.num}`) "
+                "and to do the work. Keep the claim alive while it runs: "
+                f'`wl checkin {task.num} "<progress>"` at least every 30 min. When the result is '
+                f'verified, close the item: `wl done {task.num} "<result>"`. If it isn\'t yours to do '
+                f'(other project, needs the user, waits on other work), release it and say why: '
+                f'`wl release {task.num}` plus `wl pass {task.num} "<why>"` or '
                 f"`wl depends {task.num} --on <work items>`. Then stop; don't start other work."))
 
     def _orphans(self, now: float) -> list:
@@ -631,8 +757,8 @@ class WorklogService:
         )
 
     async def _dashboard_add(self, request: web.Request) -> web.Response:
-        """Add a work item from the dashboard. The harness offers it to an idle
-        agent of its topic (see _offer_work)."""
+        """Add a work item from the dashboard. The harness dispatches it to an idle
+        agent of its topic, or offers it (see _dispatch_work and _offer_work)."""
         if not self._dashboard_authorized(request):
             return web.json_response({"ok": False, "text": "bad worklog token"}, status=403)
         try:
@@ -850,10 +976,10 @@ class WorklogService:
 
     def _overlaps(self, num: int) -> str:
         task = self.state.tasks.get(num)
-        files = {f.strip() for f in (task.files if task else "").split(",") if f.strip()}
+        files = self._file_set(task.files if task else "")
         out = []
         for other in self.state.tasks.values():
-            shared = files & {f.strip() for f in other.files.split(",") if f.strip()}
+            shared = files & self._file_set(other.files)
             if other.num != num and other.status == "claimed" and shared:
                 out.append(f"\n  warning: #{other.num} ({other.owner}) also touches {', '.join(sorted(shared))}")
         return "".join(out)

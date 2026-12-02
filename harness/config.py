@@ -143,6 +143,20 @@ WORKLOG_TOPIC_ALIASES: dict[str, str] = dict(
                                os.environ.get("WORKLOG_AREA_ALIASES", "discord_agent=harness")).split(",")
     if "=" in pair)
 WORKLOG_OFFER_ACTIVE_DAYS: float = float(os.environ.get("WORKLOG_OFFER_ACTIVE_DAYS", "2"))
+# Actively dispatch a matching open work item to an idle agent (claim it for the agent and
+# start a turn on it: worklog_service._dispatch_work) instead of only offering it. Offers
+# still cover what dispatch doesn't take; manual wl next/claim/pass is unchanged.
+WORKLOG_DISPATCH: bool = os.environ.get("WORKLOG_DISPATCH", "1").lower() not in ("0", "false", "no", "off")
+# An agent idle at least this long can get a dispatch.
+WORKLOG_DISPATCH_AFTER: float = float(os.environ.get("WORKLOG_DISPATCH_AFTER", "600"))
+# In-flight dispatched claims allowed per agent (its own and its subagents') ...
+WORKLOG_DISPATCH_MAX_PER_AGENT: int = int(os.environ.get("WORKLOG_DISPATCH_MAX_PER_AGENT", "1"))
+# ... and across every agent on every machine (counted from the shared worklog state).
+WORKLOG_DISPATCH_MAX: int = int(os.environ.get("WORKLOG_DISPATCH_MAX", "2"))
+# A dispatch whose claim lapsed (the item is open again) is retried after
+# WORKLOG_DISPATCH_BACKOFF * 2**(attempts-1) seconds, at most WORKLOG_DISPATCH_RETRIES times.
+WORKLOG_DISPATCH_RETRIES: int = int(os.environ.get("WORKLOG_DISPATCH_RETRIES", "3"))
+WORKLOG_DISPATCH_BACKOFF: float = float(os.environ.get("WORKLOG_DISPATCH_BACKOFF", "1800"))
 
 # --- Uptime log (discord-agent-uptime.service, /uptime) ---
 # Seconds between internet checks; only state changes are logged.

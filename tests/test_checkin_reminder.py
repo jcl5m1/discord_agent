@@ -1,4 +1,5 @@
-"""Queued check-in reminders that went stale must not start a turn (#385).
+"""Queued worklog turns that went stale must not run: check-in reminders (#385)
+and dispatched work items whose claim is gone (#406).
 
     .venv/bin/python -m unittest tests.test_checkin_reminder
 """
@@ -82,6 +83,48 @@ class StalePredicateTests(unittest.TestCase):
         self.assertIsNone(bot._checkin_reminder_stale(self.worker, 7))
 
 
+class DispatchStalePredicateTests(unittest.TestCase):
+    """A queued dispatch turn runs only while the dispatched claim still holds (#406)."""
+
+    def setUp(self):
+        self.worker = "agent@host"
+        self.task = Task(num=9, title="x", status="claimed", owner=self.worker,
+                         checkin_at=time.time())
+        patch = mock.patch.object(bot, "worklog", fake_worklog({9: self.task}))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_held_claim_is_not_stale(self):
+        self.assertIsNone(bot._dispatch_stale(self.worker, 9))
+
+    def test_a_subagent_holding_the_claim_is_not_stale(self):
+        self.task.owner = "agent@host/sub-1"
+        self.assertIsNone(bot._dispatch_stale(self.worker, 9))
+
+    def test_no_worklog_means_not_stale(self):
+        with mock.patch.object(bot, "worklog", None):
+            self.assertIsNone(bot._dispatch_stale(self.worker, 9))
+
+    def test_worklog_not_ready_means_not_stale(self):
+        with mock.patch.object(bot, "worklog", fake_worklog({9: self.task}, ready=False)):
+            self.assertIsNone(bot._dispatch_stale(self.worker, 9))
+
+    def test_released_claim_is_stale(self):
+        self.task.owner, self.task.status = "", "open"
+        self.assertIn("no longer claimed", bot._dispatch_stale(self.worker, 9))
+
+    def test_done_item_is_stale(self):
+        self.task.status = "done"
+        self.assertIn("no longer claimed", bot._dispatch_stale(self.worker, 9))
+
+    def test_other_owner_is_stale(self):
+        self.task.owner = "other@host"
+        self.assertIn("no longer claimed", bot._dispatch_stale(self.worker, 9))
+
+    def test_missing_item_is_stale(self):
+        self.assertIn("no longer claimed", bot._dispatch_stale(self.worker, 99))
+
+
 class ReminderTurnTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -127,6 +170,27 @@ class ReminderTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bot._channel_lock(17).locked())
         self.assertEqual(bot._global_semaphore._value, 1)
 
+    async def test_stale_dispatch_skips_the_turn_and_marks_the_anchor(self):
+        channel, anchor = FakeChannel(), NS(content="🛠️ …", edit=mock.AsyncMock())
+        task = Task(num=9, title="x", status="open", owner="")
+        with mock.patch.object(bot, "worklog", fake_worklog({9: task})), \
+             mock.patch.object(bot, "_run_turn_recovering", new=mock.AsyncMock()) as run:
+            await bot._dispatch_turn("agent@host", 9, channel, "[Worklog: work item claimed for you]\n…", anchor)
+        run.assert_not_called()
+        self.assertNotIn("🤔 …", channel.sent)
+        anchor.edit.assert_awaited_once()
+        self.assertIn("obsolete", anchor.edit.call_args.kwargs["content"])
+
+    async def test_live_dispatch_runs_the_turn(self):
+        channel, anchor = FakeChannel(), NS(content="🛠️ …", edit=mock.AsyncMock())
+        task = Task(num=9, title="x", status="claimed", owner="agent@host", checkin_at=time.time())
+        with mock.patch.object(bot, "worklog", fake_worklog({9: task})), \
+             mock.patch.object(bot, "_run_turn_recovering", new=mock.AsyncMock()) as run:
+            await bot._dispatch_turn("agent@host", 9, channel, "[Worklog: work item claimed for you]\n…", anchor)
+        run.assert_awaited_once()
+        self.assertIn("🤔 …", channel.sent)
+        anchor.edit.assert_not_called()
+
 
 class DeliverRoutingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -170,6 +234,22 @@ class DeliverRoutingTests(unittest.IsolatedAsyncioTestCase):
         reminder, simple = await self.deliver("harness:offer", "#12 fix the thing")
         simple.assert_called_once()
         reminder.assert_not_called()
+
+    async def test_dispatch_goes_through_the_stale_guard(self):
+        text = ("Work item #9 (p2, harness) is claimed for you: fix the thing\n"
+                "Do it now: start a subagent on it ...")
+        dispatch = mock.AsyncMock()
+        simple = mock.AsyncMock()
+        with mock.patch.object(bot, "_dispatch_turn", dispatch), \
+             mock.patch.object(bot, "on_message_simple", simple):
+            await bot._worklog_deliver("agent@host", "harness:dispatch", text)
+            await asyncio.sleep(0)  # let the created task finish
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[:2], ("agent@host", 9))
+        simple.assert_not_called()
+        prompt = dispatch.call_args.args[3]
+        self.assertIn("work item claimed for you", prompt)
+        self.assertIn("Work item #9", prompt)
 
 
 if __name__ == "__main__":

@@ -512,6 +512,20 @@ provides it, so sessions don't each build their own.
   A work item with no topic is offered to nobody, so give each work item a `--topic`. The
   agent claims it, or says why not with `wl pass N "<why>"`; a pass hides the work item
   from that agent and its subagents. `WORKLOG_OFFERS=0` turns offers off.
+  With `WORKLOG_DISPATCH` (default on) the harness goes further: for an agent idle at
+  least `WORKLOG_DISPATCH_AFTER` seconds (default 600), it *claims* the best matching
+  work item for the agent and starts a turn that does it (in a subagent), instead of
+  only offering it. Dispatches in flight stay under `WORKLOG_DISPATCH_MAX` (default 2,
+  counted across every machine from the shared worklog) and
+  `WORKLOG_DISPATCH_MAX_PER_AGENT` (default 1, the agent and its subagents); a work
+  item whose `--files` overlap a claimed work item's is never dispatched, so two live
+  workers don't edit the same files. The claim settles before the turn starts, so two
+  bots can't dispatch the same item twice (the loser's claim is refused), and the local
+  dispatch record survives a bot restart. If a dispatched claim lapses, the item is
+  dispatched again after `WORKLOG_DISPATCH_BACKOFF` seconds (default 1800, doubling per
+  attempt), at most `WORKLOG_DISPATCH_RETRIES` times (default 3). Check-ins, reminders,
+  and completion follow the normal claim lifecycle; manual `wl next/claim/pass` is
+  unchanged.
   To change a work item's topic later: `wl topic-set N TOPIC` (the work item's owner or creator, their parent
   agent or subagents, or a person; a note records the old and new topic). A machine shows
   the change after it updates (an older bot refuses the event and keeps the old topic).

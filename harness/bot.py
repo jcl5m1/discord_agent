@@ -569,8 +569,10 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   dashboard then shows it with a Copy button.
 - Open work items in your project are your work. When you finish a work item
   and hold no claim, run `wl next` and take the work item it shows (or give it
-  to a subagent). When you are idle, the harness also offers you the best open
-  work item in your topics. Your topics are your folder's name and your name;
+  to a subagent). When you are idle, the harness offers you the best open work
+  item in your topics, and it can claim one for you and assign it: then do it at
+  once (in a subagent), or release it with `wl release` and say why (`wl pass`).
+  Your topics are your folder's name and your name;
   add the other topics of your project once: `wl topics <a,b,c>` (see the topics
   in `wl list`). A topic can have subtopics (shown as a path: placeframe/app);
   a worker of a topic also takes work items in its subtopics. Give every new
@@ -598,7 +600,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 14
+BRIEF_VERSION = 15
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -1495,6 +1497,33 @@ async def _reminder_turn(
         )
 
 
+# A dispatched work item starts "Work item #N ... is claimed for you". A queued
+# dispatch turn is re-checked when it starts: the claim may be gone by then.
+_DISPATCHED_ITEM = re.compile(r"Work item #(\d+) .*is claimed for you")
+
+
+def _dispatch_stale(worker: str, num: int) -> str | None:
+    """Why a queued dispatch turn no longer needs to run; None if the claim still holds."""
+    if worklog is None or not worklog.ready.is_set():
+        return None
+    task = worklog.state.tasks.get(num)
+    if task is None or task.status != "claimed" \
+            or not (task.owner == worker or task.owner.startswith(worker + "/")):
+        return f"#{num} is no longer claimed by {worker}"
+    return None
+
+
+async def _dispatch_turn(
+    worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
+) -> None:
+    ran = await on_message_simple(channel, prompt, skip_if=lambda: _dispatch_stale(worker, num))
+    if not ran:
+        await _discord_cosmetic(
+            anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
+            f"obsolete dispatch of #{num}",
+        )
+
+
 async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     """Hand a worklog message to the agent: into its running turn, or as a new turn."""
     inst = _instance_for_worker(worker)
@@ -1505,6 +1534,9 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         prompt, shown = f"[Worklog reminder] {text}", f"⏰ {text}"
     elif sender == "harness:offer":
         prompt, shown = f"[Worklog: open work item for you]\n{text}", f"📥 **worklog**: {text.splitlines()[0]}"
+    elif sender == "harness:dispatch":
+        prompt = f"[Worklog: work item claimed for you — do it now]\n{text}"
+        shown = f"🛠️ **worklog**: {text.splitlines()[0]}"
     else:
         prompt = (f"[Worklog message from {sender}]\n{text}\n"
                   f'(Reply with `wl send {sender} "..."` if it needs an answer; don\'t reply to acks.)')
@@ -1518,6 +1550,9 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     if sender == "harness" and (match := _CHECKIN_REMINDER.match(text)):
         asyncio.get_running_loop().create_task(
             _reminder_turn(worker, int(match.group(1)), channel, prompt, anchor))
+    elif sender == "harness:dispatch" and (match := _DISPATCHED_ITEM.match(text)):
+        asyncio.get_running_loop().create_task(
+            _dispatch_turn(worker, int(match.group(1)), channel, prompt, anchor))
     else:
         asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
 

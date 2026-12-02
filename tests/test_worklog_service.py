@@ -79,7 +79,7 @@ class BotView:
         return self.channel.history(**kw)
 
 
-class TwoBotTests(unittest.IsolatedAsyncioTestCase):
+class TwoBotBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -110,6 +110,8 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
             await s.start(NS(text_channels=[BotView(self.channel, bot_id)]))
         return s
 
+
+class TwoBotTests(TwoBotBase):
     async def test_simultaneous_claims_one_winner_everywhere(self):
         await self.a.run(["add", "Speed up reconstructor", "--files", "r.py"], "alice@m1")
         (oa, _), (ob, tb) = await asyncio.gather(self.a.run(["claim", "1"], "alice@m1"),
@@ -574,6 +576,138 @@ class TwoBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("alice@m1", r.stdout)
         r = await asyncio.to_thread(wl, "status", WORKLOG_TOKEN="wrong")
         self.assertEqual((r.returncode, r.stdout.strip()), (1, "bad worklog token"))
+
+
+class DispatchTests(TwoBotBase):
+    """Active dispatch: a matching open work item is claimed for an idle agent and
+    started as a turn (#406), under the concurrency, backoff and file-overlap rules."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.a.idle_for = lambda w: 20 * 60
+
+    async def add(self, title, topic="x", **options):
+        argv = ["add", title, "--topic", topic]
+        for key, value in options.items():
+            argv += [f"--{key}", str(value)]
+        ok, text = await self.a.run(argv, "alice@m1")
+        self.assertTrue(ok, text)
+        await asyncio.sleep(0.3)
+
+    async def test_idle_agent_gets_a_matching_task_dispatched_and_claimed(self):
+        await self.add("Fix lists", prio=1)
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(later)], [("alice@m1", 1)])
+        with mock.patch.object(svc.time, "time", return_value=later):
+            await self.a._dispatch_work()
+        task = self.a.state.tasks[1]
+        self.assertEqual((task.status, task.owner), ("claimed", "alice@m1"))
+        self.assertEqual(task.progress, "dispatched by the harness")
+        self.assertEqual(task.notes[-1][2], "[dispatched] to alice@m1 (attempt 1)")
+        self.assertEqual(self.a._dispatch_attempts(1), (later, 1))
+        (bot, worker, sender, text) = self.delivered[-1]
+        self.assertEqual((bot, worker, sender), (1, "alice@m1", "harness:dispatch"))
+        self.assertIn("Work item #1 (p1, x) is claimed for you: Fix lists", text)
+        self.assertIn("--as alice@m1/sub-1", text)
+        self.assertIn('wl done 1 "<result>"', text)
+        self.assertIn("wl release 1", text)
+        self.assertEqual(self.a._dispatch_plan(later + 2 * svc.OFFER_GAP), [])  # it holds the claim now
+
+    async def test_dispatch_respects_topic_matching(self):
+        await self.add("Other project", topic="y")  # not alice's topic
+        await self.a.run(["add", "No topic"], "alice@m1")  # no topic: dispatched to nobody
+        await asyncio.sleep(0.3)
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        self.assertEqual(self.a._dispatch_plan(later), [])
+        self.assertEqual(self.delivered, [])
+
+    async def test_dispatch_skips_files_a_claimed_task_touches(self):
+        await self.add("Busy file", files="x.py")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await self.add("Same file", files="x.py,y.py")
+        await self.add("Free file", files="z.py")
+        self.assertTrue(self.a.state.owned_by("alice@m1"))
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        self.assertEqual(self.a._dispatch_plan(later), [])  # alice holds a claim: nothing dispatched
+        await self.a.run(["release", "1"], "alice@m1")
+        await asyncio.sleep(0.3)
+        await self.a.run(["claim", "1"], "bob@m2")  # bob works on x.py now
+        await asyncio.sleep(0.3)
+        plan = self.a._dispatch_plan(later)
+        self.assertEqual([(w, t.num) for w, t in plan], [("alice@m1", 3)])  # #2 overlaps bob's x.py
+        await self.a.run(["add", "Also same file", "--topic", "x", "--files", "z.py,q.py"], "alice@m1")
+        await asyncio.sleep(0.3)
+        plan = self.a._dispatch_plan(later)
+        self.assertEqual([(w, t.num) for w, t in plan], [("alice@m1", 3)])  # one per idle agent
+
+    async def test_dispatch_global_limit_counts_other_machines(self):
+        await self.b.run(["add", "Remote work", "--topic", "x"], "bob@m2")
+        await self.b.run(["claim", "1"], "bob@m2")
+        await self.b.run(["note", "1", "[dispatched] to bob@m2 (attempt 1)"], "harness@m2")
+        await self.add("Local work")
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(later)], [("alice@m1", 2)])
+        with mock.patch.object(config, "WORKLOG_DISPATCH_MAX", 1):
+            self.assertEqual(self.a._dispatch_plan(later), [])  # bob's dispatch fills the one slot
+
+    async def test_dispatch_per_agent_limit_counts_subagent_claims(self):
+        await self.add("Sub work")
+        await self.a.run(["claim", "1"], "alice@m1/sub-1")
+        await self.a.run(["note", "1", "[dispatched] to alice@m1 (attempt 1)"], "harness@m1")
+        await self.add("More work")
+        await asyncio.sleep(0.3)
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        self.assertEqual(self.a._dispatched_in_flight("alice@m1"), [self.a.state.tasks[1]])
+        self.assertEqual(self.a._dispatch_plan(later), [])  # the subagent's dispatch fills alice's slot
+        with mock.patch.object(config, "WORKLOG_DISPATCH_MAX_PER_AGENT", 2):
+            self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(later)], [("alice@m1", 2)])
+
+    async def test_failed_dispatch_retries_with_backoff_then_stops(self):
+        def last_dispatch_aged(seconds):  # pretend the last dispatch was this long ago
+            self.a._db.execute("update dispatches set at=? where task=1", (time.time() - seconds,))
+            self.a._db.commit()
+
+        await self.add("Flaky work")
+        with mock.patch.object(svc, "OFFER_NEW_AFTER", 0):
+            await self.a._dispatch_work()
+        self.assertEqual(self.a._dispatch_attempts(1)[1], 1)
+        await self.a.run(["release", "1"], "alice@m1")  # the turn failed: the claim is gone
+        await asyncio.sleep(0.3)
+        self.a._offered.clear()  # pretend the offer gap passed
+        with mock.patch.object(config, "WORKLOG_DISPATCH_BACKOFF", 100), \
+                mock.patch.object(config, "WORKLOG_DISPATCH_RETRIES", 2):
+            self.assertEqual(self.a._dispatch_plan(time.time()), [])  # backing off
+            last_dispatch_aged(101)
+            with mock.patch.object(svc, "OFFER_NEW_AFTER", 0):
+                await self.a._dispatch_work()
+            self.assertEqual(self.a._dispatch_attempts(1)[1], 2)
+            await self.a.run(["release", "1"], "alice@m1")
+            await asyncio.sleep(0.3)
+            self.a._offered.clear()
+            last_dispatch_aged(1000)
+            self.assertEqual(self.a._dispatch_plan(time.time()), [])  # no third attempt
+
+    async def test_a_claim_lost_to_another_worker_is_not_dispatched(self):
+        await self.add("Contested work")
+        await asyncio.sleep(0.3)
+        plan = [("alice@m1", self.a.state.tasks[1])]
+        await self.b.run(["claim", "1"], "bob@m2")  # bob wins the race before the claim lands
+        await asyncio.sleep(0.3)
+        with mock.patch.object(self.a, "_dispatch_plan", return_value=plan):
+            await self.a._dispatch_work()
+        self.assertEqual(self.a.state.tasks[1].owner, "bob@m2")
+        self.assertEqual(self.delivered, [])  # no turn started for the loser
+        self.assertEqual(self.a._dispatch_attempts(1), (0.0, 0))  # no retry of another's claim
+
+    async def test_the_dispatch_record_survives_a_restart(self):
+        await self.add("Restarted work")
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        with mock.patch.object(svc.time, "time", return_value=later):
+            await self.a._dispatch_work()
+        with mock.patch.object(config, "DATA_DIR", Path(self.tmp.name) / "1"):
+            again = svc.WorklogService(NS(user=NS(id=1)), self.a.deliver, self.a.notify)
+        self.assertEqual(again._dispatch_attempts(1), (later, 1))
+        self.assertFalse(again._dispatch_due(1, later + 60))  # no duplicate dispatch after a restart
 
 
 class LockTests(unittest.IsolatedAsyncioTestCase):
