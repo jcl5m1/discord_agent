@@ -95,6 +95,7 @@ class ClaudeProvider(AgentProvider):
 
     supports_graceful_interrupt = True
     supports_live_input = True
+    supports_background_tasks = True
 
     def _build_cmd(self, session_id: str | None, model: str | None) -> list[str]:
         cmd = [config.CLAUDE_BIN]

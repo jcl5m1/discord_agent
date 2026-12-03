@@ -25,7 +25,7 @@ from pathlib import Path
 
 import discord
 
-from . import config, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, uptime, usage, workdirs
+from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, uptime, usage, workdirs
 from .worklog_service import REMIND_AT, WorklogService
 from .instances import Instance, InstanceManager, normalize_workdir
 from .pending import PendingTurn, PendingTurns
@@ -274,7 +274,7 @@ def _dashboard_usage() -> dict:
             "model": _model_label(inst),
             "secondary": _secondary_label(inst),
             # Fallback is active while the Claude gate holds and a secondary exists.
-            "fallback": bool(inst.provider == "claude" and gate and _secondary_settings(inst)),
+            "fallback": bool(gate and coordinator.use_secondary(inst)),
         })
     return {"gate": gate, "instances": instances, "providers": usage.provider_summaries()}
 
@@ -608,15 +608,7 @@ from now on. It replaces the earlier version.]
 """
 
 
-def _secondary_settings(inst: Instance) -> tuple[str, str | None] | None:
-    if not config.AUTO_FALLBACK or inst.provider != "claude":
-        return None
-    configured = inst.secondary_provider is None
-    provider = config.SECONDARY_PROVIDER if configured else inst.secondary_provider
-    if not provider or provider == inst.provider:
-        return None
-    model = config.SECONDARY_MODEL if configured else inst.secondary_model
-    return provider, model
+_secondary_settings = coordinator.secondary_settings
 
 
 def _secondary_label(inst: Instance) -> str:
@@ -1377,30 +1369,25 @@ async def _health_loop() -> None:
             log.exception("health loop failed")
 
 
+def _agent_status(inst: Instance) -> coordinator.AgentStatus:
+    """The coordinator's view of one instance (harness/coordinator.py)."""
+    lock = _channel_locks.get(inst.channel_id)
+    state, idle = coordinator.agent_state(
+        inst, _active_turns.get(inst.channel_id), lock is not None and lock.locked(),
+        _snowflake_time(inst.last_message_id), _turn_ended.get(inst.channel_id, 0), _BOOT)
+    provider = coordinator.next_provider(inst)
+    return coordinator.AgentStatus(_worker(inst) or "", state, idle, provider,
+                                   coordinator.background_ok(provider))
+
+
+def _agent_statuses() -> list[coordinator.AgentStatus]:
+    """The coordinator's view of each agent this bot runs."""
+    return [_agent_status(inst) for inst in store.all() if _worker(inst)]
+
+
 def _idlewatch_agents() -> list[dict]:
     """The state of each agent this bot runs, for the idle checker (harness/idlewatch.py)."""
-    out = []
-    for inst in store.all():
-        worker = _worker(inst)
-        if not worker:
-            continue
-        turn = _active_turns.get(inst.channel_id)
-        lock = _channel_locks.get(inst.channel_id)
-        idle = _worklog_idle_for(worker)
-        if inst.stopped:
-            state = "stopped"
-        elif turn is not None:
-            state = "background" if turn.get("waiting_background") else "busy"
-        elif lock is not None and lock.locked():
-            state = "busy"
-        elif idle is not None:
-            state = "idle"
-        elif inst.provider == "claude" and limits.resume_at() and _secondary_settings(inst) is None:
-            state = "limit"
-        else:
-            state = "dormant"  # its channel was not used lately: the harness does not offer it work
-        out.append({"worker": worker, "state": state, "idle": idle})
-    return out
+    return [{"worker": a.worker, "state": a.state, "idle": a.idle} for a in _agent_statuses()]
 
 
 async def _idlewatch_tick(watcher) -> None:
@@ -1439,23 +1426,7 @@ def _worklog_activity(worker: str) -> str | None:
 def _worklog_idle_for(worker: str) -> float | None:
     """Seconds this worker's agent has been idle; None if it is busy, stopped, or unused lately."""
     inst = _instance_for_worker(worker)
-    if inst is None or inst.stopped:
-        return None
-    turn = _active_turns.get(inst.channel_id)
-    if turn is not None:
-        # A turn that only waits for its background subagents counts as idle: the offer goes into it.
-        if not turn.get("waiting_background"):
-            return None
-        return time.time() - turn.get("last_event_at", time.time())
-    if inst.provider == "claude" and limits.resume_at() and _secondary_settings(inst) is None:
-        return None  # no secondary: waiting for the usage limit to reset
-    lock = _channel_locks.get(inst.channel_id)
-    if lock is not None and lock.locked():
-        return None
-    last_user = _snowflake_time(inst.last_message_id)
-    if last_user is None or time.time() - last_user > config.WORKLOG_OFFER_ACTIVE_DAYS * 86400:
-        return None  # nobody has used this channel lately: don't wake it
-    return time.time() - max(last_user, _turn_ended.get(inst.channel_id, 0), _BOOT)
+    return _agent_status(inst).idle if inst is not None else None
 
 
 def _snowflake_time(message_id: str | int | None) -> float | None:
@@ -2337,7 +2308,7 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
     crash_retries = 0
     channel = status_msg.channel
     while True:
-        if use_fallback and not limits.resume_at():
+        if use_fallback and not coordinator.use_secondary(inst):
             # A continuation or retry that starts after the reset goes back to the primary.
             # _run_turn gives it the secondary's handoff.
             use_fallback = False
@@ -2779,7 +2750,7 @@ async def cmd_model(
     switching = provider is not None and provider != inst.provider
     if model is None and not switching and secondary_selection is None:
         active = (f" Active during the current limit: `{_secondary_label(inst)}`."
-                  if inst.provider == "claude" and limits.resume_at() and _secondary_settings(inst) else "")
+                  if coordinator.use_secondary(inst) else "")
         await interaction.response.send_message(
             f"**{inst.name}**: primary `{inst.provider}` / `{_model_label(inst)}`, "
             f"secondary `{_secondary_label(inst)}`.{active}"

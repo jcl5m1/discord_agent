@@ -154,6 +154,9 @@ class AgentProvider(ABC):
     # True when control.send() delivers messages into the running turn; otherwise
     # messages sent during a turn wait for it to finish.
     supports_live_input: bool = False
+    # True when the CLI runs subagents in the background, so a turn can hand work to them
+    # and end (the coordinator prefers such agents and words dispatches for them).
+    supports_background_tasks: bool = False
 
     @abstractmethod
     def run_turn(
