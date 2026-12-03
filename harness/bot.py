@@ -2337,6 +2337,15 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
     crash_retries = 0
     channel = status_msg.channel
     while True:
+        if use_fallback and not limits.resume_at():
+            # A continuation or retry that starts after the reset goes back to the primary.
+            # _run_turn gives it the secondary's handoff.
+            use_fallback = False
+            log.info("[%s] Claude limit ended; the next turn runs on the primary", inst.name)
+            await _discord_cosmetic(
+                status_msg.edit(content="🔀 Claude is available again. Returning to the primary session."),
+                f"primary return notice for {inst.name}",
+            )
         fallback_context: dict[str, str] = {}
         result = await _run_turn(inst, prompt, status_msg, use_fallback, fallback_context)
         if result == "limited" and not use_fallback and _secondary_settings(inst) is not None:

@@ -179,6 +179,63 @@ class StallRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(kimi.calls), 1)
         self.assertEqual(inst.secondary_session_id, "kimi-session")
 
+    def gate_until(self, resume_at):
+        limits._save({"resume_at": resume_at, "known": True})
+
+    async def test_secondary_stall_after_reset_continues_on_primary_with_handoff(self):
+        inst = self.instance(session_id="claude-session", secondary_session_id="kimi-session")
+        self.gate_until(time.time() + 0.03)  # the limit ends while the secondary turn is silent
+        gate = asyncio.Event()
+        claude = TurnScriptProvider(done("primary continued", "claude-session"))
+        kimi = TurnScriptProvider([StreamEvent("session", session_id="kimi-session"), gate.wait()])
+
+        await self.recover(inst, {"claude": claude, "kimi": kimi})
+
+        self.assertEqual(len(kimi.calls), 1)
+        self.assertIn("[automatic model fallback]", kimi.calls[0]["prompt"])
+        self.assertEqual(len(claude.calls), 1)
+        prompt = claude.calls[0]["prompt"]
+        self.assertEqual(claude.calls[0]["session_id"], "claude-session")
+        self.assertNotIn("[automatic model fallback]", prompt)
+        self.assertIn("[model fallback]", prompt)
+        self.assertIn("Secondary request:\nbuild the feature", prompt)
+        self.assertIn("[provider stall]", prompt)
+        self.assertIsNone(inst.fallback_handoff)
+
+    async def test_secondary_stall_during_limit_continues_on_secondary(self):
+        inst = self.instance(session_id="claude-session", secondary_session_id="kimi-session")
+        self.gate_until(time.time() + 3600)
+        gate = asyncio.Event()
+        claude = TurnScriptProvider()
+        kimi = TurnScriptProvider(
+            [StreamEvent("session", session_id="kimi-session"), gate.wait()],
+            done("secondary continued", "kimi-session"),
+        )
+
+        await self.recover(inst, {"claude": claude, "kimi": kimi})
+
+        self.assertEqual(claude.calls, [])
+        self.assertEqual(len(kimi.calls), 2)
+        self.assertEqual(kimi.calls[1]["session_id"], "kimi-session")
+        self.assertIn("[provider stall]", kimi.calls[1]["prompt"])
+        self.assertIn("[automatic model fallback]", kimi.calls[1]["prompt"])
+
+    async def test_secondary_crash_retry_after_reset_runs_on_primary(self):
+        inst = self.instance(session_id="claude-session")
+        self.gate_until(time.time() + 3600)
+        claude = TurnScriptProvider(done("primary reply", "claude-session"))
+
+        def end_limit(call, extra):
+            self.gate_until(time.time() - 1)
+
+        kimi = TurnScriptProvider([StreamEvent("error", text="crash")], on_turn=end_limit)
+
+        await self.recover(inst, {"claude": claude, "kimi": kimi})
+
+        self.assertEqual(len(kimi.calls), 1)
+        self.assertEqual(len(claude.calls), 1)
+        self.assertIn("[model fallback]", claude.calls[0]["prompt"])
+
     async def test_two_silent_turns_stop_after_exactly_one_retry_with_help(self):
         inst = self.instance(session_id="claude-session")
         gate = asyncio.Event()
