@@ -325,6 +325,12 @@ class WorklogService:
             to, parent = m.to, m.to.split("/")[0]
             if to not in mine and parent in mine:
                 to = parent
+            if m.sender == to or (to != m.to and to == m.sender.split("/")[0]):
+                # The sender's own session (an agent to itself or its subagent, a subagent to its
+                # parent's other subagent): it knows what it wrote. Delivering it would start a turn
+                # that may send again, a loop. The message stays in the inbox and the work item's
+                # thread. A subagent's message to its parent is still delivered.
+                continue
             if to in mine:
                 prefix = (f"(re #{m.task}) " if m.task else "") + (f"(to {m.to}) " if to != m.to else "")
                 if self._may_wake(to):
@@ -621,12 +627,12 @@ class WorklogService:
                             "via": self.client.user.id if self.client.user else 0,
                         })
                     if key not in self._active_overdue:
+                        # No message to the agent: it has nothing to do, and a message that cannot go
+                        # into the running turn waits as a turn of its own and runs after the work
+                        # is finished (a stale reminder).
                         self._active_overdue.add(key)
-                        await self.deliver(worker, "harness", (
-                            f"#{task.num} needs a check-in, but its provider process is still active. "
-                            "The harness renewed shared ownership to prevent duplicate work. "
-                            "The claim can be released after the turn is cleaned up."
-                        ))
+                        log.info("worklog: #%d of %s renewed by heartbeat (provider process active)",
+                                 task.num, worker)
                     current = self.state.tasks.get(task.num)
                     if current:
                         self._active_overdue.add((current.num, current.checkin_at))

@@ -441,6 +441,29 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(len(mail), 1)
         self.assertIn("released", mail[0].text)
 
+    async def subagents(self):
+        for sub in ("alice@m1/sub-1", "alice@m1/sub-2"):  # a subagent is known after its first event
+            await self.a.run(["add", f"work of {sub}"], sub)
+        await asyncio.sleep(0.3)
+
+    async def test_mail_never_returns_to_the_sending_session(self):
+        await self.subagents()
+        await self.a.run(["send", "alice@m1/sub-1", "start on the parser"], "alice@m1")  # agent -> own subagent
+        await self.a.run(["send", "alice@m1/sub-2", "I changed x.py"], "alice@m1/sub-1")  # sibling subagent
+        await asyncio.sleep(0.3)
+        self.assertEqual([d for d in self.delivered if d[1] == "alice@m1"], [])
+        self.assertEqual(len([m for m in self.a.state.messages if m.to.startswith("alice@m1/")]), 2)
+
+    async def test_subagent_mail_reaches_its_parent_and_others_reach_the_parent(self):
+        await self.subagents()
+        await self.a.run(["send", "alice@m1", "tests pass"], "alice@m1/sub-1")  # subagent -> parent
+        await self.b.run(["send", "alice@m1/sub-1", "rebase done"], "bob@m2")  # other agent -> x/sub-N
+        await asyncio.sleep(0.3)
+        self.assertEqual([d[1:] for d in self.delivered if d[1] == "alice@m1"], [
+            ("alice@m1", "alice@m1/sub-1", "tests pass"),
+            ("alice@m1", "bob@m2", "(to alice@m1/sub-1) rebase done"),
+        ])
+
     async def test_active_overdue_claim_is_kept_without_notice_spam(self):
         await self.a.run(["add", "Keep active turn", "--topic", "x"], "alice@m1")
         await self.a.run(["claim", "1"], "alice@m1")
@@ -456,11 +479,8 @@ class TwoBotTests(TwoBotBase):
         self.assertGreater(task.checkin_at, claimed_at)
         self.assertFalse(task.lapsed(time.time()))
         self.assertEqual((task.status, task.owner), ("claimed", "alice@m1"))
-        notices = [d for d in self.delivered if d[:3] == (1, "alice@m1", "harness")]
-        self.assertEqual(len(notices), 1)
-        self.assertIn("#1", notices[0][3])
-        self.assertIn("provider process is still active", notices[0][3])
-        self.assertIn("renewed shared ownership", notices[0][3])
+        # The heartbeat needs nothing from the agent: no message, so no stale reminder turn later.
+        self.assertEqual([d for d in self.delivered if d[:3] == (1, "alice@m1", "harness")], [])
 
         self.a.idle_for = lambda worker: 20 * 60
         self.assertEqual(self.a._offer_plan(later), [])
@@ -479,9 +499,7 @@ class TwoBotTests(TwoBotBase):
             await self.a._check_claims()
             await self.a._check_claims()
             await self.a._check_claims()
-        notices = [d for d in self.delivered if d[:3] == (1, "alice@m1", "harness")
-                   and "provider process is still active" in d[3]]
-        self.assertEqual(len(notices), 1)
+        self.assertEqual([d for d in self.delivered if d[:3] == (1, "alice@m1", "harness")], [])
 
         self.a.active = lambda worker: False
         later = self.a.state.tasks[1].checkin_at + svc.CHECKIN_EVERY + 1

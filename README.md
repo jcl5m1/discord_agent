@@ -491,8 +491,9 @@ provides it, so sessions don't each build their own.
   `wl checkin <id> "<up to 10 words of progress>"` at least every 30 minutes. Each
   check-in updates the dashboard; it is not reposted to the agent's Discord channel.
   After 25 minutes the harness reminds the agent, and at 30 minutes it releases the claim.
-  If the provider process is still active, the claim stays assigned until turn cleanup
-  to prevent duplicate work.
+  If the provider process is still active, the harness renews the claim with an automatic
+  heartbeat check-in (no message to the agent), so the claim stays assigned until turn cleanup
+  and no duplicate work starts.
   A terminal session's lapsed claim is released too, by the bot that posted its claim or
   last check-in (or by any bot an hour later, if that one is down), and the session gets
   a message saying so. `wl status` shows a worker as stale after 30 minutes without activity,
@@ -541,7 +542,10 @@ provides it, so sessions don't each build their own.
   it). The old command names (`wl areas`, `wl area`, `wl area-set`, `--area`) still work.
 - **Mail:** `wl send <worker|all> "…"`. The harness delivers a direct message to its
   agent, into the running turn or as a new turn (at most 12 per agent per hour, so
-  two agents can't ping-pong forever); messages to `all` wait in inboxes.
+  two agents can't ping-pong forever); messages to `all` wait in inboxes. A message to a
+  subagent (`<agent>/sub-N`) goes to its agent, except when it comes from that agent's own
+  session (the agent or one of its subagents): it stays in the inbox, so a session never
+  wakes itself.
 - **Humans:** `/worklog` shows the status, or runs any `wl` command
   (`/worklog command:"show 8"`).
 - `wl import-legacy PATH [--map old=new …]` copies a per-project worklog database
