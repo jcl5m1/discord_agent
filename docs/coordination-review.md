@@ -165,8 +165,7 @@ the semaphore, provider streams, Discord messages). `worklog_service.py` keeps t
 2. **The assignment loop** (each minute, `ASSIGN_EVERY`). For each ready work item, best first:
    find the idle agents of its topic that can take it, prefer the agents whose provider can run
    background subagents, and dispatch it (claim, note, turn). Rules:
-   - An agent is a candidate when it is `idle` for ASSIGN_AFTER (default 120 s,
-     `WORKLOG_DISPATCH_AFTER`), or `background` and its provider runs background subagents.
+   - An agent is a candidate when it is `idle` for WORKLOG_DISPATCH_AFTER (default 60 s), or `background` and its provider runs background subagents.
    - The agent's own claims do not block it. Only its in-flight dispatched work items count, up to
      WORKLOG_DISPATCH_MAX_PER_AGENT (default 1). An agent that cannot run background subagents
      gets a dispatch only when it has no turn (state `idle`).
@@ -217,10 +216,11 @@ Existing settings keep their names and meaning, except as listed:
 
 | Setting | Before | After |
 |---|---|---|
-| WORKLOG_DISPATCH_AFTER | 600 s | 120 s (the idle time before a dispatch) |
+| WORKLOG_DISPATCH_AFTER | 600 s | 60 s (the idle time before a dispatch) |
 | WORKLOG_DISPATCH_MAX | 2, all machines | 0 = no limit; a number limits this machine's in-flight dispatches |
 | OFFER_GAP | blocks dispatch and offers | blocks offers only |
 | AGENT_TURN_MAX (new) | none | 14400 s; 0 turns it off |
+| CLAUDE_MODEL_CHAIN (new, #444) | none | claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5 |
 
 ## 4. Plan of the refactor
 
@@ -239,6 +239,26 @@ Each step is a separate commit, tested, and pushed.
 
 ## 5. Status
 
-- #435 fix: commit 292353c on `main` ("fix: stall continuation and crash retry return to Claude
-  after the limit reset").
-- The steps of section 4 are recorded in work item #436.
+Commits on `main` of the discord_agent repo:
+
+| Commit | Change |
+|---|---|
+| 292353c | #435: stall continuation and crash retry return to Claude after the limit reset |
+| 693832e | this review |
+| 01c99cb | `harness/coordinator.py`: agent state, `use_secondary`, provider capability |
+| eaf3790 | worklog mail never returns to the sending session (a self-delivery loop since 738135a); no heartbeat notice turns; tests log to a temporary folder |
+| 006f3fd | the assignment loop, the invariant report, provider-aware dispatch text, new defaults |
+| fb9b2e5 | one stall policy with AGENT_TURN_MAX; queued offers are re-checked; brief version 16 |
+| 72de4f3 | #444: Claude model fallback chain (Fable, Opus, Sonnet) before the secondary provider |
+
+Not done yet (follow-up work):
+
+- The offer path (`WORKLOG_OFFERS`, used when dispatch is off) still has its own plan and the
+  60-min gap, and the idle checker still clears that gap. With dispatch on (the default), the
+  coordinator decides.
+- A pass stays for good. The coordinator now reports a work item that every agent of its topic
+  passed on, but it does not expire passes.
+- A secondary turn that is still running when the limit resets is not stopped; the turn limit
+  (4 h) bounds it.
+
+The harness must restart on each machine (`/update all`) to use these changes.
