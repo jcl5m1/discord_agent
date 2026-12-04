@@ -19,6 +19,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   A hold with "big" in its name and no declared peak stops all big jobs. Small jobs are not checked.
   The margin is HEAVY_MEM_MARGIN_GIB (default 2). Running jobs are never stopped by this rule; --force does
   not skip it (as with the slot). heavy status and the waiting job say why it waits.
+- Room next to running big jobs: the sum also keeps (--mem - used now) of each running heavy job with
+  --mem >= 4G free ("used now": memory.current of its scope + its labelled containers; never below 0).
+  A running job with no limit keeps 0 (unknown) but the waiting reason lists it.
 - Limits: the job runs in its own systemd scope (systemd-run --user --scope) with MemoryMax (--mem),
   MemorySwapMax (--swap) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
   machine. The scope is named heavy-<class>-<pid>; HEAVY_UNIT holds the name.
@@ -208,33 +211,86 @@ def holds(held: list[dict] | None = None) -> list[dict]:
     return list(out.values())
 
 
+def _containers() -> dict[str, list[str]]:
+    """The cgroups of the running Docker containers labelled heavy.unit=<unit>, by unit (one docker call)."""
+    if not shutil.which("docker"):
+        return {}
+    try:
+        out = subprocess.run(["docker", "ps", "--no-trunc", "--filter", "label=heavy.unit",
+                              "--format", '{{.ID}} {{.Label "heavy.unit"}}'],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    by_unit: dict[str, list[str]] = {}
+    for line in out.splitlines():
+        cid, _, unit = line.partition(" ")
+        if cid and unit:
+            by_unit.setdefault(unit.strip(), []).append(f"system.slice/docker-{cid}.scope")
+    return by_unit
+
+
+def _current(rel: str) -> int:
+    try:
+        return int((CGROUP_ROOT / rel.lstrip("/") / "memory.current").read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def running(held: list[dict] | None = None) -> list[dict]:
+    """The running big heavy jobs (--mem >= 4G or no limit): {unit, limit, used}. limit None: no limit.
+    "Used" is the memory.current of the job's scope plus that of its labelled containers."""
+    jobs = [h for h in (holders() if held is None else held)
+            if h.get("unit") and h.get("mem") and not (h.get("name") or "").startswith("hold:")]
+    jobs = [h for h in jobs if parse_mem(h["mem"]) is None or parse_mem(h["mem"]) >= BIG_MEM]
+    ctrs = _containers() if jobs else {}
+    out = []
+    for h in jobs:
+        unit = h["unit"]
+        used = sum(_current(str(cg.relative_to(CGROUP_ROOT)))
+                   for cg in CGROUP_ROOT.glob(f"user.slice/user-*.slice/user@*.service/app.slice/{unit}.scope"))
+        used += sum(_current(c) for c in ctrs.get(unit, []))
+        out.append({"unit": unit, "limit": parse_mem(h["mem"]), "used": used})
+    return out
+
+
 def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None = None) -> str | None:
-    """Why a job of --mem cannot start next to the active holds now (None: it fits, or there is no hold)."""
-    hs = holds(held)
-    if not hs:
-        return None
+    """Why a big job of --mem cannot start now next to the active holds and the running big jobs (None: it fits)."""
     need = parse_mem(mem)
     if not (cls in BIG_CLASSES or need is None or need >= BIG_MEM):
         return None  # a small job: the health gate is enough
+    held = holders() if held is None else held
+    hs = holds(held)
     declared = [h for h in hs if h["peak"] is not None]
     for h in hs:
         if h["peak"] is None and "big" in h["reason"].lower():
             return f"{h['reason']} holds the machine (no declared peak); this job is big (--mem {mem})"
-    if not declared:
+    jobs = running(held)
+    if not declared and not jobs:
         return None
     avail = mem_available() if avail is None else avail
     if avail is None:
         return None  # no /proc/meminfo: do not block
-    reserved = sum(max(0, h["peak"] - h["used"]) for h in declared)
+    for j in jobs:  # what each running job may still take up to its cap (a job with no limit: unknown, 0)
+        j["left"] = 0 if j["limit"] is None else max(0, j["limit"] - j["used"])
+    for_jobs = sum(j["left"] for j in jobs)
+    for_holds = sum(max(0, h["peak"] - h["used"]) for h in declared)
     free = avail - margin_gib() * GIB
-    if (need if need is not None else BIG_MEM) + reserved <= free:
+    if (need if need is not None else BIG_MEM) + for_jobs + for_holds <= free:
         return None
-    first = declared[0]
-    short = re.sub(r"\s*\(.*\)$", "", first["reason"])  # without "(15252 images, up to 21 GiB)"
-    return (f"{short} holds up to {first['peak'] / GIB:.0f} GiB"
-            + (f" (+{len(declared) - 1} more holds)" if len(declared) > 1 else "")
-            + f"; {avail / GIB:.1f} GiB free, this job needs {mem}"
-            + f" + {reserved / GIB:.1f} GiB kept for holds + {margin_gib():g} GiB margin")
+    parts = []
+    if jobs:
+        parts.append("running " + ", ".join(
+            f"{j['unit']} " + ("has no limit" if j["limit"] is None else f"may still use {j['left'] / GIB:.1f} GiB")
+            for j in jobs))
+    if declared:
+        first = declared[0]
+        short = re.sub(r"\s*\(.*\)$", "", first["reason"])  # without "(15252 images, up to 21 GiB)"
+        parts.append(f"{short} holds up to {first['peak'] / GIB:.0f} GiB"
+                     + (f" (+{len(declared) - 1} more holds)" if len(declared) > 1 else ""))
+    return ("; ".join(parts) + f"; {avail / GIB:.1f} GiB free, this job needs {mem}"
+            + (f" + {for_jobs / GIB:.1f} GiB kept for running jobs" if jobs else "")
+            + (f" + {for_holds / GIB:.1f} GiB kept for holds" if declared else "")
+            + f" + {margin_gib():g} GiB margin")
 
 
 # ------------------------------------------------------------- waiting jobs (for heavy status)

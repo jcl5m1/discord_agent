@@ -170,6 +170,58 @@ class RoomNextToHoldsTests(unittest.TestCase):
         self.assertIsNone(heavy.room("default", "6G", [{**hold, "name": "hold: a small build"}], avail=GIB))
 
 
+class RoomNextToRunningJobsTests(unittest.TestCase):
+    """A big job also keeps free (--mem - used now) of each running big heavy job (#452)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ctrs = {}
+        for p in (mock.patch.object(heavy, "CGROUP_ROOT", self.root),
+                  mock.patch.object(heavy, "_containers", lambda: self.ctrs),
+                  mock.patch.dict(os.environ, {"HEAVY_MEM_MARGIN_GIB": "2"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def job(self, unit, mem, used=0, ctr_used=None):
+        cg = self.root / "user.slice/user-1000.slice/user@1000.service/app.slice" / f"{unit}.scope"
+        cg.mkdir(parents=True)
+        (cg / "memory.current").write_text(str(int(used)))
+        if ctr_used is not None:
+            c = self.root / "system.slice" / f"docker-{unit}.scope"
+            c.mkdir(parents=True)
+            (c / "memory.current").write_text(str(int(ctr_used)))
+            self.ctrs[unit] = [f"system.slice/docker-{unit}.scope"]
+        return {"pid": 1, "unit": unit, "who": "a", "name": "", "mem": mem}
+
+    def test_a_16g_job_using_10g_keeps_6g(self):
+        j = self.job("heavy-gpu-1", "16G", used=GIB, ctr_used=9 * GIB)  # scope + its container
+        self.assertEqual([r["used"] for r in heavy.running([j])], [10 * GIB])
+        self.assertIsNone(heavy.room("gpu", "8G", [j], avail=16 * GIB))  # 8+6 <= 14
+        self.assertIsNotNone(heavy.room("gpu", "8G", [j], avail=int(15.9 * GIB)))
+
+    def test_a_job_over_its_cap_keeps_nothing(self):
+        j = self.job("heavy-gpu-1", "8G", used=9 * GIB)
+        self.assertIsNone(heavy.room("gpu", "8G", [j], avail=10 * GIB))
+
+    def test_small_running_jobs_keep_nothing_and_small_new_jobs_are_not_checked(self):
+        small = self.job("heavy-video-decode-1", "2G")
+        self.assertEqual(heavy.running([small]), [])
+        self.assertIsNone(heavy.room("gpu", "8G", [small], avail=10 * GIB))
+        big = self.job("heavy-gpu-2", "16G")
+        self.assertIsNone(heavy.room("default", "1G", [big], avail=GIB))
+
+    def test_with_a_hold_and_the_reason(self):
+        j = self.job("heavy-gpu-1", "16G", used=10 * GIB)
+        nolimit = self.job("heavy-default-2", "infinity", used=50 * GIB)
+        why = heavy.room("ml-cpu", "8G", [j, nolimit, HOLD], avail=36 * GIB)  # 8+6+21 > 34
+        self.assertEqual(why, "running heavy-gpu-1 may still use 6.0 GiB, heavy-default-2 has no limit; "
+                              "big reconstruction 6d515cee holds up to 21 GiB; 36.0 GiB free, this job needs 8G"
+                              " + 6.0 GiB kept for running jobs + 21.0 GiB kept for holds + 2 GiB margin")
+        self.assertIsNone(heavy.room("ml-cpu", "8G", [j, nolimit, HOLD], avail=37 * GIB))  # 8+6+21 <= 35
+
+
 class WaitForHoldTests(unittest.TestCase):
     """run(): the job waits while the hold is active, status says why, and it starts when the hold ends."""
 

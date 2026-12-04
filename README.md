@@ -686,6 +686,9 @@ heavy status          # who holds which slots; is the gate open
 - **Limits:** the job runs in its own systemd scope `heavy-<class>-<pid>` with
   `MemoryMax`/`MemorySwapMax` (and `CPUQuota` with `--cpus`): over the limit, the
   kernel stops the job, not the machine.
+- **Room for big jobs:** a big job (`--mem` 4G or more) starts only if its `--mem`, plus
+  (declared peak - used now) of each hold and (`--mem` - used now) of each running big
+  heavy job (its scope and labelled containers), fits in MemAvailable minus a 2 GiB margin.
 - **Stops with its caller:** stopping heavy stops the scope and the Docker
   containers labelled `heavy.unit=$HEAVY_UNIT`; the uptime monitor sweeps up what a
   hard-killed heavy left.
