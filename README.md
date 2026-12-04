@@ -513,20 +513,32 @@ provides it, so sessions don't each build their own.
   A work item with no topic is offered to nobody, so give each work item a `--topic`. The
   agent claims it, or says why not with `wl pass N "<why>"`; a pass hides the work item
   from that agent and its subagents. `WORKLOG_OFFERS=0` turns offers off.
-  With `WORKLOG_DISPATCH` (default on) the harness goes further: for an agent idle at
-  least `WORKLOG_DISPATCH_AFTER` seconds (default 600), it *claims* the best matching
-  work item for the agent and starts a turn that does it (in a subagent), instead of
-  only offering it. Dispatches in flight stay under `WORKLOG_DISPATCH_MAX` (default 2,
-  counted across every machine from the shared worklog) and
-  `WORKLOG_DISPATCH_MAX_PER_AGENT` (default 1, the agent and its subagents); a work
-  item whose `--files` overlap a claimed work item's is never dispatched, so two live
-  workers don't edit the same files. The claim settles before the turn starts, so two
-  bots can't dispatch the same item twice (the loser's claim is refused), and the local
-  dispatch record survives a bot restart. If a dispatched claim lapses, the item is
-  dispatched again after `WORKLOG_DISPATCH_BACKOFF` seconds (default 1800, doubling per
-  attempt), at most `WORKLOG_DISPATCH_RETRIES` times (default 3). Check-ins, reminders,
-  and completion follow the normal claim lifecycle; manual `wl next/claim/pass` is
-  unchanged.
+  With `WORKLOG_DISPATCH` (default on) the harness goes further. Its coordinator
+  (`harness/coordinator.py`) follows one rule: **no unclaimed ready work item while an
+  idle agent of its topic can take it.** Each minute it goes through the ready work items,
+  best first, and *claims* each one for an idle agent of its topic and starts a turn that
+  does it. An agent is idle after `WORKLOG_DISPATCH_AFTER` seconds without a turn (default
+  60), so ready work reaches it within about two minutes. A Claude agent whose turn only
+  waits for its background subagents can also get work (it goes into that turn). Agents
+  whose CLI runs background subagents (Claude) come first. The dispatch text fits the CLI:
+  a Claude agent starts a subagent; an agent on a CLI without background subagents (kimi,
+  muse, or Claude on its secondary during a usage limit) does the work in its own turn and
+  starts long jobs as detached jobs. An agent's own claims do not hold it back; only its
+  dispatches in flight count, at most `WORKLOG_DISPATCH_MAX_PER_AGENT` (default 1, the
+  agent and its subagents). `WORKLOG_DISPATCH_MAX` limits the dispatches in flight on this
+  machine (default 0, no limit; before 12-2026 it was 2 across all machines). The offer gap
+  (one offer per hour) applies to offers only, not to dispatch. A work item whose `--files`
+  overlap a claimed work item's is never dispatched, so two live workers don't edit the
+  same files. The claim settles before the turn starts, so two bots can't dispatch the same
+  item twice (the loser's claim is refused), and the local dispatch record survives a bot
+  restart. If a dispatched claim lapses, the item is dispatched again after
+  `WORKLOG_DISPATCH_BACKOFF` seconds (default 1800, doubling per attempt), at most
+  `WORKLOG_DISPATCH_RETRIES` times (default 3). A ready work item that stays unclaimed while
+  an agent of its topic is idle (retries used up, every agent of its topic passed on it,
+  the machine limit, the wake limit) goes to the health agent with its reason, at most once
+  per 6 hours per work item. Check-ins, reminders, and completion follow the normal claim
+  lifecycle; manual `wl next/claim/pass` is unchanged. The design and its reasons:
+  [docs/coordination-review.md](docs/coordination-review.md).
   To change a work item's topic later: `wl topic-set N TOPIC` (the work item's owner or creator, their parent
   agent or subagents, or a person; a note records the old and new topic). A machine shows
   the change after it updates (an older bot refuses the event and keeps the old topic).

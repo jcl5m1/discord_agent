@@ -646,7 +646,8 @@ class DispatchTests(TwoBotBase):
         await self.add("Free file", files="z.py")
         self.assertTrue(self.a.state.owned_by("alice@m1"))
         later = time.time() + svc.OFFER_NEW_AFTER + 1
-        self.assertEqual(self.a._dispatch_plan(later), [])  # alice holds a claim: nothing dispatched
+        # alice's own claim does not hold her back; #2 overlaps the claimed x.py
+        self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(later)], [("alice@m1", 3)])
         await self.a.run(["release", "1"], "alice@m1")
         await asyncio.sleep(0.3)
         await self.a.run(["claim", "1"], "bob@m2")  # bob works on x.py now
@@ -658,15 +659,57 @@ class DispatchTests(TwoBotBase):
         plan = self.a._dispatch_plan(later)
         self.assertEqual([(w, t.num) for w, t in plan], [("alice@m1", 3)])  # one per idle agent
 
-    async def test_dispatch_global_limit_counts_other_machines(self):
+    async def test_dispatch_limit_counts_this_machine_only(self):
         await self.b.run(["add", "Remote work", "--topic", "x"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2")
         await self.b.run(["note", "1", "[dispatched] to bob@m2 (attempt 1)"], "harness@m2")
         await self.add("Local work")
+        await self.add("More local work")
         later = time.time() + svc.OFFER_NEW_AFTER + 1
-        self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(later)], [("alice@m1", 2)])
         with mock.patch.object(config, "WORKLOG_DISPATCH_MAX", 1):
-            self.assertEqual(self.a._dispatch_plan(later), [])  # bob's dispatch fills the one slot
+            # bob's dispatch on the other machine does not fill this machine's one slot
+            self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(later)], [("alice@m1", 2)])
+            await self.a.run(["claim", "2"], "alice@m1/sub-1")
+            await self.a.run(["note", "2", "[dispatched] to alice@m1 (attempt 1)"], "harness@m1")
+            await asyncio.sleep(0.3)
+            self.assertEqual(self.a._dispatch_plan(later), [])  # alice's dispatch fills it
+            plan = self.a._plan(later)
+            self.assertEqual([(f.task, f.reason) for f in plan.findings], [(3, "machine-limit")])
+
+    async def test_kimi_agent_gets_a_dispatch_it_can_do_in_its_turn(self):
+        self.a.idle_for = None
+        self.a.agents = lambda: [svc.coordinator.AgentStatus("alice@m1", "idle", 600, "kimi", False)]
+        await self.add("Fix lists")
+        reports = []
+
+        async def report(text):
+            reports.append(text)
+        self.a.report = report
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        with mock.patch.object(svc.time, "time", return_value=later):
+            await self.a._dispatch_work()
+        (bot, worker, sender, text) = self.delivered[-1]
+        self.assertEqual((worker, sender), ("alice@m1", "harness:dispatch"))
+        self.assertIn("Do it now, in this turn", text)
+        self.assertNotIn("start a subagent", text)
+        self.assertEqual(reports, [])
+
+    async def test_unplaced_ready_work_is_reported_once(self):
+        await self.add("Flaky work")
+        self.a._record_dispatch(1, "alice@m1", time.time())
+        reports = []
+
+        async def report(text):
+            reports.append(text)
+        self.a.report = report
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        with mock.patch.object(config, "WORKLOG_DISPATCH_RETRIES", 1), \
+                mock.patch.object(svc.time, "time", return_value=later):
+            await self.a._dispatch_work()
+            await self.a._dispatch_work()
+        self.assertEqual(len(reports), 1)
+        self.assertIn("#1 is ready and unclaimed", reports[0])
+        self.assertIn("alice@m1", reports[0])
 
     async def test_dispatch_per_agent_limit_counts_subagent_claims(self):
         await self.add("Sub work")

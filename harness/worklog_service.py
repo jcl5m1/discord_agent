@@ -38,7 +38,7 @@ from typing import Awaitable, Callable
 import discord
 from aiohttp import web
 
-from . import config, worklog_dashboard
+from . import config, coordinator, worklog_dashboard
 from .worklog import (CHECKIN_EVERY, GONE_AFTER, TEXT_MAX, CommandError, Worklog, decode,
                       encode, fmt_time, run_command, split_event, topic_keys, topic_matches)
 
@@ -85,6 +85,8 @@ class WorklogService:
         on_update: Callable[[int, dict], Awaitable[None]] | None = None,
         activity: Callable[[str], str | None] | None = None,
         usage: Callable[[], dict] | None = None,
+        agents: Callable[[], list] | None = None,
+        report: Callable[[str], Awaitable[None]] | None = None,
     ):
         """deliver(worker, sender, text) hands a message to that worker's agent;
         notify(worker, text) posts a line in that worker's Discord channel;
@@ -92,7 +94,13 @@ class WorklogService:
         (None: busy, stopped, or not one to offer work to). active(worker) is true
         while its provider process still exists. on_update(request id, request) runs
         this machine's part of an `/update all` request. usage() supplies the
-        dashboard's "Models & usage" data."""
+        dashboard's "Models & usage" data. agents() gives the coordinator's view of this
+        bot's agents (coordinator.AgentStatus); without it, idle_for() is used. report(text)
+        tells the health agent about work items the assignment rule could not place."""
+        self.agents = agents
+        self.report = report
+        self.reporter = coordinator.Reporter()
+        self.blocks: dict[str, str] = {}  # worker -> why the last plan gave it no work
         self.on_update = on_update
         self.activity = activity  # activity(worker): its active turn, for `wl status`
         self.usage = usage
@@ -503,55 +511,40 @@ class WorklogService:
         self._db.commit()
         return attempts + 1
 
-    def _dispatch_plan(self, now: float) -> list[tuple[str, object]]:
-        """(worker, task) dispatches to make now: the best open, unblocked task in an idle
-        agent's topics (same matching as _offer_plan), while the limits hold: an agent with
-        a claim gets none, in-flight dispatches stay under WORKLOG_DISPATCH_MAX (all machines)
-        and WORKLOG_DISPATCH_MAX_PER_AGENT, a failed dispatch waits out its backoff
-        (_dispatch_due), and a task whose files overlap a claimed task's files is skipped, so
-        two live workers never edit the same files."""
+    def _agents(self) -> list:
+        """This bot's agents as the coordinator sees them (from idle_for() when no agents() is set)."""
+        if self.agents is not None:
+            return self.agents()
         if self.idle_for is None:
             return []
-        if len(self._dispatched_in_flight()) >= config.WORKLOG_DISPATCH_MAX:
-            return []
-        idle = []
+        out = []
         for w in sorted(self.my_workers()):
-            if self.state.owned_by(w) or now - self._offered.get(w, 0) < OFFER_GAP:
-                continue
-            quiet = self.idle_for(w)
-            if quiet is not None and quiet >= config.WORKLOG_DISPATCH_AFTER:
-                idle.append(w)
-        busy_files = set()
-        for t in self.state.tasks.values():
-            if t.status == "claimed":
-                busy_files |= self._file_set(t.files)
-        plan, taken = [], set()
-        for w in idle:
-            if len(self._dispatched_in_flight()) + len(plan) >= config.WORKLOG_DISPATCH_MAX:
-                break
-            if len(self._dispatched_in_flight(w)) >= config.WORKLOG_DISPATCH_MAX_PER_AGENT:
-                continue
-            keys = topic_keys(self.state.workers[w], config.WORKLOG_TOPIC_ALIASES) if w in self.state.workers else set()
-            choices = [t for t in self.state.ready(w) if t.num not in taken
-                       and topic_matches(t.topic, keys, self.state.topic_parents)
-                       and now - t.created >= OFFER_NEW_AFTER
-                       and self._dispatch_due(t.num, now)
-                       and not self._file_set(t.files) & busy_files
-                       and not (t.num in self._offers and self._offers[t.num][0] != w
-                                and now - self._offers[t.num][1] < OFFER_WAIT)]
-            if choices:
-                plan.append((w, choices[0]))
-                taken.add(choices[0].num)
-                busy_files |= self._file_set(choices[0].files)
-        return plan
+            idle = self.idle_for(w)
+            rec = self.state.workers.get(w)
+            provider = (rec.desc.split(" in ", 1)[0].strip() if rec and " in " in rec.desc else "")
+            ok = coordinator.background_ok(provider) if provider else True
+            out.append(coordinator.AgentStatus(w, "idle" if idle is not None else "busy", idle, provider, ok))
+        return out
+
+    def _plan(self, now: float) -> coordinator.Plan:
+        return coordinator.plan(self, self._agents(), now)
+
+    def _dispatch_plan(self, now: float) -> list[tuple[str, object]]:
+        """(worker, task) dispatches to make now (coordinator.plan has the rules)."""
+        return [(a.worker, t) for a, t in self._plan(now).assign]
 
     async def _dispatch_work(self) -> None:
         """Claim each planned task for its idle worker and start a turn that does it. The
         claim goes first and is settled, so a task is dispatched exactly once even when two
-        bots plan it at the same time: the loser's claim is refused and no turn starts."""
+        bots plan it at the same time: the loser's claim is refused and no turn starts.
+        Then report the ready work items that the rules could not place (coordinator)."""
         now = time.time()
-        for worker, task in self._dispatch_plan(now):
+        plan = self._plan(now)
+        self.blocks = plan.blocks
+        for agent, task in plan.assign:
+            worker = agent.worker
             if not self._may_wake(worker):
+                plan.findings.append(coordinator.Finding(task.num, "wake-limit", [worker]))
                 continue
             ok, outcome = await self.post({"op": "claim", "by": worker, "task": task.num,
                                            "text": "dispatched by the harness"})
@@ -563,20 +556,25 @@ class WorklogService:
                              "text": f"{DISPATCH_NOTE} to {worker} (attempt {attempt})"}, settle=0)
             self._offers[task.num] = (worker, now)
             self._offered[worker] = now
-            log.info("worklog: dispatched #%d to idle %s (attempt %d)", task.num, worker, attempt)
-            desc = f"\n{task.desc[:600]}" if task.desc else ""
-            await self.deliver(worker, "harness:dispatch", (
-                f"Work item #{task.num} (p{task.prio}"
-                + (f", {self.state.topic_path(task.topic)}" if task.topic else "")
-                + f") is claimed for you: {task.title}{desc}\n"
-                "Do it now: start a subagent on it (its `wl` commands use "
-                f"`--as {worker}/sub-1`), tell it to read the work item first (`wl show {task.num}`) "
-                "and to do the work. Keep the claim alive while it runs: "
-                f'`wl checkin {task.num} "<progress>"` at least every 30 min. When the result is '
-                f'verified, close the item: `wl done {task.num} "<result>"`. If it isn\'t yours to do '
-                f'(other project, needs the user, waits on other work), release it and say why: '
-                f'`wl release {task.num}` plus `wl pass {task.num} "<why>"` or '
-                f"`wl depends {task.num} --on <work items>`. Then stop; don't start other work."))
+            log.info("worklog: dispatched #%d to idle %s (%s, attempt %d)", task.num, worker,
+                     agent.provider or "provider unknown", attempt)
+            topic = self.state.topic_path(task.topic) if task.topic else ""
+            await self.deliver(worker, "harness:dispatch",
+                               coordinator.dispatch_text(task, worker, agent.background_ok, topic))
+        await self._report(plan.findings, now)
+
+    async def _report(self, findings: list, now: float) -> None:
+        """Log and report the work items that break the rule "no unclaimed ready work while
+        capable agents are idle" (coordinator.Finding.violation)."""
+        due = self.reporter.due(findings, now)
+        for f in due:
+            log.warning("worklog: assignment rule: %s", f.text())
+        if due and self.report is not None:
+            lines = "\n".join(f"- {f.text()}" for f in due)
+            await self.report(
+                "[Worklog: ready work items that no idle agent got]\n" + lines + "\n"
+                "Fix the cause where you can (reopen, retopic, release a parked claim, add a topic to an "
+                "agent with `wl topics`), or tell the user which agent could take them.")
 
     def _orphans(self, now: float) -> list:
         """Lapsed claims of workers no harness bot runs (e.g. terminal sessions)

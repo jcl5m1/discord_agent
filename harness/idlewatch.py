@@ -63,6 +63,10 @@ BLOCKS = {
     "offered": "the work items were offered to another agent (OFFER_WAIT)",
     "off": "offers are off (WORKLOG_OFFERS=0)",
 }
+# With dispatch on, the coordinator's reasons (coordinator.REASONS) replace "claim" and "gap".
+from .coordinator import REASONS as _REASONS  # noqa: E402
+
+BLOCKS.update(_REASONS)
 
 
 # ------------------------------------------------------------------ sampling
@@ -134,6 +138,10 @@ def sample(service, agents: list[dict], now: float | None = None) -> dict:
             block = "offered"
         else:
             block = ""
+        if (config.WORKLOG_DISPATCH and mine and hasattr(service, "blocks")
+                and block in ("claim", "gap", "quiet", "new", "offered", "")):
+            # Dispatch ignores the agent's own claims and the offer gap: show the coordinator's reason.
+            block = service.blocks.get(w, block if block in ("quiet", "new") else "")
         rows.append({"w": w, "s": st, "idle": None if a.get("idle") is None else int(a["idle"]),
                      "ready": len(mine), "first": [t.num for t in mine[:SHOW]], "claims": claims,
                      "block": block, "gap": gap})

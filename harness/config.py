@@ -147,12 +147,14 @@ WORKLOG_OFFER_ACTIVE_DAYS: float = float(os.environ.get("WORKLOG_OFFER_ACTIVE_DA
 # start a turn on it: worklog_service._dispatch_work) instead of only offering it. Offers
 # still cover what dispatch doesn't take; manual wl next/claim/pass is unchanged.
 WORKLOG_DISPATCH: bool = os.environ.get("WORKLOG_DISPATCH", "1").lower() not in ("0", "false", "no", "off")
-# An agent idle at least this long can get a dispatch.
-WORKLOG_DISPATCH_AFTER: float = float(os.environ.get("WORKLOG_DISPATCH_AFTER", "600"))
-# In-flight dispatched claims allowed per agent (its own and its subagents') ...
+# An agent idle at least this long can get a dispatch. The assignment loop runs each minute,
+# so ready work reaches an idle agent within about this time plus a minute (harness/coordinator.py).
+WORKLOG_DISPATCH_AFTER: float = float(os.environ.get("WORKLOG_DISPATCH_AFTER", "60"))
+# In-flight dispatched claims allowed per agent (its own and its subagents'); the agent's
+# other claims do not count ...
 WORKLOG_DISPATCH_MAX_PER_AGENT: int = int(os.environ.get("WORKLOG_DISPATCH_MAX_PER_AGENT", "1"))
-# ... and across every agent on every machine (counted from the shared worklog state).
-WORKLOG_DISPATCH_MAX: int = int(os.environ.get("WORKLOG_DISPATCH_MAX", "2"))
+# ... and per machine (this bot's agents). 0 = no limit (until 12-2026: 2, across every machine).
+WORKLOG_DISPATCH_MAX: int = int(os.environ.get("WORKLOG_DISPATCH_MAX", "0"))
 # A dispatch whose claim lapsed (the item is open again) is retried after
 # WORKLOG_DISPATCH_BACKOFF * 2**(attempts-1) seconds, at most WORKLOG_DISPATCH_RETRIES times.
 WORKLOG_DISPATCH_RETRIES: int = int(os.environ.get("WORKLOG_DISPATCH_RETRIES", "3"))

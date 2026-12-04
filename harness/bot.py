@@ -1145,6 +1145,7 @@ async def on_ready() -> None:
         worklog = WorklogService(
             client, _worklog_deliver, _worklog_notify, _worklog_idle_for, _worklog_active,
             on_update=_worklog_update, activity=_worklog_activity, usage=_dashboard_usage,
+            agents=_agent_statuses, report=_coordinator_report,
         )
         asyncio.get_running_loop().create_task(_start_worklog(g))
     elif worklog is not None and worklog.ready.is_set():
@@ -1388,6 +1389,18 @@ def _agent_statuses() -> list[coordinator.AgentStatus]:
 def _idlewatch_agents() -> list[dict]:
     """The state of each agent this bot runs, for the idle checker (harness/idlewatch.py)."""
     return [{"worker": a.worker, "state": a.state, "idle": a.idle} for a in _agent_statuses()]
+
+
+async def _coordinator_report(text: str) -> None:
+    """Tell the health agent about ready work items the assignment rule could not place."""
+    inst = _health_agent()
+    channel = client.get_channel(inst.channel_id) if inst else None
+    if not isinstance(channel, discord.TextChannel):
+        log.warning("assignment rule findings, but no health agent to tell (set HEALTH_AGENT)")
+        return
+    anchor = await channel.send(("🧭 " + text.splitlines()[0])[:DISCORD_MSG_LIMIT])
+    if not _steer(inst, anchor, text):
+        asyncio.get_running_loop().create_task(on_message_simple(channel, text))
 
 
 async def _idlewatch_tick(watcher) -> None:

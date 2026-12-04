@@ -103,3 +103,173 @@ def agent_state(inst, turn: dict | None, channel_busy: bool, last_user: float | 
     if last_user is None or now - last_user > config.WORKLOG_OFFER_ACTIVE_DAYS * 86400:
         return "dormant", None  # nobody has used this channel lately: don't wake it
     return "idle", now - max(last_user, last_turn_end, boot)
+
+
+# ------------------------------------------------------------------ assignment
+
+# Why a ready work item is not assigned now. A finding is a violation of the rule
+# "no unclaimed ready work while capable agents are idle" when an idle agent of its
+# topic could take it and the reason is not a rule that protects the work.
+REASONS = {
+    "files": "its files overlap a claimed work item's files",
+    "backoff": "a failed dispatch waits out its backoff",
+    "retries": "its dispatch retries are used up (WORKLOG_DISPATCH_RETRIES)",
+    "offered": "it was offered to another agent (OFFER_WAIT)",
+    "machine-limit": "this machine's dispatches in flight reached WORKLOG_DISPATCH_MAX",
+    "agent-limit": "its idle agents have WORKLOG_DISPATCH_MAX_PER_AGENT dispatches in flight",
+    "wake-limit": "its agent had WAKE_LIMIT deliveries this hour",
+    "passed": "every agent of its topic passed on it",
+    "busy": "the agents of its topic are busy",
+    "dormant": "the agents of its topic on this machine are dormant, stopped or limited",
+}
+PROTECTING = {"files", "backoff", "offered", "busy", "dormant", "agent-limit"}
+REPORT_REPEAT = 6 * 3600  # the same finding goes to the health agent at most this often
+
+
+@dataclass
+class Finding:
+    task: int
+    reason: str  # a key of REASONS
+    workers: list[str]  # the idle agents of its topic (empty: none)
+
+    @property
+    def violation(self) -> bool:
+        # A work item every agent of its topic passed on has no agent at all: always reported.
+        return self.reason == "passed" or (bool(self.workers) and self.reason not in PROTECTING)
+
+    def text(self) -> str:
+        who = f" Idle agents of its topic: {', '.join(self.workers)}." if self.workers else ""
+        return f"#{self.task} is ready and unclaimed: {REASONS.get(self.reason, self.reason)}.{who}"
+
+
+@dataclass
+class Plan:
+    assign: list[tuple[AgentStatus, object]]  # (agent, task)
+    findings: list[Finding]
+    blocks: dict[str, str]  # worker -> why it got nothing (for the idle checker)
+
+
+def candidate(agent: AgentStatus, after: float) -> bool:
+    """An agent that can get a dispatch now: idle for `after`, or only waiting for its
+    background subagents when its provider runs them (the dispatch goes into that turn)."""
+    if agent.idle is None or agent.idle < after:
+        return False
+    return agent.state == "idle" or (agent.state == "background" and agent.background_ok)
+
+
+def plan(service, agents: list[AgentStatus], now: float) -> Plan:
+    """The dispatches to make now, and why each other ready work item waits.
+
+    Each ready work item (best first) in a topic of this bot's agents goes to one idle
+    candidate agent of its topic. Agents whose provider runs background subagents come
+    first, then the longest idle. An agent's own claims do not hold it back; only its
+    dispatches in flight count (WORKLOG_DISPATCH_MAX_PER_AGENT). The rules that protect
+    the work stay: file overlap with claimed work, OFFER_NEW_AFTER, OFFER_WAIT, and the
+    dispatch backoff."""
+    from .worklog import topic_keys, topic_matches
+    from .worklog_service import OFFER_NEW_AFTER, OFFER_WAIT
+
+    state = service.state
+    after = config.WORKLOG_DISPATCH_AFTER
+    mine = {a.worker: a for a in agents if a.worker in state.workers}
+    keys = {w: topic_keys(state.workers[w], config.WORKLOG_TOPIC_ALIASES) for w in mine}
+    in_flight = {w: len(service._dispatched_in_flight(w)) for w in mine}
+    machine_flight = sum(in_flight.values())
+    cap = config.WORKLOG_DISPATCH_MAX
+    per_agent = config.WORKLOG_DISPATCH_MAX_PER_AGENT
+    busy_files: set[str] = set()
+    for t in state.tasks.values():
+        if t.status == "claimed":
+            busy_files |= service._file_set(t.files)
+    order = sorted((a for a in mine.values() if candidate(a, after)),
+                   key=lambda a: (not a.background_ok, -(a.idle or 0), a.worker))
+    used: set[str] = set()
+    assign: list[tuple[AgentStatus, object]] = []
+    findings: list[Finding] = []
+    blocks: dict[str, str] = {}
+    for t in state.ready():
+        if now - t.created < OFFER_NEW_AFTER:
+            continue
+        topical = [w for w in mine if topic_matches(t.topic, keys[w], state.topic_parents)]
+        if not topical:
+            continue  # not a topic of this bot's agents
+        base_passed = {w for w in topical if w in t.passes or w.split("/")[0] in t.passes}
+        open_to = [w for w in topical if w not in base_passed]
+        idle = [a.worker for a in order if a.worker in open_to]
+        if not open_to:
+            findings.append(Finding(t.num, "passed", [a.worker for a in order if a.worker in topical]))
+            continue
+        files = service._file_set(t.files)
+        reason = None
+        if files & busy_files:
+            reason = "files"
+        elif t.num in service._offers and service._offers[t.num][0] not in open_to \
+                and now - service._offers[t.num][1] < OFFER_WAIT:
+            reason = "offered"
+        elif not service._dispatch_due(t.num, now):
+            at, attempts = service._dispatch_attempts(t.num)
+            reason = "retries" if attempts >= config.WORKLOG_DISPATCH_RETRIES else "backoff"
+        elif cap and machine_flight + len(assign) >= cap:
+            reason = "machine-limit"
+        if reason is None:
+            free = [mine[w] for w in idle if w not in used and in_flight[w] < per_agent]
+            if free:
+                agent = free[0]
+                used.add(agent.worker)
+                assign.append((agent, t))
+                busy_files |= files
+                continue
+            if idle:
+                reason = "agent-limit"
+            elif any(mine[w].state in ("busy", "background") for w in open_to):
+                reason = "busy"
+            else:
+                reason = "dormant"
+        findings.append(Finding(t.num, reason, [w for w in idle if w not in used]))
+        for w in idle:
+            blocks.setdefault(w, reason)
+    return Plan(assign, findings, blocks)
+
+
+def dispatch_text(task, worker: str, background: bool, topic_path: str = "") -> str:
+    """The turn text for a dispatched work item. It never asks for subagents from a CLI that
+    cannot run them in the background. It starts "Work item #N ... is claimed for you"
+    (bot._DISPATCHED_ITEM finds the work item in a queued turn by this text)."""
+    desc = f"\n{task.desc[:600]}" if task.desc else ""
+    head = (f"Work item #{task.num} (p{task.prio}" + (f", {topic_path}" if topic_path else "")
+            + f") is claimed for you: {task.title}{desc}\n")
+    if background:
+        how = ("Do it now: start a subagent on it (its `wl` commands use "
+               f"`--as {worker}/sub-1`), tell it to read the work item first (`wl show {task.num}`) "
+               "and to do the work. ")
+    else:
+        how = (f"Do it now, in this turn: read the work item first (`wl show {task.num}`), then do the "
+               "work yourself. Your CLI cannot run background subagents, so do not try to start one. "
+               "Keep each turn short: start long jobs (builds, training, long tests) as detached jobs "
+               "(`heavy`, `systemd-run --user`), then end the turn and check them in a later turn. ")
+    return (head + how + "Keep the claim alive while it runs: "
+            f'`wl checkin {task.num} "<progress>"` at least every 30 min. When the result is '
+            f'verified, close the item: `wl done {task.num} "<result>"`. If it isn\'t yours to do '
+            f'(other project, needs the user, waits on other work), release it and say why: '
+            f'`wl release {task.num}` plus `wl pass {task.num} "<why>"` or '
+            f"`wl depends {task.num} --on <work items>`. Then stop; don't start other work.")
+
+
+class Reporter:
+    """Sends the violations of the assignment rule to the health agent, each at most once
+    per REPORT_REPEAT, and logs every change."""
+
+    def __init__(self):
+        self.sent: dict[tuple[int, str], float] = {}
+        self.last: set[tuple[int, str]] = set()
+
+    def due(self, findings: list[Finding], now: float) -> list[Finding]:
+        out = []
+        current = {(f.task, f.reason) for f in findings if f.violation}
+        for f in findings:
+            key = (f.task, f.reason)
+            if key in current and (key not in self.sent or now - self.sent[key] >= REPORT_REPEAT):
+                self.sent[key] = now
+                out.append(f)
+        self.last = current
+        return out
