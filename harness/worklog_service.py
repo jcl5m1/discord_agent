@@ -39,7 +39,7 @@ import discord
 from aiohttp import web
 
 from . import config, coordinator, worklog_dashboard
-from .worklog import (CHECKIN_EVERY, GONE_AFTER, TEXT_MAX, CommandError, Worklog, decode,
+from .worklog import (CHECKIN_EVERY, GONE_AFTER, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
                       encode, fmt_time, run_command, split_event, topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
@@ -265,6 +265,8 @@ class WorklogService:
         if msg.id < self.state.last_id:  # arrived out of order: replay everything
             before = {m.id for m in self.state.messages}
             self._rebuild()
+            if ev.get("op") == "reopen" and type(ev.get("task")) is int and self.state.results.get(msg.id, (False,))[0]:
+                self._forget_dispatch(ev["task"])
             # Deliver messages the replay made (a long message whose last part came late).
             new = [m for m in self.state.messages if m.id > self.live_from and m.id not in before]
             if new:
@@ -273,6 +275,8 @@ class WorklogService:
         before = len(self.state.messages)
         ok, _ = self.state.apply(msg.id, ev)
         self._mark_changed()
+        if ok and ev.get("op") == "reopen" and type(ev.get("task")) is int:
+            self._forget_dispatch(ev["task"])
         if ok and msg.id > self.live_from:
             await self._side_effects(ev, self.state.messages[before:])
             if ev.get("op") == "update":
@@ -511,6 +515,12 @@ class WorklogService:
         self._db.commit()
         return attempts + 1
 
+    def _forget_dispatch(self, num: int) -> None:
+        """A reopened work item is new work: old dispatch attempts and offers do not hold it back."""
+        self._db.execute("delete from dispatches where task=?", (num,))
+        self._db.commit()
+        self._offers.pop(num, None)
+
     def _agents(self) -> list:
         """This bot's agents as the coordinator sees them (from idle_for() when no agents() is set)."""
         if self.agents is not None:
@@ -707,6 +717,8 @@ class WorklogService:
         if task is None:
             return web.json_response({"ok": False, "text": f"no work item #{num}"}, status=400)
         user = self._dashboard_user(request)
+        if task.status in ("done", "dropped"):
+            return await self._dashboard_reopen(task, text, user)
         if not task.owner:
             # No agent to notify: the comment goes on the work item as a note, where the
             # dashboard timeline and whoever later claims the item see it.
@@ -727,6 +739,41 @@ class WorklogService:
             status=200 if ok else 409,
             headers={"Cache-Control": "no-store"},
         )
+
+    def _last_owner(self, task) -> str:
+        """The agent that last held a work item: its owner, else the agent of its latest
+        claim, check-in, done, block or drop note, else its creator when that is an agent."""
+        if task.owner and not PERSON_RE.match(task.owner):  # a drop by a person makes the person the owner
+            return task.owner
+        for _, by, note in reversed(task.notes):
+            if by in self.state.workers and not PERSON_RE.match(by) and re.match(
+                    r"\[(check-in|done|blocked|dropped|released)\]", note):
+                return by
+        creator = task.created_by
+        return creator if creator in self.state.workers and not PERSON_RE.match(creator) else ""
+
+    async def _dashboard_reopen(self, task, text: str, user: str) -> web.Response:
+        """A reply on a done or dropped work item: the person says it is not finished.
+        Reopen it (open and unclaimed, so the coordinator dispatches it to an idle agent of
+        its topic), put the reply on it as a [reopened] note for whoever claims it, and send
+        the reply to the agent that last held it."""
+        num, was = task.num, task.status
+        agent = self._last_owner(task)
+        ok, outcome = await self.run(["reopen", str(num)], user)
+        if not ok:
+            return web.json_response({"ok": False, "text": outcome, "thread": None}, status=409,
+                                     headers={"Cache-Control": "no-store"})
+        noted, note_out = await self.run(["note", str(num), f"[reopened] {text}"], user)
+        outcome += "" if noted else f" (the note failed: {note_out})"
+        if agent and agent != user:
+            message = (f"#{num} '{task.title}' was {was}; {user} reopened it from the dashboard. It is open "
+                       f"and unclaimed again; the harness dispatches it, or claim it (`wl claim {num}`) "
+                       f"if you continue it. The reply: {text}")
+            sent, sent_out = await self.run(["send", agent, message, "--task", str(num)], user)
+            outcome += f"; {agent} was told" if sent else f" (the message to {agent} failed: {sent_out})"
+        return web.json_response({"ok": True, "text": outcome, "reopened": True, "status": "open",
+                                  "agent": agent or None, "thread": None},
+                                 headers={"Cache-Control": "no-store"})
 
     async def _dashboard_drop(self, request: web.Request) -> web.Response:
         """Drop a task from the dashboard and tell its owner to stop work on it."""

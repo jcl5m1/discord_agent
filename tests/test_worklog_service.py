@@ -219,6 +219,64 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(self.b.state.tasks[1].status, "open")
         self.assertEqual(self.delivered, [])
 
+    async def reply_as(self, num, text, login="jo@example.com"):
+        headers = {"X-Worklog-Token": self.b.token, "Tailscale-User-Login": login}
+        async with ClientSession() as client:
+            async with client.post(f"{self.b.url}/reply", json={"task": num, "text": text},
+                                   headers=headers) as response:
+                return response.status, await response.json()
+
+    async def test_dashboard_reply_on_a_done_item_reopens_it(self):
+        # #447: "done" but not finished. The reply reopens the item, stays on it as a
+        # [reopened] note, and goes to the agent that did it.
+        await self.b.run(["add", "Fix the button", "--topic", "harness"], "jo@example.com")
+        await self.b.run(["claim", "1"], "bob@m2")
+        await self.b.run(["done", "1", "fixed"], "bob@m2")
+        await self.b.run(["pass", "1", "not mine"], "alice@m1")
+        await asyncio.sleep(0.3)
+        status, reply = await self.reply_as(1, "  The button still does nothing.  ")
+        await asyncio.sleep(0.3)
+        self.assertEqual(status, 200)
+        self.assertTrue(reply["ok"])
+        self.assertEqual((reply["reopened"], reply["status"], reply["agent"]), (True, "open", "bob@m2"))
+        for bot in (self.a, self.b):
+            task = bot.state.tasks[1]
+            self.assertEqual((task.status, task.owner, task.passes), ("open", "", {}))
+            self.assertEqual(task.notes[-1][1:], ("jo@example.com", "[reopened] The button still does nothing."))
+            self.assertEqual(bot.state.ready()[0].num, 1)
+        message = self.b.state.messages[-1]
+        self.assertEqual((message.sender, message.to, message.task), ("jo@example.com", "bob@m2", 1))
+        self.assertIn("was done; jo@example.com reopened it", message.text)
+        self.assertIn("The reply: The button still does nothing.", message.text)
+        self.assertEqual([(w, s) for _, w, s, _ in self.delivered], [("bob@m2", "jo@example.com")])
+
+    async def test_dashboard_reply_on_a_dropped_item_reopens_it(self):
+        await self.b.run(["add", "Old idea", "--topic", "harness"], "bob@m2")
+        await self.b.run(["claim", "1"], "bob@m2")
+        await self.b.run(["checkin", "1", "started"], "bob@m2")
+        await self.b.run(["release", "1"], "bob@m2")
+        await self.b.run(["drop", "1", "not needed", "--force"], "jo@example.com")  # the person is now its owner
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.b.state.tasks[1].owner, "jo@example.com")
+        status, reply = await self.reply_as(1, "We need it after all.")
+        await asyncio.sleep(0.3)
+        self.assertEqual((status, reply["agent"]), (200, "bob@m2"))  # the agent of the last check-in
+        task = self.a.state.tasks[1]
+        self.assertEqual((task.status, task.owner), ("open", ""))
+        self.assertEqual(task.notes[-1][2], "[reopened] We need it after all.")
+        self.assertEqual(self.b.state.messages[-1].to, "bob@m2")
+
+    async def test_dashboard_reply_on_a_done_item_with_no_agent_only_reopens(self):
+        await self.b.run(["add", "Manual", "--topic", "harness"], "jo@example.com")
+        await self.b.run(["done", "1", "did it"], "jo@example.com")
+        await asyncio.sleep(0.3)
+        status, reply = await self.reply_as(1, "Not quite.")
+        await asyncio.sleep(0.3)
+        self.assertEqual((status, reply["ok"], reply["agent"]), (200, True, None))
+        self.assertEqual(self.b.state.tasks[1].status, "open")
+        self.assertEqual(self.b.state.tasks[1].notes[-1][2], "[reopened] Not quite.")
+        self.assertEqual(self.delivered, [])
+
     async def test_long_wl_send_is_delivered_once_and_whole(self):
         text = "".join(f"step {i}: `x` = \"y\" 🧩\n" for i in range(450)).strip()
         self.assertGreater(len(text), 9000)
@@ -290,20 +348,24 @@ class TwoBotTests(TwoBotBase):
             async with client.post(f"{self.b.url}/drop", json={"task": 2}, headers=auth) as response:
                 self.assertEqual(response.status, 200)
 
+            task = self.b.state.tasks[1]
+            self.assertEqual((task.status, task.owner), ("dropped", "bob@m2"))
+            self.assertEqual(task.notes[-1][1:], ("human:dashboard", "[dropped] Not needed now"))
+            self.assertEqual(self.b.state.tasks[2].status, "dropped")
+            self.assertEqual(self.b.state.tasks[2].notes[-1][2], "[dropped] Dropped from the dashboard")
+
+            # A reply on a dropped item reopens it (#447) and goes to its agent.
             async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": "Why dropped?"},
                                    headers={**auth, "Tailscale-User-Login": "jo@example.com"}) as response:
                 self.assertEqual(response.status, 200)
-                self.assertEqual((await response.json())["thread"]["sender"], "jo@example.com")
+                self.assertTrue((await response.json())["reopened"])
 
-        task = self.b.state.tasks[1]
-        self.assertEqual((task.status, task.owner), ("dropped", "bob@m2"))
-        self.assertEqual(task.notes[-1][1:], ("human:dashboard", "[dropped] Not needed now"))
-        self.assertEqual(self.b.state.tasks[2].status, "dropped")
-        self.assertEqual(self.b.state.tasks[2].notes[-1][2], "[dropped] Dropped from the dashboard")
-        self.assertEqual(self.delivered, [(
+        self.assertEqual(self.b.state.tasks[1].status, "open")
+        self.assertEqual(self.delivered[0], (
             2, "bob@m2", "human:dashboard",
-            "(re #1) The user dropped #1 from the dashboard. Stop work on it. Reason: Not needed now",
-        ), (2, "bob@m2", "jo@example.com", "(re #1) Why dropped?")])
+            "(re #1) The user dropped #1 from the dashboard. Stop work on it. Reason: Not needed now"))
+        self.assertEqual(self.delivered[1][1:3], ("bob@m2", "jo@example.com"))
+        self.assertIn("The reply: Why dropped?", self.delivered[1][3])
 
     async def test_update_all_reaches_every_bot_and_collects_results(self):
         calls = []
@@ -759,6 +821,25 @@ class DispatchTests(TwoBotBase):
         self.assertEqual(self.a.state.tasks[1].owner, "bob@m2")
         self.assertEqual(self.delivered, [])  # no turn started for the loser
         self.assertEqual(self.a._dispatch_attempts(1), (0.0, 0))  # no retry of another's claim
+
+    async def test_a_reopened_item_is_dispatched_again(self):
+        # #447: old dispatch attempts and passes do not hold back a reopened work item.
+        await self.add("Said done, is not")
+        with mock.patch.object(svc, "OFFER_NEW_AFTER", 0):
+            await self.a._dispatch_work()
+        later = time.time()
+        await self.a.run(["done", "1", "done"], "alice@m1")
+        await self.a.run(["pass", "1", "busy"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.a._offered.clear()
+        with mock.patch.object(config, "WORKLOG_DISPATCH_RETRIES", 1):
+            self.assertFalse(self.a._dispatch_due(1, later + 60))
+            ok, text = await self.a.run(["reopen", "1"], "jo@example.com")
+            self.assertTrue(ok, text)
+            await asyncio.sleep(0.3)
+            self.assertEqual(self.a._dispatch_attempts(1), (0.0, 0))
+            with mock.patch.object(svc, "OFFER_NEW_AFTER", 0):
+                self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(time.time())], [("alice@m1", 1)])
 
     async def test_the_dispatch_record_survives_a_restart(self):
         await self.add("Restarted work")

@@ -280,6 +280,7 @@ class Worklog:
         if task is None:
             return False, f"no work item #{ev.get('task')}"
         task.status, task.owner, task.updated = "open", "", t
+        task.passes.clear()  # a reopened item is new work again: earlier passes do not hold it back
         return True, f"#{task.num} reopened"
 
     def _op_lease(self, by, t, ev):

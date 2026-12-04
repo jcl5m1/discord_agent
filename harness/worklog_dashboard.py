@@ -1006,7 +1006,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   // Note prefixes the worklog adds, as a label for each activity entry.
   const NOTE_KINDS = {'check-in': 'Check-in', 'blocked': 'Blocked', 'done': 'Done', 'dropped': 'Dropped',
-                      'released': 'Released', 'comment': 'Comment'};
+                      'released': 'Released', 'comment': 'Comment', 'reopened': 'Reopened'};
 
   function noteKind(text) {
     const match = /^\[([a-z-]+)\]\s*/i.exec(String(text || ''));
@@ -1150,20 +1150,24 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
     // Only attributes and the buttons change: the text box keeps its text, focus and cursor.
     // No owner: the text is a comment, stored on the work item for whoever picks it up.
-    const placeholder = task.owner ? 'Write a reply for ' + task.owner + '…' :
+    // Done or dropped: the reply reopens the work item (see sendReply).
+    const finished = isFinished(task);
+    const placeholder = finished ? 'Say what is not finished; the work item goes back to open…' :
+      task.owner ? 'Write a reply for ' + task.owner + '…' :
       'Comment on this work item — whoever picks it up sees it…';
     if (f.textarea.placeholder !== placeholder) f.textarea.placeholder = placeholder;
     const pending = replyPending.has(task.num);
     if (f.textarea.disabled !== pending) f.textarea.disabled = pending;
     const submit = node('button', 'reply-submit',
+      finished ? (pending ? 'Reopening…' : 'Reopen and send') :
       pending ? (task.owner ? 'Sending…' : 'Saving…') : (task.owner ? 'Send reply' : 'Add comment'));
     submit.type = 'submit';
     submit.disabled = pending || overLimit(f.textarea.value);
     const feedback = replyFeedback.get(task.num);
     const status = node('p', 'reply-status' + (feedback ? ' ' + feedback.kind : ''));
     status.setAttribute('aria-live', 'polite');
-    status.textContent = pending ? (task.owner ? 'Sending to the assigned agent…' : 'Saving the comment on the work item…') :
-      (feedback ? feedback.text : (task.owner ? 'The assigned agent is notified immediately.' :
+    status.textContent = pending ? pendingText(task) :
+      (feedback ? feedback.text : finished ? REOPEN_HINT : (task.owner ? 'The assigned agent is notified immediately.' :
         'The comment is saved on the work item; no agent is notified.'));
     if (!feedback && !replyPending.has(task.num) && overLimit(f.textarea.value)) {
       status.textContent = limitText(f.textarea.value);
@@ -1171,7 +1175,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
     const buttons = [submit];
     const quick = todoItem(task.num);
-    if (quick && quick.answered && !feedback && !replyPending.has(task.num)) {
+    if (finished) {
+      // No one-tap answers on a finished work item: they would reopen it.
+    } else if (quick && quick.answered && !feedback && !replyPending.has(task.num)) {
       status.textContent = 'You answered ' + formatTime(quick.answered.at) + '. ' +
         (quick.ack ? quick.ack.by + ' replied ' + formatTime(quick.ack.at) + '.' : 'Waiting for the agent.');
     } else if (quick && QUICK[quick.answer]) {
@@ -1179,7 +1185,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       buttons.push(extra, quickButton(task.num, task.owner, quick.answer, null, extra));
     }
     buttons.push(status);
-    if (!['done', 'dropped'].includes(task.status)) buttons.push(dropButton(task, status));
+    if (!finished) buttons.push(dropButton(task, status));
     f.actions.replaceChildren(...buttons);
     f.submit = submit;
     f.status = status;
@@ -1227,12 +1233,22 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
   }
 
+  const REOPEN_HINT = 'The work item goes back to open; its agent gets your reply.';
+
+  function isFinished(task) { return ['done', 'dropped'].includes(task.status); }
+
+  function pendingText(task) {
+    if (isFinished(task)) return 'Reopening #' + task.num + '…';
+    return task.owner ? 'Sending to the assigned agent…' : 'Saving the comment on the work item…';
+  }
+
   async function sendReply(task, f) {
     task = findTask(task.num) || task;  // the form is made once: use the latest state, not the first task
     const num = task.num;
     const text = f.textarea.value.trim();
     if (!text) {
-      f.status.textContent = task.owner ? 'Write a reply before sending.' : 'Write a comment before saving.';
+      f.status.textContent = isFinished(task) ? 'Write what is not finished before you reopen.' :
+        task.owner ? 'Write a reply before sending.' : 'Write a comment before saving.';
       f.status.className = 'reply-status error';
       return;
     }
@@ -1244,8 +1260,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     replyPending.add(num);
     replyFeedback.delete(num);
     f.submit.disabled = true;
-    f.submit.textContent = task.owner ? 'Sending…' : 'Saving…';
-    f.status.textContent = task.owner ? 'Sending to the assigned agent…' : 'Saving the comment on the work item…';
+    const finished = isFinished(task);
+    f.submit.textContent = finished ? 'Reopening…' : task.owner ? 'Sending…' : 'Saving…';
+    f.status.textContent = pendingText(task);
     f.status.className = 'reply-status';
     try {
       const response = await fetch('reply' + window.location.search, {
@@ -1257,11 +1274,19 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
       f.textarea.value = '';
       clearDraft('task:' + num);
-      replyFeedback.set(num, {kind: 'success', text: task.owner ? 'Reply sent to the assigned agent.' :
-        'Comment saved on #' + num + '.'});
+      if (data.reopened) {
+        // Show the new status now; the next state refresh confirms it.
+        task.status = data.status || 'open';
+        task.owner = '';
+        replyFeedback.set(num, {kind: 'success', text: '#' + num + ' reopened' +
+          (data.agent ? '; ' + data.agent + ' got your reply.' : '; your reply is a note on it.')});
+      } else {
+        replyFeedback.set(num, {kind: 'success', text: task.owner ? 'Reply sent to the assigned agent.' :
+          'Comment saved on #' + num + '.'});
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      replyFeedback.set(num, {kind: 'error', text: (task.owner ? 'Reply' : 'Comment') + ' failed: ' + message +
+      replyFeedback.set(num, {kind: 'error', text: (finished ? 'Reopen' : task.owner ? 'Reply' : 'Comment') + ' failed: ' + message +
         ' (your text is kept)'});
     } finally {
       replyPending.delete(num);
@@ -1325,7 +1350,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         richText(task.result, 'description', task.num)));
     }
     sections.push(section(task, 'reply',
-      (task.owner ? 'Reply' : 'Comment') + (['done', 'dropped'].includes(task.status) ? '' : ' or drop'),
+      isFinished(task) ? 'Reopen with a reply' : (task.owner ? 'Reply' : 'Comment') + ' or drop',
       !!drafts.get('task:' + task.num), replyForm(task)));  // a saved draft: open the reply
 
     // Notes and task messages in one timeline, the most recent on top.

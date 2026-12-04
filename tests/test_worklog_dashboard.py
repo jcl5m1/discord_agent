@@ -190,12 +190,23 @@ class PageTests(unittest.TestCase):
         self.assertIn("(task.owner ? 'Send reply' : 'Add comment')", self.html)
         self.assertIn("task.owner ? 'Write a reply for ' + task.owner + '…' :\n      'Comment on this work item",
                       self.html)
-        self.assertIn("(task.owner ? 'Reply' : 'Comment') + (['done', 'dropped'].includes(task.status) ? '' : ' or drop')",
+        self.assertIn("isFinished(task) ? 'Reopen with a reply' : (task.owner ? 'Reply' : 'Comment') + ' or drop'",
                       self.html)
         self.assertIn("'The comment is saved on the work item; no agent is notified.'", self.html)
         self.assertIn("'Comment saved on #' + num + '.'", self.html)
         self.assertIn("'released': 'Released', 'comment': 'Comment'", self.html)
         self.assertNotIn("No agent is assigned to this work item.", self.html)
+
+    def test_page_reply_on_a_done_or_dropped_item_reopens_it(self):
+        # #447: a done or dropped work item has a reply form that reopens it.
+        self.assertIn("function isFinished(task) { return ['done', 'dropped'].includes(task.status); }", self.html)
+        self.assertIn("'Reopen with a reply'", self.html)
+        self.assertIn("finished ? (pending ? 'Reopening…' : 'Reopen and send')", self.html)
+        self.assertIn("'The work item goes back to open; its agent gets your reply.'", self.html)
+        self.assertIn("if (data.reopened) {", self.html)
+        self.assertIn("task.status = data.status || 'open';", self.html)
+        self.assertIn("if (!finished) buttons.push(dropButton(task, status));", self.html)
+        self.assertIn("'reopened': 'Reopened'", self.html)
 
     def test_page_builds_collapsible_safe_task_views_and_empty_states(self):
         self.assertIn("node('details', topic.depth ? 'topic subtopic' : 'topic')", self.html)
@@ -295,7 +306,7 @@ class TodoTests(unittest.TestCase):
 
     def test_page_has_drop_button_next_to_reply(self):
         html = page()
-        self.assertIn("if (!['done', 'dropped'].includes(task.status)) buttons.push(dropButton(task, status));", html)
+        self.assertIn("if (!finished) buttons.push(dropButton(task, status));", html)
         self.assertIn("fetch('drop' + window.location.search", html)
         self.assertIn("window.prompt(", html)
         self.assertIn("if (reason === null) return;", html)

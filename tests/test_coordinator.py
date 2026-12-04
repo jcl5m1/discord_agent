@@ -124,6 +124,16 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([(a.worker, t.num) for a, t in p.assign], [("cl@m", num)])
         self.assertEqual([f for f in p.findings if f.violation], [])
 
+    def test_a_reopened_item_is_planned_again_despite_old_passes(self):
+        num = self.add("said done")
+        self.svc.event({"op": "claim", "by": "cl@m", "task": num}, self.now - 500)
+        self.svc.event({"op": "done", "by": "cl@m", "task": num, "text": "done"}, self.now - 400)
+        self.svc.event({"op": "pass", "by": "cl@m", "task": num, "text": "not now"}, self.now - 300)
+        self.assertEqual(self.plan(agent("cl@m")).assign, [])
+        self.svc.event({"op": "reopen", "by": "jo@example.com", "task": num}, self.now - 200)
+        p = self.plan(agent("cl@m"))
+        self.assertEqual([(a.worker, t.num) for a, t in p.assign], [("cl@m", num)])
+
     def test_own_claim_does_not_hold_an_idle_agent_back(self):
         parked = self.add("waits for a deploy")
         self.svc.event({"op": "claim", "by": "cl@m", "task": parked}, self.now - 300)
