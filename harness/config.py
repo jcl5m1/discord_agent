@@ -88,6 +88,10 @@ WATCHDOG_STALL_AFTER: int = int(os.environ.get("WATCHDOG_STALL_AFTER", "1800"))
 # Seconds without any provider event before the turn is stopped and continued once.
 # Any text, tool, session, or background event resets the deadline; 0 disables it.
 AGENT_STALL_AFTER: float = float(os.environ.get("AGENT_STALL_AFTER", "1800"))
+# Seconds a turn may work in the foreground (time spent only waiting for background subagents
+# does not count). A longer turn is stopped and continued once with the order to start long
+# waits as detached jobs (harness/coordinator.py). 0 disables it.
+AGENT_TURN_MAX: float = float(os.environ.get("AGENT_TURN_MAX", str(4 * 3600)))
 
 KIMI_BIN: str = os.path.expanduser(os.environ.get("KIMI_BIN", "~/.kimi-code/bin/kimi"))
 KIMI_MODEL: str | None = os.environ.get("KIMI_MODEL") or None

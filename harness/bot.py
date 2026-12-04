@@ -528,6 +528,8 @@ at all times to answer the user, other agents and worklog messages:
 - If your CLI cannot run subagents in the background, keep each turn short:
   start long work as a detached job (`heavy`, `systemd-run --user`) and check
   it in a later turn.
+- Never wait for or poll a long job inside a turn. The harness stops a turn
+  that works more than {turn_max} in the foreground.
 Writing style: follow ASD-STE100 Simplified Technical English as far as you
 can, in replies, worklog entries, commit messages and docs. Use short
 sentences (at most 20 words for instructions, 25 for descriptions), one
@@ -571,7 +573,8 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   and hold no claim, run `wl next` and take the work item it shows (or give it
   to a subagent). When you are idle, the harness offers you the best open work
   item in your topics, and it can claim one for you and assign it: then do it at
-  once (in a subagent), or release it with `wl release` and say why (`wl pass`).
+  once (in a subagent if your CLI runs them in the background, else in your own
+  turn), or release it with `wl release` and say why (`wl pass`).
   Your topics are your folder's name and your name;
   add the other topics of your project once: `wl topics <a,b,c>` (see the topics
   in `wl list`). A topic can have subtopics (shown as a path: placeframe/app);
@@ -600,7 +603,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 15
+BRIEF_VERSION = 16
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -674,6 +677,7 @@ def _harness_brief(inst: Instance) -> str:
         annotations_path=config.DATA_DIR / "annotations" / f"{_slug(inst.name)}.json",
         files_dir=folder,
         files_url=files.files_url(_slug(inst.name), token) or "(not served: PUBLIC_BASE_URL unset) ",
+        turn_max=_fmt_duration(config.AGENT_TURN_MAX) if config.AGENT_TURN_MAX > 0 else "a few hours",
     )
 
 
@@ -817,8 +821,7 @@ async def _run_turn(
             )
             while True:
                 step = asyncio.ensure_future(agen.__anext__())
-                stall_after = config.AGENT_STALL_AFTER
-                timeout = stall_after if stall_after > 0 and not turn["waiting_background"] else None
+                timeout = coordinator.stall_wait(turn)
                 done, _ = await asyncio.wait(
                     {step, interrupt_wait}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
                 )
@@ -830,8 +833,13 @@ async def _run_turn(
                         pass
                     await agen.aclose()
                     stalled = True
-                    log.warning("[%s] %s stalled after %.0fs without an event",
-                                inst.name, provider_name, stall_after)
+                    if coordinator.too_long(turn):
+                        turn["too_long"] = True
+                        log.warning("[%s] %s turn stopped after %.0fs in the foreground (AGENT_TURN_MAX)",
+                                    inst.name, provider_name, coordinator.foreground_seconds(turn))
+                    else:
+                        log.warning("[%s] %s stalled after %.0fs without an event",
+                                    inst.name, provider_name, config.AGENT_STALL_AFTER)
                     break
                 if not step.done():
                     # Cancelling the provider mid-await runs its cleanup, which
@@ -859,7 +867,7 @@ async def _run_turn(
                 elif event.kind == "background":
                     # After the reply, only background work is left: other channels' turns may run meanwhile.
                     turn["background"] = int(event.text or 0)
-                    turn["waiting_background"] = turn["background"] > 0
+                    coordinator.set_waiting_background(turn, turn["background"] > 0)
                     if turn["waiting_background"] and not turn["slot_freed"]:
                         turn["slot_freed"] = True
                         _global_semaphore.release()
@@ -868,7 +876,7 @@ async def _run_turn(
                 elif event.kind == "delivered":
                     if turn["waiting_background"]:
                         # A message sent after the reply: the agent works on it now, so the turn needs its slot.
-                        turn["waiting_background"] = False
+                        coordinator.set_waiting_background(turn, False)
                         if turn["slot_freed"]:
                             await _global_semaphore.acquire()
                             turn["slot_freed"] = False
@@ -900,13 +908,18 @@ async def _run_turn(
             error = "harness error while running the agent (see logs)"
 
         if stalled:
-            record_fallback("stalled")
-            note = (f"⚠️ `{provider_name}` produced no events for {_fmt_duration(config.AGENT_STALL_AFTER)}. "
-                    "The provider process was stopped; the session is preserved.")
+            overlong = bool(turn.get("too_long"))
+            record_fallback("too long" if overlong else "stalled")
+            if overlong:
+                note = (f"⚠️ This turn worked {_fmt_duration(config.AGENT_TURN_MAX)} in the foreground "
+                        "(`AGENT_TURN_MAX`). The provider process was stopped; the session is preserved.")
+            else:
+                note = (f"⚠️ `{provider_name}` produced no events for {_fmt_duration(config.AGENT_STALL_AFTER)}. "
+                        "The provider process was stopped; the session is preserved.")
             await _discord_cosmetic(
                 status_msg.edit(content=note, view=None), f"stall notice for {inst.name}"
             )
-            return "stalled"
+            return "too_long" if overlong else "stalled"
 
         if limited is not None:
             running = _running_message.get(inst.channel_id)
@@ -1508,6 +1521,32 @@ async def _dispatch_turn(
         )
 
 
+# An offer says "... and #N (p2, topic) is open". A queued offer turn is re-checked
+# when it starts: the work item may be claimed, done or dropped by then.
+_OFFERED_ITEM = re.compile(r"You have no claimed work item, and #(\d+) ")
+
+
+def _offer_stale(worker: str, num: int) -> str | None:
+    """Why a queued offer no longer needs a turn; None if the work item is still open."""
+    if worklog is None or not worklog.ready.is_set():
+        return None
+    task = worklog.state.tasks.get(num)
+    if task is None or task.status != "open":
+        return f"#{num} is no longer open"
+    return None
+
+
+async def _offer_turn(
+    worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
+) -> None:
+    ran = await on_message_simple(channel, prompt, skip_if=lambda: _offer_stale(worker, num))
+    if not ran:
+        await _discord_cosmetic(
+            anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
+            f"obsolete offer of #{num}",
+        )
+
+
 async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     """Hand a worklog message to the agent: into its running turn, or as a new turn."""
     inst = _instance_for_worker(worker)
@@ -1537,6 +1576,9 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     elif sender == "harness:dispatch" and (match := _DISPATCHED_ITEM.match(text)):
         asyncio.get_running_loop().create_task(
             _dispatch_turn(worker, int(match.group(1)), channel, prompt, anchor))
+    elif sender == "harness:offer" and (match := _OFFERED_ITEM.match(text)):
+        asyncio.get_running_loop().create_task(
+            _offer_turn(worker, int(match.group(1)), channel, prompt, anchor))
     else:
         asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
 
@@ -2340,20 +2382,39 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
                 prompt = ("[usage limit] An earlier Claude turn was also cut off. Its request was:\n"
                           + old_prompt + "\n\nThe current request:\n" + prompt)
             continue
-        if result == "stalled":
+        if result in ("stalled", "too_long"):
             provider_name, _, stalled_session = _turn_settings(inst, use_fallback)
             if not stall_continued:
                 stall_continued = True
-                prompt = (
-                    f"[provider stall] The previous {provider_name} turn produced no events for "
-                    f"{int(config.AGENT_STALL_AFTER)} seconds and was stopped. The provider process was cleaned up. "
-                    "Inspect the saved session and work state, then continue the request without repeating finished work.\n\n"
-                    + prompt
-                )
+                if result == "too_long":
+                    prompt = (
+                        f"[turn limit] The previous {provider_name} turn worked {_fmt_duration(config.AGENT_TURN_MAX)} "
+                        "in the foreground and was stopped. Do not wait for or poll long jobs inside a turn: "
+                        "start them as detached jobs (`heavy`, `systemd-run --user`) or give them to a background "
+                        "subagent, then end the turn; check them in a later turn. Inspect the saved session and "
+                        "work state, then continue the request without repeating finished work.\n\n" + prompt
+                    )
+                else:
+                    prompt = (
+                        f"[provider stall] The previous {provider_name} turn produced no events for "
+                        f"{int(config.AGENT_STALL_AFTER)} seconds and was stopped. The provider process was cleaned up. "
+                        "Inspect the saved session and work state, then continue the request without repeating finished work.\n\n"
+                        + prompt
+                    )
                 status_msg = await _recovery_status(
                     channel, "🔄 The provider stalled. Continuing once on the saved session…", status_msg
                 )
                 continue
+            if result == "too_long":
+                help_text = (
+                    f"🆘 `{provider_name}` hit the turn limit (`AGENT_TURN_MAX`, {_fmt_duration(config.AGENT_TURN_MAX)}) "
+                    f"again. No more automatic retries will run for this request. Session `{stalled_session or 'new'}` "
+                    "is preserved. Send new instructions, or raise `AGENT_TURN_MAX` for legitimate long turns."
+                )
+                await _discord_cosmetic(
+                    status_msg.edit(content=help_text, view=None), f"turn limit help for {inst.name}"
+                )
+                return
             help_text = (
                 f"🆘 `{provider_name}` stalled twice without producing events. No more automatic retries "
                 f"will run for this request. Session `{stalled_session or 'new'}` is preserved. "

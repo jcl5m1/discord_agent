@@ -230,10 +230,22 @@ class DeliverRoutingTests(unittest.IsolatedAsyncioTestCase):
         simple.assert_called_once()
         reminder.assert_not_called()
 
-    async def test_offer_starts_a_plain_turn(self):
-        reminder, simple = await self.deliver("harness:offer", "#12 fix the thing")
-        simple.assert_called_once()
-        reminder.assert_not_called()
+    async def test_offer_goes_through_the_stale_guard(self):
+        offer = mock.AsyncMock()
+        with mock.patch.object(bot, "_offer_turn", offer):
+            reminder, simple = await self.deliver(
+                "harness:offer", "You have no claimed work item, and #12 (p2, x) is open: fix the thing")
+        offer.assert_called_once()
+        self.assertEqual(offer.call_args.args[:2], ("agent@host", 12))
+        simple.assert_not_called()
+
+    def test_offer_is_stale_once_the_work_item_is_not_open(self):
+        state = NS(tasks={12: NS(status="open")})
+        with mock.patch.object(bot, "worklog", NS(ready=NS(is_set=lambda: True), state=state)):
+            self.assertIsNone(bot._offer_stale("agent@host", 12))
+            state.tasks[12].status = "claimed"
+            self.assertIn("no longer open", bot._offer_stale("agent@host", 12))
+            self.assertIn("no longer open", bot._offer_stale("agent@host", 99))
 
     async def test_dispatch_goes_through_the_stale_guard(self):
         text = ("Work item #9 (p2, harness) is claimed for you: fix the thing\n"

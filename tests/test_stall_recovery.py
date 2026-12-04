@@ -387,6 +387,37 @@ class StallRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.edits[-1]["content"], "background finished")
         self.assertEqual(self.semaphore._value, 1)
 
+    async def test_polling_turn_hits_the_turn_limit_and_continues_once(self):
+        # Events every 0.03 s keep the stall deadline (0.08 s) away, as a poll loop in a turn does.
+        inst = self.instance(session_id="claude-session")
+
+        def polling():
+            steps = []
+            for _ in range(20):
+                steps += [asyncio.sleep(0.03), StreamEvent("status", text="poll")]
+            return steps
+
+        provider = TurnScriptProvider(polling(), done("short now", "claude-session"))
+        with mock.patch.object(config, "AGENT_TURN_MAX", 0.2):
+            await self.recover(inst, {"claude": provider})
+
+        self.assertEqual(len(provider.calls), 2)
+        self.assertIn("[turn limit]", provider.calls[1]["prompt"])
+        self.assertIn("detached jobs", provider.calls[1]["prompt"])
+        self.assertEqual(provider.calls[1]["session_id"], "claude-session")
+
+    async def test_background_wait_does_not_count_for_the_turn_limit(self):
+        inst = self.instance()
+        provider = TurnScriptProvider([
+            StreamEvent("background", text="1"),
+            asyncio.sleep(0.3),
+            StreamEvent("background", text="0"),
+            *done("background finished", "background-session"),
+        ])
+        with mock.patch.object(config, "AGENT_TURN_MAX", 0.2):
+            result, _ = await self.run_direct(inst, provider)
+        self.assertEqual(result, "done")
+
     async def test_active_state_is_cleared_for_every_turn_exit(self):
         gate = asyncio.Event()
         cases = [

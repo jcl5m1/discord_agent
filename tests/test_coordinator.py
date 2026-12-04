@@ -201,5 +201,23 @@ class DispatchTextTests(unittest.TestCase):
         self.assertIn("systemd-run --user", kimi)
 
 
+class StallPolicyTests(unittest.TestCase):
+    def test_wait_is_the_nearer_of_stall_and_turn_limit(self):
+        with mock.patch.object(config, "AGENT_STALL_AFTER", 1800), \
+                mock.patch.object(config, "AGENT_TURN_MAX", 3600):
+            turn = {"started_at": 0.0}
+            self.assertEqual(coordinator.stall_wait(turn, 100.0), 1800)
+            self.assertEqual(coordinator.stall_wait(turn, 3000.0), 600)
+            self.assertFalse(coordinator.too_long(turn, 3000.0))
+            self.assertTrue(coordinator.too_long(turn, 3600.0))
+            coordinator.set_waiting_background(turn, True, 1000.0)
+            self.assertIsNone(coordinator.stall_wait(turn, 9000.0))
+            coordinator.set_waiting_background(turn, False, 9000.0)
+            self.assertEqual(coordinator.foreground_seconds(turn, 9500.0), 1500)
+            self.assertFalse(coordinator.too_long(turn, 9500.0))
+        with mock.patch.object(config, "AGENT_STALL_AFTER", 0), mock.patch.object(config, "AGENT_TURN_MAX", 0):
+            self.assertIsNone(coordinator.stall_wait({"started_at": 0.0}, 1e9))
+
+
 if __name__ == "__main__":
     unittest.main()

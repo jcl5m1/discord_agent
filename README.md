@@ -235,6 +235,15 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
   with its process tree. The harness continues once on the same session. A second stall
   requests help without another retry. Set it to 0 to disable this recovery. Background-only
   waits after a reply do not use this timeout.
+- A turn that works longer than `AGENT_TURN_MAX` seconds in the foreground (default 14400,
+  4 hours; 0 turns it off) is stopped the same way, even when it still produces events (a
+  loop that polls a long job). The harness continues once on the same session and tells the
+  agent to start long waits as detached jobs and end the turn. Time spent only waiting for
+  background subagents does not count. The same rules apply to every provider
+  (`harness/coordinator.py`).
+- A stall continuation, crash retry or any other turn that starts after a Claude usage limit
+  has reset runs on Claude again, with the secondary's handoff, even when the request started
+  on the secondary.
 - A message that has to wait behind a running turn gets one status note per turn:
   how long the agent has been at it, when it last produced output, and how to stop
   it. The same note appears if a message you send into a running turn finds it

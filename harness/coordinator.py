@@ -273,3 +273,48 @@ class Reporter:
                 out.append(f)
         self.last = current
         return out
+
+
+# ------------------------------------------------------------------ stall policy
+# One policy for every provider (bot._run_turn applies it):
+# - no provider event for AGENT_STALL_AFTER seconds: the turn is stalled;
+# - a turn that ran AGENT_TURN_MAX seconds in the foreground is too long (a poll loop
+#   in a turn holds the channel and a slot, and its own polls reset the stall deadline).
+# Time spent only waiting for background subagents counts for neither
+# (BACKGROUND_WAIT_MAX_HOURS limits that wait in the Claude provider).
+
+def set_waiting_background(turn: dict, waiting: bool, now: float | None = None) -> None:
+    """Record that the turn now only waits for background tasks (or works again)."""
+    now = time.time() if now is None else now
+    if waiting and not turn.get("waiting_background"):
+        turn["fg_used"] = turn.get("fg_used", 0.0) + now - turn.get("fg_since", turn.get("started_at", now))
+    elif not waiting and turn.get("waiting_background"):
+        turn["fg_since"] = now
+    turn["waiting_background"] = waiting
+
+
+def foreground_seconds(turn: dict, now: float | None = None) -> float:
+    """How long the turn has worked in the foreground (not only waiting for background tasks)."""
+    now = time.time() if now is None else now
+    used = turn.get("fg_used", 0.0)
+    if not turn.get("waiting_background"):
+        used += now - turn.get("fg_since", turn.get("started_at", now))
+    return used
+
+
+def stall_wait(turn: dict, now: float | None = None) -> float | None:
+    """How long to wait for the next provider event before the stall policy acts (None: no limit)."""
+    if turn.get("waiting_background"):
+        return None
+    waits = []
+    if config.AGENT_STALL_AFTER > 0:
+        waits.append(config.AGENT_STALL_AFTER)
+    if config.AGENT_TURN_MAX > 0:
+        waits.append(max(0.0, config.AGENT_TURN_MAX - foreground_seconds(turn, now)))
+    return min(waits) if waits else None
+
+
+def too_long(turn: dict, now: float | None = None) -> bool:
+    """The turn has used up AGENT_TURN_MAX in the foreground."""
+    return (config.AGENT_TURN_MAX > 0 and not turn.get("waiting_background")
+            and foreground_seconds(turn, now) >= config.AGENT_TURN_MAX - 0.001)
