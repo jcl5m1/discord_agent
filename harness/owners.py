@@ -6,7 +6,7 @@ processes and cgroups by hand.
 
     ctx = Context()          # once per sample: container names, agent sessions, heavy jobs
     owner(pid, ctx)          # e.g. "agent placeframe-compute", "unit pf-frames-rebuild (MemoryMax 8G)",
-                             #      "container placeframe-localizer-cuda-1", "cron", "heavy video-decode job of harness-2@m"
+                             #      "container placeframe-localizer-cuda-1 (MemoryMax 22G)", "cron", "heavy video-decode job of harness-2@m"
 """
 
 from __future__ import annotations
@@ -104,7 +104,12 @@ def owner(pid: int, ctx: Context) -> str:
     cg = _cgroup(pid)
     m = _DOCKER.search(cg)
     if m:
-        return f"container {ctx.containers.get(m.group(1), m.group(1)[:12])}"
+        name = f"container {ctx.containers.get(m.group(1), m.group(1)[:12])}"
+        try:  # the Docker memory limit (HostConfig.Memory) is the scope's memory.max
+            limit = _gib(Path(f"/sys/fs/cgroup/system.slice/{m.group(0)}/memory.max").read_text().strip())
+        except OSError:
+            limit = ""
+        return name + (f" (MemoryMax {limit})" if limit and limit != "max" else "")
     if cg.endswith("/cron.service"):
         return "cron"
     m = _UNIT.search(cg)

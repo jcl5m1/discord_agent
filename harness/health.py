@@ -17,6 +17,9 @@ Levels (available memory = MemAvailable, % of RAM; PSI = /proc/pressure/memory):
   warn      available < HEALTH_WARN_PCT, or swap >= 80% used with available < 30%,
             or PSI "some" avg10 >= 20%
   critical  available < HEALTH_CRIT_PCT, or PSI "full" avg10 >= 30%
+
+A repeat WARN turn is held back (repeat_hold) while one capped owner stays the top user and
+nothing else changes; a reminder still goes every HEALTH_WARN_REPEAT_MIN minutes.
 """
 
 from __future__ import annotations
@@ -67,6 +70,54 @@ def classify(avail_pct: float, swap_pct: float | None, psi_some: float | None,
     if psi_some is not None and psi_some >= 20:
         warn.append(f"tasks waited for memory {psi_some:.0f}% of the time")
     return ("warn", warn) if warn else ("ok", [])
+
+
+def capped(owner: str) -> bool:
+    """True if the owner has a memory cap: a container or unit with MemoryMax, or a heavy job (always capped)."""
+    return "(MemoryMax " in owner or owner.startswith("heavy ")
+
+
+def owner_sizes(top_mem: list[dict]) -> dict[str, int]:
+    """MiB (RSS + swap) per owner in the top list, biggest first."""
+    sizes: dict[str, int] = {}
+    for p in top_mem:
+        o = p.get("owner") or f"pid {p.get('pid')}"
+        sizes[o] = sizes.get(o, 0) + p.get("rss_mib", 0) + p.get("swap_mib", 0)
+    return dict(sorted(sizes.items(), key=lambda kv: -kv[1]))
+
+
+def warn_snapshot(state: dict) -> dict:
+    """What a sent WARN saw; repeat_hold compares the next WARNs with it."""
+    return {"ts": state.get("ts", time.time()), "avail_pct": state.get("avail_pct", 0.0),
+            "swap_used_pct": state.get("swap_used_pct") or 0.0, "owners": owner_sizes(state.get("top_mem", []))}
+
+
+def repeat_hold(state: dict, last: dict | None, now: float, repeat_s: float) -> str | None:
+    """Why a repeat WARN turn is not needed (the reason to log), or None to send it.
+
+    Hold it only while the level is warn, the top owner is the same capped owner as at the last
+    WARN, no other owner grew 1 GiB or entered the top 3 (at 1 GiB or more), available RAM did not
+    fall 3 points, swap did not rise 5 points, and the last WARN is less than repeat_s old."""
+    if state.get("level") != "warn" or not last:
+        return None
+    if now - last["ts"] >= repeat_s:
+        return None
+    sizes, before = owner_sizes(state.get("top_mem", [])), last.get("owners", {})
+    if not sizes or not before:
+        return None
+    top = next(iter(sizes))
+    if top != next(iter(before)) or not capped(top):
+        return None
+    if any(o not in list(before)[:3] and mib >= 1024 for o, mib in list(sizes.items())[:3]):
+        return None
+    if any(o != top and mib - before.get(o, 0) > 1024 for o, mib in sizes.items()):
+        return None
+    avail, swap = state.get("avail_pct", 0.0), state.get("swap_used_pct") or 0.0
+    if last["avail_pct"] - avail >= 3 or swap - last["swap_used_pct"] >= 5:
+        return None
+    return (f"steady: top user {top} is capped, {avail:.1f}% available (was {last['avail_pct']:.1f}%), "
+            f"swap {swap:.0f}% (was {last['swap_used_pct']:.0f}%), no other owner grew; "
+            f"next reminder in {(repeat_s - (now - last['ts'])) / 60:.0f} min")
 
 
 def write_state(state: dict) -> None:

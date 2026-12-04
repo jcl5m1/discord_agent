@@ -621,6 +621,10 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   preventive measures: find what grows, ask its owner to pause it (`wl send`),
   stop or restart jobs that can restart, then prevent a repeat. It repeats the
   order every 30 min (10 min at `critical`) while the level stays up.
+  A repeat WARN turn is held back (logged at INFO) while the same capped owner (a container or unit
+  with MemoryMax, or a heavy job) stays the top user, no other owner grows 1 GB or enters the top 3,
+  available RAM does not fall 3 points and swap does not rise 5 points; a reminder still goes every
+  `HEALTH_WARN_REPEAT_MIN` (60) min, and the next WARN tells how many were held back.
 - **The monitor acts at `critical`.** It stops the biggest process (at least
   1 GB) that is safe to stop: SIGTERM, then SIGKILL after 15 s. A process in a
   Docker container gets `docker restart`. It never stops the agents, the harness,

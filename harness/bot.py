@@ -1356,6 +1356,7 @@ async def _health_loop() -> None:
     """Tell the health agent to act when system health is warn or critical (harness/health.py)."""
     from . import diskcare, health, idlewatch, memmon
     last_level, last_sent = "ok", 0.0
+    warn_snap, held = None, 0  # what the last WARN turn saw; repeat WARNs held back since then
     disk_level, disk_sent = "ok", 0.0
     watcher, idle_next = idlewatch.Watcher(), 0.0
     while True:
@@ -1398,19 +1399,27 @@ async def _health_loop() -> None:
             last_level = level
             if not (rose or again):
                 continue
+            why = health.repeat_hold(state, warn_snap, time.time(), config.HEALTH_WARN_REPEAT_MIN * 60)
+            if why:
+                last_sent, held = time.time(), held + 1
+                log.info("system health warn: repeat WARN turn held back (%s)", why)
+                continue
             inst = _health_agent()
             channel = client.get_channel(inst.channel_id) if inst else None
             if not isinstance(channel, discord.TextChannel):
                 log.warning("system health %s, but no health agent to tell (set HEALTH_AGENT)", level)
                 continue
             last_sent = time.time()
+            note = (f"({held} repeat WARN{'s' if held != 1 else ''} held back since the last one: the same capped "
+                    f"top user, steady RAM.)\n") if held and level == "warn" else ""
+            warn_snap, held = (health.warn_snapshot(state), 0) if level == "warn" else (None, 0)
             top = "\n".join(f"- {(p['rss_mib'] + p['swap_mib']) / 1024:.1f} GB pid {p['pid']} [owner: {p.get('owner', '?')}]: "
                              f"{p['cmd'][:150]}" for p in state.get("top_mem", []))
             cpu = "\n".join(f"- {p['cpu_pct']}% pid {p['pid']} [owner: {p.get('owner', '?')}]: {p['cmd'][:120]}"
                              for p in state.get("top_cpu", [])[:3])
             acts = "\n".join(f"- {a['text']}" for a in state.get("actions", []) if time.time() - a["ts"] < 900)
             prompt = (f"[System health: {level.upper()}] {'; '.join(state.get('reasons', []))}. "
-                      f"Swap {state.get('swap_used_pct')}% used.\nTop memory:\n{top}\nTop CPU:\n{cpu}\n"
+                      f"Swap {state.get('swap_used_pct')}% used.\n{note}Top memory:\n{top}\nTop CPU:\n{cpu}\n"
                       + (f"Actions the monitor took:\n{acts}\n" if acts else "")
                       + _HEALTH_ORDERS.format(mem_dir=memmon.DIR))
             shown = f"{'🔴' if level == 'critical' else '🟠'} **system health {level}**: " \

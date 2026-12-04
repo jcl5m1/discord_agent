@@ -29,7 +29,9 @@ class OwnerTests(unittest.TestCase):
             return owners.owner(1234, self.ctx())
 
     def test_kinds(self):
-        self.assertEqual(self.owner(f"/system.slice/docker-{CID}.scope"), "container placeframe-localizer-cuda-1")
+        self.assertEqual(self.owner(f"/system.slice/docker-{CID}.scope"),
+                         "container placeframe-localizer-cuda-1 (MemoryMax 8G)")
+        self.assertEqual(self.owner(f"/system.slice/docker-{CID}.scope", limit="max"), "container placeframe-localizer-cuda-1")
         self.assertEqual(self.owner("/system.slice/cron.service"), "cron")
         self.assertEqual(self.owner("/user.slice/user-1000.slice/user@1000.service/app.slice/pf-frames-rebuild.service"),
                          "unit pf-frames-rebuild (MemoryMax 8G)")

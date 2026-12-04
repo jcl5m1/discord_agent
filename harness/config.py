@@ -194,6 +194,8 @@ MEM_MONITOR: bool = os.environ.get("MEM_MONITOR", "1").lower() not in ("0", "fal
 # System health (harness/health.py): memory levels, the agent told to prevent a crash, the last-resort action.
 HEALTH_WARN_PCT: float = float(os.environ.get("HEALTH_WARN_PCT", "20"))  # available RAM % for `warn`
 HEALTH_CRIT_PCT: float = float(os.environ.get("HEALTH_CRIT_PCT", "6"))  # available RAM % for `critical`
+# Minutes between WARN turns while one capped owner is the top user and nothing else changes (health.repeat_hold).
+HEALTH_WARN_REPEAT_MIN: float = float(os.environ.get("HEALTH_WARN_REPEAT_MIN", "60"))
 HEALTH_ACTIONS: bool = os.environ.get("HEALTH_ACTIONS", "1").lower() not in ("0", "false", "no", "off")
 HEALTH_AGENT: str = os.environ.get("HEALTH_AGENT", "")  # instance name; default: the one in the harness repo
 # heavy (bin/heavy): machine-wide slots per job class, and the default memory limit of a job.
