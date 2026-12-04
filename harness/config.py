@@ -107,6 +107,11 @@ MUSE_EFFORT: str | None = os.environ.get("MUSE_EFFORT") or None
 CLAUDE_BIN: str = os.path.expanduser(os.environ.get("CLAUDE_BIN", "claude"))
 # Default model for new Claude instances (alias like "opus" or a full model ID).
 CLAUDE_MODEL: str = os.environ.get("CLAUDE_MODEL") or "claude-opus-5-5"
+# Claude models, best first. When the model a turn uses hits its usage limit, the turn
+# continues on the next model below it in this list, and only then on the secondary provider.
+# A model not in the list has no Claude fallback. Empty: no model fallback.
+CLAUDE_MODEL_CHAIN: list[str] = [m.strip() for m in os.environ.get(
+    "CLAUDE_MODEL_CHAIN", "claude-fable-5-2,claude-opus-5-5,claude-sonnet-5-5").split(",") if m.strip()]
 # Passed as --permission-mode; bypassPermissions mirrors kimi's auto policy.
 CLAUDE_PERMISSION_MODE: str = os.environ.get("CLAUDE_PERMISSION_MODE", "bypassPermissions")
 

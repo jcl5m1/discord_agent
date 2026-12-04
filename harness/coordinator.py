@@ -49,9 +49,46 @@ def secondary_settings(inst) -> tuple[str, str | None] | None:
     return provider, model
 
 
+def resolve_claude(model: str | None) -> str | None:
+    """A Claude model alias ("fable", None = the default) as its model ID."""
+    from .providers.base import get_provider
+
+    return get_provider("claude").resolve_model(model)
+
+
+def claude_chain(inst) -> list[str]:
+    """The Claude models this instance may use, best first: its own model (resolved from an
+    alias such as "fable"), then the models below it in CLAUDE_MODEL_CHAIN."""
+    own = resolve_claude(inst.model)
+    if not own:
+        return []
+    chain = config.CLAUDE_MODEL_CHAIN
+    return [own] + (chain[chain.index(own) + 1:] if own in chain else [])
+
+
+def claude_model(inst, now: float | None = None) -> str | None:
+    """The best Claude model of the instance's chain that is not at its usage limit now
+    (None: all are). At each turn start this returns the agent's own model again once its
+    limit has reset."""
+    return next((m for m in claude_chain(inst) if limits.model_resume_at(m, now) is None), None)
+
+
+def model_label(model: str | None) -> str:
+    """ "claude-opus-5-5" -> "Opus 5.5"."""
+    parts = (model or "").split("-")
+    if len(parts) >= 3 and parts[0] == "claude":
+        return f"{parts[1].title()} {'.'.join(parts[2:])}"
+    return model or "CLI default"
+
+
 def limited(inst, now: float | None = None) -> bool:
-    """The Claude usage limit holds for this instance's primary."""
-    return inst.provider == "claude" and limits.resume_at(now) is not None
+    """The Claude usage limit holds for this instance's primary: the account gate, or every
+    model of its chain is at its limit."""
+    if inst.provider != "claude":
+        return False
+    if limits.resume_at(now) is not None:
+        return True
+    return bool(claude_chain(inst)) and claude_model(inst, now) is None
 
 
 def use_secondary(inst, now: float | None = None) -> bool:

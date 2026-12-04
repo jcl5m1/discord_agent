@@ -977,6 +977,18 @@ harness reads the reset time from the CLI's `rate_limit_event` (status
 
 If the reset time is unknown, it tries again after 30 minutes.
 
+**Model fallback chain.** Before any of this, a turn whose Claude model hits its usage
+limit continues at once on the next model of `CLAUDE_MODEL_CHAIN` (default
+`claude-fable-5-2,claude-opus-5-5,claude-sonnet-5-5`), in the same session, with a
+`[usage limit]` note and the request. The channel shows "🔀 Fable 5.2 limit reached: using
+Opus 5.5 until <time>". Each model's reset time is kept in `data/usage_limit.json`
+(`models`). An alias (`fable`, `opus`) maps to its model ID; a model that is not in the
+chain has no Claude fallback. Only when every model from the agent's own one down is
+limited does the account gate above apply (it ends when the first of them resets), and the
+turn goes to the secondary provider, or waits when there is none. At each turn start the
+agent uses its own model again once its reset has passed. An account-wide limit makes each
+model fail at once, so the turn reaches the secondary in seconds.
+
 ## Liveness: progress updates and the watchdog
 
 While a turn runs long, the bot posts a short "⏳ still working" status in the

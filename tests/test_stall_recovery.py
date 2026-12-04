@@ -91,6 +91,8 @@ class StallRecoveryTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(config, "AUTO_FALLBACK", True),
             mock.patch.object(config, "SECONDARY_PROVIDER", "kimi"),
             mock.patch.object(config, "SECONDARY_MODEL", "kimi-test"),
+            # The Claude model chain (#444) has its own tests; here a limit goes to the secondary.
+            mock.patch.object(config, "CLAUDE_MODEL_CHAIN", []),
             mock.patch.object(config, "PUBLIC_BASE_URL", None),
             mock.patch.object(config, "STEER_HOLD", 0),
             mock.patch.object(bot, "DISCORD_CALL_TIMEOUT", 0.05),

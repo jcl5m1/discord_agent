@@ -88,6 +88,8 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(config, "AUTO_FALLBACK", True),
             mock.patch.object(config, "SECONDARY_PROVIDER", "kimi"),
             mock.patch.object(config, "SECONDARY_MODEL", "kimi-test"),
+            # The Claude model chain (#444) has its own tests; here a limit goes to the secondary.
+            mock.patch.object(config, "CLAUDE_MODEL_CHAIN", []),
             mock.patch.object(config, "PUBLIC_BASE_URL", None),
             mock.patch.object(bot, "worklog", None),
             mock.patch.object(bot, "wa", None),
@@ -189,6 +191,81 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(inst.fallback_handoff)
         self.assertEqual(inst.session_id, "claude-session")
         self.assertEqual(inst.secondary_session_id, "kimi-session")
+
+    def chain(self):
+        patch = mock.patch.object(config, "CLAUDE_MODEL_CHAIN",
+                                  ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    async def test_fable_limit_continues_on_opus_in_the_same_turn_and_session(self):
+        self.chain()
+        inst = self.instance(model="fable", session_id="claude-session")
+        reset_at = time.time() + 3600
+        claude = ScriptedProvider(limited(reset_at), done("opus finished", "claude-session"))
+        kimi = ScriptedProvider()
+
+        status = await self.recover(inst, {"claude": claude, "kimi": kimi})
+
+        self.assertEqual([c["model"] for c in claude.calls], ["fable", "claude-opus-5-5"])
+        self.assertEqual(claude.calls[1]["session_id"], "claude-session")
+        self.assertIn("[usage limit] The Fable 5.2 usage limit stopped", claude.calls[1]["prompt"])
+        self.assertIn("build the feature", claude.calls[1]["prompt"])
+        self.assertEqual(kimi.calls, [])
+        self.assertIsNone(limits.resume_at())  # no account gate: Claude still runs
+        self.assertEqual(limits.model_resume_at("claude-fable-5-2"), reset_at + limits.RESUME_AFTER)
+        notes = [e.get("content", "") for e in status.edits]
+        self.assertTrue(any("Fable 5.2 limit reached: using Opus 5.5 until" in n for n in notes), notes)
+
+    async def test_whole_chain_limited_goes_down_to_the_secondary(self):
+        self.chain()
+        inst = self.instance(model="fable", session_id="claude-session")
+        now = time.time()
+        claude = ScriptedProvider(limited(now + 3600), limited(now + 1800), limited(now + 7200))
+        kimi = ScriptedProvider(done("kimi finished", "kimi-session"))
+
+        await self.recover(inst, {"claude": claude, "kimi": kimi})
+
+        self.assertEqual([c["model"] for c in claude.calls],
+                         ["fable", "claude-opus-5-5", "claude-sonnet-5-5"])
+        self.assertEqual(len(kimi.calls), 1)
+        self.assertIn("build the feature", kimi.calls[0]["prompt"])
+        # The account gate ends when the first model of the chain resets (opus here).
+        self.assertEqual(limits.resume_at(), now + 1800 + limits.RESUME_AFTER)
+
+    async def test_account_wide_limit_reaches_the_secondary_quickly(self):
+        self.chain()
+        inst = self.instance(model="fable")
+        reset_at = time.time() + 3600
+        claude = ScriptedProvider(limited(reset_at), limited(reset_at), limited(reset_at))
+        kimi = ScriptedProvider(done("kimi finished", "kimi-session"))
+        started = time.monotonic()
+
+        await self.recover(inst, {"claude": claude, "kimi": kimi})
+
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(len(claude.calls), 3)
+        self.assertEqual(len(kimi.calls), 1)
+        # The next request goes straight to the secondary.
+        claude2 = ScriptedProvider()
+        kimi2 = ScriptedProvider(done("again", "kimi-session"))
+        await self.recover(inst, {"claude": claude2, "kimi": kimi2}, "next request")
+        self.assertEqual(claude2.calls, [])
+        self.assertEqual(len(kimi2.calls), 1)
+
+    async def test_own_model_returns_after_its_reset(self):
+        self.chain()
+        inst = self.instance(model="fable", session_id="claude-session")
+        limits.hit_model("claude-fable-5-2", time.time() + 3600)
+        claude = ScriptedProvider(done("on opus", "claude-session"))
+        status = await self.recover(inst, {"claude": claude}, "first")
+        self.assertEqual(claude.calls[0]["model"], "claude-opus-5-5")
+        self.assertIn("Fable 5.2 limit: using Opus 5.5 until", status.edits[0]["content"])
+
+        limits.hit_model("claude-fable-5-2", time.time() - 120)  # the reset has passed
+        claude = ScriptedProvider(done("on fable", "claude-session"))
+        await self.recover(inst, {"claude": claude}, "second")
+        self.assertEqual(claude.calls[0]["model"], "fable")
 
     async def test_secondary_off_disables_immediate_fallback(self):
         inst = self.instance(secondary_provider="")

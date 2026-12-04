@@ -84,6 +84,26 @@ def hit(reset_at: float | None, channel_id: int, instance: str, prompt: str,
     return data["resume_at"]
 
 
+def hit_model(model: str, reset_at: float | None, now: float | None = None) -> float:
+    """Record that one Claude model hit its usage limit; returns when it may run again.
+
+    The account gate (hit) is set only when every model of the instance's chain is limited
+    (see coordinator.claude_model)."""
+    now = now or time.time()
+    data = _load()
+    at = reset_at + RESUME_AFTER if reset_at else now + RETRY_UNKNOWN
+    data.setdefault("models", {})[model] = {"resume_at": at, "known": bool(reset_at)}
+    _save(data)
+    return at
+
+
+def model_resume_at(model: str, now: float | None = None) -> float | None:
+    """When this Claude model may run again, if it must wait now."""
+    rec = (_load().get("models") or {}).get(model) or {}
+    at = rec.get("resume_at")
+    return at if at and at > (now or time.time()) else None
+
+
 def resume_at(now: float | None = None) -> float | None:
     """When Claude turns may run again, if they must wait now."""
     at = _load().get("resume_at")

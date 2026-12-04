@@ -275,6 +275,9 @@ def _dashboard_usage() -> dict:
             "secondary": _secondary_label(inst),
             # Fallback is active while the Claude gate holds and a secondary exists.
             "fallback": bool(gate and coordinator.use_secondary(inst)),
+            # The Claude model a turn uses now (the next of the chain while the own one is limited).
+            "active_model": (coordinator.model_label(coordinator.resolve_claude(_primary_model(inst)))
+                             if inst.provider == "claude" else None),
         })
     return {"gate": gate, "instances": instances, "providers": usage.provider_summaries()}
 
@@ -629,7 +632,17 @@ def _turn_settings(inst: Instance, fallback: bool) -> tuple[str, str | None, str
             raise ValueError("secondary fallback is not configured")
         provider, model = settings
         return provider, model, inst.secondary_session_id
-    return inst.provider, inst.model, inst.session_id
+    return inst.provider, _primary_model(inst), inst.session_id
+
+
+def _primary_model(inst: Instance) -> str | None:
+    """The model of a primary turn: the instance's own model, or the next Claude model of its
+    chain while the own one is at its usage limit (coordinator.claude_model)."""
+    if inst.provider != "claude":
+        return inst.model
+    best = coordinator.claude_model(inst)
+    chain = coordinator.claude_chain(inst)
+    return inst.model if best is None or not chain or best == chain[0] else best
 
 
 def _with_brief(inst: Instance, prompt: str, fallback: bool = False) -> str:
@@ -923,7 +936,6 @@ async def _run_turn(
 
         if limited is not None:
             running = _running_message.get(inst.channel_id)
-            can_fallback = not use_fallback and _secondary_settings(inst) is not None
             request_parts = ([disregard_note] if disregard_note else []) + [raw_prompt]
             if turn["control"] and turn["control"].messages:
                 request_parts.append(
@@ -935,11 +947,39 @@ async def _run_turn(
                 fallback_context["prompt"] = continuation
             turn["steered"].clear()  # the continuation includes both delivered and unread input
             record_fallback("limited")
-            at = limits.hit(limited.reset_at, inst.channel_id, inst.name, continuation,
+            reset_at = limited.reset_at
+            if not use_fallback and inst.provider == "claude" and coordinator.claude_chain(inst):
+                # The model's own limit: continue on the next Claude model of the chain, same session.
+                used = coordinator.resolve_claude(model)
+                model_at = limits.hit_model(used, limited.reset_at)
+                if (nxt := coordinator.claude_model(inst)) is not None:
+                    log.warning("[%s] %s usage limit reached: %s; continuing on %s until %s",
+                                inst.name, used, limited.text[:200], nxt,
+                                time.strftime("%H:%M", time.localtime(model_at)))
+                    if fallback_context is not None:
+                        fallback_context["prompt"] = (
+                            f"[usage limit] The {coordinator.model_label(used)} usage limit stopped the previous "
+                            f"turn. This session continues on {coordinator.model_label(nxt)}. Inspect the state "
+                            "and do not repeat finished work. The request was:\n" + continuation)
+                    note = (f"🔀 {coordinator.model_label(used)} limit reached: using "
+                            f"{coordinator.model_label(nxt)} until <t:{int(model_at)}:t>. Same session.")
+                    body = display(buf) if buf.strip() else ""
+                    await _discord_cosmetic(
+                        status_msg.edit(content=(f"{body}\n\n{note}" if body else note)[:DISCORD_MSG_LIMIT],
+                                        view=None),
+                        f"model limit notice for {inst.name}",
+                    )
+                    return "model_limited"
+                # The whole chain is limited: the account gate ends when its first model resets.
+                resets = [at for m in coordinator.claude_chain(inst) if (at := limits.model_resume_at(m))]
+                if resets:
+                    reset_at = min(resets) - limits.RESUME_AFTER
+            can_fallback = not use_fallback and _secondary_settings(inst) is not None
+            at = limits.hit(reset_at, inst.channel_id, inst.name, continuation,
                             int(running[0]) if running else None, record=not can_fallback)
             log.warning("[%s] usage limit reached: %s; primary resumes at %s; fallback=%s",
                         inst.name, limited.text[:200], time.strftime("%H:%M", time.localtime(at)), can_fallback)
-            when = f"<t:{int(at)}:t>" + ("" if limited.reset_at else " (reset time unknown: tries again then)")
+            when = f"<t:{int(at)}:t>" + ("" if reset_at else " (reset time unknown: tries again then)")
             if can_fallback:
                 note = (f"🔀 Claude usage limit reached. Switching to `{_secondary_label(inst)}` now. "
                         f"Claude turns use this secondary until {when}. Both sessions are kept.")
@@ -2354,6 +2394,14 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
             if cut:
                 prompt = limits.prompt(cut[inst.channel_id]) + "\n\nThe user's newer message:\n" + prompt
             await _discord_cosmetic(status_msg.edit(content="🤔 …"), f"resume status for {inst.name}")
+    elif inst.provider == "claude" and (alt := _primary_model(inst)) != inst.model:
+        own = coordinator.claude_chain(inst)[0]
+        at = limits.model_resume_at(own)
+        await _discord_cosmetic(
+            status_msg.edit(content=f"🔀 {coordinator.model_label(own)} limit: using "
+                                    f"{coordinator.model_label(alt)}" + (f" until <t:{int(at)}:t>." if at else ".")),
+            f"model fallback notice for {inst.name}",
+        )
     elif inst.provider == "claude" and inst.fallback_handoff:
         await _discord_cosmetic(
             status_msg.edit(content="🔀 Claude is available again. Returning to the primary session."),
@@ -2374,6 +2422,9 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
             )
         fallback_context: dict[str, str] = {}
         result = await _run_turn(inst, prompt, status_msg, use_fallback, fallback_context)
+        if result == "model_limited":
+            prompt = fallback_context.get("prompt", prompt)  # the next Claude model of the chain
+            continue
         if result == "limited" and not use_fallback and _secondary_settings(inst) is not None:
             use_fallback = True
             prompt = fallback_context.get("prompt", prompt)
