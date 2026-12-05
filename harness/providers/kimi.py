@@ -15,10 +15,11 @@ import re
 import socket
 import time
 import tomllib
+from datetime import datetime
 from pathlib import Path
 from typing import AsyncIterator
 
-from .. import config
+from .. import config, limits
 from .base import (
     STREAM_LIMIT, SPAWN_KWARGS, AgentProvider, finish_process, kill_process_tree, read_line, register,
     relay_interrupts, SessionInfo, StreamEvent, TurnControl,
@@ -101,6 +102,42 @@ def _format_usage(data: dict) -> str:
     return "\n".join(lines) or f"no quota data ({data.get('kind', 'unknown')})"
 
 
+def _parse_time(value) -> float | None:
+    """A reset time from the usage API (ISO 8601, or unix seconds) as a unix time."""
+    if isinstance(value, (int, float)):
+        return float(value) if value > 0 else None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def full_window(data: dict) -> tuple[str, float | None] | None:
+    """(label, reset time) of a usage window at 100 %, or None when none is full.
+
+    With more than one full window, the one that resets last wins: turns wait for it."""
+    labels = {"limit5h": "5-hour", "limit7d": "weekly"}
+    full = []
+    for key, entry in ((data.get("quota") or {}).get("usages") or {}).items():
+        if (entry.get("usedRatio") or 0) >= 0.9995:
+            full.append((labels.get(key, key), _parse_time(entry.get("resetAt"))))
+    if not full:
+        return None
+    return max(full, key=lambda f: f[1] or 0)
+
+
+def limit_text(label: str, reset_at: float | None) -> str:
+    when = time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(reset_at)) if reset_at else "at an unknown time"
+    return f"kimi {label} limit reached, resets {when}"
+
+
+# kimi 2.9 fails a prompt with this text (and no reason) when the account is out of quota.
+_FAILED_TURN = "Prompt turn ended with reason: failed"
+USAGE_CHECK_TIMEOUT = 15.0  # seconds: the usage check after a failed turn
+USAGE_CACHE = 300.0  # seconds a usage answer stays valid for that check
+_usage_cache: tuple[float, dict] | None = None
+
+
 @register("kimi")
 class KimiProvider(AgentProvider):
     default_model = config.KIMI_MODEL
@@ -113,6 +150,24 @@ class KimiProvider(AgentProvider):
         return list_sessions(Path(config.KIMI_CONFIG).parent / "sessions")
 
     async def usage(self) -> str:
+        return _format_usage(await self.usage_data())
+
+    async def limit_check(self) -> tuple[str, float | None] | None:
+        """A full usage window (label, reset time), from a cached or quick usage answer.
+
+        None when no window is full or usage can't be read in USAGE_CHECK_TIMEOUT seconds."""
+        global _usage_cache
+        now = time.monotonic()
+        if _usage_cache is None or now - _usage_cache[0] > USAGE_CACHE:
+            try:
+                data = await asyncio.wait_for(self.usage_data(), USAGE_CHECK_TIMEOUT)
+            except Exception as e:  # noqa: BLE001 - no answer means no limit is known
+                log.warning("kimi usage check after a failed turn failed: %s", str(e)[:300])
+                return None
+            _usage_cache = (now, data)
+        return full_window(_usage_cache[1])
+
+    async def usage_data(self) -> dict:
         """Quota from kimi's local web server, the only place the CLI exposes it.
 
         A throwaway `kimi web` is started on a free loopback port, asked for
@@ -145,7 +200,7 @@ class KimiProvider(AgentProvider):
                     proc.kill()
         if body.get("code") != 0:
             raise RuntimeError(f"kimi usage request failed: {body.get('msg')}")
-        return _format_usage(body.get("data") or {})
+        return body.get("data") or {}
 
     def _build_cmd(self, prompt: str, session_id: str | None, model: str | None) -> list[str]:
         cmd = [config.KIMI_BIN]
@@ -263,7 +318,22 @@ class KimiProvider(AgentProvider):
                 text = (err or f"kimi exited with code {returncode}")[-1500:]
                 if _IN_USE in text:
                     text += _IN_USE_HINT
-                yield StreamEvent(kind="error", text=text)
+                # kimi says nothing about its quota when it fails for one: a failure
+                # before any output (or one that names a limit) asks the usage API.
+                early = not final_text and tool_count == 0
+                full = None
+                if _IN_USE not in text and (early or _FAILED_TURN in text or limits.is_limit_text(text)):
+                    full = await self.limit_check()
+                    if full is None and limits.is_limit_text(text):
+                        full = ("usage", limits.reset_from_text(text))
+                if full is not None:
+                    label, reset_at = full
+                    log.warning("kimi pid=%d: %s usage window full (resets %s): %s",
+                                proc.pid, label, reset_at, text[:300])
+                    yield StreamEvent(kind="limit", text=limit_text(label, reset_at),
+                                      session_id=captured_session or session_id, reset_at=reset_at)
+                else:
+                    yield StreamEvent(kind="error", text=text)
             else:
                 yield StreamEvent(kind="done", text=final_text, session_id=captured_session)
         finally:

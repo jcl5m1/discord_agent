@@ -1,4 +1,4 @@
-"""Claude usage limits: account reset state and turns that need a resume.
+"""Usage limits: account reset state and turns that need a resume.
 
 The Claude CLI reports rejected limits in its stream or error result. The provider
 turns them into a "limit" event with any supplied reset time. This module keeps
@@ -8,6 +8,10 @@ bot records only the gate and runs the request on that secondary instead.
 
 The gate ends RESUME_AFTER seconds after the reported reset. If the reset time is
 unknown, it ends RETRY_UNKNOWN seconds after the failure.
+
+Other providers (kimi) have their own gate per provider (hit_provider). A turn that
+such a limit cut off is recorded with its provider and resumes after that provider's
+reset (due).
 """
 
 from __future__ import annotations
@@ -67,9 +71,15 @@ def _save(data: dict) -> None:
 
 
 def hit(reset_at: float | None, channel_id: int, instance: str, prompt: str,
-        message_id: int | None = None, now: float | None = None, record: bool = True) -> float:
-    """Record an account gate and, by default, a turn to resume after it."""
+        message_id: int | None = None, now: float | None = None, record: bool = True,
+        provider: str = "claude") -> float:
+    """Record a provider's gate (Claude: the account gate) and, by default, a turn to resume after it."""
     now = now or time.time()
+    if provider != "claude":
+        at = hit_provider(provider, reset_at, now)
+        if record:
+            hold(channel_id, instance, prompt, message_id, provider, now)
+        return at
     data = _load()
     current = data.get("resume_at", 0) if data.get("resume_at", 0) > now else 0
     if reset_at:  # the account's reset time: it wins over a guess
@@ -82,6 +92,35 @@ def hit(reset_at: float | None, channel_id: int, instance: str, prompt: str,
             "instance": instance, "started": now, "message_id": message_id, "prompt": prompt[:PREVIEW]}
     _save(data)
     return data["resume_at"]
+
+
+def hold(channel_id: int, instance: str, prompt: str, message_id: int | None = None,
+         provider: str = "claude", now: float | None = None) -> None:
+    """Record a turn to resume when the provider's gate ends; no gate changes."""
+    data = _load()
+    data.setdefault("channels", {})[str(channel_id)] = {
+        "instance": instance, "started": now or time.time(), "message_id": message_id,
+        "prompt": prompt[:PREVIEW], "provider": provider}
+    _save(data)
+
+
+def hit_provider(provider: str, reset_at: float | None, now: float | None = None) -> float:
+    """Record that a provider other than Claude (kimi) hit its usage limit; returns when it may run again."""
+    now = now or time.time()
+    data = _load()
+    at = reset_at + RESUME_AFTER if reset_at else now + RETRY_UNKNOWN
+    data.setdefault("providers", {})[provider] = {"resume_at": at, "known": bool(reset_at)}
+    _save(data)
+    return at
+
+
+def provider_resume_at(provider: str, now: float | None = None) -> float | None:
+    """When turns on this provider may run again, if they must wait now (Claude: the account gate)."""
+    if provider == "claude":
+        return resume_at(now)
+    rec = (_load().get("providers") or {}).get(provider) or {}
+    at = rec.get("resume_at")
+    return at if at and at > (now or time.time()) else None
 
 
 def hit_model(model: str, reset_at: float | None, now: float | None = None) -> float:
@@ -135,10 +174,36 @@ def take(channel_id: int | None = None, clear_gate: bool = True) -> dict[int, di
     return {int(k): v for k, v in out.items()}
 
 
+def _record_wait(record: dict | None, now: float | None = None) -> float | None:
+    """When a recorded turn may resume (None: now)."""
+    return provider_resume_at((record or {}).get("provider") or "claude", now)
+
+
+def due(now: float | None = None) -> dict[int, dict]:
+    """The cut-off turns whose provider's gate has ended, and forget them."""
+    data = _load()
+    chans = data.get("channels", {})
+    ready = [k for k, rec in chans.items() if _record_wait(rec, now) is None]
+    if not ready:
+        return {}
+    return {k: v for c in ready for k, v in take(int(c), clear_gate=False).items()}
+
+
+def next_due(now: float | None = None) -> float | None:
+    """When the next cut-off turn may resume (None: none waits, or one may run now)."""
+    waits = [_record_wait(rec, now) for rec in (_load().get("channels") or {}).values()]
+    return None if not waits or None in waits else min(waits)
+
+
+def provider_label(provider: str | None) -> str:
+    return "Claude" if (provider or "claude") == "claude" else provider
+
+
 def prompt(record: dict) -> str:
     started = time.strftime("%H:%M", time.localtime(record.get("started") or 0))
     return (
-        f"[usage limit] The Claude usage limit stopped your last turn at {started}. The limit has reset "
+        f"[usage limit] The {provider_label(record.get('provider'))} usage limit stopped your last turn at "
+        f"{started}. The limit has reset "
         "now. Your session is kept, so you remember the work. Check the state of the work (wl status and "
         "your claims, files, git, background jobs), then continue it where it stopped. Re-claim work "
         "items that dropped. If the work was already finished, say so in one line.\n\n"

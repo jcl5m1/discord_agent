@@ -721,7 +721,8 @@ async def _run_turn(
         )
     elif use_fallback:
         prompt = (
-            "[automatic model fallback] The primary Claude subscription is unavailable until its reset. "
+            f"[automatic model fallback] The primary {limits.provider_label(inst.provider)} subscription is "
+            "unavailable until its reset. "
             "You are the selected secondary model. Continue this request in the same workdir. "
             "The primary may have done part of it. Inspect the state and do not repeat finished work. "
             "The primary session is preserved and will receive a handoff after its reset.\n\n" + prompt
@@ -974,18 +975,35 @@ async def _run_turn(
                 resets = [at for m in coordinator.claude_chain(inst) if (at := limits.model_resume_at(m))]
                 if resets:
                     reset_at = min(resets) - limits.RESUME_AFTER
-            can_fallback = not use_fallback and _secondary_settings(inst) is not None
-            at = limits.hit(reset_at, inst.channel_id, inst.name, continuation,
-                            int(running[0]) if running else None, record=not can_fallback)
-            log.warning("[%s] usage limit reached: %s; primary resumes at %s; fallback=%s",
-                        inst.name, limited.text[:200], time.strftime("%H:%M", time.localtime(at)), can_fallback)
-            when = f"<t:{int(at)}:t>" + ("" if reset_at else " (reset time unknown: tries again then)")
-            if can_fallback:
-                note = (f"🔀 Claude usage limit reached. Switching to `{_secondary_label(inst)}` now. "
-                        f"Claude turns use this secondary until {when}. Both sessions are kept.")
+            # The limited provider gets its gate: Claude the account gate, others (kimi) their own.
+            if provider_name == "claude":
+                gate_at = limits.hit(reset_at, inst.channel_id, inst.name, continuation, record=False)
             else:
-                note = (f"⏸️ Claude usage limit reached. This agent continues by itself at {when}, "
+                gate_at = limits.hit_provider(provider_name, reset_at)
+            can_fallback = not use_fallback and coordinator.fallback_settings(inst) is not None
+            if not can_fallback:  # resume this request when the primary may run again
+                limits.hold(inst.channel_id, inst.name, continuation, int(running[0]) if running else None,
+                            provider=inst.provider)
+            at = coordinator.primary_resume_at(inst) or gate_at
+            log.warning("[%s] %s usage limit reached: %s; primary resumes at %s; fallback=%s",
+                        inst.name, provider_name, limited.text[:200],
+                        time.strftime("%H:%M", time.localtime(at)), can_fallback)
+            when = f"<t:{int(at)}:t>" + ("" if reset_at or use_fallback else " (reset time unknown: tries again then)")
+            what = ("Claude usage limit reached" if provider_name == "claude"
+                    else limited.text.split(",")[0] if "limit reached" in limited.text
+                    else f"{provider_name} usage limit reached")
+            if use_fallback:
+                what += " on the secondary too"
+            if can_fallback:
+                note = (f"🔀 {what}. Switching to `{_secondary_label(inst)}` now. "
+                        f"{limits.provider_label(inst.provider)} turns use this secondary until {when}. "
+                        "Both sessions are kept.")
+            elif inst.provider == "claude":
+                note = (f"⏸️ {what}. This agent continues by itself at {when}, "
                         "1 minute after the limit resets. Messages sent meanwhile wait until then.")
+            else:
+                note = (f"⏸️ {what}; this agent waits until {when} (or switch it with `/model`). "
+                        "Messages sent meanwhile wait until then. The session is kept.")
             body = display(buf) if buf.strip() else ""
             await _discord_cosmetic(
                 status_msg.edit(content=(f"{body}\n\n{note}" if body else note)[:DISCORD_MSG_LIMIT], view=None),
@@ -1022,6 +1040,8 @@ async def _run_turn(
                 and not _SESSION_IN_USE_RE.search(error)
             )
             record_fallback("crashed" if crashed else "error")
+            if fallback_context is not None:
+                fallback_context["error"] = error
             if crashed:
                 await _discord_cosmetic(
                     status_msg.edit(
@@ -1300,17 +1320,21 @@ def _start_limit_resumer() -> None:
 
 
 async def _limit_resumer() -> None:
-    """Resume the turns the usage limit cut off, RESUME_AFTER seconds after it resets."""
-    while (at := limits.resume_at()):
+    """Resume the turns a usage limit cut off, RESUME_AFTER seconds after their provider's reset."""
+    while limits.pending():
+        for channel_id, record in limits.due().items():
+            inst = store.get(channel_id)
+            channel = client.get_channel(channel_id)
+            if inst is None or inst.stopped or not isinstance(channel, discord.TextChannel) or record is None:
+                continue
+            log.info("[%s] usage limit reset: resuming", inst.name)
+            await channel.send(f"▶️ The {limits.provider_label(record.get('provider'))} usage limit has reset. "
+                               "This agent continues now.")
+            asyncio.get_running_loop().create_task(on_message_simple(channel, limits.prompt(record)))
+        if not limits.pending():
+            return
+        at = limits.next_due() or time.time()
         await asyncio.sleep(min(300.0, max(1.0, at - time.time())))
-    for channel_id, record in limits.take().items():
-        inst = store.get(channel_id)
-        channel = client.get_channel(channel_id)
-        if inst is None or inst.stopped or not isinstance(channel, discord.TextChannel) or record is None:
-            continue
-        log.info("[%s] usage limit reset: resuming", inst.name)
-        await channel.send("▶️ The Claude usage limit has reset. This agent continues now.")
-        asyncio.get_running_loop().create_task(on_message_simple(channel, limits.prompt(record)))
 
 
 def _health_agent() -> Instance | None:
@@ -2373,33 +2397,37 @@ class SessionInUseView(discord.ui.View):
 async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.Message) -> None:
     """Run a turn with usage-limit failover, stall continuation, and crash recovery."""
     use_fallback = False
-    if inst.provider == "claude" and (at := limits.resume_at()):
-        if _secondary_settings(inst) is not None:
+    label = limits.provider_label(inst.provider)
+    if at := coordinator.primary_resume_at(inst):
+        if coordinator.fallback_settings(inst) is not None:
             use_fallback = True
             await _discord_cosmetic(
                 status_msg.edit(
-                    content=f"🔀 Using secondary `{_secondary_label(inst)}` until Claude's expected reset at <t:{int(at)}:t>."
+                    content=f"🔀 Using secondary `{_secondary_label(inst)}` until {label}'s expected reset at <t:{int(at)}:t>."
                 ),
                 f"fallback notice for {inst.name}",
             )
             cut = limits.take(inst.channel_id, clear_gate=False)
             if cut:
-                prompt = ("[usage limit] An earlier Claude turn was cut off. Its request was:\n"
+                prompt = (f"[usage limit] An earlier {label} turn was cut off. Its request was:\n"
                           + (cut[inst.channel_id].get("prompt") or "")
                           + "\n\nThe user's newer message:\n" + prompt)
         else:
-            # Without a secondary, wait for the reset without holding a turn slot.
+            # Without a usable secondary, wait for the reset without holding a turn slot.
+            # The session is kept; the turn runs on it after the reset.
             await _discord_cosmetic(
-                status_msg.edit(content=f"⏸️ Waiting for the Claude usage limit to reset; this runs at <t:{int(at)}:t>."),
+                status_msg.edit(content=f"⏸️ Waiting for the {label} usage limit to reset; this runs at "
+                                        f"<t:{int(at)}:t> (or switch the agent with `/model`)."),
                 f"limit wait notice for {inst.name}",
             )
             _global_semaphore.release()
             try:
-                while (at := limits.resume_at()):
+                while (at := coordinator.primary_resume_at(inst)):
                     await asyncio.sleep(min(60.0, max(1.0, at - time.time())))
             finally:
                 await _global_semaphore.acquire()
-            cut = limits.take(inst.channel_id)  # this message continues the cut-off work too
+            # This message continues the cut-off work too. Only Claude's own wait clears its gate.
+            cut = limits.take(inst.channel_id, clear_gate=inst.provider == "claude")
             if cut:
                 prompt = limits.prompt(cut[inst.channel_id]) + "\n\nThe user's newer message:\n" + prompt
             await _discord_cosmetic(status_msg.edit(content="🤔 …"), f"resume status for {inst.name}")
@@ -2411,9 +2439,9 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
                                     f"{coordinator.model_label(alt)}" + (f" until <t:{int(at)}:t>." if at else ".")),
             f"model fallback notice for {inst.name}",
         )
-    elif inst.provider == "claude" and inst.fallback_handoff:
+    elif inst.fallback_handoff and coordinator.secondary_settings(inst) is not None:
         await _discord_cosmetic(
-            status_msg.edit(content="🔀 Claude is available again. Returning to the primary session."),
+            status_msg.edit(content=f"🔀 {label} is available again. Returning to the primary session."),
             f"primary return notice for {inst.name}",
         )
     stall_continued = False
@@ -2424,9 +2452,9 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
             # A continuation or retry that starts after the reset goes back to the primary.
             # _run_turn gives it the secondary's handoff.
             use_fallback = False
-            log.info("[%s] Claude limit ended; the next turn runs on the primary", inst.name)
+            log.info("[%s] %s limit ended; the next turn runs on the primary", inst.name, label)
             await _discord_cosmetic(
-                status_msg.edit(content="🔀 Claude is available again. Returning to the primary session."),
+                status_msg.edit(content=f"🔀 {label} is available again. Returning to the primary session."),
                 f"primary return notice for {inst.name}",
             )
         fallback_context: dict[str, str] = {}
@@ -2434,12 +2462,12 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
         if result == "model_limited":
             prompt = fallback_context.get("prompt", prompt)  # the next Claude model of the chain
             continue
-        if result == "limited" and not use_fallback and _secondary_settings(inst) is not None:
+        if result == "limited" and not use_fallback and coordinator.fallback_settings(inst) is not None:
             use_fallback = True
             prompt = fallback_context.get("prompt", prompt)
             cut = limits.take(inst.channel_id, clear_gate=False)
             if cut and (old_prompt := cut[inst.channel_id].get("prompt")) and old_prompt != prompt:
-                prompt = ("[usage limit] An earlier Claude turn was also cut off. Its request was:\n"
+                prompt = (f"[usage limit] An earlier {label} turn was also cut off. Its request was:\n"
                           + old_prompt + "\n\nThe current request:\n" + prompt)
             continue
         if result in ("stalled", "too_long"):
@@ -2500,14 +2528,31 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
             if not old or store.get(inst.channel_id) is not inst:
                 return
             crash_retries = 2
+            error = fallback_context.get("error") or ""
+            if not _BROKEN_SESSION_RE.search(error):
+                # The error does not say the session is broken (an outage, a quota, a bad CLI update):
+                # a fresh session would only lose the context. Keep it; the user decides.
+                log.warning("[%s] session %s crashed twice; session kept: %.200s", inst.name, old, error)
+                await _discord_cosmetic(
+                    status_msg.edit(
+                        content=display_crash(
+                            f"🆘 The agent failed twice before replying: {error or 'no error text'}\n\n"
+                            f"Session `{old}` is kept, because the error does not say the session is broken. "
+                            "Check the provider (`/usage`, `/login`), then retry"
+                            + (" or start a fresh session." if not use_fallback else ".")),
+                        view=None if use_fallback else SessionInUseView(inst, prompt),
+                    ),
+                    f"second crash notice for {inst.name}",
+                )
+                return
             setattr(inst, session_attr, None)
             if not use_fallback:
                 inst.fallback_handoff = None
             store.put(inst)
-            log.warning("[%s] session %s crashed twice; starting a fresh session", inst.name, old)
+            log.warning("[%s] session %s crashed twice (%.200s); starting a fresh session", inst.name, old, error)
             await _discord_cosmetic(
                 channel.send(
-                    f"⚠️ Session `{old}` crashed again, so your message goes to a **fresh session**. "
+                    f"⚠️ Session `{old}` is broken ({error[:300]}), so your message goes to a **fresh session**. "
                     "The old one isn't deleted."
                 ),
                 f"fresh session notice for {inst.name}",
@@ -2515,6 +2560,22 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
             status_msg = await _recovery_status(channel, "🤔 …", status_msg)
             continue
         return
+
+
+def display_crash(text: str) -> str:
+    return discord_markdown.split_message(discord_markdown.adapt(text), DISCORD_MSG_LIMIT - 20)[0]
+
+
+# A crash whose error says the session itself is broken: only then does a second crash
+# start a fresh session (any other crash keeps the session and its context).
+_BROKEN_SESSION_RE = re.compile(
+    r"(session|conversation)[^\n]{0,80}(not found|corrupt|invalid|broken|malformed|missing|does not exist"
+    r"|could not be (loaded|resumed|restored|parsed)|failed to (load|resume|restore|parse))"
+    r"|(no|unknown|invalid) (conversation|session)\b"
+    r"|(could not|failed to|unable to|cannot) (load|resume|restore|parse)[^\n]{0,60}(session|conversation|history)"
+    r"|prompt is too long|context (length|window)[^\n]{0,40}(exceed|too long|overflow)",
+    re.IGNORECASE,
+)
 
 
 def _busy_notice(inst: Instance, *, steered: bool) -> str | None:

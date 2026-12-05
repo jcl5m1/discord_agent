@@ -6,6 +6,7 @@ this module for the rules, so each rule exists once:
 
 - Agent state: stopped, dormant, limit, busy, background or idle (agent_state).
 - Model fallback: does the next provider turn run on the secondary (use_secondary)?
+  The primary's limit is Claude's (account gate, model chain) or kimi's (limits.hit_provider).
   `_run_turn_recovering` asks before each provider turn, so every turn path
   (messages, worklog deliveries, resume after restart, the limit resumer, health
   orders, triggers, stall continuations, crash retries) returns to Claude after a reset.
@@ -39,7 +40,7 @@ class AgentStatus:
 
 def secondary_settings(inst) -> tuple[str, str | None] | None:
     """(provider, model) of the instance's secondary, or None when it has none."""
-    if not config.AUTO_FALLBACK or inst.provider != "claude":
+    if not config.AUTO_FALLBACK:
         return None
     configured = inst.secondary_provider is None
     provider = config.SECONDARY_PROVIDER if configured else inst.secondary_provider
@@ -47,6 +48,21 @@ def secondary_settings(inst) -> tuple[str, str | None] | None:
         return None
     model = config.SECONDARY_MODEL if configured else inst.secondary_model
     return provider, model
+
+
+def fallback_settings(inst, now: float | None = None) -> tuple[str, str | None] | None:
+    """The secondary a limited primary can switch to now: None without one, or while the
+    secondary's own provider is at its usage limit."""
+    settings = secondary_settings(inst)
+    if settings is None or limits.provider_resume_at(settings[0], now) is not None:
+        return None
+    return settings
+
+
+def primary_resume_at(inst, now: float | None = None) -> float | None:
+    """When the instance's primary provider may run again, if its usage limit holds now
+    (Claude: the account gate; kimi: the kimi limit)."""
+    return limits.provider_resume_at(inst.provider, now)
 
 
 def resolve_claude(model: str | None) -> str | None:
@@ -82,23 +98,24 @@ def model_label(model: str | None) -> str:
 
 
 def limited(inst, now: float | None = None) -> bool:
-    """The Claude usage limit holds for this instance's primary: the account gate, or every
-    model of its chain is at its limit."""
+    """The usage limit holds for this instance's primary. Claude: the account gate, or every
+    model of its chain is at its limit. Other providers (kimi): that provider's limit."""
     if inst.provider != "claude":
-        return False
+        return primary_resume_at(inst, now) is not None
     if limits.resume_at(now) is not None:
         return True
     return bool(claude_chain(inst)) and claude_model(inst, now) is None
 
 
 def use_secondary(inst, now: float | None = None) -> bool:
-    """The next provider turn runs on the secondary: the limit holds and a secondary exists."""
-    return limited(inst, now) and secondary_settings(inst) is not None
+    """The next provider turn runs on the secondary: the limit holds and a secondary that is
+    not limited itself exists."""
+    return limited(inst, now) and fallback_settings(inst, now) is not None
 
 
 def waits_for_limit(inst, now: float | None = None) -> bool:
-    """The instance can run no turn until the limit resets (no secondary)."""
-    return limited(inst, now) and secondary_settings(inst) is None
+    """The instance can run no turn until the limit resets (no usable secondary)."""
+    return limited(inst, now) and fallback_settings(inst, now) is None
 
 
 def next_provider(inst, now: float | None = None) -> str:

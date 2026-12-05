@@ -57,6 +57,22 @@ def _muse_auth_path() -> Path:
     return Path(base) / "muse" / "auth.json"
 
 
+def api_key_detail(source: str) -> str:
+    """Why Claude Code uses an API key, and how to return to the subscription login.
+
+    The harness removes AGENT_API_KEY_VARS from its own environment (unless
+    ALLOW_AGENT_API_KEYS), and /login checks with that same environment, so a key
+    seen here comes from elsewhere (e.g. the env block of ~/.claude/settings.json)."""
+    where = ("the harness environment (`ALLOW_AGENT_API_KEYS` is on)" if config.ALLOW_AGENT_API_KEYS
+             else "a Claude config file such as the `env` block of `~/.claude/settings.json`, "
+                  "or an `apiKeyHelper`" if source in config.AGENT_API_KEY_VARS
+             else "Claude Code's own settings")
+    return (f"an API key ({source}, from {where}) overrides the subscription login, and an invalid key "
+            f"makes every turn fail with 'Invalid API key'. Remove {source} there to use the subscription"
+            + ("" if config.ALLOW_AGENT_API_KEYS else " (`ALLOW_AGENT_API_KEYS=true` is only for API billing on purpose)")
+            + ".")
+
+
 @dataclass
 class Status:
     installed: bool
@@ -77,6 +93,8 @@ async def status(name: str) -> Status:
             if info.get("authMethod") == "claude.ai":
                 plan = info.get("subscriptionType")
                 return Status(True, True, True, f"subscription{f' ({plan})' if plan else ''}")
+            if source := info.get("apiKeySource"):
+                return Status(True, True, False, api_key_detail(source))
             return Status(True, True, False, f"API billing ({info.get('authMethod', 'unknown')})")
         if name == "kimi":
             providers = await run_text(_bin(name), "provider", "list", timeout=30)

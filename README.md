@@ -227,8 +227,11 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
   their message…") or a retraction ("…disregard it"); after the turn, an edit
   becomes a follow-up turn.
 - If the agent's CLI crashes before replying, the bot says so, restarts the session
-  and resends your message; if it crashes again, your message goes to a fresh
-  session (`/session` can switch back to the old one). A turn also ends as soon as
+  and resends your message once on the same session. If it crashes again, the session
+  is kept and the bot offers Retry and "Start fresh & retry" buttons; only when the
+  error says the session itself is broken (not found, corrupt, context too long) does
+  your message go to a fresh session automatically (`/session` can switch back to the
+  old one). A usage limit is never counted as a crash. A turn also ends as soon as
   the CLI exits, even if a program it started in the background still holds its
   output open (that used to leave a session silently "running" forever).
 - A provider with no events for `AGENT_STALL_AFTER` seconds (default 1800) is stopped
@@ -969,7 +972,7 @@ class MyProvider(AgentProvider):
 It then shows up as a `provider` choice in `/new`. The harness, instance store,
 streaming UI, and resume-on-message logic are all provider-agnostic.
 
-## Claude usage limits
+## Usage limits (Claude, kimi)
 
 When the account's Claude usage limit stops a turn (`harness/limits.py`), the
 harness reads the reset time from the CLI's `rate_limit_event` (status
@@ -995,6 +998,17 @@ limited does the account gate above apply (it ends when the first of them resets
 turn goes to the secondary provider, or waits when there is none. At each turn start the
 agent uses its own model again once its reset has passed. An account-wide limit makes each
 model fail at once, so the turn reaches the secondary in seconds.
+
+**Kimi usage limits.** kimi gives no limit text when its quota is used up: every prompt fails
+in seconds with "Prompt turn ended with reason: failed". So when a kimi turn fails before any
+output, the provider asks the kimi usage API (as `/usage` does; at most 15 s, the answer is
+kept 5 minutes). If the 5-hour or weekly window is 100 % used, the turn ends with a limit,
+not a crash: the kimi limit is kept in `data/usage_limit.json` (`providers`) until the reset,
+the session is kept, and the agent's secondary (`/model secondary:claude`) runs the turn. With
+no secondary, the channel shows "kimi weekly limit reached; this agent waits until <time> (or
+switch it with /model)", the turn continues by itself after the reset, and the agent gets no
+work items meanwhile. A kimi limit on the secondary of a Claude agent does not change the Claude
+gate; the turn then waits for the primary.
 
 ## Liveness: progress updates and the watchdog
 
