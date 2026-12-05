@@ -16,6 +16,7 @@ from unittest import mock
 
 from harness import config
 from harness.providers.base import TurnControl
+from harness.providers import claude as claude_module
 from harness.providers.claude import ClaudeProvider
 
 FAKE_CLAUDE = r'''
@@ -154,6 +155,7 @@ import json, select, sys, time
 def out(ev): print(json.dumps(ev), flush=True)
 first = json.loads(sys.stdin.readline())
 out({"type": "system", "subtype": "init", "session_id": "sess-bg"})
+out({"type": "user", "isReplay": True, "uuid": first["uuid"], "message": first["message"]})
 out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1"}]})
 out({"type": "assistant", "message": {"content": [{"type": "text", "text": "started"}]}})
 out({"type": "result", "subtype": "success", "is_error": False})
@@ -201,6 +203,7 @@ import json, select, sys, time
 def out(ev): print(json.dumps(ev), flush=True)
 first = json.loads(sys.stdin.readline())
 out({"type": "system", "subtype": "init", "session_id": "sess-bg"})
+out({"type": "user", "isReplay": True, "uuid": first["uuid"], "message": first["message"]})
 out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1"}]})
 out({"type": "assistant", "message": {"content": [{"type": "text", "text": "started"}]}})
 out({"type": "result", "subtype": "success", "is_error": False})
@@ -249,3 +252,142 @@ class ClaudeBackgroundSteerTests(unittest.IsolatedAsyncioTestCase):
         done = next(ev for ev in events if ev.kind == "done")
         self.assertIn("late: hello", done.text)
         self.assertIn("task finished", done.text)
+
+
+# The placeframe sequence of 12-05 (#520), in one process: the reply leaves subagent t1 running; t1 ends, and the
+# CLI starts a turn for its task notification that starts subagent t2; a message sent while t2 runs must go into
+# this session. If the input closes while t2 runs, the CLI gives up on t2 and exits (the real CLI after 10 minutes).
+FAKE_NOTIFICATION_TURN = r'''
+import json, select, sys, time
+def out(ev): print(json.dumps(ev), flush=True)
+def read(timeout):
+    r, _, _ = select.select([sys.stdin], [], [], timeout)
+    return sys.stdin.readline() if r else None
+first = json.loads(sys.stdin.readline())
+out({"type": "system", "subtype": "init", "session_id": "sess-n"})
+out({"type": "user", "isReplay": True, "uuid": first["uuid"], "message": first["message"]})
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1"}]})
+out({"type": "assistant", "message": {"content": [{"type": "text", "text": "started t1"}]}})
+out({"type": "result", "subtype": "success", "is_error": False})
+time.sleep(0.5)
+# t1 ends: the level goes to zero, then the CLI runs a turn for the task notification.
+out({"type": "system", "subtype": "task_notification", "task_id": "t1", "status": "completed"})
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+time.sleep(0.5)
+out({"type": "system", "subtype": "init", "session_id": "sess-n"})
+out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Agent", "input": {}}]}})
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t2"}]})
+out({"type": "assistant", "message": {"content": [{"type": "text", "text": " | started t2"}]}})
+out({"type": "result", "subtype": "success", "is_error": False})
+deadline = time.time() + 2.5
+while time.time() < deadline:
+    line = read(0.1)
+    if line is None:
+        continue
+    if not line:
+        out({"type": "assistant", "message": {"content": [{"type": "text", "text": " | t2 killed"}]}})
+        sys.exit(0)
+    ev = json.loads(line)
+    out({"type": "user", "isReplay": True, "uuid": ev["uuid"], "message": ev["message"]})
+    out({"type": "assistant", "message": {"content": [{"type": "text", "text": " | late: " + ev["message"]["content"]}]}})
+    out({"type": "result", "subtype": "success", "is_error": False})
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+out({"type": "system", "subtype": "init", "session_id": "sess-n"})
+out({"type": "assistant", "message": {"content": [{"type": "text", "text": " | t2 finished"}]}})
+out({"type": "result", "subtype": "success", "is_error": False})
+sys.stdin.readline()
+'''
+
+# A resumed session whose previous process stopped a subagent: the CLI reports the stopped task and ends an empty
+# turn for it before it reads the prompt. The prompt's turn then starts subagent t1 (SendMessage resumes it).
+FAKE_RESUMED_STOPPED = r'''
+import json, select, sys, time
+def out(ev): print(json.dumps(ev), flush=True)
+out({"type": "system", "subtype": "task_notification", "task_id": "t1", "status": "stopped", "session_id": "sess-r"})
+out({"type": "system", "subtype": "init", "session_id": "sess-r"})
+out({"type": "result", "subtype": "success", "is_error": False})
+time.sleep(0.3)
+first = json.loads(sys.stdin.readline())
+out({"type": "system", "subtype": "init", "session_id": "sess-r"})
+out({"type": "user", "isReplay": True, "uuid": first["uuid"], "message": first["message"]})
+out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "SendMessage", "input": {}}]}})
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1"}]})
+out({"type": "assistant", "message": {"content": [{"type": "text", "text": "resumed t1"}]}})
+out({"type": "result", "subtype": "success", "is_error": False})
+deadline = time.time() + 1.5
+while time.time() < deadline:
+    r, _, _ = select.select([sys.stdin], [], [], 0.1)
+    if r and not sys.stdin.readline():
+        out({"type": "assistant", "message": {"content": [{"type": "text", "text": " | t1 killed"}]}})
+        sys.exit(0)
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+out({"type": "system", "subtype": "init", "session_id": "sess-r"})
+out({"type": "assistant", "message": {"content": [{"type": "text", "text": " | t1 finished"}]}})
+out({"type": "result", "subtype": "success", "is_error": False})
+sys.stdin.readline()
+'''
+
+# A background task ends and the CLI starts no turn for it: the input closes after a short grace.
+FAKE_SILENT_END = r'''
+import json, sys, time
+def out(ev): print(json.dumps(ev), flush=True)
+first = json.loads(sys.stdin.readline())
+out({"type": "system", "subtype": "init", "session_id": "sess-s"})
+out({"type": "user", "isReplay": True, "uuid": first["uuid"], "message": first["message"]})
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "t1"}]})
+out({"type": "assistant", "message": {"content": [{"type": "text", "text": "started"}]}})
+out({"type": "result", "subtype": "success", "is_error": False})
+time.sleep(0.3)
+out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+sys.stdin.readline()
+'''
+
+
+class ClaudeBackgroundSequenceTests(unittest.IsolatedAsyncioTestCase):
+    """#520: the turn's input stays open while any background task runs, also ones started after the reply."""
+
+    def fake(self, script):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake = Path(tmp.name) / "claude"
+        fake.write_text("#!" + sys.executable + "\n" + textwrap.dedent(script))
+        fake.chmod(0o755)
+        for target, attr, value in ((config, "CLAUDE_BIN", str(fake)), (config, "STEER_HOLD", 0),
+                                    (claude_module, "_UNREAD_GRACE", 1)):
+            patcher = mock.patch.object(target, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return tmp.name
+
+    async def test_subagent_started_in_a_notification_turn_keeps_the_input_open(self):
+        workdir = self.fake(FAKE_NOTIFICATION_TURN)
+        control = TurnControl()
+        events, sent = [], None
+        async for ev in ClaudeProvider().run_turn(workdir, "go", None, "haiku", control=control):
+            events.append(ev)
+            if ev.kind == "text" and "started t2" in ev.text and sent is None:
+                sent = control.send("worklog message")  # steered while t2 runs
+        done = next(ev for ev in events if ev.kind == "done")
+        self.assertNotIn("t2 killed", done.text)
+        self.assertIn("late: worklog message", done.text)
+        self.assertIn("t2 finished", done.text)
+        self.assertIn(("delivered", sent), [(ev.kind, ev.text) for ev in events])
+        self.assertFalse(control.unread)  # nothing is queued again as a new turn
+
+    async def test_early_result_before_the_prompt_is_read_does_not_end_the_turn(self):
+        workdir = self.fake(FAKE_RESUMED_STOPPED)
+        events = await asyncio.wait_for(
+            self._collect(ClaudeProvider().run_turn(workdir, "go", "sess-r", "haiku", control=TurnControl())), 15)
+        done = next(ev for ev in events if ev.kind == "done")
+        self.assertNotIn("t1 killed", done.text)
+        self.assertIn("t1 finished", done.text)
+
+    async def test_input_closes_when_background_ends_without_a_further_turn(self):
+        workdir = self.fake(FAKE_SILENT_END)
+        events = await asyncio.wait_for(self._collect(ClaudeProvider().run_turn(workdir, "go", None, "haiku")), 10)
+        self.assertEqual(events[-1].kind, "done")
+        self.assertEqual([ev.text for ev in events if ev.kind == "background"], ["1", "0"])
+
+    @staticmethod
+    async def _collect(stream):
+        return [ev async for ev in stream]

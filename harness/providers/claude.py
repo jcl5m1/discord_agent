@@ -164,8 +164,17 @@ class ClaudeProvider(AgentProvider):
             # reports a finished subagent) and stops every background task still running.
             background: list = []
             holding_since: float | None = None
+            # Set when the background tasks end after the reply. The CLI then usually starts a turn for their task
+            # notifications, and that turn can start new background tasks: its result decides. If no turn starts
+            # within _UNREAD_GRACE, input is closed.
+            drained_since: float | None = None
+            # The prompt until Claude replays it. A resumed session can end a turn before it reads the prompt
+            # (e.g. for a task that the previous process stopped): that result is not the end of this turn.
+            # Its replay, or Claude's first message, marks it read.
+            prompt_id = str(uuid.uuid4())
+            prompt_unread = True
             assert proc.stdin is not None and proc.stdout is not None
-            proc.stdin.write(self._user_line(str(uuid.uuid4()), prompt))
+            proc.stdin.write(self._user_line(prompt_id, prompt))
             await proc.stdin.drain()
 
             def close_stdin() -> None:
@@ -215,12 +224,18 @@ class ClaudeProvider(AgentProvider):
                 hold_task = asyncio.get_running_loop().create_task(hand_over_when_due())
 
             while True:
-                line = await read_line(proc, _UNREAD_GRACE if waiting_since else _STALL_WARN_INTERVAL)
+                line = await read_line(
+                    proc, _UNREAD_GRACE if (waiting_since or drained_since) else _STALL_WARN_INTERVAL)
+                # Checked at each line too: the CLI's keep_alive events can prevent a read timeout.
+                if holding_since and time.monotonic() - holding_since > config.BACKGROUND_WAIT_MAX:
+                    log.warning("claude pid=%d: background tasks still running after %.0f h; closing input",
+                                proc.pid, config.BACKGROUND_WAIT_MAX / 3600)
+                    holding_since = drained_since = None
+                    close_stdin()
                 if line is None:
-                    if holding_since and time.monotonic() - holding_since > config.BACKGROUND_WAIT_MAX:
-                        log.warning("claude pid=%d: background tasks still running after %.0f h; closing input",
-                                    proc.pid, config.BACKGROUND_WAIT_MAX / 3600)
-                        holding_since = None
+                    if drained_since:
+                        log.info("claude pid=%d: background tasks done and no further turn; closing input", proc.pid)
+                        drained_since = holding_since = None
                         close_stdin()
                         continue
                     if waiting_since:
@@ -246,8 +261,12 @@ class ClaudeProvider(AgentProvider):
                 except json.JSONDecodeError:
                     continue
 
-                waiting_since = None
                 etype = event.get("type")
+                if etype != "keep_alive":
+                    waiting_since = None
+                if drained_since and (etype in ("assistant", "user", "result")
+                                      or (etype == "system" and event.get("subtype") == "init")):
+                    drained_since = None  # a further turn started: its result decides
                 captured_session = event.get("session_id") or captured_session
                 if captured_session and not announced_session:
                     announced_session = True
@@ -265,16 +284,22 @@ class ClaudeProvider(AgentProvider):
                 if etype == "system" and event.get("subtype") == "background_tasks_changed":
                     background = list(event.get("tasks") or [])
                     if holding_since:  # reported only after the reply: before it, the turn is still working
+                        log.info("claude pid=%d: %d background task(s) running", proc.pid, len(background))
                         yield StreamEvent(kind="background", text=str(len(background)))
                     if not background and holding_since and not unread:
-                        log.info("claude pid=%d: background tasks done; closing input", proc.pid)
-                        holding_since = None
-                        close_stdin()
+                        # Don't close input yet: a task notification turn can start new background tasks, and
+                        # with input closed, the CLI stops them when that turn ends.
+                        drained_since = time.monotonic()
+                    elif background:
+                        drained_since = None
                 elif etype == "user" and event.get("isReplay"):
+                    if event.get("uuid") == prompt_id:
+                        prompt_unread = False
                     if event.get("uuid") in unread:
                         unread.discard(event["uuid"])
                         yield StreamEvent(kind="delivered", text=event["uuid"])
                 elif etype == "assistant" and not event.get("parent_tool_use_id"):
+                    prompt_unread = False  # in case the CLI didn't replay it: Claude works on it now
                     for block in (event.get("message") or {}).get("content") or []:
                         if block.get("type") == "text" and block.get("text"):
                             # Separate successive messages (text between tool calls).
@@ -288,24 +313,26 @@ class ClaudeProvider(AgentProvider):
                 elif etype == "result":
                     if not interrupt_requested:
                         await hand_over()  # anything still held gets a further turn
+                    log.info("claude pid=%d: result; %d background task(s), %d unread message(s)%s",
+                             proc.pid, len(background), len(unread), "; prompt not read yet" if prompt_unread else "")
                     if interrupt_requested:
                         interrupted = True
                         close_stdin()
                     elif event.get("is_error"):
                         result_error = str(event.get("result") or event.get("subtype") or "claude error")
                         close_stdin()
-                    elif background and not unread:
+                    elif background and not unread and not prompt_unread:
                         if not holding_since:
                             log.info("claude pid=%d: %d background task(s) running; input stays open",
                                      proc.pid, len(background))
                         holding_since = holding_since or time.monotonic()
                         yield StreamEvent(kind="background", text=str(len(background)))
-                    elif not unread:
+                    elif not unread and not prompt_unread:
                         holding_since = None
                         close_stdin()
                     else:
-                        # A message sent near the end hasn't been read yet; Claude
-                        # answers it in a further turn on the same process.
+                        # A message (or the prompt) sent near the end hasn't been read yet;
+                        # Claude answers it in a further turn on the same process.
                         waiting_since = time.monotonic()
 
             assert proc.stderr is not None
