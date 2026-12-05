@@ -4,10 +4,13 @@
 """
 
 import json
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
+from harness import update_queue
 from harness.worklog import Lease, Message, Task, Worker, Worklog
 from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo
 
@@ -128,9 +131,21 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(self.state.workers["alpha@a"].topics, ["build"])
 
     def test_empty_state_is_json_safe(self):
-        self.assertEqual(snapshot(Worklog(), "none", now=0.0), {
-            "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "topics": {}, "topic_parents": {}, "workers": [], "leases": [], "history": [],
-        })
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(update_queue, "PATH", Path(tmp) / "queue.json"):
+            self.assertEqual(snapshot(Worklog(), "none", now=0.0), {
+                "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "topics": {}, "topic_parents": {},
+                "workers": [], "leases": [], "history": [], "update": "",
+            })
+
+    def test_a_pending_update_shows_what_it_waits_for(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(update_queue, "PATH", Path(tmp) / "queue.json"):
+            rec, _ = update_queue.queue("human:me")
+            rec["waiting"] = ["alpha (subagents)"]
+            update_queue.save(rec)
+            line = snapshot(Worklog(), "none", now=0.0)["update"]
+        self.assertRegex(line, r"^update pending since \d\d:\d\d, waiting for: alpha \(subagents\)$")
 
 
 class PageTests(unittest.TestCase):

@@ -15,8 +15,8 @@ Discord — designed for driving agents from your phone.
   input open. With its input closed, the Claude CLI exits at the end of its next turn (for example
   the turn that reports a finished subagent) and stops every background task still running.
   While a turn only waits for background tasks it posts no "still working" notes, it is listed
-  under `background_turns` (not `turns`) in `data/heartbeat.json`, and `/update` treats it as
-  idle (the restart resumes it). A message sent then goes into the session, and the turn takes
+  under `background_turns` (not `turns`) in `data/heartbeat.json`. `/update` waits for it like
+  for a running turn (a restart stops the subagents). A message sent then goes into the session, and the turn takes
   its slot back while the agent answers. The turn gives its concurrency slot back meanwhile, and messages sent to
   the channel go into the running session. Input closes when no background task is left after a result, or after
   `BACKGROUND_WAIT_MAX_HOURS` (12). When the last task ends, the harness waits for the turn that the CLI starts
@@ -329,15 +329,33 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
   outside agent channels; `provider:all` asks every CLI.
 - `/update` (server admins) runs `git pull --ff-only`, reinstalls
   `requirements.txt` if it changed, and restarts the harness — the systemd unit
-  if it runs under one, otherwise an in-place re-exec. It refuses while agent
-  turns are running unless `force:True`, skips the restart when already up to
+  if it runs under one, otherwise an in-place re-exec. It skips the restart when already up to
   date, and posts a confirmation once the new code is back online.
   Before restarting it syncs the systemd unit files from `harness/service.py`
   (see below), so unit changes ship with the pull.
+- **Queued update.** When agent turns run (also turns that only wait for background subagents,
+  and turns queued in a channel), `/update` does not restart. If `git fetch` shows new commits, it
+  queues the update in `data/update_queue.json` (kept through a crash). With nothing to pull, it
+  queues nothing. While the update is pending:
+  - the coordinator assigns no work items and sends no offers; check-in reminders go on;
+  - each agent with a running or background turn gets one prompt in its turn (not a channel
+    post, unless `WORKLOG_CHANNEL_ECHO`): reach a safe point, save the work, write a progress note,
+    start no new subagents, background jobs or work items, and end the turn;
+  - worklog mail, offers and dispatches for this machine's agents wait. The harness delivers them
+    after the update. Messages from people (Discord and worklog) still run.
+
+  Every 15 s the harness checks for running turns. When none runs, it pulls, syncs the units,
+  restarts and posts the result in the channel that asked. The new process clears the queue
+  record and delivers the held messages. After `UPDATE_DRAIN_MAX_MIN` (default 60) the harness
+  posts one notice with the turns that still run and keeps waiting. It never forces the restart by itself.
+  `/update force:True` restarts at once and stops the running turns (as before).
+  `/update cancel:True` drops the pending update; dispatch starts again and the held messages go
+  out. The worklog dashboard header shows `update pending since HH:MM, waiting for: <agents>`.
 - `/update all:True` updates every machine's harness from one command. It posts an
   `update` event in the worklog. Each bot that runs this code does the same steps as
   `/update` and posts an `updated` event with its result (old → new commit, or the
-  error). A machine with agent turns running skips the restart unless `force:True`.
+  error). A machine with agent turns running queues the update (see above) and reports
+  `queued`; it posts its real result when it updates. `force:True` restarts at once.
   The machine that asked waits up to 2 minutes for the others, posts one result line
   per machine in the channel, then updates itself. After its restart it posts the
   results again, with late ones, and lists machines with no answer. A machine that

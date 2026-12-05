@@ -266,3 +266,8 @@ AGENT_PORT_END: int = int(os.environ.get("AGENT_PORT_END", "8999"))
 if PUBLIC_BASE_URL:
     # Agent subprocesses can read this to know where their servers are exposed.
     os.environ["AGENT_PUBLIC_BASE"] = PUBLIC_BASE_URL
+
+# A queued harness update (/update, /update all on a busy machine) waits this many minutes for
+# the agents to reach a safe point. Then it posts one notice and waits for a person's decision
+# (`/update force:True` or `/update cancel:True`); it never forces on its own.
+UPDATE_DRAIN_MAX_MIN: float = float(os.environ.get("UPDATE_DRAIN_MAX_MIN", "60"))

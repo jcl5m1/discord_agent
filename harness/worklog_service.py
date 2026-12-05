@@ -90,6 +90,7 @@ class WorklogService:
         usage: Callable[[], dict] | None = None,
         agents: Callable[[], list] | None = None,
         report: Callable[[str], Awaitable[None]] | None = None,
+        hold_work: Callable[[], bool] | None = None,
     ):
         """deliver(worker, sender, text) hands a message to that worker's agent;
         notify(worker, text) posts a line in that worker's Discord channel;
@@ -99,7 +100,10 @@ class WorklogService:
         this machine's part of an `/update all` request. usage() supplies the
         dashboard's "Models & usage" data. agents() gives the coordinator's view of this
         bot's agents (coordinator.AgentStatus); without it, idle_for() is used. report(text)
-        tells the health agent about work items the assignment rule could not place."""
+        tells the health agent about work items the assignment rule could not place.
+        hold_work() is true while a harness update is pending (update_queue): no dispatches
+        and no offers then; check-in reminders and releases go on."""
+        self.hold_work = hold_work
         self.agents = agents
         self.report = report
         self.reporter = coordinator.Reporter()
@@ -456,13 +460,18 @@ class WorklogService:
         while True:
             await asyncio.sleep(60)
             try:
-                await self._check_claims()
-                if config.WORKLOG_DISPATCH:
-                    await self._dispatch_work()
-                if config.WORKLOG_OFFERS:
-                    await self._offer_work()
+                await self._duty_once()
             except Exception:
                 log.exception("worklog duty check failed")
+
+    async def _duty_once(self) -> None:
+        await self._check_claims()
+        if self.hold_work is not None and self.hold_work():
+            return  # a harness update is pending: start no new work
+        if config.WORKLOG_DISPATCH:
+            await self._dispatch_work()
+        if config.WORKLOG_OFFERS:
+            await self._offer_work()
 
     def _offer_plan(self, now: float) -> list[tuple[str, object]]:
         """(worker, task) offers to make now: each idle agent of this bot with no claim gets the best open,

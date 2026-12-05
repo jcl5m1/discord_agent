@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
 
-from harness import bot, config
+from harness import bot, config, update_queue
 from harness.worklog import Worklog, summary
 
 EPOCH_MS = 1420070400000
@@ -72,6 +72,7 @@ class WorklogUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send = send
         self.wl = FakeWorklog()
         self.restarts = []
+        self.drains = []
         self.steps = mock.AsyncMock(return_value=("restart", ["⬇️", "🔄 restarting…"], "aaa", "bbb"))
         self.patches = [
             mock.patch.object(bot, "worklog", self.wl),
@@ -81,6 +82,9 @@ class WorklogUpdateTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(bot, "_update_steps", self.steps),
             mock.patch.object(bot, "_restart_harness", lambda: self.restarts.append(1)),
             mock.patch.object(bot, "_busy_turns", lambda: []),
+            mock.patch.object(update_queue, "PATH", Path(tmp.name) / "queue.json"),
+            mock.patch.object(bot, "_upstream_ahead", mock.AsyncMock(return_value=2)),
+            mock.patch.object(bot, "_start_drain", lambda: self.drains.append(1)),
             mock.patch.object(bot.client, "get_channel", lambda cid: self.channel if cid == 7 else None),
             mock.patch.object(bot.asyncio, "sleep", self.fast_sleep),
         ]
@@ -107,13 +111,27 @@ class WorklogUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.channel.sent, [])  # only the asking machine posts the report
         self.assertFalse(bot.UPDATE_MARKER.exists())
 
-    async def test_busy_machine_skips_without_force(self):
+    async def test_busy_machine_queues_the_update_without_force(self):
         req, request = self.request()
-        with mock.patch.object(bot, "_busy_turns", lambda: ["harness 2"]):
+        with mock.patch.object(bot, "_busy_turns", lambda: ["harness 2 (subagents)"]):
             await bot._worklog_update(req, request)
-        self.assertFalse(self.wl.reports[0][1])
-        self.assertIn("1 agent turn(s) running (harness 2)", self.wl.reports[0][2])
+        self.assertTrue(self.wl.reports[0][1])
+        self.assertIn("queued", self.wl.reports[0][2])
+        self.assertIn("harness 2 (subagents)", self.wl.reports[0][2])
         self.steps.assert_not_called()
+        self.assertEqual(self.restarts, [])
+        self.assertEqual(self.drains, [1])
+        rec = update_queue.draining()
+        self.assertEqual(rec["reqs"][str(req)], {"asker": False, "channel": 7})
+
+    async def test_busy_machine_with_nothing_to_pull_does_not_queue(self):
+        req, request = self.request()
+        self.steps.return_value = ("current", ["✅ already up to date"], "aaa", "aaa")
+        with mock.patch.object(bot, "_busy_turns", lambda: ["harness 2"]), \
+                mock.patch.object(bot, "_upstream_ahead", mock.AsyncMock(return_value=0)):
+            await bot._worklog_update(req, request)
+        self.assertIsNone(update_queue.load())
+        self.assertEqual(self.wl.reports[0][1:3], (True, "already up to date"))
         self.assertEqual(self.restarts, [])
 
     async def test_force_updates_a_busy_machine(self):

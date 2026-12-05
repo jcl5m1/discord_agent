@@ -7,7 +7,7 @@ import re
 import time
 from pathlib import Path
 
-from . import config
+from . import config, update_queue
 from .worklog import PERSON_RE, TEXT_MAX, Worklog
 
 HISTORY_LIMIT = 100
@@ -292,6 +292,8 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
         "workers": workers,
         "leases": leases,
         "history": [_entry(item) for item in state.history[-HISTORY_LIMIT:]],
+        # A queued harness update on this machine (harness/update_queue.py), or "".
+        "update": update_queue.status_line(update_queue.load()),
     }
 
 
@@ -2151,7 +2153,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function render(data) {
     currentState = data;
     document.getElementById('machine').textContent = 'Machine: ' + (data.machine || 'unknown');
-    document.getElementById('generated').textContent = 'Updated ' + formatTime(data.generated_at);
+    document.getElementById('generated').textContent = 'Updated ' + formatTime(data.generated_at)
+      + (data.update ? ' · ⏸️ ' + data.update : '');
     keepView(() => {
       renderTodo(Array.isArray(data.todo) ? data.todo : []);
       renderStats(Array.isArray(data.tasks) ? data.tasks : []);

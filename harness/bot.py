@@ -26,7 +26,7 @@ from pathlib import Path
 
 import discord
 
-from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, uptime, usage, workdirs
+from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
 from .instances import Instance, InstanceManager, normalize_workdir
@@ -1191,6 +1191,9 @@ async def _run_turn(
                 if interrupted:
                     log.info("[%s] message %s sent into the turn was dropped by the interrupt",
                              inst.name, msg.id)
+                elif str(getattr(msg, "content", "")).startswith(update_queue.DRAIN_TAG):
+                    # The turn ended anyway: that is what the drain prompt asks for. No new turn.
+                    log.info("[%s] update drain prompt not read before the turn ended; dropped", inst.name)
                 elif isinstance(msg, _QuietAnchor) and store.get(inst.channel_id) is inst:
                     log.info("[%s] worklog prompt wasn't read before the turn ended; queued", inst.name)
                     asyncio.get_running_loop().create_task(on_message_simple(msg.channel, msg.content))
@@ -1213,6 +1216,7 @@ async def on_ready() -> None:
     if not _resumed:  # once per process: on_ready also runs after a reconnect
         _resumed = True
         _resume_cut_off_turns()
+        _update_queue_startup()
         asyncio.get_running_loop().create_task(_health_loop())
         if limits.pending():
             _start_limit_resumer()  # turns cut off by a usage limit before the restart
@@ -1224,6 +1228,7 @@ async def on_ready() -> None:
             client, _worklog_deliver, _worklog_notify, _worklog_idle_for, _worklog_active,
             on_update=_worklog_update, activity=_worklog_activity, usage=_dashboard_usage,
             agents=_agent_statuses, report=_coordinator_report,
+            hold_work=lambda: update_queue.active() is not None,
         )
         asyncio.get_running_loop().create_task(_start_worklog(g))
     elif worklog is not None and worklog.ready.is_set():
@@ -1594,9 +1599,12 @@ def _dispatch_stale(worker: str, num: int) -> str | None:
 
 
 async def _dispatch_turn(
-    worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
+    worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message,
+    held: tuple[str, str, str] | None = None,
 ) -> None:
-    ran = await on_message_simple(channel, prompt, skip_if=lambda: _dispatch_stale(worker, num))
+    ran = await on_message_simple(
+        channel, prompt,
+        skip_if=lambda: (held and _held_for_update(*held)) or _dispatch_stale(worker, num))
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -1620,9 +1628,12 @@ def _offer_stale(worker: str, num: int) -> str | None:
 
 
 async def _offer_turn(
-    worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
+    worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message,
+    held: tuple[str, str, str] | None = None,
 ) -> None:
-    ran = await on_message_simple(channel, prompt, skip_if=lambda: _offer_stale(worker, num))
+    ran = await on_message_simple(
+        channel, prompt,
+        skip_if=lambda: (held and _held_for_update(*held)) or _offer_stale(worker, num))
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -1669,6 +1680,10 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     channel = client.get_channel(inst.channel_id) if inst else None
     if inst is None or inst.stopped or not isinstance(channel, discord.TextChannel):
         return
+    if update_queue.holds(sender):
+        update_queue.hold(worker, sender, text)
+        log.info("[%s] worklog message from %s held until the pending harness update", inst.name, sender)
+        return
     if sender == "harness":
         prompt, shown = f"[Worklog reminder] {text}", f"⏰ {text}"
     elif sender == "harness:offer":
@@ -1686,17 +1701,28 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     log.info("[%s] worklog message from %s delivered", inst.name, sender)
     if _steer(inst, anchor, prompt):
         return
+    held = (worker, sender, text)
     if sender == "harness" and (match := _CHECKIN_REMINDER.match(text)):
         asyncio.get_running_loop().create_task(
             _reminder_turn(worker, int(match.group(1)), channel, prompt, anchor))
     elif sender == "harness:dispatch" and (match := _DISPATCHED_ITEM.match(text)):
         asyncio.get_running_loop().create_task(
-            _dispatch_turn(worker, int(match.group(1)), channel, prompt, anchor))
+            _dispatch_turn(worker, int(match.group(1)), channel, prompt, anchor, held))
     elif sender == "harness:offer" and (match := _OFFERED_ITEM.match(text)):
         asyncio.get_running_loop().create_task(
-            _offer_turn(worker, int(match.group(1)), channel, prompt, anchor))
+            _offer_turn(worker, int(match.group(1)), channel, prompt, anchor, held))
     else:
-        asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
+        asyncio.get_running_loop().create_task(
+            on_message_simple(channel, prompt, skip_if=lambda: _held_for_update(*held)))
+
+
+def _held_for_update(worker: str, sender: str, text: str) -> str | None:
+    """skip_if for a queued worklog turn: while a harness update is pending, it does not start;
+    the update keeps it and delivers it afterwards."""
+    if not update_queue.holds(sender):
+        return None
+    update_queue.hold(worker, sender, text)
+    return "held until the pending harness update"
 
 
 def _channel_allowed(channel) -> bool:
@@ -1756,20 +1782,26 @@ async def _hard_stop_after(inst: Instance, turn: dict, grace: float) -> None:
         turn["interrupt"].set()
 
 
-def _steer(inst: Instance, message: discord.Message, text: str | None = None) -> bool:
-    """Send a message straight into the running turn, if the agent can take it.
-
-    Returns False when it should be queued as a turn of its own instead.
-    """
+def _can_steer(inst: Instance) -> bool:
+    """The instance has a running turn that takes input now."""
     turn = _active_turns.get(inst.channel_id)
-    if (
+    return not (
         not config.STEER_RUNNING_TURNS
         or turn is None
         or turn["control"] is None
         or not turn["live_input"]
         or turn["interrupted_by"]
         or turn["interrupt"].is_set()
-    ):
+    )
+
+
+def _steer(inst: Instance, message: discord.Message, text: str | None = None) -> bool:
+    """Send a message straight into the running turn, if the agent can take it.
+
+    Returns False when it should be queued as a turn of its own instead.
+    """
+    turn = _active_turns.get(inst.channel_id)
+    if not _can_steer(inst):
         return False
     text = text if text is not None else message.content
     turn["steered"][turn["control"].send(text)] = message
@@ -3515,17 +3547,208 @@ async def _update_steps(force: bool) -> tuple[str, list[str], str, str]:
 
 
 def _busy_turns() -> list[str]:
-    """Instances with an agent turn that a restart would kill."""
-    return [t["instance"] for t in _active_turns.values() if not t.get("waiting_background")]
+    """What a restart would stop now: running turns, turns that only wait for their background
+    subagents, and turns queued in a channel. Empty: it is safe to restart."""
+    out = []
+    for turn in _active_turns.values():
+        out.append(turn["instance"] + (" (subagents)" if turn.get("waiting_background") else ""))
+    for channel_id, lock in _channel_locks.items():
+        if lock.locked() and channel_id not in _active_turns:
+            inst = store.get(channel_id)
+            out.append(f"{inst.name if inst else channel_id} (queued)")
+    return sorted(out)
+
+
+async def _upstream_ahead() -> int | None:
+    """How many commits `git pull` would bring in (None: unknown, e.g. the fetch failed)."""
+    rc, _ = await _run_cmd("git", "fetch", "--quiet")
+    if rc != 0:
+        return None
+    rc, out = await _run_cmd("git", "rev-list", "--count", "HEAD..@{u}")
+    return int(out) if rc == 0 and out.strip().isdigit() else None
+
+
+def _machine() -> str:
+    return socket.gethostname().split(".")[0]
+
+
+# ------------------------------------------------------------------ queued update (#524)
+_drain_task: asyncio.Task | None = None
+
+
+def _start_drain() -> None:
+    global _drain_task
+    if _drain_task is None or _drain_task.done():
+        _drain_task = asyncio.get_running_loop().create_task(_drain_loop())
+
+
+def _update_queue_startup() -> None:
+    """At start-up: after a queued update's restart, deliver the held worklog messages and
+    clear the record (so the new process does not update again); after a crash during the
+    drain, drain again."""
+    rec = update_queue.load()
+    if rec is None:
+        return
+    if rec.get("phase") == "restarting":
+        held = update_queue.take_held()
+        log.info("queued update done; %d held worklog message(s) to deliver", len(held))
+        if held:
+            asyncio.get_running_loop().create_task(_deliver_held(held, delay=45))
+    else:
+        log.warning("harness update still pending (%s); draining", update_queue.status_line(rec))
+        _start_drain()
+
+
+async def _deliver_held(held: list, delay: float = 0) -> None:
+    """Deliver the worklog messages a pending update held (after the resume turns started)."""
+    for _ in range(90):
+        if worklog is not None and worklog.ready.is_set():
+            break
+        await asyncio.sleep(2)
+    await asyncio.sleep(delay)
+    for worker, sender, text in held:
+        try:
+            await _worklog_deliver(worker, sender, text)
+        except Exception:
+            log.exception("could not deliver a held worklog message to %s", worker)
+
+
+async def _drain_loop() -> None:
+    """While an update is pending: prompt the agents once, and update when no turn runs."""
+    while update_queue.draining() is not None:
+        try:
+            if await _drain_tick():
+                return
+        except Exception:
+            log.exception("update drain check failed")
+        await asyncio.sleep(update_queue.DRAIN_CHECK_S)
+
+
+async def _send_drain_prompts(notified: set[str]) -> list[str]:
+    """Send the drain prompt into each running or background turn that has not had it."""
+    sent = []
+    for channel_id in list(_active_turns):
+        inst = store.get(channel_id)
+        channel = client.get_channel(channel_id)
+        if inst is None or inst.name in notified or not isinstance(channel, discord.TextChannel) \
+                or not _can_steer(inst):
+            continue
+        prompt = update_queue.DRAIN_PROMPT
+        anchor = await _worklog_anchor(channel, prompt, prompt)
+        if _steer(inst, anchor, prompt):
+            log.info("[%s] update drain prompt sent into the turn", inst.name)
+            sent.append(inst.name)
+    return sent
+
+
+async def _drain_tick(now: float | None = None) -> bool:
+    """One check of a pending update. True when it is over (updated, or dropped)."""
+    rec = update_queue.draining()
+    if rec is None:
+        return True
+    sent = await _send_drain_prompts(set(rec.get("notified", [])))
+    waiting = _busy_turns()
+    rec = update_queue.draining()  # again: held messages may have come in meanwhile
+    if rec is None:
+        return True
+    rec["notified"] = sorted(set(rec.get("notified", [])) | set(sent))
+    rec["waiting"] = waiting
+    notice = bool(waiting) and update_queue.overdue(rec, now) and not rec.get("overdue_noticed")
+    rec["overdue_noticed"] = rec.get("overdue_noticed") or notice
+    update_queue.save(rec)
+    if notice:
+        await _drain_overdue_notice(rec, waiting)
+    if waiting:
+        return False
+    log.warning("queued update: no agent turn runs now; updating")
+    try:
+        outcome, lines, old, new = await _update_steps(False)
+    except Exception as e:
+        log.exception("queued update failed")
+        outcome, lines, old, new = "error", [f"❌ {e}"], "", ""
+    channel = client.get_channel(rec.get("channel_id") or 0)
+    if channel is not None:
+        await channel.send("**Queued update**\n" + "\n".join(lines))
+    await _finish_queued(rec, outcome, lines, old, new)
+    return True
+
+
+def _update_text(outcome: str, lines: list[str]) -> str:
+    """The short result for an `updated` worklog event."""
+    return {"restart": "pulled; restarting", "current": "already up to date"}.get(
+        outcome, lines[-1].split("\n")[0].lstrip("❌ ")[:300])
+
+
+async def _finish_queued(rec: dict, outcome: str, lines: list[str], old: str, new: str) -> None:
+    """Report a queued update's result for each `/update all` request it holds; then restart,
+    or (no restart) drop the pending update and deliver what it held."""
+    asker_req = None
+    for req, info in rec.get("reqs", {}).items():
+        if worklog is not None:
+            await worklog.report_update(int(req), outcome != "error", _update_text(outcome, lines), old, new)
+            channel = client.get_channel(info.get("channel") or 0) if info.get("asker") else None
+            if channel is not None:
+                await channel.send("**/update all results**\n" + _update_report(int(req)))
+                asker_req = (int(req), info.get("channel"))
+    if outcome != "restart":
+        await _deliver_held(update_queue.take_held())
+        return
+    if asker_req:
+        UPDATE_MARKER.write_text(json.dumps({"channel_id": asker_req[1], "old": old, "req": asker_req[0]}))
+    elif rec.get("channel_id"):
+        UPDATE_MARKER.write_text(json.dumps({"channel_id": rec["channel_id"], "old": old}))
+    update_queue.mark_restarting()
+    await asyncio.sleep(1)
+    _restart_harness()
+
+
+async def _drain_overdue_notice(rec: dict, waiting: list[str]) -> None:
+    """After UPDATE_DRAIN_MAX_MIN: one notice for a person. The update does not force itself."""
+    channel_id = rec.get("channel_id") or next(
+        (info.get("channel") for info in rec.get("reqs", {}).values() if info.get("channel")), None)
+    channel = client.get_channel(channel_id or 0)
+    since = time.strftime("%H:%M", time.localtime(rec.get("since") or 0))
+    text = (f"⏳ The harness update on **{_machine()}** is pending since {since} "
+            f"({config.UPDATE_DRAIN_MAX_MIN:.0f} min). These still run: {', '.join(waiting)}. "
+            "It does not force the restart. Decide on this machine: `/update force:True` restarts now "
+            "and stops them; `/update cancel:True` drops the update. If they end first, it updates by itself.")
+    log.warning("queued update: %s", text)
+    if channel is not None:
+        await channel.send(text[:DISCORD_MSG_LIMIT])
+
+
+async def _report_forced(rec: dict | None, old: str, new: str) -> None:
+    """A forced or idle /update restarts while an update is queued: answer the queued requests."""
+    if rec is None or worklog is None:
+        return
+    for req in rec.get("reqs", {}):
+        await worklog.report_update(int(req), True, "pulled; restarting", old, new)
 
 
 @tree.command(name="update", description="Pull the latest harness code from GitHub and restart")
 @discord.app_commands.describe(
-    force="Restart even if already up to date or while agent turns are running",
+    force="Restart now, even if already up to date or while agent turns are running (stops them)",
     all="Update every machine's harness (through the worklog) and report each result here",
+    cancel="Drop this machine's pending (queued) update; work dispatch starts again",
 )
 @discord.app_commands.default_permissions(administrator=True)
-async def cmd_update(interaction: discord.Interaction, force: bool = False, all: bool = False) -> None:
+async def cmd_update(interaction: discord.Interaction, force: bool = False, all: bool = False,
+                     cancel: bool = False) -> None:
+    if cancel:
+        rec = update_queue.active()
+        if rec is None:
+            await interaction.response.send_message(f"No harness update is pending on {_machine()}.")
+            return
+        held = update_queue.take_held()
+        log.info("/update cancel by %s (%d held messages)", interaction.user, len(held))
+        await interaction.response.send_message(
+            f"⏹️ The pending update on {_machine()} is dropped. Work dispatch starts again; "
+            f"{len(held)} held worklog message(s) go to the agents now.")
+        if worklog is not None:
+            for req in rec.get("reqs", {}):
+                await worklog.report_update(int(req), False, f"queued update cancelled by {interaction.user.name}")
+        await _deliver_held(held)
+        return
     if all:
         if worklog is None or not worklog.ready.is_set():
             await interaction.response.send_message("The worklog isn't running on this machine; "
@@ -3541,24 +3764,43 @@ async def cmd_update(interaction: discord.Interaction, force: bool = False, all:
         await interaction.followup.send(
             (f"⬇️ Update requested on {len(machines)} machines: {', '.join(machines)}. "
              f"Each reports here when it has pulled; this machine updates last."
-             + ("" if force else " A machine with agent turns running skips the restart (use `force:True`)."))
+             + ("" if force else " A machine with agent turns running queues the update: its agents get "
+                                 "a prompt to stop at a safe point, and it updates when no turn runs."))
             if ok else f"❌ The update request was refused: {text}"
         )
         return
     working = _busy_turns()
     if working and not force:
-        await interaction.response.send_message(
-            f"⏳ {len(working)} turn(s) running ({', '.join(working)}); a restart would kill them. "
-            "Retry when they finish, or use `force:True`."
-        )
+        if (rec := update_queue.active()) is not None:
+            await interaction.response.send_message(
+                f"⏳ Already queued: {update_queue.status_line(rec)}. "
+                "`/update force:True` restarts now; `/update cancel:True` drops it.")
+            return
+        await interaction.response.defer()
+        ahead = await _upstream_ahead()
+        if ahead == 0:
+            _, head = await _run_cmd("git", "rev-parse", "--short", "HEAD")
+            await interaction.followup.send(f"✅ already up to date at `{head}` — nothing to queue.")
+            return
+        log.info("/update by %s queued: %d turn(s) run", interaction.user, len(working))
+        update_queue.queue(f"human:{interaction.user.name}", channel_id=interaction.channel_id)
+        _start_drain()
+        await interaction.followup.send(
+            f"⏸️ Update queued ({ahead if ahead is not None else 'unknown number of'} new commit(s)). "
+            f"Still running: {', '.join(working)}. Each agent gets a prompt to reach a safe point and end "
+            "its turn; no new work items start. The update runs when no turn runs (checked every "
+            f"{update_queue.DRAIN_CHECK_S} s). After {config.UPDATE_DRAIN_MAX_MIN:.0f} min I post here and wait "
+            "for you. `/update force:True` restarts now; `/update cancel:True` drops it.")
         return
     await interaction.response.defer()
     log.info("/update by %s (force=%s)", interaction.user, force)
-    outcome, lines, old, _ = await _update_steps(force)
+    outcome, lines, old, new = await _update_steps(force)
     await interaction.followup.send("\n".join(lines))
     if outcome != "restart":
         return
+    await _report_forced(update_queue.active(), old, new)
     UPDATE_MARKER.write_text(json.dumps({"channel_id": interaction.channel_id, "old": old}))
+    update_queue.mark_restarting()  # a queued update is done with this restart
     await asyncio.sleep(1)  # let the followup flush before the process goes away
     _restart_harness()
 
@@ -3611,29 +3853,33 @@ async def _worklog_update(req: int, request: dict) -> None:
             if others <= set(worklog.state.updates[req]["results"]):
                 break
             await asyncio.sleep(5)
-    working = _busy_turns()
-    if working and not force:
-        await worklog.report_update(
-            req, False, f"skipped: {len(working)} agent turn(s) running ({', '.join(working)}); "
-                        "retry or use force")
-        outcome = "skipped"
-    else:
-        try:
-            outcome, lines, old, new = await _update_steps(force)
-        except Exception as e:
-            log.exception("/update all failed here")
-            outcome, lines, old, new = "error", [f"❌ {e}"], "", ""
-        text = {"restart": "pulled; restarting", "current": "already up to date"}.get(
-            outcome, lines[-1].split("\n")[0].lstrip("❌ ")[:300])
-        await worklog.report_update(req, outcome != "error", text, old, new)
     channel = client.get_channel(request.get("channel") or 0) if asker else None
+    working = _busy_turns()
+    if working and not force and await _upstream_ahead() != 0:
+        # Queue it: the agents stop at a safe point, then _drain_loop updates (#524).
+        update_queue.queue(str(request.get("by") or ""), channel_id=request.get("channel"), req=req,
+                           asker=asker)
+        _start_drain()
+        await worklog.report_update(
+            req, True, f"queued: updates when no agent turn runs; still running: {', '.join(working)}")
+        if channel is not None:
+            await channel.send("**/update all results**\n" + _update_report(req))
+        return
+    try:
+        outcome, lines, old, new = await _update_steps(force)
+    except Exception as e:
+        log.exception("/update all failed here")
+        outcome, lines, old, new = "error", [f"❌ {e}"], "", ""
+    await worklog.report_update(req, outcome != "error", _update_text(outcome, lines), old, new)
     if channel is not None:
         await channel.send("**/update all results**\n" + _update_report(req))
     if outcome == "restart":
+        await _report_forced(update_queue.active(), old, new)
         if asker:
             UPDATE_MARKER.write_text(json.dumps({
                 "channel_id": request.get("channel"), "old": old, "req": req,
             }))
+        update_queue.mark_restarting()
         await asyncio.sleep(1)
         _restart_harness()
 
