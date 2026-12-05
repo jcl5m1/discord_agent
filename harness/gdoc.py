@@ -4,6 +4,7 @@
   gdoc list
   gdoc comments report.md [--all]          # open comment threads, as Markdown (or a Doc id or link)
   gdoc reply <doc> <comment id> "text" [--resolve]
+  gdoc diff report.md                      # what a publish would still change in the Doc (read-only)
   gdoc check                               # is Google Drive and the Docs API set up?
 
 One Doc per report, for good. The first publish creates the Doc (in the Drive
@@ -87,6 +88,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--agent", action="append", default=[],
                    help="an agent that wrote the report (repeat for several; default on a first publish: $WORKLOG_WORKER)")
     sub.add_parser("list")
+    d = sub.add_parser("diff", help="print the differences between the Doc and the new version (changes nothing)")
+    d.add_argument("source", type=Path)
     c = sub.add_parser("comments")
     c.add_argument("doc", help="a Doc id, a Doc link, or a published source file")
     c.add_argument("--all", action="store_true", help="also resolved threads")
@@ -110,6 +113,9 @@ def main(argv: list[str] | None = None) -> None:
         first = not (reg.get(str(src)) or {}).get("agents")
         agents = a.agent or [x for x in [os.environ.get("WORKLOG_WORKER", "")] if x and first]
         print(publish(src, a.title, reg, agents, a.replace))
+    elif a.cmd == "diff":
+        lines = diff(a.source.resolve(), reg)
+        print("\n".join(lines) if lines else "no differences: the Doc matches the new version")
     elif a.cmd == "list":
         for src, d in sorted(reg.items(), key=lambda kv: kv[1]["updated"]):
             print(f"updated {d['updated']}  {d['url']}  {d['title']}  ({src})")
@@ -128,17 +134,9 @@ def publish(src: Path, title: str | None, reg: dict, agents: list[str], replace:
     prev = reg.get(str(src)) or {}
     title = title or prev.get("title") or _first_heading(text) or src.stem
     videos = dict(prev.get("videos", {}))
-    html = _to_html(text)
-    html = VIDEO.sub(lambda m: _video_link(m, src, videos), html)
-    html = IMAGE.sub(lambda m: _fit_image(src, m.group(0)), html)
-    html = _link_reports(src, html, reg)
-    changed = _last_change(src)
-    created = _first_commit(src) or changed
     # Worker names without the machine: "placeframe-worker-3@host/sub-2" -> "placeframe-worker-3/sub-2".
     agents = list(dict.fromkeys([*prev.get("agents", []), *(re.sub(r"@[^/]+", "", x) for x in agents)]))
-    header = _header(_git_authors(src), agents, created, changed)
-    html = html.replace("</h1>", "</h1>" + header, 1) if "</h1>" in html else header + html
-    page = f"<html><head><meta charset='utf-8'><title>{title}</title></head><body>{html}</body></html>"
+    page, changed = _page(src, text, title, reg, agents, videos)
     # A source with a Doc always updates that Doc: its link, sharing and comments must persist. A Doc is created only
     # on a first publish, and never when one with the same title already exists in the reports folder.
     doc = prev.get("id")
@@ -171,6 +169,42 @@ def publish(src: Path, title: str | None, reg: dict, agents: list[str], replace:
     tmp.write_text(json.dumps(reg, indent=1))
     tmp.replace(REGISTRY)
     return reg[str(src)]["url"]
+
+
+def _page(src: Path, text: str, title: str, reg: dict, agents: list[str], videos: dict) -> tuple[str, float]:
+    """The HTML page for the Drive import (with the header), and the time of the report's last change."""
+    html = _to_html(text)
+    html = VIDEO.sub(lambda m: _video_link(m, src, videos), html)
+    html = IMAGE.sub(lambda m: _fit_image(src, m.group(0)), html)
+    html = _link_reports(src, html, reg)
+    changed = _last_change(src)
+    created = _first_commit(src) or changed
+    header = _header(_git_authors(src), agents, created, changed)
+    html = html.replace("</h1>", "</h1>" + header, 1) if "</h1>" in html else header + html
+    return f"<html><head><meta charset='utf-8'><title>{title}</title></head><body>{html}</body></html>", changed
+
+
+def diff(src: Path, reg: dict) -> list[str]:
+    """The differences between a report's Doc and its source as a publish would make it, one line each (element,
+    index, Doc versus wanted, context). Changes nothing: the new version goes into a temporary Doc, which is deleted.
+    The images are not blurred first, as publish through placeframe's gdoc_report.py does."""
+    prev = reg.get(str(src)) or {}
+    if not prev.get("id"):
+        raise SystemExit(f"no Doc is recorded for {src}: nothing to compare (publish creates it)")
+    text = src.read_text()
+    title = prev.get("title") or _first_heading(text) or src.stem
+    page, _ = _page(src, text, title, reg, list(prev.get("agents", [])), dict(prev.get("videos", {})))
+    doc = prev["id"]
+    _check_doc(doc, src)
+    temp = _upload("POST", f"{UPLOAD}/files?uploadType=multipart&fields=id",
+                   {"name": f"(temporary) {title}", "mimeType": DOC_MIME}, page)["id"]
+    try:
+        gdoc_sync.normalize_lists(_docs_api, temp, list_kinds(text))
+        tgt = _docs_api("GET", f"{gdoc_sync.DOCS}/{doc}", None)
+        new = _docs_api("GET", f"{gdoc_sync.DOCS}/{temp}", None)
+        return gdoc_sync.differences(tgt, new)
+    finally:
+        _request("DELETE", f"{API}/files/{temp}", None, "application/json")
 
 
 # CommonMark (as on GitHub), with tables and strikethrough: a list may follow a paragraph line without a blank line,

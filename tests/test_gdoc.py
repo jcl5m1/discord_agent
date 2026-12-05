@@ -302,3 +302,62 @@ class SyncLoopTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             self.run_sync([[{"x": 1}] * 5] * 10)
         self.assertIn("no progress", str(e.exception))
+        self.assertIn("Edits left: x", str(e.exception))
+
+
+def doc_of(*texts: str) -> dict:
+    """A Doc body of paragraphs with these texts (each ends with a newline)."""
+    content, i = [], 1
+    for t in texts:
+        t += "\n"
+        content.append({"startIndex": i, "endIndex": i + len(t), "paragraph": {"elements": [
+            {"startIndex": i, "endIndex": i + len(t), "textRun": {"content": t}}]}})
+        i += len(t)
+    return {"body": {"content": content}}
+
+
+class SyncNewTablesTests(unittest.TestCase):
+    """Task #519: a section with several new tables converges, though every new table takes a pass of its own.
+
+    The Doc is filled up to a new table, the table is inserted alone (one request), then it is filled with the text
+    up to the next table (many requests). The requests per pass are 87, 1, 237, 1, 150, 1, ... while the Doc
+    converges. The sync stopped with 'no progress (1 edits left)' because it counted only requests."""
+
+    def test_converges_through_new_tables(self):
+        from harness import gdoc_sync as gs
+        want = [f"p{i}" for i in range(10)]
+        have = [2, 4, 4, 6, 6, 8, 8, 10]  # paragraphs of the new version in the Doc at each pass
+        plans = [[{"x": 1}] * n for n in (87, 1, 237, 1, 150, 1, 100)] + [[]]
+        n = {"get": 0}
+
+        def api(method, url, body):
+            if method == "POST":
+                return {}
+            n["get"] += 1
+            if url.endswith("/S"):
+                return doc_of(*want)
+            return doc_of(*want[:have[(n["get"] - 1) // 2]])
+
+        with mock.patch.object(gs, "plan", side_effect=plans), mock.patch.object(gs, "list_plan", return_value=[]), \
+                mock.patch.object(gs, "SETTLE_S", 0):
+            self.assertEqual(gs.sync(api, "T", "S"), 87 + 1 + 237 + 1 + 150 + 1 + 100)
+
+    def test_differences_name_the_cell_and_the_text(self):
+        from harness import gdoc_sync as gs
+
+        def table(*cells: str) -> dict:
+            row, i = [], 2
+            for c in cells:
+                c += "\n"
+                row.append({"content": [{"startIndex": i, "endIndex": i + len(c), "paragraph": {"elements": [
+                    {"startIndex": i, "endIndex": i + len(c), "textRun": {"content": c}}]}}]})
+                i += len(c) + 1
+            return {"body": {"content": [{"startIndex": 1, "endIndex": i, "table": {"tableRows": [
+                {"tableCells": row}]}}] + doc_of("x")["body"]["content"]}}
+
+        lines = gs.differences(table("", "b"), table("state", "b"))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("cell (0,0)", lines[0])
+        self.assertIn("wanted 'state'", lines[0])
+        self.assertEqual(gs.differences(table("a", "b"), table("a", "b")), [])
+        self.assertIn("missing in the Doc", gs.differences(doc_of("a"), doc_of("a", "b"))[0])

@@ -866,6 +866,12 @@ PATH). The onboarding tells them the rules:
   setup below and network; not part of the unit tests).
 - **Comments:** `gdoc comments <file.md>` lists the open threads with the text
   they are on; `gdoc reply <file.md> <id> "text" --resolve` answers one.
+- **Differences:** `gdoc diff <file.md>` prints what a publish would still
+  change in the Doc, one line each: the element (paragraph, table cell, list
+  item), its index, the Doc's text or style and the wanted one, with context.
+  It changes nothing. When a publish stops with "still differs after N
+  passes", the error shows the edits and differences left; run `gdoc diff` to
+  see all of them.
 - **Sharing:** each publish shares the Doc with the people in
   `~/.config/discord-agent/gdoc_share` (one `email [role]` per line, role
   `writer`, `commenter` or `reader`; no email is sent).

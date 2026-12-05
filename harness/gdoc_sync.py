@@ -80,22 +80,148 @@ def sync(api: Api, target: str, source: str) -> int:
         if n:
             time.sleep(SETTLE_S)
         tgt, src = api("GET", f"{DOCS}/{target}", None), api("GET", f"{DOCS}/{source}", None)
-        reqs = plan(_blocks(tgt, images), _blocks(src, images), src, _body_end(tgt))
+        old, new = _blocks(tgt, images), _blocks(src, images)
+        reqs = plan(old, new, src, _body_end(tgt))
         if not reqs:  # text and styles match: now the lists (which paragraphs are list items, at which level)
             reqs = list_plan(tgt, src)
         if not reqs:
             return total
-        # A large update needs many passes; keep going while the differences shrink.
-        if best is None or len(reqs) < best:
-            best, stalled = len(reqs), 0
+        # A large update needs many passes; keep going while the differences shrink. The number of requests alone is
+        # not the measure: a new table is inserted alone (one request) and filled on the next pass, so a section with
+        # several new tables gives 1, 200, 1, 150, ... requests while it converges (task #519). The measure is the
+        # number of blocks of the new version not yet in the Doc, then the number of the Doc's blocks not in the new
+        # version, then the number of requests.
+        left = _distance(old, new, reqs)
+        if best is None or left < best:
+            best, stalled = left, 0
         else:
             stalled += 1
             if stalled >= STALL_PASSES:
                 break
         api("POST", f"{DOCS}/{target}:batchUpdate", {"requests": reqs})
         total += len(reqs)
+    try:
+        shown = differences(tgt, src, images)
+    except (KeyError, IndexError, TypeError, ValueError) as e:  # the report of the stop must not hide it
+        shown = [f"(cannot list them: {e!r})"]
+    more = f"\n  ... and {len(shown) - MAX_SHOWN} more (gdoc diff <file.md> shows all)" if len(shown) > MAX_SHOWN else ""
     raise SystemExit(f"the Doc {target} still differs from the new version after {n + 1} passes "
-                     f"({best} edits left, no progress for {stalled} passes); nothing was lost, but check the Doc")
+                     f"({len(reqs)} edits left, no progress for {stalled} passes); nothing was lost, but check the Doc. "
+                     f"Edits left: {_short_reqs(reqs)}\nDifferences left:\n  " + "\n  ".join(shown[:MAX_SHOWN]) + more)
+
+
+MAX_SHOWN = 20  # differences shown in the error of a sync that stops
+
+
+def _distance(old: list, new: list, reqs: list[dict]) -> tuple[int, int, int]:
+    ops = difflib.SequenceMatcher(None, [b.sig for b in old], [b.sig for b in new], autojunk=False).get_opcodes()
+    return (sum(j2 - j1 for tag, _, _, j1, j2 in ops if tag != "equal"),
+            sum(i2 - i1 for tag, i1, i2, _, _ in ops if tag != "equal"), len(reqs))
+
+
+def _short_reqs(reqs: list[dict], limit: int = 5) -> str:
+    def one(r: dict) -> str:
+        kind, body = next(iter(r.items()))
+        text = json.dumps(body, sort_keys=True)
+        return f"{kind} {text[:160]}" + ("..." if len(text) > 160 else "")
+    return "; ".join(one(r) for r in reqs[:limit]) + (f"; ... ({len(reqs) - limit} more)" if len(reqs) > limit else "")
+
+
+# ------------------------------------------------------------------------------------------------ diagnostics
+def differences(tgt: dict, src: dict, images: dict[str, str] | None = None) -> list[str]:
+    """The differences between the Doc (tgt) and the new version (src), one line each, as the sync sees them: what
+    is missing or extra, which text or style differs (with a short context), and the list items that differ. Empty
+    when the two are the same for the sync."""
+    images = {} if images is None else images
+    out = _block_diffs(_blocks(tgt, images), _blocks(src, images), "")
+    if not out:
+        tp, sp = _body_paras(tgt), _body_paras(src)
+        want, have = _list_items(src, sp), _list_items(tgt, tp)
+        for i in sorted(set(want) | set(have)):
+            if len(tp) == len(sp) and want.get(i) != have.get(i):
+                el = tp[i][0]
+                out.append(f"list item at {el['startIndex']}: Doc {_list_desc(have.get(i))}, wanted "
+                           f"{_list_desc(want.get(i))}; text {_clip(_para_text(tp[i][1]))}")
+    return out
+
+
+def _list_desc(item: tuple | None) -> str:
+    return "no list item" if item is None else f"list {item[0]} level {item[1]} " + ("numbered" if item[2] else "bullet")
+
+
+def _block_diffs(old: list, new: list, where: str) -> list[str]:
+    out: list[str] = []
+    ops = difflib.SequenceMatcher(None, [b.sig for b in old], [b.sig for b in new], autojunk=False).get_opcodes()
+    for tag, i1, i2, j1, j2 in ops:
+        if tag == "equal":
+            continue
+        pairs, dels, ins = _pair(old[i1:i2], new[j1:j2])
+        for o, n in pairs:
+            out += _para_diffs(o, n, where) if isinstance(o, Para) else _table_diffs(o, n, where)
+        for o in dels:
+            out.append(f"{where}extra in the Doc: {_block_desc(o)}")
+        at = old[i2].start if i2 < len(old) else (old[-1].end if old else 0)
+        for n in ins:
+            out.append(f"{where}missing in the Doc (at {at}): {_block_desc(n, index=False)}")
+    return out
+
+
+def _block_desc(b, index: bool = True) -> str:
+    pos = f" at {b.start}-{b.end}" if index else ""
+    if isinstance(b, Table):
+        first = b.rows[0][0][0].text if b.rows and b.rows[0] and b.rows[0][0] else ""
+        return f"table {len(b.rows)}x{b.cols}{pos}, first cell {_clip(first)}"
+    return f"paragraph{pos} {_clip(b.text)}"
+
+
+def _para_diffs(o: Para, n: Para, where: str) -> list[str]:
+    out: list[str] = []
+    head = f"{where}paragraph at {o.start}-{o.end}"
+    if o.text != n.text:
+        sm = difflib.SequenceMatcher(None, o.text, n.text, autojunk=False)
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag != "equal":
+                ctx = o.text[max(0, i1 - 20):i1]
+                out.append(f"{head}: text {tag} at offset {_u16(o.text[:i1])}: Doc {o.text[i1:i2]!r}, wanted "
+                           f"{n.text[j1:j2]!r} (after ...{ctx!r})")
+    elif o.runs != n.runs:
+        have, want = dict(((a, b), s) for a, b, s in o.runs), dict(((a, b), s) for a, b, s in n.runs)
+        for (a, b), s in want.items():
+            if have.get((a, b)) != s:
+                out.append(f"{head}: text style of {o.text[a:b][:40]!r} (offset {a}-{b}) "
+                           f"{_style_diff(_style_at(o.runs, a), s)}")
+        if not out:
+            out.append(f"{head}: text style runs differ: Doc {o.runs}, wanted {n.runs}")
+    if o.style != n.style:
+        out.append(f"{head}: paragraph style {_style_diff(o.style, n.style)}; text {_clip(o.text)}")
+    if [x[1] for x in o.images] != [x[1] for x in n.images]:
+        out.append(f"{head}: image differs; text {_clip(o.text)}")
+    return out or [f"{head}: differs (signature only); text {_clip(o.text)}"]
+
+
+def _style_diff(have: str, want: str) -> str:
+    h, w = json.loads(have), json.loads(want)
+    keys = sorted(k for k in set(h) | set(w) if h.get(k) != w.get(k))
+    return ", ".join(f"{k}: Doc {json.dumps(h.get(k))}, wanted {json.dumps(w.get(k))}" for k in keys)
+
+
+def _style_at(runs: list[tuple[int, int, str]], off: int) -> str:
+    return next((s for a, b, s in runs if a <= off < b), "{}")
+
+
+def _table_diffs(o: Table, n: Table, where: str) -> list[str]:
+    head = f"{where}table at {o.start}-{o.end}"
+    if len(o.rows) != len(n.rows):
+        return [f"{head}: Doc {len(o.rows)} rows, wanted {len(n.rows)}"]
+    out: list[str] = []
+    for r, (orow, nrow) in enumerate(zip(o.rows, n.rows)):
+        for c, (ocell, ncell) in enumerate(zip(orow, nrow)):
+            out += _block_diffs(ocell, ncell, f"{head} cell ({r},{c}): ")
+    return out
+
+
+def _clip(text: str, n: int = 60) -> str:
+    return repr(text[:n] + ("..." if len(text) > n else ""))
 
 
 def plan(old: list, new: list, src_doc: dict, seg_end: int) -> list[dict]:
