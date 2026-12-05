@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shutil
 import signal
 import subprocess
 from abc import ABC, abstractmethod
@@ -337,6 +338,34 @@ async def relay_interrupts(control: TurnControl, proc: asyncio.subprocess.Proces
         if kind == "interrupt" and proc.returncode is None:
             state["interrupted"] = True
             send_interrupt_signal(proc)
+
+
+class BinaryNotFound(FileNotFoundError):
+    """An agent CLI is neither at its configured path nor on PATH; the message names the setting."""
+
+
+def resolve_bin(name: str) -> str:
+    """The agent CLI to run for `name` (claude, kimi, muse), resolved each time it is used.
+
+    The configured path (config.<NAME>_BIN) is used when that file exists. If not, PATH
+    is searched (shutil.which, which on Windows finds .cmd/.exe through PATHEXT), first for
+    the configured value and then for the bare name. The look-up is a few stat calls, so it
+    runs at each use: a CLI installed later is found without a harness restart.
+    Raises BinaryNotFound with the setting to change when nothing is found.
+    """
+    from .. import config
+
+    setting = f"{name.upper()}_BIN"
+    configured = getattr(config, setting)
+    if ("/" in configured or "\\" in configured) and os.path.isfile(configured):
+        return configured
+    found = shutil.which(configured) or shutil.which(name)
+    if found:
+        return found
+    raise BinaryNotFound(
+        f"{name} not found: {configured} does not exist and '{name}' is not on PATH. "
+        f"Set {setting} in .env to the full path."
+    )
 
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")

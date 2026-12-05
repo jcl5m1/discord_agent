@@ -166,6 +166,10 @@ PLAYWRIGHT_BROWSERS_PATH=.pw-browsers .venv/bin/playwright install chromium
 
 The bot syncs its slash commands on startup and logs in. Leave it running.
 
+`CLAUDE_BIN`, `KIMI_BIN` and `MUSE_BIN` give the path of each agent CLI. If that file does not exist,
+the harness uses the CLI of the same name on `PATH` (it checks at each use, so a CLI installed later
+works without a restart); if it finds neither, the error names the setting to change.
+
 ### Windows
 
 The one-line PowerShell installer above installs any missing prerequisites,

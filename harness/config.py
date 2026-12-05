@@ -93,6 +93,7 @@ AGENT_STALL_AFTER: float = float(os.environ.get("AGENT_STALL_AFTER", "1800"))
 # waits as detached jobs (harness/coordinator.py). 0 disables it.
 AGENT_TURN_MAX: float = float(os.environ.get("AGENT_TURN_MAX", str(4 * 3600)))
 
+# *_BIN: configured CLI paths. providers.base.resolve_bin falls back to PATH at each use.
 KIMI_BIN: str = os.path.expanduser(os.environ.get("KIMI_BIN", "~/.kimi-code/bin/kimi"))
 KIMI_MODEL: str | None = os.environ.get("KIMI_MODEL") or None
 # Kimi's config.toml; its [models.*] tables populate /model autocomplete.

@@ -22,7 +22,7 @@ from typing import AsyncIterator
 from .. import config, limits
 from .base import (
     STREAM_LIMIT, SPAWN_KWARGS, AgentProvider, finish_process, kill_process_tree, read_line, register,
-    relay_interrupts, SessionInfo, StreamEvent, TurnControl,
+    relay_interrupts, resolve_bin, SessionInfo, StreamEvent, TurnControl,
 )
 
 log = logging.getLogger("discord_agent.kimi")
@@ -179,7 +179,7 @@ class KimiProvider(AgentProvider):
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         proc = await asyncio.create_subprocess_exec(
-            config.KIMI_BIN, "web", "--no-open", "--port", str(port),
+            resolve_bin("kimi"), "web", "--no-open", "--port", str(port),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
         try:
@@ -203,7 +203,7 @@ class KimiProvider(AgentProvider):
         return body.get("data") or {}
 
     def _build_cmd(self, prompt: str, session_id: str | None, model: str | None) -> list[str]:
-        cmd = [config.KIMI_BIN]
+        cmd = [resolve_bin("kimi")]
         if session_id:
             cmd += ["--session", session_id]
         model = self.resolve_model(model)

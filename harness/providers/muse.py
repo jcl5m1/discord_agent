@@ -17,7 +17,7 @@ from typing import AsyncIterator
 from .. import config
 from .base import (
     STREAM_LIMIT, SPAWN_KWARGS, AgentProvider, finish_process, kill_process_tree, read_line, register,
-    relay_interrupts, run_text, StreamEvent, TurnControl,
+    relay_interrupts, resolve_bin, run_text, StreamEvent, TurnControl,
 )
 
 log = logging.getLogger("discord_agent.muse")
@@ -39,10 +39,10 @@ class MuseProvider(AgentProvider):
     default_model = config.MUSE_MODEL
 
     async def usage(self) -> str:
-        return await run_text(config.MUSE_BIN, "usage")
+        return await run_text(resolve_bin("muse"), "usage")
 
     def _build_cmd(self, prompt: str, session_id: str | None, model: str | None) -> list[str]:
-        cmd = [config.MUSE_BIN, "exec", "--json"]
+        cmd = [resolve_bin("muse"), "exec", "--json"]
         if session_id:
             cmd += ["--session-id", session_id]
         model = self.resolve_model(model)

@@ -126,9 +126,12 @@ class StatusTests(Base):
             self.assertTrue((await logins.status("muse")).subscription)
 
     async def test_not_installed(self):
-        with mock.patch.object(config, "KIMI_BIN", "/nonexistent/kimi"):
+        with mock.patch.object(config, "KIMI_BIN", "/nonexistent/kimi"), \
+                mock.patch("shutil.which", return_value=None):
             st = await logins.status("kimi")
-        self.assertEqual((st.installed, st.detail), (False, "not installed"))
+        self.assertFalse(st.installed)
+        self.assertEqual(st.detail, "kimi not found: /nonexistent/kimi does not exist and 'kimi' is not on PATH. "
+                                    "Set KIMI_BIN in .env to the full path.")
 
 
 if __name__ == "__main__":

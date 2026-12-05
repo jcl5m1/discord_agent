@@ -3188,7 +3188,7 @@ async def cmd_login(
     st = await logins.status(provider)
     if not st.installed:
         await interaction.followup.send(
-            f"{label} isn't installed on this machine. Rerun the setup script to install it.",
+            f"❌ {st.detail} Or rerun the setup script to install {label}.",
             ephemeral=True,
         )
         return

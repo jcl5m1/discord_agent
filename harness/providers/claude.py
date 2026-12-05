@@ -21,7 +21,7 @@ from typing import AsyncIterator
 from .. import config, limits
 from .base import (
     STREAM_LIMIT, SPAWN_KWARGS, AgentProvider, SessionInfo, StreamEvent, TurnControl, finish_process,
-    kill_process_tree, read_line, register, run_text,
+    kill_process_tree, read_line, register, resolve_bin, run_text,
 )
 
 log = logging.getLogger("discord_agent.claude")
@@ -91,14 +91,14 @@ class ClaudeProvider(AgentProvider):
 
     async def usage(self) -> str:
         # Print mode answers the built-in /usage itself; no model call is made.
-        return await run_text(config.CLAUDE_BIN, "-p", "/usage", cwd=os.path.expanduser("~"))
+        return await run_text(resolve_bin("claude"), "-p", "/usage", cwd=os.path.expanduser("~"))
 
     supports_graceful_interrupt = True
     supports_live_input = True
     supports_background_tasks = True
 
     def _build_cmd(self, session_id: str | None, model: str | None) -> list[str]:
-        cmd = [config.CLAUDE_BIN]
+        cmd = [resolve_bin("claude")]
         if session_id:
             cmd += ["--resume", session_id]
         cmd += ["--model", self.resolve_model(model)]

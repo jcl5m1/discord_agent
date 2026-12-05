@@ -15,12 +15,11 @@ import asyncio
 import json
 import os
 import re
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import config
-from .providers.base import run_text
+from .providers.base import BinaryNotFound, resolve_bin, run_text
 
 PROVIDERS = ("claude", "kimi", "muse")
 LABELS = {"claude": "Claude Code", "kimi": "Kimi Code", "muse": "Muse"}
@@ -36,12 +35,8 @@ _PROMPT_RE = re.compile(r"Paste code[^>]*>\s*")
 
 
 def _bin(name: str) -> str:
-    path = {"claude": config.CLAUDE_BIN, "kimi": config.KIMI_BIN, "muse": config.MUSE_BIN}[name]
-    return shutil.which(path) or path
-
-
-def _installed(name: str) -> bool:
-    return os.path.isfile(_bin(name))
+    """The CLI's path (config.<NAME>_BIN, else PATH); BinaryNotFound names the setting."""
+    return resolve_bin(name)
 
 
 def login_command(name: str) -> list[str]:
@@ -83,8 +78,10 @@ class Status:
 
 async def status(name: str) -> Status:
     """Whether the CLI is signed in, and with a subscription rather than an API key."""
-    if not _installed(name):
-        return Status(False, False, False, "not installed")
+    try:
+        _bin(name)
+    except BinaryNotFound as e:
+        return Status(False, False, False, str(e))
     try:
         if name == "claude":
             info = json.loads(await run_text(_bin(name), "auth", "status", "--json", timeout=30))
