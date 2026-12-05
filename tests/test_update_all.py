@@ -155,9 +155,67 @@ class WorklogUpdateTests(unittest.IsolatedAsyncioTestCase):
 class WindowsRestartTests(unittest.TestCase):
     def test_restart_command_runs_the_installer_outside_the_process_tree(self):
         cmd = bot._windows_restart_cmd()
-        self.assertEqual(cmd[:5], ["cmd.exe", "/c", "start", '""', "/b"])
-        self.assertEqual(cmd[-2:], [str(config.BASE_DIR / "install-windows-tasks.ps1"), "-Start"])
-        self.assertIn("powershell.exe", cmd)
+        # One string: a list would make list2cmdline write '""' as \\"\\", and `start` then
+        # takes that as the program, so the script never runs and cmd.exe hangs (#489).
+        self.assertIsInstance(cmd, str)
+        self.assertTrue(cmd.startswith('cmd.exe /c start "" /b powershell.exe '), cmd)
+        self.assertNotIn('\\"', cmd)
+        self.assertTrue(cmd.endswith(f'{bot.subprocess.list2cmdline([str(config.BASE_DIR / "install-windows-tasks.ps1")])} -Start'), cmd)
+
+    def restart(self, os_name, unit=None, script=True):
+        """Run _restart_harness with the platform mocked; return the mocks."""
+        m = NS(popen=mock.MagicMock(), run=mock.MagicMock(), execv=mock.MagicMock(), timer=mock.MagicMock())
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            if script:
+                (base / "install-windows-tasks.ps1").write_text("")
+            with mock.patch.object(bot.service, "current_unit", return_value=unit), \
+                    mock.patch.object(bot.os, "name", os_name), \
+                    mock.patch.object(bot.config, "BASE_DIR", base), \
+                    mock.patch.object(bot, "RESTART_LOG", base / "logs" / "restart.log"), \
+                    mock.patch.object(bot.subprocess, "Popen", m.popen), \
+                    mock.patch.object(bot.subprocess, "run", m.run), \
+                    mock.patch.object(bot.os, "execv", m.execv), \
+                    mock.patch.object(bot.os, "chdir"), \
+                    mock.patch.object(bot.logfile, "_git_head", return_value="abc1234 msg"), \
+                    mock.patch.object(bot.threading, "Timer", m.timer), \
+                    self.assertLogs("discord_agent", "WARNING") as logs:
+                bot._restart_harness()
+            m.logs = logs.output
+            m.restart_log = (base / "logs" / "restart.log").read_text() if script and os_name == "nt" else ""
+        return m
+
+    def test_windows_restarts_through_the_scheduled_task_not_exec(self):
+        m = self.restart("nt")
+        m.execv.assert_not_called()
+        m.popen.assert_called_once()
+        args, kwargs = m.popen.call_args
+        self.assertTrue(args[0].startswith('cmd.exe /c start "" /b powershell.exe'))
+        self.assertIs(kwargs["stdin"], bot.subprocess.DEVNULL)
+        self.assertIn("restart requested by pid", m.restart_log)
+        self.assertIn("windows scheduled task", m.logs[0])
+        self.assertIn("abc1234", m.logs[0])
+        m.timer.assert_called_once()
+        self.assertEqual(m.timer.call_args.args[0], bot.RESTART_CHECK_S)
+
+    def test_systemd_restarts_the_unit(self):
+        m = self.restart("posix", unit="discord-agent.service")
+        m.execv.assert_not_called()
+        self.assertEqual(m.popen.call_args.args[0][-1], "discord-agent.service")
+        m.timer.assert_called_once()
+
+    def test_other_platforms_exec(self):
+        m = self.restart("posix", script=False)
+        m.popen.assert_not_called()
+        m.execv.assert_called_once()
+        self.assertIn("(exec)", m.logs[0])
+
+    def test_failed_restart_logs_an_error(self):
+        m = self.restart("nt")
+        check = m.timer.call_args.args[1]
+        with self.assertLogs("discord_agent", "ERROR") as logs:
+            check()
+        self.assertIn("did not replace pid", logs.output[0])
 
 
 if __name__ == "__main__":

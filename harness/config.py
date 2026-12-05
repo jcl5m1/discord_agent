@@ -191,6 +191,16 @@ DASHBOARD_GDOC_REGISTRIES: list[Path] = [GDOC_REGISTRY] + [
 # Folders the dashboard may open files from (read-only): the home folder and these.
 DASHBOARD_FILE_ROOTS: list[Path] = [Path.home()] + [
     Path(os.path.expanduser(x)) for x in os.environ.get("DASHBOARD_FILE_ROOTS", "/mnt/hdd12t/shared").split(os.pathsep) if x]
+# Standalone dashboard server (harness/dashboard_server.py), run by the systemd user unit
+# worklog-dashboard-preview.service on Linux; Tailscale Serve maps the tailnet port to it.
+DASHBOARD_ENABLED: bool = os.environ.get("DASHBOARD_ENABLED", "true").lower() not in ("0", "false", "no", "off")
+DASHBOARD_HOST: str = os.environ.get("DASHBOARD_HOST", "127.0.0.1")
+DASHBOARD_PORT: int = int(os.environ.get("DASHBOARD_PORT", "8100"))
+# The secret path part of the dashboard link; it stays the same across restarts.
+DASHBOARD_TOKEN_FILE: Path = Path(os.path.expanduser(
+    os.environ.get("DASHBOARD_TOKEN_FILE", "") or str(DATA_DIR / "dashboard_token")))
+# Token of the earlier hand-run preview server, copied on first start so its link keeps working.
+DASHBOARD_LEGACY_TOKEN_FILE: Path = DATA_DIR / "files" / "harness-2" / "worklog" / ".preview_token"
 GDOC_SHARE_FILE: Path = Path(os.path.expanduser(
     os.environ.get("GDOC_SHARE_FILE", "") or "~/.config/discord-agent/gdoc_share"))
 GDOC_WEB_REGISTRY: Path | None = (Path(os.path.expanduser(os.environ["GDOC_WEB_REGISTRY"]))

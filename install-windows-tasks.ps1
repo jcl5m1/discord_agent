@@ -54,6 +54,7 @@ function Get-OwnedAgentProcess {
 Register-ScheduledTask -TaskName "Discord Agent" -Action $botAction -Trigger $trigger -Settings $settings -Description "Discord agent harness and watchdog" -Force | Out-Null
 Register-ScheduledTask -TaskName "Discord Agent Uptime" -Action $uptimeAction -Trigger $trigger -Settings $settings -Description "Discord agent internet and system uptime monitor" -Force | Out-Null
 if ($Start) {
+    Write-Host "$(Get-Date -Format s) restart: stopping tasks (script pid $PID)"
     foreach ($name in $taskNames) {
         $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         if ($task -and $task.State -eq "Running") {
@@ -65,6 +66,7 @@ if ($Start) {
     $launchers = @($processes | Where-Object { $_.Name -ieq "powershell.exe" })
     $pythonOwners = @($processes | Where-Object { $_.Name -ine "powershell.exe" })
     foreach ($process in $launchers + $pythonOwners) {
+        Write-Host "$(Get-Date -Format s) restart: stopping pid $($process.ProcessId) $($process.Name)"
         & taskkill.exe /T /F /PID $process.ProcessId | Out-Null
     }
 
@@ -83,5 +85,8 @@ if ($Start) {
 
     Start-ScheduledTask -TaskName "Discord Agent"
     Start-ScheduledTask -TaskName "Discord Agent Uptime"
+    Start-Sleep -Seconds 5
+    $started = @(Get-OwnedAgentProcess | ForEach-Object { "$($_.ProcessId) $($_.Name)" }) -join ", "
+    Write-Host "$(Get-Date -Format s) restart: tasks started; processes now: $started"
 }
 Write-Host "Installed the Discord Agent and Discord Agent Uptime logon tasks."

@@ -336,7 +336,10 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
   results again, with late ones, and lists machines with no answer. A machine that
   was offline runs a request from the last 6 hours when it comes back. Each machine
   runs a request once (`data/update_handled.json`). On Windows the restart runs
-  `install-windows-tasks.ps1 -Start` outside the harness process tree. A machine
+  `install-windows-tasks.ps1 -Start` outside the harness process tree and writes its
+  steps to `data/logs/restart.log` (also in `/logs`). Each new bot process logs
+  `harness starting` with its PID and commit. If the old process still runs 3 minutes
+  after a restart request, it logs an error. A machine
   must already run this code to answer, so run `/update` once on each machine first.
 
 ### Running as a systemd user service
@@ -349,6 +352,21 @@ machine (repo path, venv, a PATH that includes `~/.local/bin` and
 differ, and runs `systemctl --user daemon-reload`. A `git pull` plus restart is
 therefore all a machine needs. Run `python -m harness.service` to sync by hand.
 Started any other way (e.g. `run.sh`), the harness leaves unit files alone.
+
+#### Worklog dashboard
+
+The same sync installs `worklog-dashboard-preview.service`. It runs
+`python -m harness.dashboard_server`, the worklog dashboard without the bot: it reads
+`data/worklog.db` and makes changes with `bin/wl`, so it also works while the harness
+is down. It listens on `127.0.0.1:8100` (`DASHBOARD_HOST`, `DASHBOARD_PORT`) and
+restarts always. Open `http://127.0.0.1:8100/`; it sends you to the page under the
+secret token in `data/dashboard_token`. The token stays the same across restarts (on first
+start it is copied from the old preview server's `.preview_token`, so old links work).
+To open it from other devices, map the port with Tailscale Serve
+(`tailscale serve --bg --https=8100 http://127.0.0.1:8100`). Tailscale Serve adds the
+`Tailscale-User-Login` header; replies, drops, notes and new work items are sent as that
+login (else as `human:dashboard`). Set `DASHBOARD_ENABLED=false` to stop and remove the
+unit on the next sync. Windows and macOS do not get the unit.
 
 ### Rich output (tables, dashboards, styled HTML)
 
@@ -1078,6 +1096,7 @@ harness/
 ├── gdoc.py            # `gdoc`: Markdown reports as Google Docs; gdoc_sync.py edits Docs in place
 ├── gmail.py           # `gmail`: Gmail drafts for the owner (never sends)
 ├── worklog_service.py  # its #worklog transport, local API for `wl`, check-ins, mail delivery
+├── dashboard_server.py # standalone worklog dashboard (unit worklog-dashboard-preview.service)
 ├── workdirs.py         # folder-by-folder workdir suggestions for /new
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
 ├── uptime.py           # separate unit: internet/system up-down event log + /uptime stats

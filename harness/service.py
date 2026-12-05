@@ -27,6 +27,9 @@ UNIT_DIR = Path.home() / ".config" / "systemd" / "user"
 BOT_UNIT = "discord-agent.service"
 WATCHDOG_UNIT = "discord-agent-watchdog.service"
 UPTIME_UNIT = "discord-agent-uptime.service"
+# The worklog dashboard server; the name of the hand-written unit it replaces, so that one is updated in place.
+DASHBOARD_UNIT = "worklog-dashboard-preview.service"
+_MANAGED = "# Managed by harness/service.py"
 # systemd's default PATH; the user bin dirs from config are put in front of it.
 _SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
 
@@ -93,6 +96,26 @@ WantedBy=default.target
 """,
 }
 
+# Installed only when DASHBOARD_ENABLED (render()).
+_DASHBOARD_TEMPLATE = """\
+# Managed by harness/service.py — local edits are overwritten on the next sync.
+[Unit]
+Description=Worklog dashboard (port {dashboard_port}, Tailscale Serve :{dashboard_port})
+After=network-online.target
+# Deliberately not bound to the bot: the dashboard reads data/worklog.db and works while the harness is down.
+
+[Service]
+Type=simple
+WorkingDirectory={repo}
+Environment=PATH={path}
+ExecStart={python} -m harness.dashboard_server
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+"""
+
 
 def pip_install_cmd() -> list[str]:
     """Command that installs requirements.txt into this venv.
@@ -127,12 +150,15 @@ def render() -> dict[str, str]:
     python = str(config.BASE_DIR / ".venv" / "bin" / "python")
     if not os.path.exists(python):
         python = sys.executable
+    templates = dict(_TEMPLATES)
+    if config.DASHBOARD_ENABLED:
+        templates[DASHBOARD_UNIT] = _DASHBOARD_TEMPLATE
     return {
         name: tpl.format(
             repo=config.BASE_DIR, python=python, path=path,
-            bot_unit=BOT_UNIT, watchdog_unit=WATCHDOG_UNIT,
+            bot_unit=BOT_UNIT, watchdog_unit=WATCHDOG_UNIT, dashboard_port=config.DASHBOARD_PORT,
         )
-        for name, tpl in _TEMPLATES.items()
+        for name, tpl in templates.items()
     }
 
 
@@ -146,20 +172,29 @@ def sync(unit: str | None = None) -> list[str]:
         return []
     changed = []
     UNIT_DIR.mkdir(parents=True, exist_ok=True)
-    for name, text in render().items():
+    units = render()
+    dashboard = UNIT_DIR / DASHBOARD_UNIT
+    if DASHBOARD_UNIT not in units and dashboard.exists() and dashboard.read_text().startswith(_MANAGED):
+        # DASHBOARD_ENABLED is off: stop and remove the unit installed earlier (a hand-written one stays).
+        subprocess.run(["systemctl", "--user", "disable", "--now", "--quiet", DASHBOARD_UNIT], check=False)
+        dashboard.unlink()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        changed.append(f"{DASHBOARD_UNIT} (removed)")
+    for name, text in units.items():
         dest = UNIT_DIR / name
         if dest.exists() and dest.read_text() == text:
             continue
         dest.write_text(text)
         changed.append(name)
-    if changed:
+    if any(name in units for name in changed):
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        # A watchdog unit installed for the first time must also start at login.
-        subprocess.run(["systemctl", "--user", "enable", "--quiet", *_TEMPLATES], check=False)
-        # The uptime unit runs independently of the bot, so (re)start it here:
+        # A watchdog or dashboard unit installed for the first time must also start at login.
+        subprocess.run(["systemctl", "--user", "enable", "--quiet", *units], check=False)
+        # The uptime and dashboard units run independently of the bot, so (re)start them here:
         # nothing else would pick up a freshly installed or changed unit.
-        if UPTIME_UNIT in changed:
-            subprocess.run(["systemctl", "--user", "--no-block", "restart", UPTIME_UNIT], check=False)
+        for name in (UPTIME_UNIT, DASHBOARD_UNIT):
+            if name in changed:
+                subprocess.run(["systemctl", "--user", "--no-block", "restart", name], check=False)
     return changed
 
 

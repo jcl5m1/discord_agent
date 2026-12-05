@@ -19,6 +19,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -3370,14 +3371,24 @@ async def _run_cmd(*args: str, timeout: float = 300) -> tuple[int, str]:
     return proc.returncode or 0, out.decode("utf-8", "replace").strip()
 
 
+RESTART_LOG = logfile.LOG_DIR / "restart.log"
+RESTART_CHECK_S = 180  # a restart that has not replaced this process by then has failed
+
+
 def _restart_harness() -> None:
     """Replace the running harness with a fresh one (after a code update).
 
     Under systemd the unit is restarted (its watchdog unit follows through
-    BindsTo/Wants); otherwise the process re-execs itself in place.
+    BindsTo/Wants). On Windows, install-windows-tasks.ps1 -Start restarts the
+    scheduled tasks from outside this process tree. Otherwise the process
+    re-execs itself in place. The new process logs "harness starting" with its
+    PID and commit; if this process still runs after RESTART_CHECK_S, an error
+    is logged.
     """
     unit = service.current_unit()
-    log.warning("restarting harness (%s)", unit or "exec")
+    windows = not unit and os.name == "nt" and (config.BASE_DIR / "install-windows-tasks.ps1").exists()
+    how = unit or ("windows scheduled task" if windows else "exec")
+    log.warning("restarting harness (%s): pid %d, commit %s", how, os.getpid(), logfile._git_head())
     if unit:
         # The uptime monitor isn't bound to the bot; restart it so it runs new code too.
         subprocess.run(
@@ -3385,20 +3396,60 @@ def _restart_harness() -> None:
         )
         # --no-block queues the job and returns before systemd kills this process.
         subprocess.Popen(["systemctl", "--user", "--no-block", "restart", unit])
-    elif os.name == "nt" and (config.BASE_DIR / "install-windows-tasks.ps1").exists():
-        # Task Scheduler runs the harness. install-windows-tasks.ps1 -Start stops every
-        # owned process tree (this one too) and starts the tasks again (#192). `start`
-        # runs it outside this process tree, so the tree kill does not stop it.
-        subprocess.Popen(_windows_restart_cmd(), cwd=config.BASE_DIR)
+        _watch_restart(how)
+    elif windows:
+        _windows_restart()
+        _watch_restart(how)
     else:
         os.chdir(config.BASE_DIR)
         os.execv(sys.executable, [sys.executable, "-m", "harness.bot"])
 
 
-def _windows_restart_cmd() -> list[str]:
+def _windows_restart() -> None:
+    """Run install-windows-tasks.ps1 -Start outside this process tree (#192, #489).
+
+    The script stops every owned process tree (this one too) and starts the
+    tasks again. `start /b` runs it from cmd.exe, which exits at once, so the
+    tree kill does not stop the script. Its output goes to RESTART_LOG.
+    """
+    RESTART_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(RESTART_LOG, "ab") as out:
+        out.write(f"\n{time.strftime('%Y-%m-%d %H:%M:%S')} restart requested by pid {os.getpid()}\n".encode())
+        out.flush()
+        subprocess.Popen(
+            _windows_restart_cmd(), cwd=config.BASE_DIR, stdin=subprocess.DEVNULL, stdout=out,
+            stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+
+
+def _windows_restart_cmd() -> str:
+    """The cmd.exe command line for _windows_restart, as one string.
+
+    A string, not a list: subprocess.list2cmdline writes '""' as \\"\\", and
+    `start` then takes that as the program to run, so the script never ran and
+    cmd.exe hung (#489).
+    """
     script = str(config.BASE_DIR / "install-windows-tasks.ps1")
-    return ["cmd.exe", "/c", "start", '""', "/b", "powershell.exe", "-NoProfile", "-ExecutionPolicy",
-            "Bypass", "-WindowStyle", "Hidden", "-File", script, "-Start"]
+    ps = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+          "-File", script, "-Start"]
+    return 'cmd.exe /c start "" /b ' + subprocess.list2cmdline(ps)
+
+
+def _watch_restart(how: str) -> None:
+    """Log an error if this process still runs RESTART_CHECK_S after a restart request."""
+    def check() -> None:
+        tail = ""
+        if how == "windows scheduled task":
+            try:
+                tail = "; restart.log ends:\n" + RESTART_LOG.read_text(errors="replace")[-1500:]
+            except OSError:
+                pass
+        log.error("restart (%s) did not replace pid %d after %ds; restart by hand%s",
+                  how, os.getpid(), RESTART_CHECK_S, tail)
+
+    timer = threading.Timer(RESTART_CHECK_S, check)
+    timer.daemon = True
+    timer.start()
 
 
 async def _announce_update() -> None:
@@ -3606,6 +3657,8 @@ def main() -> None:
         raise SystemExit("DISCORD_BOT_TOKEN is not set — copy .env.example to .env and fill it in")
     if not config.GUILD_ID or not config.CATEGORY_ID:
         raise SystemExit("DISCORD_GUILD_ID and DISCORD_CATEGORY_ID must be set in .env")
+    log.warning("harness starting: pid %d (parent %d), commit %s, python %s",
+                os.getpid(), os.getppid(), logfile._git_head(), sys.executable)
     # A plain `git pull` + restart (no /update) should still bring unit changes in.
     try:
         changed = service.sync()

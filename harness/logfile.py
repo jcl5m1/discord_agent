@@ -122,6 +122,9 @@ def export(lines: int, header: list[str] | None = None) -> str:
     for name in PROCESSES:
         tail = _tail(name, lines)
         parts += [f"## {name}.log (last {len(tail)} lines)", *tail, ""]
+    restart = _tail("restart", lines)  # Windows restarts (install-windows-tasks.ps1 -Start)
+    if restart:
+        parts += [f"## restart.log (last {len(restart)} lines)", *restart, ""]
     journal = _journal(lines)
     if journal:
         parts += ["## systemd journal", journal]
