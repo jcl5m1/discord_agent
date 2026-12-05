@@ -19,7 +19,7 @@ from aiohttp import ClientSession
 
 from harness import config
 from harness import worklog_service as svc
-from harness.worklog import encode, split_event, summary
+from harness.worklog import TEXT_MAX, encode, split_event, summary
 
 EPOCH_MS = 1420070400000
 ROOT = Path(__file__).resolve().parent.parent
@@ -314,7 +314,7 @@ class TwoBotTests(TwoBotBase):
                          for i in range(160))  # about 9,000 characters, as pasted from a session
         headers = {"X-Worklog-Token": self.b.token}
         async with ClientSession() as client:
-            async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": "x" * 10001},
+            async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": "x" * (TEXT_MAX + 1)},
                                    headers=headers) as response:
                 self.assertEqual(response.status, 400)
             async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": text},
@@ -438,7 +438,7 @@ class TwoBotTests(TwoBotBase):
                 self.assertEqual(response.status, 403)
             for body in ({"topic": "a"}, {"title": " ", "topic": "a"}, {"title": "x"}, {"title": "x", "topic": " "},
                          {"title": "x" * 201, "topic": "a"}, {"title": "x", "topic": "a" * 61},
-                         {"title": "x", "topic": "a", "desc": "d" * 4001}, {"title": "x", "topic": "a", "prio": 4},
+                         {"title": "x", "topic": "a", "desc": "d" * (TEXT_MAX + 1)}, {"title": "x", "topic": "a", "prio": 4},
                          {"title": "x", "topic": "a", "prio": "1"}, {"title": 5, "topic": "a"}, ["x"]):
                 async with client.post(f"{self.b.url}/add", json=body, headers=auth) as response:
                     self.assertEqual(response.status, 400, body)
@@ -450,6 +450,9 @@ class TwoBotTests(TwoBotBase):
             async with client.post(f"{self.b.url}/add", headers=auth,
                                    json={"title": "Legacy body", "area": "mapper"}) as response:
                 self.assertEqual(response.status, 200)  # the old body field still works
+            async with client.post(f"{self.b.url}/add", headers=auth,
+                                   json={"title": "Plan", "topic": "a", "desc": "p" * TEXT_MAX}) as response:
+                self.assertEqual(response.status, 200)  # a description of the limit
         self.assertTrue(data["ok"], data)
         num = data["num"]
         self.assertIsInstance(num, int)

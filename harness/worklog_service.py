@@ -869,11 +869,11 @@ class WorklogService:
         prio = 2 if prio is None else prio
         if not (isinstance(title, str) and isinstance(desc, str) and isinstance(topic, str)
                 and type(prio) is int and 1 <= prio <= 3
-                and 1 <= len(title.strip()) <= 200 and len(desc.strip()) <= 4000
+                and 1 <= len(title.strip()) <= 200 and len(desc.strip()) <= TEXT_MAX
                 and 1 <= len(topic.strip()) <= 60):
             return web.json_response(
                 {"ok": False, "text": "title (1-200 characters), topic (1-60 characters), "
-                                      "description (at most 4000 characters) and priority 1-3 required"},
+                                      f"description (at most {TEXT_MAX} characters) and priority 1-3 required"},
                 status=400)
         user = self._dashboard_user(request)
         # "--name=value" and "--" so that text that starts with "-" is not read as an option.

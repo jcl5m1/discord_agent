@@ -11,7 +11,7 @@ from unittest import mock
 from unittest.mock import patch
 
 from harness import update_queue
-from harness.worklog import Lease, Message, Task, Worker, Worklog
+from harness.worklog import TEXT_MAX, Lease, Message, Task, Worker, Worklog
 from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo
 
 TASK_FIELDS = {
@@ -574,7 +574,7 @@ class TopicDetailTests(unittest.TestCase):
     def test_page_has_persistent_new_work_item_form(self):
         html = page()
         for piece in ('id="new-item-toggle"', '<section id="new-item" class="new-item"', 'id="new-title"',
-                      'maxlength="200" required', 'id="new-desc" maxlength="4000"', 'list="new-topic-list"',
+                      'maxlength="200" required', f'id="new-desc" maxlength="{TEXT_MAX}"', 'list="new-topic-list"',
                       '<datalist id="new-topic-list"></datalist>', '<option value="2" selected>',
                       'id="new-submit" class="reply-submit" type="submit">Create<', '>Cancel</button>',
                       'id="new-status" class="reply-status"'):

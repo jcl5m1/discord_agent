@@ -45,7 +45,9 @@ TOPIC_DEPTH = 8  # at most this many parents above a topic
 # A person, not an agent: a dashboard name (human:...) or a login with a domain
 # (the Tailscale login, e.g. jo@example.com). Agent names end in a machine name, with no dot.
 PERSON_RE = re.compile(r"^(human:.+|[^@/\s]+@[^@/\s]+\.[^@/\s]+)$")
-TEXT_MAX = 10_000  # characters in one message or note (`wl send`, `wl note`, a dashboard reply)
+# Characters in one message or note (`wl send`, `wl note`, a dashboard reply) and in a
+# work item description (`wl add --desc`, the dashboard New work item form).
+TEXT_MAX = 20_000
 # An event too long for one Discord message goes to #worklog in parts (see split_event).
 # These events become a "long" event that old bots refuse (they must not show half a
 # message); the value is the field that is split.
@@ -762,6 +764,8 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
     if cmd in ("register",):
         return "", {"op": "register", "by": who, "desc": a.desc, "session": a.session}, []
     if cmd == "add":
+        if len(a.desc) > TEXT_MAX:
+            raise CommandError(f"the description is at most {TEXT_MAX} characters (this one has {len(a.desc)})")
         # The wire events keep the old field names ("area", "areas"), so older bots apply them too.
         return "", {"op": "add", "by": who, "title": a.title, "desc": a.desc, "area": a.topic,
                     "files": a.files, "prio": a.prio, "owner": a.owner, "after": _nums(a.after)}, []
@@ -818,7 +822,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
             raise CommandError(f"a check-in is 1-{CHECKIN_WORDS} words of progress "
                                f"(got {words(a.text)}); use `wl note` for detail")
         return "", {"op": "checkin", "by": who, "task": a.task, "text": a.text}, []
-    long_text = a.desc if cmd == "add" else getattr(a, "text", None)
+    long_text = getattr(a, "text", None)
     if isinstance(long_text, str) and len(long_text) > TEXT_MAX:
         raise CommandError(f"the text of `{cmd}` is at most {TEXT_MAX} characters (this one has {len(long_text)})")
     if cmd == "note":

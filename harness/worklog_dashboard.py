@@ -607,7 +607,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       <input id="new-title" type="text" maxlength="200" required autocomplete="off" placeholder="What must be done">
     </label>
     <label class="control-label">Description (optional)
-      <textarea id="new-desc" maxlength="4000" placeholder="Details, links, what done looks like…"></textarea>
+      <textarea id="new-desc" maxlength="__TEXT_MAX__" placeholder="Details, links, what done looks like…"></textarea>
     </label>
     <div class="new-item-row">
       <label class="control-label">Topic
@@ -2236,8 +2236,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const desc = newDesc.value.trim();
     if (!title) { setNewStatus('error', 'Type a title.'); newTitle.focus(); return; }
     if (!topic) { setNewStatus('error', 'Type or pick a topic.'); newTopic.focus(); return; }
-    if (title.length > 200 || topic.length > 60 || desc.length > 4000) {
-      setNewStatus('error', 'Title: at most 200 characters. Topic: at most 60. Description: at most 4000.');
+    if (title.length > 200 || topic.length > 60 || desc.length > TEXT_MAX) {
+      setNewStatus('error', 'Title: at most 200 characters. Topic: at most 60. Description: at most ' + TEXT_MAX + '.');
       return;
     }
     const fields = [newTitle, newDesc, newTopic, newPrio, newSubmit];

@@ -5,6 +5,7 @@
 
 import json
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -84,6 +85,26 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.post(f"/tok/{name}", json=body)
                 self.assertEqual(response.status, 400, name)
         run.assert_not_called()
+
+    async def test_text_limits(self):
+        with sqlite3.connect(dashboard_server.WORKLOG_DB) as db:
+            db.execute("insert into events values (1, ?)",
+                       (json.dumps({"op": "add", "by": "a@m", "title": "Plan"}),))
+        done = subprocess.CompletedProcess([], 0, stdout="added #2", stderr="")
+        limit = dashboard_server.TEXT_MAX
+        self.assertEqual(limit, 20_000)
+        with mock.patch.object(dashboard_server.subprocess, "run", return_value=done) as run:
+            for name, body in (("add", {"title": "x", "area": "a", "desc": "d" * (limit + 1)}),
+                               ("reply", {"task": 1, "text": "r" * (limit + 1)})):
+                response = await self.client.post(f"/tok/{name}", json=body)
+                self.assertEqual(response.status, 400, name)
+            run.assert_not_called()
+            response = await self.client.post("/tok/add", json={"title": "x", "area": "a", "desc": "d" * limit})
+            self.assertEqual(response.status, 200)
+            self.assertIn(f"--desc={'d' * limit}", run.call_args.args[0])
+            response = await self.client.post("/tok/reply", json={"task": 1, "text": "r" * limit})
+            self.assertEqual(response.status, 200)
+            self.assertTrue(any("r" * limit in " ".join(c.args[0]) for c in run.call_args_list))
 
 
 if __name__ == "__main__":

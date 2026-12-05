@@ -504,6 +504,18 @@ class LongMessageTests(unittest.TestCase):
         self.assertEqual((old.tasks[2].title, old.tasks[2].status), ("Long", "dropped"))
         self.assertTrue(desc.startswith(old.tasks[2].desc[:-1]))
 
+    def test_add_with_a_description_of_the_limit_round_trips(self):
+        desc = "".join(f"step {i}: `x` \"q\" ü 🧩\n" for i in range(TEXT_MAX))[:TEXT_MAX]
+        _, ev, _ = run_command(self.log.state, ["add", "Plan", "--desc", desc], "a", set())
+        self.assertEqual(len(ev["desc"]), TEXT_MAX)
+        events = self.wire(ev)
+        self.assertEqual(events[-1]["op"], "add")
+        for i, part in enumerate(events):
+            self.assertTrue(self.log.post(1 + i, part)[0])
+        self.assertEqual(self.log.state.tasks[2].desc, desc)
+        with self.assertRaises(CommandError):
+            run_command(self.log.state, ["add", "Plan", "--desc", "d" * (TEXT_MAX + 1)], "a", set())
+
     def test_inline_event_with_a_missing_part_is_applied_and_says_so(self):
         events = self.wire({"op": "add", "by": "a", "title": "Long", "desc": "d" * 5000})
         del events[0]

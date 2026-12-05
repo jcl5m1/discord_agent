@@ -25,7 +25,7 @@ from pathlib import Path
 from aiohttp import web
 
 from . import config
-from .worklog import Worklog
+from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
 
 MACHINE = socket.gethostname().split(".")[0]
@@ -113,8 +113,9 @@ async def reply(request):
     num = body.get("task")
     text = body.get("text", "")
     text = text.strip() if isinstance(text, str) else ""
-    if type(num) is not int or not 1 <= len(text) <= 10000:
-        return web.json_response({"ok": False, "text": "task and 1-10000 characters of text required"}, status=400)
+    if type(num) is not int or not 1 <= len(text) <= TEXT_MAX:
+        return web.json_response({"ok": False, "text": f"task and 1-{TEXT_MAX} characters of text required"},
+                                 status=400)
     task = next((item for item in current_state()["tasks"] if item["num"] == num), None)
     if task is None:
         return web.json_response({"ok": False, "text": f"no task #{num}"}, status=400)
@@ -178,9 +179,9 @@ async def add(request):
     prio = 2 if prio is None else prio
     if not (isinstance(title, str) and isinstance(desc, str) and isinstance(area_name, str)
             and type(prio) is int and 1 <= prio <= 3 and 1 <= len(title.strip()) <= 200
-            and len(desc.strip()) <= 4000 and 1 <= len(area_name.strip()) <= 60):
+            and len(desc.strip()) <= TEXT_MAX and 1 <= len(area_name.strip()) <= 60):
         return web.json_response({"ok": False, "text": "title (1-200 characters), area (1-60 characters), "
-                                                       "description (at most 4000 characters) and priority 1-3 required"},
+                                                       f"description (at most {TEXT_MAX} characters) and priority 1-3 required"},
                                  status=400)
     result = await _wl(request, ["add", f"--desc={desc.strip()}", f"--area={area_name.strip()}", f"--prio={prio}",
                                  "--", title.strip()])

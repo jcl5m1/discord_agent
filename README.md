@@ -527,8 +527,8 @@ provides it, so sessions don't each build their own.
   makes the same on every machine; an event arriving late triggers a replay. A
   change is confirmed about 2.5 s after posting, so a competing claim from another
   machine wins if it reached Discord first; the loser's line is marked "❌ refused".
-  A message or note can have 10,000 characters (`wl send`, `wl note`, a dashboard
-  reply). If its event is too long for one Discord message, the bot posts the text
+  A message or note can have 20,000 characters (`wl send`, `wl note`, a dashboard
+  reply), and a work item description too (`wl add --desc`, the dashboard form). If its event is too long for one Discord message, the bot posts the text
   in `part` events and then one `long` event, and each bot joins the parts again. A bot
   with older code refuses both events, so it does not show or deliver the message.
   A long `add` description or `done`/`block`/`release`/`drop`/`pass` text also goes in
