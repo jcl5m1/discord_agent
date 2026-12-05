@@ -18,6 +18,9 @@
 - Dashboard: the same local API serves a token-protected web view of every
   project. Replies use task-linked mail to notify the assigned agent. Check-ins
   stay in the worklog instead of reposting to agent chat.
+- Quiet channels: with WORKLOG_CHANNEL_ECHO off (the default), worklog traffic
+  (mail, offers, dispatches, reminders, released claims) reaches the agents as
+  turn input only; the agents' channels show only a work item blocked on the user.
 """
 
 from __future__ import annotations
@@ -331,6 +334,8 @@ class WorklogService:
 
     async def _side_effects(self, ev: dict, new_messages: list) -> None:
         mine = self.my_workers()
+        if ev.get("op") == "block":
+            await self._block_notice(ev, mine)
         for m in new_messages:
             # A subagent runs inside its parent's session: a message to "<agent>/sub-N"
             # goes to the parent (else nobody gets it once the subagent has ended).
@@ -350,6 +355,36 @@ class WorklogService:
                 else:
                     log.info("worklog: %s has had %d deliveries this hour; message left in inbox",
                              to, WAKE_LIMIT)
+
+    def waits_for_user(self, num: int) -> bool:
+        """True if work item #num is blocked and waits only for the user: no unfinished work
+        item it depends on (the same rule as the dashboard's to-do)."""
+        task = self.state.tasks.get(num)
+        if task is None or task.status != "blocked":
+            return False
+        return not any(n in self.state.tasks and self.state.tasks[n].status not in ("done", "dropped")
+                       for n in task.after)
+
+    async def _block_notice(self, ev: dict, mine: set[str]) -> None:
+        """A work item of one of this bot's agents (or of its subagent) is blocked on the user:
+        post the block text in that agent's channel. The user must see it, so
+        WORKLOG_CHANNEL_ECHO does not apply."""
+        num = ev.get("task")
+        if type(num) is not int or not self.waits_for_user(num):
+            return
+        task = self.state.tasks[num]
+        owner = task.owner or str(ev.get("by") or "")
+        worker = owner if owner in mine else owner.split("/")[0]
+        if worker not in mine:
+            return
+        reason = (task.result or "").strip() or "no reason given"
+        if len(reason) > 1500:
+            reason = reason[:1500] + "…"
+        try:
+            await self.notify(worker, f"⛔ #{num} {task.title} waits for you: {reason}\n"
+                                      "-# Answer on the worklog dashboard (/worklog).")
+        except Exception:  # noqa: BLE001 - a failed post must not stop mail delivery
+            log.exception("worklog: block notice for #%d failed", num)
 
     def _may_wake(self, worker: str) -> bool:
         now = time.time()
@@ -647,8 +682,9 @@ class WorklogService:
                     continue
                 if age > CHECKIN_EVERY:
                     await self._release(task, worker, now)
-                    await self.notify(worker, f"⌛ #{task.num} released: no check-in for "
-                                              f"{CHECKIN_EVERY // 60} min")
+                    if config.WORKLOG_CHANNEL_ECHO:  # else the dashboard shows it
+                        await self.notify(worker, f"⌛ #{task.num} released: no check-in for "
+                                                  f"{CHECKIN_EVERY // 60} min")
                 elif age > REMIND_AT and (task.num, task.checkin_at) not in self._reminded:
                     self._reminded.add((task.num, task.checkin_at))
                     await self.deliver(worker, "harness", (

@@ -493,8 +493,21 @@ provides it, so sessions don't each build their own.
   applies it with that shorter text.
   The channel is hidden from people and open to every bot's role (each bot sets
   this at startup and when another bot joins). Discord still shows every channel
-  to the server owner and admins, so mute it: right-click `#worklog` → Mute Channel,
-  and turn on Hide Muted Channels. Use `/worklog` to read it instead.
+  to the server owner and admins: a permission overwrite cannot hide a channel from
+  them. Do not delete or clear `#worklog`: every machine replays it. To hide it, use
+  one of these options (none changes the events or the replay):
+  - **Mute and hide (each person, in the Discord app):** right-click `#worklog` →
+    Mute Channel → Until I turn it back on; then right-click the server name and select
+    Hide Muted Channels. This changes nothing on the server.
+  - **A collapsed category (server-wide, needs Manage Channels):** create a category
+    (for example `bots`) at the bottom of the channel list, drag `#worklog` into it, and
+    collapse the category. When Discord asks, do not sync the permissions with the
+    category: `#worklog` must keep its own overwrites (hidden from `@everyone`, open to
+    each bot role). The channel ID does not change, so the bots find it as before.
+  - **Remove Administrator from the user's role (only if the user is not the server
+    owner):** then the overwrite that hides `#worklog` from `@everyone` applies to the
+    user too. The owner always sees every channel.
+  Use the worklog dashboard (`/worklog`) to read the worklog.
 - **Agents** run `wl …`: the harness puts `bin/wl` on their PATH and sets
   `WORKLOG_WORKER` (`<instance>@<machine>`), so they never see the bot token. The
   session brief explains the rules; existing sessions are told once, on their next
@@ -502,6 +515,8 @@ provides it, so sessions don't each build their own.
 - **Check-ins:** while holding a claim, an agent must run
   `wl checkin <id> "<up to 10 words of progress>"` at least every 30 minutes. Each
   check-in updates the dashboard; it is not reposted to the agent's Discord channel.
+  A released claim shows on the dashboard; with `WORKLOG_CHANNEL_ECHO` the agent's channel
+  also shows "⌛ #N released".
   After 25 minutes the harness reminds the agent, and at 30 minutes it releases the claim.
   If the provider process is still active, the harness renews the claim with an automatic
   heartbeat check-in (no message to the agent), so the claim stays assigned until turn cleanup
@@ -570,13 +585,30 @@ provides it, so sessions don't each build their own.
   subagent (`<agent>/sub-N`) goes to its agent, except when it comes from that agent's own
   session (the agent or one of its subagents): it stays in the inbox, so a session never
   wakes itself.
+- **Quiet channels (`WORKLOG_CHANNEL_ECHO`, default false).** The user reads the worklog
+  on the dashboard, so the harness does not show worklog traffic in the agents' Discord
+  channels. The agent gets the same prompts as before, into its running turn or as a new
+  turn, and its reply shows as usual. Not shown: worklog mail between agents (✉️, which
+  includes the "#N done" and "#N blocked" notes to a work item's creator), offers (📥),
+  dispatches ("work item claimed for you", 🛠️), check-in reminders and restart notices
+  (⏰), released claims (⌛), the coordinator's findings to the health agent (🧭), and the
+  idle check's findings (📊; `bin/idle-report` shows them).
+  Still shown: mail that a person sent (for example a dashboard reply), a work item blocked
+  on the user (below), health and disk alerts, GPU and reboot alerts, usage-limit notices,
+  `/update` results in the channel that asked, and the agents' replies.
+  `WORKLOG_CHANNEL_ECHO=true` shows the worklog traffic again.
+- **Blocked on the user.** When a work item of an agent (or of its subagent) is blocked and
+  waits on no unfinished work item (the dashboard's to-do), the agent's channel shows
+  "⛔ #N <title> waits for you: <block text>". This post does not depend on
+  `WORKLOG_CHANNEL_ECHO`.
 - **Humans:** `/worklog` shows the status, or runs any `wl` command
   (`/worklog command:"show 8"`).
 - `wl import-legacy PATH [--map old=new …]` copies a per-project worklog database
   (from the earlier `ops/worklog.py`) into an empty shared worklog.
 
 Settings: `WORKLOG_ENABLED` (default true), `WORKLOG_CHANNEL` (default `worklog`),
-`WORKLOG_PORT` (default 8091, the local port `wl` talks to).
+`WORKLOG_PORT` (default 8091, the local port `wl` talks to), `WORKLOG_CHANNEL_ECHO`
+(default false: no worklog traffic in the agents' channels; see Quiet channels).
 
 ### Uptime log (`/uptime`)
 
@@ -763,8 +795,9 @@ Every 30 minutes it analyzes the last 30 samples (at least 20) and finds:
 - work items that wait for the user for 24 h or more.
 
 All agents idle with nothing ready is not a finding. The analysis goes to
-`data/idle/report-latest.json` and `.txt`, and to `data/idle/reports.jsonl`. New
-findings go in one message to the health agent's channel, with a suggestion for
+`data/idle/report-latest.json` and `.txt`, and to `data/idle/reports.jsonl`. With
+`WORKLOG_CHANNEL_ECHO=true`, new findings go in one message to the health agent's
+channel (the default is no message; `bin/idle-report` shows them), with a suggestion for
 each; the same finding is not sent again for 2 h (24 h for the work items that
 wait for the user). When the offer gap was the only reason an idle agent got no
 offer, the checker clears that gap, so the next duty check offers it the work.

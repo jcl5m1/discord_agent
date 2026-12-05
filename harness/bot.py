@@ -26,6 +26,7 @@ from pathlib import Path
 import discord
 
 from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, uptime, usage, workdirs
+from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
 from .instances import Instance, InstanceManager, normalize_workdir
 from .pending import PendingTurn, PendingTurns
@@ -1189,6 +1190,9 @@ async def _run_turn(
                 if interrupted:
                     log.info("[%s] message %s sent into the turn was dropped by the interrupt",
                              inst.name, msg.id)
+                elif isinstance(msg, _QuietAnchor) and store.get(inst.channel_id) is inst:
+                    log.info("[%s] worklog prompt wasn't read before the turn ended; queued", inst.name)
+                    asyncio.get_running_loop().create_task(on_message_simple(msg.channel, msg.content))
                 elif store.get(inst.channel_id) is inst:
                     log.info("[%s] message %s wasn't read before the turn ended; queued", inst.name, msg.id)
                     asyncio.get_running_loop().create_task(_process_user_message(inst, msg))
@@ -1484,16 +1488,21 @@ async def _coordinator_report(text: str) -> None:
     if not isinstance(channel, discord.TextChannel):
         log.warning("assignment rule findings, but no health agent to tell (set HEALTH_AGENT)")
         return
-    anchor = await channel.send(("🧭 " + text.splitlines()[0])[:DISCORD_MSG_LIMIT])
+    anchor = await _worklog_anchor(channel, ("🧭 " + text.splitlines()[0])[:DISCORD_MSG_LIMIT], text)
     if not _steer(inst, anchor, text):
         asyncio.get_running_loop().create_task(on_message_simple(channel, text))
 
 
 async def _idlewatch_tick(watcher) -> None:
-    """Sample the agents and the worklog; every 30 min post notable findings to the health agent."""
+    """Sample the agents and the worklog; every 30 min post notable findings to the health agent's
+    channel (only with WORKLOG_CHANNEL_ECHO)."""
     if worklog is None or not worklog.ready.is_set():
         return
-    message = watcher.tick(worklog, _idlewatch_agents())
+    message = watcher.tick(worklog, _idlewatch_agents())  # it also writes the report and acts
+    if message and not config.WORKLOG_CHANNEL_ECHO:
+        # Only a post (no agent turn reads it): the dashboard and bin/idle-report show the findings.
+        log.info("idle check: findings not posted (WORKLOG_CHANNEL_ECHO is off)")
+        return
     inst = _health_agent() if message else None
     channel = client.get_channel(inst.channel_id) if inst else None
     if isinstance(channel, discord.TextChannel):
@@ -1620,8 +1629,41 @@ async def _offer_turn(
         )
 
 
+class _QuietAnchor:
+    """Stands in for the channel post of a worklog delivery when WORKLOG_CHANNEL_ECHO is off.
+
+    The agent gets the prompt as before (steered into the running turn, or as a turn of its
+    own); the channel shows nothing. Reactions and the "obsolete" edit do nothing. A prompt
+    that was steered but not read when the turn ended gets a turn of its own (see _run_turn).
+    """
+
+    _last_id = 0
+
+    def __init__(self, channel: discord.TextChannel, content: str):
+        _QuietAnchor._last_id -= 1
+        self.id = _QuietAnchor._last_id  # negative: never the id of a Discord message
+        self.channel = channel
+        self.content = content
+
+    async def add_reaction(self, emoji: str) -> None:
+        return None
+
+    async def edit(self, **kwargs) -> None:
+        return None
+
+
+async def _worklog_anchor(channel: discord.TextChannel, shown: str, prompt: str, echo: bool = False):
+    """The anchor of a worklog delivery: a post in the channel when echoed, else a _QuietAnchor."""
+    if echo or config.WORKLOG_CHANNEL_ECHO:
+        return await channel.send(shown)
+    return _QuietAnchor(channel, prompt)
+
+
 async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
-    """Hand a worklog message to the agent: into its running turn, or as a new turn."""
+    """Hand a worklog message to the agent: into its running turn, or as a new turn.
+
+    The channel shows it only with WORKLOG_CHANNEL_ECHO, or when a person sent it (their own
+    words give the agent's reply its context)."""
     inst = _instance_for_worker(worker)
     channel = client.get_channel(inst.channel_id) if inst else None
     if inst is None or inst.stopped or not isinstance(channel, discord.TextChannel):
@@ -1639,7 +1681,7 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         shown = f"✉️ **worklog** from `{sender}`: {text}"
     if len(shown) > DISCORD_MSG_LIMIT:  # the agent gets all of a long message; the channel shows its start
         shown = shown[:DISCORD_MSG_LIMIT - 60] + f"… ({len(text)} characters; the agent has all of it)"
-    anchor = await channel.send(shown)
+    anchor = await _worklog_anchor(channel, shown, prompt, echo=bool(PERSON_RE.match(sender)))
     log.info("[%s] worklog message from %s delivered", inst.name, sender)
     if _steer(inst, anchor, prompt):
         return

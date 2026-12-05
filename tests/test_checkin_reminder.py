@@ -264,5 +264,114 @@ class DeliverRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Work item #9", prompt)
 
 
+class QuietChannelTests(unittest.IsolatedAsyncioTestCase):
+    """WORKLOG_CHANNEL_ECHO (default off): the agent gets the worklog prompt, the channel shows nothing."""
+
+    def setUp(self):
+        self.channel = mock.MagicMock(spec=discord.TextChannel)
+        self.channel.send = mock.AsyncMock(return_value=NS(id=5, content="shown", edit=mock.AsyncMock()))
+        self.inst = NS(channel_id=17, stopped=False, name="agent")
+        patches = [
+            mock.patch.object(bot, "_instance_for_worker", return_value=self.inst),
+            mock.patch.object(bot.client, "get_channel", return_value=self.channel),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def deliver(self, sender, text, steer=False, echo=None):
+        simple, steered = mock.AsyncMock(), []
+        echo = bot.config.WORKLOG_CHANNEL_ECHO if echo is None else echo
+        with mock.patch.object(bot, "on_message_simple", simple), \
+             mock.patch.object(bot.config, "WORKLOG_CHANNEL_ECHO", echo), \
+             mock.patch.object(bot, "_steer", side_effect=lambda i, a, p: steered.append((a, p)) or steer):
+            await bot._worklog_deliver("agent@host", sender, text)
+            await asyncio.sleep(0)
+        return simple, steered
+
+    async def test_echo_is_off_by_default(self):
+        self.assertFalse(bot.config.WORKLOG_CHANNEL_ECHO)
+
+    async def test_mail_from_an_agent_is_a_turn_but_no_post(self):
+        simple, _ = await self.deliver("bob@m2", "#4 'x' done: merged")
+        self.channel.send.assert_not_called()
+        simple.assert_called_once()
+        self.assertIn("[Worklog message from bob@m2]\n#4 'x' done: merged", simple.call_args.args[1])
+
+    async def test_mail_steered_into_the_running_turn_with_no_post(self):
+        simple, steered = await self.deliver("bob@m2", "rebase done", steer=True)
+        self.channel.send.assert_not_called()
+        simple.assert_not_called()
+        anchor, prompt = steered[0]
+        self.assertIsInstance(anchor, bot._QuietAnchor)
+        self.assertLess(anchor.id, 0)
+        self.assertIn("rebase done", prompt)
+        await anchor.add_reaction("⏩")  # the reactions and the "obsolete" edit do nothing
+        await anchor.edit(content="x")
+
+    async def test_dispatch_is_a_turn_but_no_post(self):
+        dispatch = mock.AsyncMock()
+        with mock.patch.object(bot, "_dispatch_turn", dispatch):
+            await self.deliver("harness:dispatch", "Work item #9 (p2, harness) is claimed for you: x")
+        self.channel.send.assert_not_called()
+        dispatch.assert_called_once()
+        self.assertIn("work item claimed for you", dispatch.call_args.args[3])
+
+    async def test_mail_from_a_person_is_still_shown(self):
+        simple, _ = await self.deliver("human:dashboard", "please also fix the README")
+        self.channel.send.assert_awaited_once()
+        self.assertIn("please also fix the README", self.channel.send.call_args.args[0])
+        simple.assert_called_once()
+
+    async def test_echo_on_shows_the_old_posts(self):
+        simple, _ = await self.deliver("bob@m2", "rebase done", echo=True)
+        self.channel.send.assert_awaited_once()
+        self.assertEqual(self.channel.send.call_args.args[0], "✉️ **worklog** from `bob@m2`: rebase done")
+        simple.assert_called_once()
+        self.channel.send.reset_mock()
+        await self.deliver("harness", "Check in on #7 within 5 minutes", echo=True)
+        self.assertTrue(self.channel.send.call_args.args[0].startswith("⏰ Check in on #7"))
+
+    async def test_coordinator_findings_go_to_the_health_agent_without_a_post(self):
+        simple = mock.AsyncMock()
+        with mock.patch.object(bot, "_health_agent", return_value=self.inst), \
+             mock.patch.object(bot, "_steer", return_value=False), \
+             mock.patch.object(bot, "on_message_simple", simple):
+            await bot._coordinator_report("[Worklog: ready work items that no idle agent got]\n- #3")
+            await asyncio.sleep(0)
+            self.channel.send.assert_not_called()
+            simple.assert_called_once()
+            with mock.patch.object(bot.config, "WORKLOG_CHANNEL_ECHO", True):
+                await bot._coordinator_report("[Worklog: ready work items that no idle agent got]\n- #3")
+            self.assertTrue(self.channel.send.call_args.args[0].startswith("🧭 "))
+
+
+class IdleCheckPostTests(unittest.IsolatedAsyncioTestCase):
+    """The idle check's findings post goes to the health agent's channel only with WORKLOG_CHANNEL_ECHO."""
+
+    async def tick(self, echo):
+        channel = mock.MagicMock(spec=discord.TextChannel)
+        channel.send = mock.AsyncMock()
+        watcher = NS(tick=mock.Mock(return_value="📊 **idle check** (last 30 min): 1 finding(s)"))
+        with mock.patch.object(bot, "worklog", fake_worklog({})), \
+             mock.patch.object(bot, "_idlewatch_agents", return_value=[]), \
+             mock.patch.object(bot, "_health_agent", return_value=NS(channel_id=17, name="health")), \
+             mock.patch.object(bot.client, "get_channel", return_value=channel), \
+             mock.patch.object(bot.config, "WORKLOG_CHANNEL_ECHO", echo):
+            await bot._idlewatch_tick(watcher)
+        watcher.tick.assert_called_once()  # the check still samples, reports to its files and acts
+        return channel
+
+    async def test_no_post_by_default(self):
+        self.assertFalse(bot.config.WORKLOG_CHANNEL_ECHO)
+        channel = await self.tick(False)
+        channel.send.assert_not_called()
+
+    async def test_echo_on_posts_the_findings(self):
+        channel = await self.tick(True)
+        channel.send.assert_awaited_once()
+        self.assertIn("idle check", channel.send.call_args.args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

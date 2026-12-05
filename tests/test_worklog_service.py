@@ -565,7 +565,8 @@ class TwoBotTests(TwoBotBase):
 
         self.a.active = lambda worker: False
         later = self.a.state.tasks[1].checkin_at + svc.CHECKIN_EVERY + 1
-        with mock.patch.object(svc.time, "time", return_value=later):
+        with mock.patch.object(svc.time, "time", return_value=later), \
+                mock.patch.object(config, "WORKLOG_CHANNEL_ECHO", True):
             await self.a._check_claims()
             await self.a._check_claims()
         task = self.a.state.tasks[1]
@@ -578,6 +579,47 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual([(w, t.num) for w, t in self.a._offer_plan(later)], [("alice@m1", 1)])
         self.a.idle_for = lambda worker: svc.OFFER_AFTER - 1
         self.assertEqual(self.a._offer_plan(later), [])
+
+    async def test_released_claim_is_not_posted_in_the_channel_by_default(self):
+        await self.a.run(["add", "Lapse quietly", "--topic", "x"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.a.active = lambda worker: False
+        later = self.a.state.tasks[1].checkin_at + svc.CHECKIN_EVERY + 1
+        self.assertFalse(config.WORKLOG_CHANNEL_ECHO)
+        with mock.patch.object(svc.time, "time", return_value=later):
+            await self.a._check_claims()
+        self.assertEqual(self.a.state.tasks[1].status, "open")  # the dashboard shows the release
+        self.assertEqual(self.notified, [])
+
+    async def test_block_on_the_user_is_posted_in_the_agents_channel(self):
+        await self.a.run(["add", "Needs a decision", "--topic", "x"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        ok, _ = await self.a.run(["block", "1", "Needs user OK: delete the old backups?"], "alice@m1")
+        self.assertTrue(ok)
+        await asyncio.sleep(0.3)
+        self.assertFalse(config.WORKLOG_CHANNEL_ECHO)  # posted with the echo off
+        self.assertEqual(len(self.notified), 1)
+        bot_id, worker, text = self.notified[0]
+        self.assertEqual((bot_id, worker), (1, "alice@m1"))  # only the bot that runs the agent
+        self.assertIn("#1 Needs a decision waits for you", text)
+        self.assertIn("delete the old backups?", text)
+
+    async def test_block_by_a_subagent_is_posted_in_its_parents_channel(self):
+        await self.a.run(["add", "Sub work", "--topic", "x"], "alice@m1/sub-1")
+        await self.a.run(["claim", "1"], "alice@m1/sub-1")
+        await self.a.run(["block", "1", "run: sudo reboot"], "alice@m1/sub-1")
+        await asyncio.sleep(0.3)
+        self.assertEqual([n[:2] for n in self.notified], [(1, "alice@m1")])
+
+    async def test_block_on_other_work_items_is_not_posted(self):
+        await self.a.run(["add", "First"], "alice@m1")
+        await self.a.run(["add", "Second", "--after", "1"], "alice@m1")
+        await self.a.run(["claim", "2"], "alice@m1")
+        await self.a.run(["block", "2", "waits for #1"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.a.state.tasks[2].status, "blocked")
+        self.assertEqual(self.notified, [])
 
     async def test_idle_agents_are_offered_open_tasks_once(self):
         await self.a.run(["add", "Fix lists", "--prio", "1", "--topic", "x"], "alice@m1")
