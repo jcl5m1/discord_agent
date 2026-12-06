@@ -81,7 +81,8 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_input_is_refused_without_wl(self):
         with mock.patch.object(dashboard_server.subprocess, "run") as run:
-            for name, body in (("reply", {"task": "x"}), ("drop", {"task": 5}), ("area", {}), ("add", {})):
+            for name, body in (("reply", {"task": "x"}), ("drop", {"task": 5}), ("area", {}), ("topic", {}),
+                               ("add", {}), ("add", {"title": "x", "area": "a", "topic": ""})):
                 response = await self.client.post(f"/tok/{name}", json=body)
                 self.assertEqual(response.status, 400, name)
         run.assert_not_called()
@@ -94,17 +95,40 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         limit = dashboard_server.TEXT_MAX
         self.assertEqual(limit, 20_000)
         with mock.patch.object(dashboard_server.subprocess, "run", return_value=done) as run:
-            for name, body in (("add", {"title": "x", "area": "a", "desc": "d" * (limit + 1)}),
+            for name, body in (("add", {"title": "x", "topic": "a", "desc": "d" * (limit + 1)}),
                                ("reply", {"task": 1, "text": "r" * (limit + 1)})):
                 response = await self.client.post(f"/tok/{name}", json=body)
                 self.assertEqual(response.status, 400, name)
             run.assert_not_called()
-            response = await self.client.post("/tok/add", json={"title": "x", "area": "a", "desc": "d" * limit})
+            response = await self.client.post("/tok/add", json={"title": "x", "topic": "a", "desc": "d" * limit})
             self.assertEqual(response.status, 200)
             self.assertIn(f"--desc={'d' * limit}", run.call_args.args[0])
             response = await self.client.post("/tok/reply", json={"task": 1, "text": "r" * limit})
             self.assertEqual(response.status, 200)
             self.assertTrue(any("r" * limit in " ".join(c.args[0]) for c in run.call_args_list))
+
+    async def test_page_bodies(self):
+        """What the dashboard page posts (worklog_dashboard.py fetch() bodies) reaches wl."""
+        done = subprocess.CompletedProcess([], 0, stdout="added #7", stderr="")
+        with mock.patch.object(dashboard_server.subprocess, "run", return_value=done) as run:
+            response = await self.client.post("/tok/add", json={"title": "Fix map upload", "desc": "short",
+                                                                 "topic": "harness", "prio": 2})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(json.loads(await response.text())["num"], 7)
+            argv = run.call_args.args[0]
+            self.assertIn("--topic=harness", argv)
+            self.assertEqual(argv[-2:], ["--", "Fix map upload"])
+            # The old field name still works.
+            response = await self.client.post("/tok/add", json={"title": "Old", "area": "harness"})
+            self.assertEqual(response.status, 200)
+            self.assertIn("--topic=harness", run.call_args.args[0])
+            for path in ("/tok/topic", "/tok/area"):
+                response = await self.client.post(path, json={"topic": "harness", "note": "a note"})
+                self.assertEqual(response.status, 200, path)
+                self.assertEqual(run.call_args.args[0][-4:], ["topic", "harness", "--note", "a note"])
+            response = await self.client.post("/tok/area", json={"area": "harness", "link": "https://x"})
+            self.assertEqual(response.status, 200)
+            self.assertEqual(run.call_args.args[0][-4:], ["topic", "harness", "--link", "https://x"])
 
 
 if __name__ == "__main__":

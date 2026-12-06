@@ -157,14 +157,17 @@ async def drop(request):
     return _result(result)
 
 
-async def area(request):
+async def topic(request):
+    """A note or a web link on a topic's details (as WorklogService._dashboard_topic)."""
     body = await _body(request)
-    fields = {k: body.get(k, "") for k in ("area", "note", "link", "label", "unlink")}
-    if not all(isinstance(v, str) for v in fields.values()) or not fields["area"].strip() \
+    fields = {k: body.get(k, "") for k in ("note", "link", "label", "unlink")}
+    # "area": the old field name (and the old endpoint, routed to this handler).
+    fields["topic"] = body.get("topic") if "topic" in body else body.get("area", "")
+    if not all(isinstance(v, str) for v in fields.values()) or not fields["topic"].strip() \
             or not any(fields[k].strip() for k in ("note", "link", "unlink")) or len(fields["note"]) > 4000:
         return web.json_response(
-            {"ok": False, "text": "area, and a note (at most 4000 characters), link or unlink required"}, status=400)
-    argv = ["area", fields["area"].strip()]
+            {"ok": False, "text": "topic, and a note (at most 4000 characters), link or unlink required"}, status=400)
+    argv = ["topic", fields["topic"].strip()]
     for key in ("note", "link", "label", "unlink"):
         if fields[key].strip():
             argv += [f"--{key}", fields[key].strip()]
@@ -172,18 +175,19 @@ async def area(request):
 
 
 async def add(request):
-    """A new work item from the dashboard; the harness offers it to an idle agent of its area."""
+    """A new work item from the dashboard; the harness offers it to an idle agent of its topic."""
     body = await _body(request)
-    title, desc, area_name, prio = (body.get(k) for k in ("title", "desc", "area", "prio"))
+    title, desc, prio = (body.get(k) for k in ("title", "desc", "prio"))
+    topic_name = body.get("topic") if "topic" in body else body.get("area")  # "area": the old field name
     desc = "" if desc is None else desc
     prio = 2 if prio is None else prio
-    if not (isinstance(title, str) and isinstance(desc, str) and isinstance(area_name, str)
+    if not (isinstance(title, str) and isinstance(desc, str) and isinstance(topic_name, str)
             and type(prio) is int and 1 <= prio <= 3 and 1 <= len(title.strip()) <= 200
-            and len(desc.strip()) <= TEXT_MAX and 1 <= len(area_name.strip()) <= 60):
-        return web.json_response({"ok": False, "text": "title (1-200 characters), area (1-60 characters), "
+            and len(desc.strip()) <= TEXT_MAX and 1 <= len(topic_name.strip()) <= 60):
+        return web.json_response({"ok": False, "text": "title (1-200 characters), topic (1-60 characters), "
                                                        f"description (at most {TEXT_MAX} characters) and priority 1-3 required"},
                                  status=400)
-    result = await _wl(request, ["add", f"--desc={desc.strip()}", f"--area={area_name.strip()}", f"--prio={prio}",
+    result = await _wl(request, ["add", f"--desc={desc.strip()}", f"--topic={topic_name.strip()}", f"--prio={prio}",
                                  "--", title.strip()])
     m = re.search(r"added #(\d+)", result.stdout.strip() or result.stderr.strip()) if result.returncode == 0 else None
     return _result(result, num=int(m.group(1)) if m else None)
@@ -227,7 +231,7 @@ def make_app(token: str) -> web.Application:
         app.router.add_get(f"/{prefix}/state", state)
         app.router.add_get(f"/{prefix}/events", events)
         app.router.add_get(f"/{prefix}/file", file)
-        for name, handler in (("reply", reply), ("drop", drop), ("area", area), ("add", add)):
+        for name, handler in (("reply", reply), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
             app.router.add_post(f"/{prefix}/{name}", handler)
     return app
 
