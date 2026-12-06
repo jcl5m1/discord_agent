@@ -1372,6 +1372,24 @@ stops every agent and every job). Work quickly:
 At `critical`, the monitor already stops the biggest process that is safe to stop; check its actions."""
 
 
+_IO_ORDERS = """\
+This is a disk stall, not a lack of memory: a disk is saturated, so tasks wait for IO (also in
+page-cache reclaim, which raises the memory pressure). Plenty of RAM is available. Do not stop,
+restart or limit anything for memory, and do not restart containers: Docker is slow while the disk
+is saturated, and a restart can leave a container stopped. Work quickly:
+1. The top IO users above name their owners (an agent, a unit, a container or a heavy job);
+   `wl status` shows what each agent works on. More detail: `cat /proc/pressure/io`. Do not scan the
+   busy disk (no du or find on it): that adds more IO.
+2. Ask the owner of the biggest reader or writer to stop or limit it now: `wl send <worker> "..."`.
+   Ask for one large read or copy at a time, run under `heavy`, at the idle IO class
+   (`ionice -c3 <command>`; in a container, `docker exec <c> ionice -c3 <command>`), or with smaller
+   batches.
+3. If the stall continues and the owner does not act within a few minutes, pause the job yourself
+   (`kill -STOP <pid>` for your own processes, then `kill -CONT <pid>` later), and tell the owner.
+4. When the disk is free again, find the cause and prevent a repeat (heavy, ionice, fewer parallel reads).
+5. Report in one short message what you did and what the owners must change."""
+
+
 _DISK_ORDERS = """\
 Take preventive measures now, so the main disk does not fill up (a full disk stops every agent, the logs
 and the harness). The monitor already cleaned safe caches{moved}. Work quickly:
@@ -1388,8 +1406,8 @@ and the harness). The monitor already cleaned safe caches{moved}. Work quickly:
 
 async def _health_loop() -> None:
     """Tell the health agent to act when system health is warn or critical (harness/health.py)."""
-    from . import diskcare, health, idlewatch, memmon
-    last_level, last_sent = "ok", 0.0
+    from . import diskcare, health, idlewatch, iomon, memmon
+    last_level, last_cause, last_sent = "ok", "memory", 0.0
     warn_snap, held = None, 0  # what the last WARN turn saw; repeat WARNs held back since then
     disk_level, disk_sent = "ok", 0.0
     watcher, idle_next = idlewatch.Watcher(), 0.0
@@ -1427,13 +1445,15 @@ async def _health_loop() -> None:
             state = health.read_state()
             if not state or time.time() - state.get("ts", 0) > 120:
                 continue
-            level = state.get("level", "ok")
-            rose = health.LEVELS.index(level) > health.LEVELS.index(last_level)
+            level, cause = state.get("level", "ok"), state.get("cause") or "memory"
+            rose = health.LEVELS.index(level) > health.LEVELS.index(last_level) or (
+                level != "ok" and cause != last_cause)
             again = level != "ok" and time.time() - last_sent > (600 if level == "critical" else 1800)
-            last_level = level
+            last_level, last_cause = level, cause
             if not (rose or again):
                 continue
-            why = health.repeat_hold(state, warn_snap, time.time(), config.HEALTH_WARN_REPEAT_MIN * 60)
+            why = health.repeat_hold(state, warn_snap, time.time(), config.HEALTH_WARN_REPEAT_MIN * 60) \
+                if cause == "memory" else None
             if why:
                 last_sent, held = time.time(), held + 1
                 log.info("system health warn: repeat WARN turn held back (%s)", why)
@@ -1452,11 +1472,19 @@ async def _health_loop() -> None:
             cpu = "\n".join(f"- {p['cpu_pct']}% pid {p['pid']} [owner: {p.get('owner', '?')}]: {p['cmd'][:120]}"
                              for p in state.get("top_cpu", [])[:3])
             acts = "\n".join(f"- {a['text']}" for a in state.get("actions", []) if time.time() - a["ts"] < 900)
-            prompt = (f"[System health: {level.upper()}] {'; '.join(state.get('reasons', []))}. "
-                      f"Swap {state.get('swap_used_pct')}% used.\n{note}Top memory:\n{top}\nTop CPU:\n{cpu}\n"
-                      + (f"Actions the monitor took:\n{acts}\n" if acts else "")
-                      + _HEALTH_ORDERS.format(mem_dir=memmon.DIR))
-            shown = f"{'🔴' if level == 'critical' else '🟠'} **system health {level}**: " \
+            if cause == "io":
+                users = "\n".join(f"- {line}" for line in iomon.fmt_users(state.get("top_io", []), 5, 150)) \
+                    or "- (none over 1 MB/s in the last seconds)"
+                prompt = (f"[System health: {level.upper()} — DISK STALL] {'; '.join(state.get('reasons', []))}.\n"
+                          f"Disks: {iomon.fmt_disks(state.get('disks', [])) or '?'}.\nTop IO users:\n{users}\n"
+                          + (f"Actions the monitor took:\n{acts}\n" if acts else "") + _IO_ORDERS)
+            else:
+                prompt = (f"[System health: {level.upper()}] {'; '.join(state.get('reasons', []))}. "
+                          f"Swap {state.get('swap_used_pct')}% used.\n{note}Top memory:\n{top}\nTop CPU:\n{cpu}\n"
+                          + (f"Actions the monitor took:\n{acts}\n" if acts else "")
+                          + _HEALTH_ORDERS.format(mem_dir=memmon.DIR))
+            shown = f"{'🔴' if level == 'critical' else '🟠'} **system health {level}" \
+                    f"{' (disk stall)' if cause == 'io' else ''}**: " \
                     f"{'; '.join(state.get('reasons', []))} — taking preventive measures"
             anchor = await channel.send(shown[:DISCORD_MSG_LIMIT])
             log.warning("[%s] system health %s: health agent told", inst.name, level)

@@ -1,0 +1,258 @@
+"""Disk IO: IO pressure, the top IO users (MB/s per cgroup, with owners) and how busy each disk is.
+
+The health monitor (memmon, in the uptime monitor) uses this to tell a disk stall from a memory
+stall: when a disk is saturated, tasks also wait in memory reclaim (page cache), so memory PSI
+rises while much RAM is available. See health.cause().
+
+    s = Sampler()
+    s.sample()               # each tick: cheap (io.stat of the deepest cgroups, /proc/<pid>/io, /proc/diskstats)
+    s.report(ctx)            # the rates since the previous sample, with owners (owners.Context)
+
+Only sysfs and procfs are read: no scan of a disk.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+CG_ROOT = Path("/sys/fs/cgroup")
+PSI_PATH = Path("/proc/pressure/io")
+DISKSTATS = Path("/proc/diskstats")
+SYS_BLOCK = Path("/sys/block")
+SYS_DEV = Path("/sys/dev/block")
+TOP_N = 5
+MIN_RATE = 1 << 20  # bytes/s: a cgroup under this is not an IO user
+_SKIP_DISKS = ("loop", "ram", "zram", "sr", "fd")
+_names: dict[str, str] = {}  # major:minor -> device name
+
+
+def psi() -> tuple[float | None, float | None]:
+    """IO pressure: (some avg10, full avg10), or (None, None) if the kernel has no PSI."""
+    try:
+        lines = PSI_PATH.read_text().splitlines()
+    except OSError:
+        return None, None
+    vals: list = []
+    for line in lines[:2]:
+        try:
+            vals.append(float(dict(x.split("=", 1) for x in line.split()[1:]).get("avg10", 0)))
+        except ValueError:
+            vals.append(None)
+    vals += [None, None]
+    return vals[0], vals[1]
+
+
+def dev_name(majmin: str) -> str:
+    """sda, nvme0n1, or the LVM name (hdd12t-data) of a major:minor."""
+    if majmin not in _names:
+        name = majmin
+        try:
+            d = (SYS_DEV / majmin).resolve()
+            name = d.name
+            try:
+                name = (d / "dm" / "name").read_text().strip() or name
+            except OSError:
+                pass
+        except OSError:
+            pass
+        _names[majmin] = name
+    return _names[majmin]
+
+
+def _under_dm() -> set[str]:
+    try:
+        from .heavy import _under_dm as under
+        return under()
+    except Exception:
+        return set()
+
+
+def cgroup_bytes() -> tuple[dict[str, dict[str, tuple[int, int]]], set[str]]:
+    """({cgroup path: {major:minor: (read bytes, written bytes)}}, the paths that are aggregates).
+
+    io.stat of a parent cgroup includes its children, so only the deepest cgroups with io.stat are
+    read. A cgroup whose children have no io controller (user@UID.service) is an aggregate: its
+    processes are found with /proc/<pid>/io (proc_bytes). Unreadable or vanished files are skipped."""
+    out: dict[str, dict[str, tuple[int, int]]] = {}
+    agg: set[str] = set()
+    skip = _under_dm()
+    for root, dirs, _files in os.walk(CG_ROOT):
+        if root == str(CG_ROOT) or any(os.path.exists(os.path.join(root, d, "io.stat")) for d in dirs):
+            continue
+        try:
+            text = Path(root, "io.stat").read_text()
+        except OSError:
+            continue
+        devs: dict[str, tuple[int, int]] = {}
+        for line in text.splitlines():
+            parts = line.split()
+            if not parts or parts[0] in skip:
+                continue  # the disk under an LVM volume: the volume's line has the same bytes
+            try:
+                f = dict(x.split("=", 1) for x in parts[1:] if "=" in x)
+                devs[parts[0]] = (int(f.get("rbytes", 0)), int(f.get("wbytes", 0)))
+            except ValueError:
+                continue
+        if devs:
+            path = root[len(str(CG_ROOT)):]
+            out[path] = devs
+            if dirs:
+                agg.add(path)
+    return out, agg
+
+
+def proc_bytes() -> dict[int, tuple[int, int]]:
+    """{pid: (read bytes, written bytes)} from /proc/<pid>/io (storage bytes; only readable ones)."""
+    out = {}
+    try:
+        pids = [d for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return out
+    for d in pids:
+        try:
+            f = dict(line.split(": ", 1) for line in Path(f"/proc/{d}/io").read_text().splitlines())
+            out[int(d)] = (int(f.get("read_bytes", 0)), int(f.get("write_bytes", 0)))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _cgroup_of(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cgroup").read_text().split(":", 2)[2].strip()
+    except (OSError, IndexError):
+        return ""
+
+
+def disk_stats() -> dict[str, tuple[int, int, int]]:
+    """{device name: (sectors read, sectors written, ms busy)} for whole disks and LVM volumes."""
+    out = {}
+    try:
+        lines = DISKSTATS.read_text().splitlines()
+    except OSError:
+        return out
+    try:
+        whole = {p.name for p in SYS_BLOCK.iterdir()}
+    except OSError:
+        whole = set()
+    for line in lines:
+        f = line.split()
+        if len(f) < 13 or f[2].startswith(_SKIP_DISKS) or (whole and f[2] not in whole):
+            continue
+        try:
+            out[dev_name(f"{f[0]}:{f[1]}")] = (int(f[5]), int(f[9]), int(f[12]))
+        except ValueError:
+            continue
+    return out
+
+
+class Sampler:
+    """Rates between two samples: per cgroup (read/write bytes/s, main device) and per disk (busy %)."""
+
+    def __init__(self) -> None:
+        self.prev: tuple | None = None  # (monotonic time, cgroup bytes, aggregates, disk stats, process bytes)
+        self.last: tuple | None = None
+
+    def sample(self) -> None:
+        cg, agg = cgroup_bytes()
+        cur = (time.monotonic(), cg, agg, disk_stats(), proc_bytes())
+        if self.last is None or cur[0] - self.last[0] >= 0.5:
+            self.prev, self.last = self.last, cur
+
+    def rates(self) -> tuple[list[dict], list[dict]]:
+        """(top IO cgroups, busy disks) between the last two samples, biggest first."""
+        if not self.prev or not self.last:
+            return [], []
+        (t0, cg0, _, dk0, pr0), (t1, cg1, agg, dk1, pr1) = self.prev, self.last
+        dt = max(t1 - t0, 1e-3)
+        procs = []  # processes that did IO, for the aggregates
+        for pid, (r, w) in pr1.items():
+            r0, w0 = pr0.get(pid, (r, w))
+            rd, wr = max(r - r0, 0) / dt, max(w - w0, 0) / dt
+            if rd + wr >= MIN_RATE:
+                procs.append((pid, rd, wr))
+        users = []
+        for path, devs in cg1.items():
+            before = cg0.get(path)
+            if before is None:
+                continue
+            per = {d: (max(r - before.get(d, (r, w))[0], 0), max(w - before.get(d, (r, w))[1], 0))
+                   for d, (r, w) in devs.items()}
+            rd, wr = sum(v[0] for v in per.values()) / dt, sum(v[1] for v in per.values()) / dt
+            if rd + wr < MIN_RATE:
+                continue
+            main = dev_name(max(per, key=lambda d: sum(per[d])))
+            inner = [(pid, prd, pwr) for pid, prd, pwr in procs if path in agg
+                     and _cgroup_of(pid).startswith(path + "/")]
+            if inner:  # an aggregate: name its processes
+                # /proc/<pid>/io can jump while threads exit: no process does more than its cgroup
+                users += [{"cgroup": _cgroup_of(pid) or path, "pid": pid, "read_mbs": round(min(prd, rd) / 1e6, 1),
+                           "write_mbs": round(min(pwr, wr) / 1e6, 1), "device": main} for pid, prd, pwr in inner]
+                continue
+            users.append({"cgroup": path, "read_mbs": round(rd / 1e6, 1), "write_mbs": round(wr / 1e6, 1),
+                          "device": main})
+        users.sort(key=lambda u: -(u["read_mbs"] + u["write_mbs"]))
+        disks = []
+        for name, (rs, ws, busy) in dk1.items():
+            if name not in dk0:
+                continue
+            r0, w0, b0 = dk0[name]
+            pct = min(100.0, 100 * (busy - b0) / (dt * 1000))
+            if pct < 1:
+                continue
+            disks.append({"device": name, "busy_pct": round(pct), "read_mbs": round((rs - r0) * 512 / dt / 1e6, 1),
+                          "write_mbs": round((ws - w0) * 512 / dt / 1e6, 1)})
+        disks.sort(key=lambda d: -d["busy_pct"])
+        return users[:TOP_N], disks[:3]
+
+    def report(self, ctx=None) -> dict:
+        """{"top_io": [...], "disks": [...]}; each IO user has its owner and one of its commands."""
+        users, disks = self.rates()
+        if users and ctx is None:
+            from . import owners
+            ctx = owners.Context()
+        for u in users:
+            u["owner"], u["pid"], u["cmd"] = describe(u["cgroup"], ctx, u.get("pid"))
+        return {"top_io": users, "disks": disks}
+
+
+def describe(cgroup: str, ctx=None, pid: int | None = None) -> tuple[str, int | None, str]:
+    """(owner, a pid in it, its command) for a cgroup path (or one of its processes), as owners.py names them."""
+    from . import owners
+    if pid is None:
+        try:
+            first = (CG_ROOT / cgroup.lstrip("/") / "cgroup.procs").read_text().split()
+            pid = int(first[0]) if first else None
+        except (OSError, ValueError):
+            pass
+    cmd = ""
+    if pid:
+        try:
+            cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()[:150]
+        except OSError:
+            pass
+    try:
+        ctx = ctx or owners.Context()
+        who = owners.owner(pid, ctx, cgroup) if pid else owners.owner(0, ctx, cgroup)
+    except Exception:
+        who = "?"
+    return who, pid, cmd
+
+
+def fmt_users(top_io: list[dict], n: int = 5, cmd_len: int = 100) -> list[str]:
+    """One line per IO user: 'read 245.0 MB/s, write 0.0 MB/s on hdd12t-data [owner: ...] pid N: cmd'."""
+    out = []
+    for u in top_io[:n]:
+        pid = f" pid {u['pid']}" if u.get("pid") else ""
+        cmd = f": {u['cmd'][:cmd_len]}" if u.get("cmd") else ""
+        out.append(f"read {u['read_mbs']:.1f} MB/s, write {u['write_mbs']:.1f} MB/s on {u.get('device', '?')} "
+                   f"[owner: {u.get('owner', '?')}]{pid}{cmd}")
+    return out
+
+
+def fmt_disks(disks: list[dict]) -> str:
+    """'hdd12t-data 97% busy (read 245.0 MB/s, write 1.2 MB/s)' joined by '; '."""
+    return "; ".join(f"{d['device']} {d['busy_pct']}% busy (read {d['read_mbs']:.1f} MB/s, write {d['write_mbs']:.1f} MB/s)"
+                     for d in disks)

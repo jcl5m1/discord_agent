@@ -23,6 +23,7 @@ _SESSION = re.compile(r"(?:--resume|--session-id|--session)[ =]([0-9a-f-]{8,})")
 _DOCKER = re.compile(r"docker-([0-9a-f]{64})\.scope")
 _UNIT = re.compile(r"/([^/]+)\.(service|scope)$")
 _AGENT_CLIS = {"claude", "kimi", "muse"}
+_last_containers: dict[str, str] = {}  # the last answer of docker ps
 
 
 def _gib(text: str) -> str:
@@ -37,12 +38,14 @@ class Context:
     """What one sample needs to name owners: container names, agent sessions, heavy jobs, parents."""
 
     def __init__(self) -> None:
-        self.containers: dict[str, str] = {}
+        global _last_containers
+        self.containers: dict[str, str] = dict(_last_containers)  # if docker does not answer (a disk stall)
         if shutil.which("docker"):
             try:
                 out = subprocess.run(["docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"],
                                      capture_output=True, text=True, timeout=10).stdout
                 self.containers = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+                _last_containers = self.containers
             except (OSError, subprocess.TimeoutExpired):
                 pass
         self.sessions: dict[str, str] = {}  # agent session id -> instance name
@@ -100,8 +103,9 @@ def _agent_of(pid: int, ctx: Context) -> str | None:
     return name
 
 
-def owner(pid: int, ctx: Context) -> str:
-    cg = _cgroup(pid)
+def owner(pid: int, ctx: Context, cg: str | None = None) -> str:
+    """The owner of a process, or of a cgroup path (cg; pid 0 if no process is known)."""
+    cg = cg if cg is not None else _cgroup(pid)
     m = _DOCKER.search(cg)
     if m:
         name = f"container {ctx.containers.get(m.group(1), m.group(1)[:12])}"
@@ -117,7 +121,7 @@ def owner(pid: int, ctx: Context) -> str:
     if unit.startswith("heavy-"):
         cls = unit[len("heavy-"):].rsplit("-", 1)[0] or "?"  # heavy-<class>-<pid>; a class may have hyphens
         return f"heavy {cls} job of {ctx.heavy.get(unit, '?')}"
-    agent = _agent_of(pid, ctx)
+    agent = _agent_of(pid, ctx) if pid > 0 else None
     if unit and unit != "discord-agent" and not unit.startswith(("session-", "user@", "init")):
         limit = ""
         try:

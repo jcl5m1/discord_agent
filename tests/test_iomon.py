@@ -1,0 +1,134 @@
+"""Disk IO: IO pressure, the top IO users per cgroup (MB/s, owners) and the busy disks; the disk-stall alert.
+
+    .venv/bin/python -m unittest tests.test_iomon
+"""
+
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness import health, iomon, watchdog
+
+CID = "a" * 64
+MB = 1_000_000
+
+
+class IoSamplerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        cg = self.d / "cg"
+        self.container = cg / "system.slice" / f"docker-{CID}.scope"
+        self.user = cg / "user.slice" / "user-1000.slice" / "user@1000.service"
+        for p in (self.container, self.user / "app.slice" / "x.scope", cg / "system.slice" / "empty.service"):
+            p.mkdir(parents=True)
+        (cg / "io.stat").write_text("252:1 rbytes=1 wbytes=1\n")  # the root: never read
+        (cg / "system.slice" / "io.stat").write_text("252:1 rbytes=999999999999 wbytes=0\n")  # a parent: skipped
+        (self.container / "cgroup.procs").write_text("4242\n")
+        (cg / "system.slice" / "empty.service" / "io.stat").write_text("")
+        (self.d / "block" / "sda").mkdir(parents=True)
+        (self.d / "block" / "dm-1").mkdir(parents=True)
+        (self.d / "block" / "loop0").mkdir(parents=True)
+        dev = self.d / "dev"
+        dev.mkdir()
+        dm = self.d / "devices" / "dm-1"
+        (dm / "dm").mkdir(parents=True)
+        (dm / "dm" / "name").write_text("hdd12t-data\n")
+        (dev / "252:1").symlink_to(dm)
+        (self.d / "devices" / "sda").mkdir()
+        (dev / "8:0").symlink_to(self.d / "devices" / "sda")
+        patches = [mock.patch.object(iomon, "CG_ROOT", cg), mock.patch.object(iomon, "SYS_BLOCK", self.d / "block"),
+                   mock.patch.object(iomon, "SYS_DEV", dev), mock.patch.object(iomon, "DISKSTATS", self.d / "diskstats"),
+                   mock.patch.object(iomon, "PSI_PATH", self.d / "io"),
+                   mock.patch.object(iomon, "_under_dm", return_value={"8:3", "8:0"}),
+                   mock.patch.dict(iomon._names, clear=True)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write(self, minio_read, user_read, busy_ms, sectors):
+        (self.container / "io.stat").write_text(f"8:3 rbytes={minio_read} wbytes=0\n"  # under LVM: not counted twice
+                                                f"252:1 rbytes={minio_read} wbytes={minio_read // 2450} rios=1\n")
+        (self.user / "io.stat").write_text(f"252:1 rbytes={user_read} wbytes=0\n")
+        (self.d / "diskstats").write_text(
+            f"   8       0 sda 1 0 {sectors} 0 1 0 0 0 0 {busy_ms} 0\n"
+            f"   8       3 sda3 1 0 {sectors} 0 1 0 0 0 0 {busy_ms} 0\n"
+            f" 252       1 dm-1 1 0 {sectors} 0 1 0 0 0 0 {busy_ms} 0\n"
+            f"   7       0 loop0 1 0 5 0 1 0 0 0 0 5 0\n")
+
+    def test_top_io_users_with_owners_and_busy_disks(self):
+        s = iomon.Sampler()
+        procs = iter([{77: (0, 0), 78: (0, 0)}, {77: (20 * MB, 0), 78: (100, 0)}])
+        clock = iter([100.0, 110.0])
+        with mock.patch.object(iomon, "proc_bytes", side_effect=lambda: next(procs)), \
+                mock.patch.object(iomon, "_cgroup_of", return_value="/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope"), \
+                mock.patch.object(iomon.time, "monotonic", side_effect=lambda: next(clock)):
+            self.write(0, 0, 0, 0)
+            s.sample()
+            self.write(2450 * MB, 20 * MB, 9700, 2470 * MB // 512)
+            s.sample()
+            with mock.patch("harness.owners.owner", side_effect=lambda pid, ctx, cg=None: f"owner of {pid}"), \
+                    mock.patch.object(iomon, "Path", wraps=Path) as P:
+                P.side_effect = lambda p, *a: Path(self.d / "cmd") if str(p).endswith("cmdline") else Path(p, *a)
+                (self.d / "cmd").write_bytes(b"minio\0server\0/data")
+                report = s.report(ctx=object())
+        top = report["top_io"]
+        self.assertEqual(top[0]["read_mbs"], 245.0)
+        self.assertEqual(top[0]["write_mbs"], 0.1)
+        self.assertEqual(top[0]["device"], "hdd12t-data")
+        self.assertEqual((top[0]["pid"], top[0]["owner"]), (4242, "owner of 4242"))
+        self.assertEqual((top[1]["pid"], top[1]["read_mbs"]), (77, 2.0))  # a process of the aggregate user@1000
+        self.assertEqual(len(top), 2)  # the parent system.slice and process 78 (under 1 MB/s) are not listed
+        self.assertEqual([d["device"] for d in report["disks"]], ["sda", "hdd12t-data"])
+        self.assertEqual(report["disks"][0]["busy_pct"], 97)
+        lines = iomon.fmt_users(top)
+        self.assertIn("read 245.0 MB/s, write 0.1 MB/s on hdd12t-data [owner: owner of 4242] pid 4242: minio server /data",
+                      lines[0])
+        self.assertIn("hdd12t-data 97% busy (read 247.0 MB/s", iomon.fmt_disks(report["disks"]))
+
+    def test_unreadable_and_vanished_files_are_quiet(self):
+        s = iomon.Sampler()
+        s.sample()  # no io.stat of the leaves, no diskstats
+        s.sample()
+        self.assertEqual(s.rates(), ([], []))
+        self.assertEqual(iomon.psi(), (None, None))
+        (self.d / "io").write_text("some avg10=95.10 avg60=90 avg300=40 total=1\nfull avg10=88.00 avg60=1 avg300=1 total=1\n")
+        self.assertEqual(iomon.psi(), (95.1, 88.0))
+
+
+class DiskStallAlertTests(unittest.TestCase):
+    STATE = {"level": "critical", "cause": "io", "reasons": ["disk stall: tasks waited for disk IO 95% of the time"],
+             "top_mem": [], "actions": [], "disks": [{"device": "hdd12t-data", "busy_pct": 97, "read_mbs": 245.0,
+                                                      "write_mbs": 1.0}],
+             "top_io": [{"read_mbs": 245.0, "write_mbs": 0.0, "device": "hdd12t-data", "pid": 4242, "cmd": "minio",
+                         "owner": "container placeframe-minio-1"}]}
+
+    def check(self, prev, state):
+        with mock.patch.object(health, "read_state", return_value={**state, "ts": time.time()}), \
+                mock.patch.object(watchdog, "_post_all") as post, \
+                mock.patch.object(watchdog.config, "HEARTBEAT_PATH", Path("/nonexistent")):
+            return watchdog._check_health(prev, time.time()), post
+
+    def test_disk_stall_alert_names_the_io_users(self):
+        key, post = self.check("ok", self.STATE)
+        self.assertEqual(key, "critical:io")
+        text = post.call_args.args[1]
+        self.assertIn("system health critical (disk stall)", text)
+        self.assertIn("hdd12t-data 97% busy", text)
+        self.assertIn("read 245.0 MB/s", text)
+        self.assertIn("placeframe-minio-1", text)
+        self.assertIn("No memory action", text)
+        self.assertNotIn("Top memory", text)
+
+    def test_cause_change_alerts_again_but_not_a_repeat(self):
+        self.assertFalse(self.check("critical:io", self.STATE)[1].called)
+        key, post = self.check("critical:io", {**self.STATE, "cause": "memory", "reasons": ["only 4.0% of RAM available"]})
+        self.assertEqual(key, "critical")
+        self.assertIn("Top memory", post.call_args.args[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

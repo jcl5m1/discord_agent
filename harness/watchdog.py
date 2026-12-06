@@ -107,19 +107,30 @@ def _check_disks(levels: dict[str, str], channels: list[int]) -> None:
 
 
 def _check_health(prev: str, now: float) -> str:
-    """Alert once when system health rises to warn or critical; returns the level now."""
+    """Alert once when system health rises to warn or critical, or its cause changes (a disk stall is
+    "<level>:io"); returns the level now."""
     state = health.read_state()
     if not state or now - state.get("ts", 0) > 300:
         return prev  # the uptime monitor isn't writing it
     level = state.get("level", "ok")
-    if health.LEVELS.index(level) > health.LEVELS.index(prev):
-        top = ", ".join(f"{(p['rss_mib'] + p['swap_mib']) / 1024:.1f} GB `{p['cmd'][:50]}` ({p.get('owner', '?')})"
-                        for p in state.get("top_mem", [])[:3])
+    io = level != "ok" and state.get("cause") == "io"
+    key = f"{level}:io" if io else level
+    up = health.LEVELS.index(level) - health.LEVELS.index(prev.split(":")[0])
+    if up > 0 or (level != "ok" and up == 0 and key != prev):  # rose, or the cause changed (disk / memory)
         acts = "".join(f"\n• {a['text'][:150]}" for a in state.get("actions", [])[-2:]
                        if now - a["ts"] < 600)
         icon = "🔴" if level == "critical" else "🟠"
-        text = (f"{icon} **system health {level}**: {'; '.join(state.get('reasons', []))}. "
-                f"Top memory: {top}." + (f"\nActions taken:{acts}" if acts else "")
+        if io:
+            from . import iomon
+            users = "".join(f"\n• {line}" for line in iomon.fmt_users(state.get("top_io", []), 3, 60))
+            what = (f"Disks: {iomon.fmt_disks(state.get('disks', [])) or '?'}. Top IO users:{users or ' ?'}"
+                    "\nNo memory action (no stop, no restart) while the disk is the cause.")
+        else:
+            what = "Top memory: " + ", ".join(
+                f"{(p['rss_mib'] + p['swap_mib']) / 1024:.1f} GB `{p['cmd'][:50]}` ({p.get('owner', '?')})"
+                for p in state.get("top_mem", [])[:3]) + "."
+        text = (f"{icon} **system health {level}{' (disk stall)' if io else ''}**: "
+                f"{'; '.join(state.get('reasons', []))}. " + what + (f"\nActions taken:{acts}" if acts else "")
                 + "\nThe health agent is told to take preventive measures.")
         try:
             payload = json.loads(config.HEARTBEAT_PATH.read_text())
@@ -127,8 +138,8 @@ def _check_health(prev: str, now: float) -> str:
         except (OSError, ValueError):
             channels = []
         _post_all(channels, text[:1900])
-        log.warning("health %s: %s", level, state.get("reasons"))
-    return level
+        log.warning("health %s: %s", key, state.get("reasons"))
+    return key
 
 
 def main() -> None:

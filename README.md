@@ -703,12 +703,29 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   with MemoryMax, or a heavy job) stays the top user, no other owner grows 1 GB or enters the top 3,
   available RAM does not fall 3 points and swap does not rise 5 points; a reminder still goes every
   `HEALTH_WARN_REPEAT_MIN` (60) min, and the next WARN tells how many were held back.
-- **The monitor acts at `critical`.** It stops the biggest process (at least
-  1 GB) that is safe to stop: SIGTERM, then SIGKILL after 15 s. A process in a
-  Docker container gets `docker restart`. It never stops the agents, the harness,
+- **Disk stall or memory.** A saturated disk also makes tasks wait in page-cache reclaim, so the
+  memory pressure rises while much RAM is free. The monitor reads the IO pressure
+  (`/proc/pressure/io`), the IO of each cgroup (`io.stat`; `/proc/<pid>/io` for the processes under
+  `user@UID.service`) and how busy each disk is (`/proc/diskstats`); it reads no disk
+  (`harness/iomon.py`). When IO PSI some avg10 is at `HEALTH_IO_PSI_PCT` (50%) or more and at least
+  2 x `HEALTH_WARN_PCT` (40%) of RAM is available, the cause is `io`: the reasons say "disk stall",
+  the alert and the health agent's order list the top IO users (MB/s read and write, device, owner,
+  command) and the busy disks, and the health agent asks the owner to stop or limit the job (one large
+  read at a time, under `heavy`, `ionice -c3`). The monitor takes no memory action then (no stop, no
+  restart). Under 2 x `HEALTH_WARN_PCT` available, the cause is memory, as before.
+- **The monitor acts at `critical`** (cause memory). It stops the biggest process (at least
+  1 GB) that is safe to stop: SIGTERM, then SIGKILL after 15 s. It never stops the agents, the harness,
   the desktop, sshd, databases or container daemons. Each action is a
   `health_action` event. `HEALTH_ACTIONS=0` turns this off.
-- **The watchdog alerts** in Discord when the level rises.
+- **Containers.** A process in a Docker container gets `docker restart`, but only if the container
+  grows (512 MiB or more in 5 min). A capped container (memory.max) that is flat is skipped: reclaim at
+  its own cap is not a runaway (the skip names its own memory pressure and how often it hit its cap).
+  The restart runs in a thread, so the monitor keeps sampling. The thread waits up to 60 s for the
+  container to run, then tries `docker start` 3 times over 3 min. Each result is an event
+  (`container_restart`, or `container_down`). If the container still does not run, the monitor posts a
+  loud alert (🛑) with the command to start it (`docker start <name>`).
+- **The watchdog alerts** in Discord when the level rises, or when the cause changes
+  (disk stall / memory).
 
 For the kernel side, install `earlyoom`, and keep enough swap (see the
 README's setup notes, or ask the harness agent for the commands).

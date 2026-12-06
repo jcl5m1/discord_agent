@@ -185,13 +185,15 @@ def _bot_pid() -> set[int]:
 async def run(stop: asyncio.Event, append_event: Callable[..., dict] | None = None) -> None:
     if not sys.platform.startswith("linux") or not config.MEM_MONITOR:
         return
-    from . import health
+    from . import health, iomon
 
     log.info("memmon: recording to %s; health state in %s", DIR, health.STATE_PATH)
     rec = Recorder(append_event)
     actor = health.Actor(append_event)
+    io = iomon.Sampler()
     await asyncio.to_thread(rec.processes)  # a CPU baseline for the first line
-    last_line, level, actions = 0.0, "ok", []
+    await asyncio.to_thread(io.sample)
+    last_line, level, cause, actions = 0.0, "ok", "memory", []
     top_mem: list = []
     top_cpu: list = []
     while not stop.is_set():
@@ -203,23 +205,35 @@ async def run(stop: asyncio.Event, append_event: Callable[..., dict] | None = No
             break
         try:
             avail, swap, some, full = await asyncio.to_thread(_quick)
-            level, reasons = health.classify(avail, swap, some, full)
+            io_some, io_full = iomon.psi()
+            await asyncio.to_thread(io.sample)
+            level, reasons = health.classify(avail, swap, some, full, io_some)
+            cause = health.cause(avail, io_some)
             now = time.time()
             due = now - last_line >= (EVERY if avail >= LOW_PCT else TIGHT_EVERY)
-            if due or level == "critical":
+            if due or (level == "critical" and cause == "memory"):  # a disk stall: no extra /proc walks
                 row = await asyncio.to_thread(rec.sample)
                 top_mem, top_cpu = json.loads(row[6]), json.loads(row[7])
                 await asyncio.to_thread(write, row)
                 rec.events(row)
+                actor.observe(top_mem, now)
                 last_line = now
+            io_report: dict = {}
+            if level != "ok" or (io_some or 0) >= config.HEALTH_IO_PSI_PCT:
+                io_report = await asyncio.to_thread(io.report)
             if level == "critical" and config.HEALTH_ACTIONS:
-                done = await asyncio.to_thread(actor.act, top_mem, _bot_pid())
+                done = await asyncio.to_thread(actor.act, top_mem, _bot_pid(), cause)
                 if done:
                     actions = (actions + [{"ts": now, "text": done}])[-10:]
-            health.write_state({"ts": now, "level": level, "reasons": reasons, "avail_pct": round(avail, 1),
+            for line in actor.drain():  # results of container restarts (verified in a thread)
+                actions = (actions + [{"ts": now, "text": line}])[-10:]
+            health.write_state({"ts": now, "level": level, "cause": cause if level != "ok" else None,
+                                "reasons": reasons, "avail_pct": round(avail, 1),
                                 "swap_used_pct": None if swap is None else round(swap, 1),
-                                "psi_some": some, "psi_full": full, "top_mem": top_mem[:5],
-                                "top_cpu": top_cpu[:5], "actions": actions})
+                                "psi_some": some, "psi_full": full, "io_some": io_some, "io_full": io_full,
+                                "top_mem": top_mem[:5], "top_cpu": top_cpu[:5],
+                                "top_io": io_report.get("top_io", []), "disks": io_report.get("disks", []),
+                                "actions": actions})
         except Exception:
             log.exception("memmon sample failed")
 

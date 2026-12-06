@@ -122,5 +122,145 @@ class TargetTests(unittest.TestCase):
         self.assertEqual([kw["action"] for _, kw in events], ["stop", "kill"])
 
 
+CID = "c" * 64
+CAPPED_FLAT = {"current": 10200, "max": 10240, "max_events": 900, "oom": 0, "psi_full": 35.0}
+
+
+class IoIncidentTests(unittest.TestCase):
+    """12-05: a saturated HDD raised memory PSI full to 32% with 65% of RAM available."""
+
+    def test_disk_stall_is_classified_as_io(self):
+        level, reasons = health.classify(65, 5, 60, 32, io_some=95)
+        self.assertEqual(level, "critical")
+        self.assertEqual(health.cause(65, 95), "io")
+        self.assertIn("disk stall", reasons[0])
+        self.assertIn("95%", reasons[0])
+        self.assertIn("comes from the disk", reasons[0])
+        self.assertEqual(health.classify(65, 5, 60, 32)[1][0][:13], "all tasks sta")  # no IO data: memory
+
+    def test_low_ram_or_low_io_is_memory(self):
+        self.assertEqual(health.cause(4, 95), "memory")  # real memory critical, even with the disk busy
+        self.assertEqual(health.cause(30, 95), "memory")  # under 2 x HEALTH_WARN_PCT
+        self.assertEqual(health.cause(65, 30), "memory")
+        self.assertNotIn("disk stall", health.classify(4, 90, 60, 40, io_some=95)[1][0])
+
+    def test_no_action_while_the_cause_is_io(self):
+        events = []
+        actor = health.Actor(lambda ev, **kw: events.append((ev, kw)), alert=mock.Mock())
+        top = [{"pid": 4242, "rss_mib": 9000, "swap_mib": 0, "cmd": "localizer",
+                "owner": "container placeframe-localizer-cuda-1 (MemoryMax 10G)"}]
+        with mock.patch.object(health.subprocess, "run") as run, mock.patch.object(health.os, "kill") as kill, \
+                mock.patch.object(health.threading, "Thread") as thread:
+            self.assertIn("disk stall", actor.act(top, cause="io"))
+            self.assertIsNone(actor.act(top, cause="io"))  # noted once
+            run.assert_not_called()
+            kill.assert_not_called()
+            thread.assert_not_called()
+        self.assertEqual(events[0][1]["cause"], "io")
+
+    def test_real_low_memory_still_acts(self):
+        actor = health.Actor(alert=mock.Mock())
+        top = [{"pid": 4242, "rss_mib": 9000, "swap_mib": 0, "cmd": "python leak.py", "owner": "agent a"}]
+        with mock.patch.object(health, "protected", return_value=False), \
+                mock.patch.object(health, "_uid", return_value=os.getuid()), \
+                mock.patch.object(health.os, "kill") as kill:
+            self.assertIn("stop pid 4242", actor.act(top, cause=health.cause(4, 95)))
+        kill.assert_called_once()
+
+
+class ContainerTests(unittest.TestCase):
+    TOP = [{"pid": 4242, "rss_mib": 9000, "swap_mib": 0, "cmd": "localizer",
+            "owner": "container placeframe-localizer-cuda-1 (MemoryMax 10G)"}]
+
+    def setUp(self):
+        for name in ("VERIFY_S", "START_VERIFY_S"):
+            p = mock.patch.object(health, name, 0)
+            p.start()
+            self.addCleanup(p.stop)
+        self.events, self.alert = [], mock.Mock()
+        self.actor = health.Actor(lambda ev, **kw: self.events.append((ev, kw)), alert=self.alert, sleep=lambda s: None)
+
+    def patches(self, mem):
+        ps = [mock.patch.object(health, "container_of", return_value=CID),
+              mock.patch.object(health, "container_memory", side_effect=lambda cid: dict(mem)),
+              mock.patch.object(health, "protected", return_value=False),
+              mock.patch.object(health, "_uid", return_value=0),
+              mock.patch.object(health.shutil, "which", return_value="/usr/bin/docker")]
+        for p in ps:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_flat_capped_container_is_skipped(self):
+        self.patches(CAPPED_FLAT)
+        for t in (1000.0, 1060.0, 1120.0):
+            self.actor.observe(self.TOP, t)
+        with mock.patch.object(health.threading, "Thread") as thread, \
+                mock.patch.object(health.time, "time", return_value=1130.0):
+            line = self.actor.act(self.TOP)
+            self.assertIsNone(self.actor.act(self.TOP))  # the skip is noted at most each 5 min
+        thread.assert_not_called()
+        self.assertIn("no target", line)
+        self.assertIn("capped container", line)
+        self.assertIn("not a runaway", line)
+
+    def test_growing_container_is_restarted_in_a_thread(self):
+        mem = dict(CAPPED_FLAT, current=6000)
+        self.patches(mem)
+        self.actor.observe(self.TOP, 1000.0)
+        mem["current"] = 9000
+        with mock.patch.object(health.threading, "Thread") as thread, \
+                mock.patch.object(health.time, "time", return_value=1060.0):
+            line = self.actor.act(self.TOP)
+        self.assertIn("restart container", line)
+        self.assertIn("verified in the background", line)
+        kwargs = thread.call_args.kwargs
+        self.assertEqual(kwargs["args"], (CID, "placeframe-localizer-cuda-1"))
+        thread.return_value.start.assert_called_once()
+        self.assertIn("a restart is in progress", self.actor.container_skip(CID))
+
+    def test_restart_timeout_then_start_is_retried_until_it_runs(self):
+        calls, states = [], iter(["exited", "exited", "exited", "exited", "running"])
+        docker = lambda *a, timeout: calls.append(a[0]) or (  # noqa: E731
+            "Command '['docker', 'restart']' timed out after 60 seconds" if a[0] == "restart"
+            else "Error response from daemon: busy" if len(calls) == 2 else "ok")
+        with mock.patch.object(health, "_docker", side_effect=docker), \
+                mock.patch.object(health, "docker_state", side_effect=lambda cid: next(states)):
+            self.assertTrue(self.actor.restart_container(CID, "placeframe-localizer-cuda-1"))
+        self.assertEqual(calls, ["restart", "start", "start"])
+        self.alert.assert_not_called()
+        self.assertEqual(self.events[-1][0], "container_restart")
+        self.assertEqual(self.events[-1][1]["starts"], 2)
+        self.assertIn("running after 2 docker start", self.actor.drain()[0])
+        self.assertNotIn(CID, self.actor.restarting)
+
+    def test_start_fails_then_a_loud_alert(self):
+        with mock.patch.object(health, "_docker", side_effect=lambda *a, timeout: "ok" if a[0] == "restart"
+                               else "Error response from daemon: no space"), \
+                mock.patch.object(health, "docker_state", return_value="exited"):
+            self.assertFalse(self.actor.restart_container(CID, "placeframe-localizer-cuda-1"))
+        text = self.alert.call_args.args[0]
+        self.assertIn("placeframe-localizer-cuda-1", text)
+        self.assertIn("`docker start placeframe-localizer-cuda-1`", text)
+        self.assertIn("failed 3 times", text)
+        self.assertEqual(self.events[-1][0], "container_down")
+        self.assertIn("NOT running", self.actor.drain()[0])
+
+    def test_container_memory_reads_its_own_cgroup(self):
+        with tempfile.TemporaryDirectory() as d:
+            cg = Path(d, "system.slice", f"docker-{CID}.scope")
+            cg.mkdir(parents=True)
+            (cg / "memory.current").write_text(str(10 << 30))
+            (cg / "memory.max").write_text(str(10 << 30))
+            (cg / "memory.events").write_text("low 0\nhigh 0\nmax 812\noom 0\noom_kill 0\n")
+            (cg / "memory.pressure").write_text("some avg10=60.00 avg60=1 avg300=1 total=1\n"
+                                                "full avg10=35.50 avg60=1 avg300=1 total=1\n")
+            with mock.patch.object(health, "CG_ROOT", Path(d)):
+                self.assertEqual(health.container_memory(CID), {"current": 10240, "max": 10240, "max_events": 812,
+                                                                "oom": 0, "psi_full": 35.5})
+                (cg / "memory.max").write_text("max\n")
+                self.assertIsNone(health.container_memory(CID)["max"])
+                self.assertEqual(health.container_memory("d" * 64)["current"], None)  # vanished: quiet
+
+
 if __name__ == "__main__":
     unittest.main()

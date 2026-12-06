@@ -213,6 +213,9 @@ HEALTH_WARN_PCT: float = float(os.environ.get("HEALTH_WARN_PCT", "20"))  # avail
 HEALTH_CRIT_PCT: float = float(os.environ.get("HEALTH_CRIT_PCT", "6"))  # available RAM % for `critical`
 # Minutes between WARN turns while one capped owner is the top user and nothing else changes (health.repeat_hold).
 HEALTH_WARN_REPEAT_MIN: float = float(os.environ.get("HEALTH_WARN_REPEAT_MIN", "60"))
+# IO pressure (PSI some avg10, %) that makes a memory stall a disk stall, while RAM is plentiful
+# (MemAvailable at 2 x HEALTH_WARN_PCT or more): then no memory action (health.cause).
+HEALTH_IO_PSI_PCT: float = float(os.environ.get("HEALTH_IO_PSI_PCT", "50"))
 HEALTH_ACTIONS: bool = os.environ.get("HEALTH_ACTIONS", "1").lower() not in ("0", "false", "no", "off")
 HEALTH_AGENT: str = os.environ.get("HEALTH_AGENT", "")  # instance name; default: the one in the harness repo
 # heavy (bin/heavy): machine-wide slots per job class, and the default memory limit of a job.
