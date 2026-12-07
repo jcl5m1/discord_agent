@@ -805,6 +805,10 @@ heavy status          # who holds which slots; is the gate open
   containers labelled `heavy.unit=$HEAVY_UNIT`; the uptime monitor sweeps up what a
   hard-killed heavy left.
 - **Log:** `data/heavy/jobs.jsonl` (who, class, command, wait, peak memory, exit code).
+- **Gradle:** a `gradle`/`gradlew` command (also a simple `sh -c "./gradlew ..."`) gets
+  `--no-daemon -Pkotlin.compiler.execution.strategy=in-process`. Then the build and the Kotlin
+  compiler run in the job's scope, not in a Gradle or Kotlin daemon that runs outside the limit and
+  stays after the job. A choice already in the command, `GRADLE_OPTS` or `ORG_GRADLE_PROJECT_*` is kept.
 
 ### GPU watch (automatic reboot for a lost GPU)
 

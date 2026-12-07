@@ -281,6 +281,55 @@ class WaitForHoldTests(unittest.TestCase):
         self.assertGreaterEqual(ticks[0], 3)
 
 
+class GradleTests(unittest.TestCase):
+    """gradle_cmd(): Gradle runs without a daemon and Kotlin compiles in process, unless the user chose."""
+    FLAGS = ["--no-daemon", "-Pkotlin.compiler.execution.strategy=in-process"]
+
+    def test_gradlew_gets_the_flags(self):
+        for exe in ("./gradlew", "/opt/gradle/bin/gradle", "gradlew.bat"):
+            self.assertEqual(heavy.gradle_cmd([exe, ":app:testDebugUnitTest"], {}),
+                             [exe, ":app:testDebugUnitTest", *self.FLAGS])
+
+    def test_other_commands_unchanged(self):
+        for cmd in (["ffmpeg", "-i", "gradlew"], ["python3", "build.py"], ["sh", "-c", "make all"],
+                    ["sh", "-c", "cd app && ./gradlew test"], []):
+            self.assertEqual(heavy.gradle_cmd(cmd, {}), cmd)
+
+    def test_sh_c_simple_gradle_string(self):
+        self.assertEqual(heavy.gradle_cmd(["bash", "-c", "./gradlew test --info"], {}),
+                         ["bash", "-c", "./gradlew test --info " + " ".join(self.FLAGS)])
+
+    def test_explicit_choice_in_argv_kept(self):
+        self.assertEqual(heavy.gradle_cmd(["./gradlew", "--daemon", "build"], {}),
+                         ["./gradlew", "--daemon", "build", self.FLAGS[1]])
+        cmd = ["./gradlew", "build", "-Pkotlin.compiler.execution.strategy=daemon"]
+        self.assertEqual(heavy.gradle_cmd(cmd, {}), [*cmd, "--no-daemon"])
+        cmd = ["./gradlew", "--no-daemon", "-Pkotlin.compiler.execution.strategy=out-of-process"]
+        self.assertEqual(heavy.gradle_cmd(cmd, {}), cmd)
+
+    def test_explicit_choice_in_env_kept(self):
+        env = {"GRADLE_OPTS": "-Xmx2g -Dorg.gradle.daemon=true",
+               "ORG_GRADLE_PROJECT_kotlin.compiler.execution.strategy": "daemon"}
+        self.assertEqual(heavy.gradle_cmd(["./gradlew", "build"], env), ["./gradlew", "build"])
+
+    def test_run_passes_the_flags_to_the_scope(self):
+        started = []
+
+        def popen(args, **kw):
+            started.append(args)
+            return mock.Mock(wait=mock.Mock(return_value=0), poll=mock.Mock(return_value=0), pid=1)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(heavy, "DIR", Path(tmp)), mock.patch.object(heavy, "LOG", Path(tmp) / "j.jsonl"), \
+                mock.patch.object(config, "DATA_DIR", Path(tmp)), mock.patch.object(heavy, "sweep", return_value=[]), \
+                mock.patch.object(heavy, "room", return_value=None), \
+                mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit"), \
+                mock.patch.dict(os.environ, {"GRADLE_OPTS": ""}):
+            rc = heavy.run("default", ["./gradlew", "assemble"], "1G", "0", None, max_wait=5, force=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(started[0][-4:], ["./gradlew", "assemble", *self.FLAGS])
+
+
 @unittest.skipUnless(HAS_SYSTEMD, "needs a systemd user session")
 class RunTests(unittest.TestCase):
     def heavy(self, *args, **kw):

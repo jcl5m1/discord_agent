@@ -37,6 +37,10 @@ Every agent on the machine shares it, so jobs stop colliding:
   input files (--input PATH, repeatable, and the command's arguments that are existing files) with
   size, mtime and id = sha1(size + first MiB)[:16], so the same input processed twice is visible;
   a directory gives its file count and bytes (first 10000 files).
+- Gradle: a gradle/gradlew command gets --no-daemon and -Pkotlin.compiler.execution.strategy=in-process,
+  so the build and the Kotlin compiler run in the scope (an already running Gradle or Kotlin daemon would
+  do the work outside the limit and stay after the job). An explicit choice in the command or the
+  environment is kept. See gradle_cmd().
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 2 for a usage error.
 """
@@ -50,6 +54,7 @@ import json
 import os
 import re
 import signal
+import shlex
 import shutil
 import subprocess
 import sys
@@ -518,6 +523,59 @@ def _log(rec: dict) -> None:
         pass
 
 
+GRADLE_NAMES = {"gradle", "gradlew", "gradlew.bat"}
+KOTLIN_STRATEGY = "kotlin.compiler.execution.strategy"
+DAEMON_FLAGS = ("--daemon", "--no-daemon")
+
+
+def _is_gradle(word: str) -> bool:
+    return os.path.basename(word) in GRADLE_NAMES
+
+
+def _gradle_flags(args: list[str], env: dict) -> list[str]:
+    """The flags to add to a gradle command line with these arguments, if the user chose nothing."""
+    opts = " ".join(env.get(k, "") for k in ("GRADLE_OPTS", "JAVA_OPTS"))
+    props = " ".join(k for k in env if k.startswith("ORG_GRADLE_PROJECT_"))
+    add = []
+    if not any(a in DAEMON_FLAGS or a.startswith("-Dorg.gradle.daemon") for a in args) \
+            and "org.gradle.daemon" not in opts:
+        add.append("--no-daemon")
+    if not any(KOTLIN_STRATEGY in a for a in args) and KOTLIN_STRATEGY not in opts + " " + props:
+        add.append(f"-P{KOTLIN_STRATEGY}=in-process")
+    return add
+
+
+def gradle_cmd(cmd: list[str], env: dict) -> list[str]:
+    """Make a Gradle command run its build and the Kotlin compiler in the job's own processes.
+
+    Gradle normally gives the build to a daemon that stays for 3 h, and the Kotlin plugin compiles in a
+    Kotlin daemon. If one is already running (started outside heavy), the work and its memory go to that
+    process, outside this job's scope and limit. --no-daemon makes Gradle run the build in this command
+    (or in a single-use child that ends with the build). kotlin.compiler.execution.strategy is a Gradle
+    property of the Kotlin Gradle plugin (not a JVM system property), so it is given with -P; with
+    "in-process" the compiler runs in the Gradle build process. A choice already in the arguments or in
+    GRADLE_OPTS / JAVA_OPTS / ORG_GRADLE_PROJECT_* is kept. "sh -c" / "bash -c" with one simple
+    gradle command (no shell operators) gets the same flags; other commands are unchanged.
+    """
+    if not cmd:
+        return cmd
+    if _is_gradle(cmd[0]):
+        return [*cmd, *_gradle_flags(cmd[1:], env)]
+    if os.path.basename(cmd[0]) in ("sh", "bash") and len(cmd) >= 3 and cmd[1] == "-c":
+        script = cmd[2]
+        if re.search(r"[;&|<>`$()\n]", script):
+            return cmd
+        try:
+            words = shlex.split(script)
+        except ValueError:
+            return cmd
+        if words and _is_gradle(words[0]):
+            add = _gradle_flags(words[1:], env)
+            if add:
+                return [cmd[0], cmd[1], script.rstrip() + " " + " ".join(add), *cmd[3:]]
+    return cmd
+
+
 def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_wait: float,
         force: bool, name: str = "", given_inputs: list[str] | None = None) -> int:
     cls = _cls(cls)
@@ -569,6 +627,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
 
     rc, use, ctrs = 1, {}, {}
     ins = inputs(cmd, given_inputs or [])
+    cmd = gradle_cmd(cmd, env)
     proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit,
                              *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
 
