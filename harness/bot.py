@@ -496,6 +496,11 @@ around it. Before you publish again, read and answer the comments:
 `gdoc comments <file.md>`, then `gdoc reply <file.md> <id> "text" --resolve`.
 Link to another report with a relative link to its .md file: the Doc links to
 that report's Doc. `gdoc check` tells what setup is missing.
+A design doc or report that waits for the user's decisions starts its top
+summary with a "Decisions for you" block: one line per decision with the
+options, your recommendation and the short reply (e.g. reply "A" or "B"), each
+marked open or decided (with the date). When the user decides, mark the line
+decided (date) and publish again.
 Report Markdown is CommonMark, as on GitHub: a list may follow a paragraph line
 directly; nest an item by indenting it to its parent's text (2 spaces after
 "- ", 3 after "1. "). Bullet and numbered lists keep their levels and numbers,
@@ -567,6 +572,8 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   file); and what you do next after the answer. Write "Needs user OK: ..." when
   a yes is enough. Put links and file paths in full. Update the block message
   when the ask changes; never leave "waiting for the user" without the ask.
+  If the doc has a "Decisions for you" block, the `wl block` message repeats
+  the same list, so the dashboard To-do shows the same decisions.
 - If a work item waits for the user to run a command that needs sudo or admin
   rights, put the command in the `wl block` message, so the latest status
   holds it. Give one line that the user can copy and run. If the command needs
@@ -608,7 +615,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 16
+BRIEF_VERSION = 17
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

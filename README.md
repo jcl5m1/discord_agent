@@ -906,6 +906,13 @@ PATH). The onboarding tells them the rules:
   every feature to a scratch Doc, checks each block through the Docs API, both
   for a new Doc and for an in-place update, and deletes the Doc (needs the
   setup below and network; not part of the unit tests).
+- **Decisions for you:** a design doc or report that waits for the user's
+  decisions starts its top summary with a "Decisions for you" block: one line
+  per decision with the options, the recommendation and the short reply (e.g.
+  reply "A" or "B"), each marked open or decided (with the date). The `wl block`
+  message repeats the same list, so the dashboard To-do shows the same
+  decisions. When the user decides, the agent marks the line decided (date)
+  and publishes again.
 - **Comments:** `gdoc comments <file.md>` lists the open threads with the text
   they are on; `gdoc reply <file.md> <id> "text" --resolve` answers one.
 - **Differences:** `gdoc diff <file.md>` prints what a publish would still

@@ -316,6 +316,13 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(inst.worklog_briefed)
         self.assertEqual(inst.fallback_handoff, "keep this handoff")
 
+    def test_brief_asks_for_decisions_for_you_block(self):
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 17)
+        self.assertIn('"Decisions for you" block', bot._HARNESS_BRIEF)
+        worklog_brief = bot._WORKLOG_BRIEF.format(worker="w")
+        self.assertIn('"Decisions for you" block', worklog_brief)
+        self.assertIn("repeats\n  the same list", worklog_brief)
+
     async def test_sticky_fallback_consumes_cutoff_prompt_once_and_keeps_gate(self):
         now = time.time()
         inst = self.instance(secondary_session_id="kimi-session")
