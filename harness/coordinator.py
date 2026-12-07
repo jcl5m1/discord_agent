@@ -235,7 +235,10 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
     for t in state.tasks.values():
         if t.status == "claimed":
             busy_files |= service._file_set(t.files)
-    order = sorted((a for a in mine.values() if candidate(a, after)),
+    # An agent in focus (harness/focus.py) talks with the user: it gets no new work.
+    focus_of = getattr(service, "focus_of", None)
+    order = sorted((a for a in mine.values()
+                    if candidate(a, after) and not (focus_of and focus_of(a.worker, now))),
                    key=lambda a: (not a.background_ok, -(a.idle or 0), a.worker))
     used: set[str] = set()
     assign: list[tuple[AgentStatus, object]] = []

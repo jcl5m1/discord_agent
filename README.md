@@ -272,6 +272,20 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
   Only if an agent hasn't stopped within `INTERRUPT_GRACE` seconds is it killed,
   with every command it started. Background servers started detached
   (`setsid nohup … &`) keep running.
+- **Focus: the agent answers you first about one work item** (harness/focus.py).
+  Start it with `/focus <work item> [minutes]` in the agent's channel, the dashboard
+  button **Talk to <agent> now** on a work item (it also sends the reply text), or
+  `wl focus <agent> <N> [--minutes M]`. While the focus is on, your messages to that
+  agent start with "[The user asks you about #N: answer now; ...]" and go into its
+  running turn at once; its other worklog mail, offers, dispatches and check-in
+  reminders wait in `data/focus_held.json` (its claims get the heartbeat), and the
+  coordinator gives it no new work. The agent gets one focus prompt; its channel gets
+  one line "🎯 focus on #N for <you> until HH:MM". It ends with `/focus off`, the
+  dashboard **End focus**, `wl focus <agent> off`, or `FOCUS_IDLE_MIN` (30) minutes
+  (or M) after your last message to the agent; then the held messages are delivered.
+  When the agent is in one tool call for more than a minute, the dashboard says so and
+  offers **Interrupt and answer** (`wl interrupt <agent>`); the harness never
+  interrupts by itself.
 - Editing or deleting a message works the way you'd expect. A message still
   waiting its turn (✏️ = edit received) is sent with its latest text, or dropped
   if you delete it. If the agent already has the message, an edit queues a

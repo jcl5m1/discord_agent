@@ -7,7 +7,7 @@ import re
 import time
 from pathlib import Path
 
-from . import config, update_queue
+from . import config, focus as focus_mod, update_queue
 from .worklog import PERSON_RE, TEXT_MAX, Worklog
 
 HISTORY_LIMIT = 100
@@ -231,6 +231,24 @@ def file_response(state: Worklog, machine: str, query) -> tuple[int, dict, objec
     }, path
 
 
+def focus_agent(state: Worklog, task) -> str:
+    """The top-level agent that "Talk to <agent> now" on this work item focuses: its owner, else
+    the agent of its latest claim, check-in, done, block or release note, else its creator."""
+    agent = ""
+    if task.owner and not PERSON_RE.match(task.owner):
+        agent = task.owner
+    else:
+        for _, by, note in reversed(task.notes):
+            if by in state.workers and not PERSON_RE.match(by) and re.match(
+                    r"\[(check-in|done|blocked|dropped|released)\]", note):
+                agent = by
+                break
+        else:
+            if task.created_by in state.workers and not PERSON_RE.match(task.created_by):
+                agent = task.created_by
+    return agent.split("/")[0]
+
+
 def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
     generated_at = time.time() if now is None else now
     threads: dict[int, list[dict]] = {}
@@ -264,6 +282,7 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
             "after": sorted(task.after),
             "notes": [_entry(note) for note in task.notes],
             "thread": threads.get(task.num, []),
+            "focus_agent": focus_agent(state, task),
         })
     workers = [{
         "name": worker.name,
@@ -294,6 +313,11 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
         "history": [_entry(item) for item in state.history[-HISTORY_LIMIT:]],
         # A queued harness update on this machine (harness/update_queue.py), or "".
         "update": update_queue.status_line(update_queue.load()),
+        # Agents in focus (harness/focus.py): agent -> {"task", "by", "since", "until"}.
+        "focus": {agent: {k: f[k] for k in ("task", "by", "since", "until")}
+                  for agent, f in sorted(state.focus.items()) if f["until"] > generated_at},
+        # This machine's running turns: agent -> {"turn_since", "tool_since", "background"}.
+        "activity": focus_mod.read_activity(),
     }
 
 
@@ -1186,12 +1210,85 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     } else if (quick && QUICK[quick.answer]) {
       buttons.push(quickButton(task.num, task.owner, quick.answer, null));
     }
+    if (!finished && task.focus_agent) buttons.push(...focusControls(task, f, status));
     buttons.push(status);
     if (!finished) buttons.push(dropButton(task, status));
     f.actions.replaceChildren(...buttons);
     f.submit = submit;
     f.status = status;
     return f.form;
+  }
+
+  // Focus (harness/focus.py): the agent answers the user first about this work item.
+  function focusOf(num) {
+    const all = (currentState && currentState.focus) || {};
+    for (const agent of Object.keys(all)) if (all[agent].task === num) return Object.assign({agent: agent}, all[agent]);
+    return null;
+  }
+
+  function activityOf(agent) {
+    return ((currentState && currentState.activity) || {})[agent] || null;
+  }
+
+  function clock(seconds) {
+    return new Date(Number(seconds) * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+  }
+
+  async function focusPost(fields, status, done) {
+    try {
+      const response = await fetch('focus' + window.location.search, {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(fields)
+      });
+      const data = await readJson(response);
+      if (!response.ok || !data.ok) throw new Error(data.text || ('HTTP ' + response.status));
+      status.textContent = data.text || done;
+      status.className = 'reply-status success';
+    } catch (error) {
+      status.textContent = 'Failed: ' + (error instanceof Error ? error.message : String(error));
+      status.className = 'reply-status error';
+    }
+    await refresh();
+  }
+
+  function focusControls(task, f, status) {
+    const agent = task.focus_agent;
+    const out = [];
+    const focus = focusOf(task.num);
+    if (focus && focus.agent === agent) {
+      out.push(node('span', 'reply-status success', '🎯 ' + agent + ' answers ' + focus.by + ' first, since ' +
+        clock(focus.since) + ', until ' + clock(focus.until)));
+      const end = node('button', 'reply-submit', 'End focus');
+      end.type = 'button';
+      end.title = agent + ' goes back to its other work; held worklog messages are delivered';
+      end.addEventListener('click', () => void focusPost({agent: agent, off: true}, status, 'Focus ended.'));
+      out.push(end);
+    } else if (!replyPending.has(task.num)) {
+      const talk = node('button', 'reply-submit', 'Talk to ' + agent + ' now');
+      talk.type = 'button';
+      talk.title = 'Send the reply, and ' + agent + ' answers you first about #' + task.num +
+        ': its other worklog messages and new work wait until the focus ends (30 min after your last message)';
+      talk.disabled = overLimit(f.textarea.value);
+      talk.addEventListener('click', () => {
+        if (f.textarea.value.trim()) void sendReply(task, f, true);
+        else void focusPost({agent: agent, task: task.num}, status, 'Focus started.');
+      });
+      out.push(talk);
+    }
+    const act = activityOf(agent);
+    if (act && act.tool_since && Date.now() / 1000 - act.tool_since > 60) {
+      out.push(node('span', 'reply-status', agent + ' is busy in a tool call since ' + clock(act.tool_since) +
+        ': it reads your message when the call ends.'));
+      const stop = node('button', 'drop-task', 'Interrupt and answer');
+      stop.type = 'button';
+      stop.title = 'Stop the running turn of ' + agent + ' (the session is kept), so it reads your message now';
+      stop.addEventListener('click', () => {
+        if (window.confirm('Interrupt the running turn of ' + agent + '? The session is kept.')) {
+          void focusPost({agent: agent, interrupt: true}, status, 'Interrupted.');
+        }
+      });
+      out.push(stop);
+    }
+    return out;
   }
 
   function dropButton(task, status) {
@@ -1244,7 +1341,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return task.owner ? 'Sending to the assigned agent…' : 'Saving the comment on the work item…';
   }
 
-  async function sendReply(task, f) {
+  async function sendReply(task, f, focus) {
     task = findTask(task.num) || task;  // the form is made once: use the latest state, not the first task
     const num = task.num;
     const text = f.textarea.value.trim();
@@ -1270,7 +1367,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const response = await fetch('reply' + window.location.search, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({task: num, text: text})
+        body: JSON.stringify(focus ? {task: num, text: text, focus: true} : {task: num, text: text})
       });
       const data = await readJson(response);
       if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
@@ -1318,7 +1415,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   function taskNode(task) {
     const sig = JSON.stringify([task, todoItem(task.num), replyFeedback.get(task.num) || null,
-      replyPending.has(task.num), dropPending.has(task.num)]);
+      replyPending.has(task.num), dropPending.has(task.num), focusOf(task.num), activityOf(task.focus_agent)]);
     let t = taskEls.get(task.num);
     if (t && t.sig === sig) return t.el;
     if (!t) {
@@ -1483,6 +1580,18 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         li.title = item.reason;
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
         if (item.command) li.append(copyBlock(item.command));
+        const target = (findTask(item.num) || {}).focus_agent;
+        if (target) {
+          const talk = node('button', 'reply-submit', 'Talk to ' + target + ' now');
+          talk.type = 'button';
+          talk.title = 'Open #' + item.num + ' and its reply box; send with "Talk to ' + target + ' now"';
+          talk.addEventListener('click', () => {
+            showTask(item.num);
+            const f = replyForms.get(item.num);
+            if (f) f.textarea.focus();
+          });
+          li.append(talk);
+        }
         if (item.answered) {
           // The user acted: show that (and the agent's answer) instead of the buttons again.
           const done = node('div', 'todo-answered');
@@ -2091,7 +2200,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function renderWorkers(workers) {
-    if (!changed('workers', workers)) return;
+    if (!changed('workers', [workers, (currentState && currentState.focus) || {}])) return;
     const container = document.getElementById('workers');
     container.replaceChildren();
     document.getElementById('worker-count').textContent = String(workers.length);
@@ -2104,6 +2213,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       item.append(node('div', 'worker-name', worker.name));
       item.append(node('div', 'item-meta', (worker.machine || 'Unknown machine') + ' · Seen ' + formatTime(worker.seen)));
       if (worker.desc) item.append(node('p', 'worker-desc', worker.desc));
+      const focus = ((currentState && currentState.focus) || {})[worker.name];
+      if (focus) item.append(node('p', 'worker-desc', '🎯 focus on #' + focus.task + ' for ' + focus.by +
+        ' until ' + clock(focus.until)));
       if (worker.topics && worker.topics.length) {
         const tags = node('div', 'tags');
         worker.topics.forEach(topic => tags.append(node('span', 'tag', topic)));

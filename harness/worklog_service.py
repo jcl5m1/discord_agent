@@ -92,6 +92,8 @@ class WorklogService:
         report: Callable[[str], Awaitable[None]] | None = None,
         hold_work: Callable[[], bool] | None = None,
         on_update_cancel: Callable[[str], Awaitable[str]] | None = None,
+        on_focus: Callable[[dict], Awaitable[None]] | None = None,
+        on_interrupt: Callable[[str, str], str] | None = None,
     ):
         """deliver(worker, sender, text) hands a message to that worker's agent;
         notify(worker, text) posts a line in that worker's Discord channel;
@@ -104,7 +106,11 @@ class WorklogService:
         tells the health agent about work items the assignment rule could not place.
         hold_work() is true while a harness update is pending (update_queue): no dispatches
         and no offers then; check-in reminders and releases go on. on_update_cancel(who)
-        drops this machine's queued update (`wl update --cancel`) and returns the answer."""
+        drops this machine's queued update (`wl update --cancel`) and returns the answer.
+        on_focus(event) runs for each new "focus" event (harness/focus.py); on_interrupt(agent,
+        who) stops that agent's running turn (`wl interrupt`, the dashboard) and returns the answer."""
+        self.on_focus = on_focus
+        self.on_interrupt = on_interrupt
         self.hold_work = hold_work
         self.on_update_cancel = on_update_cancel
         self.agents = agents
@@ -291,6 +297,8 @@ class WorklogService:
             await self._side_effects(ev, self.state.messages[before:])
             if ev.get("op") == "update":
                 self._start_update(msg.id)
+            if ev.get("op") == "focus" and self.on_focus is not None:
+                asyncio.get_running_loop().create_task(self.on_focus(ev))
 
     # ------------------------------------------------------------- /update all
     def _start_update(self, req: int) -> None:
@@ -406,6 +414,10 @@ class WorklogService:
         me = self.client.user.id if self.client.user else 0
         return {w.name for w in self.state.workers.values() if w.bot == me}
 
+    def focus_of(self, worker: str, now: float | None = None) -> dict | None:
+        """The focus of this agent (or of its parent agent) now, or None (harness/focus.py)."""
+        return self.state.focus_of(worker, time.time() if now is None else now)
+
     def live_workers(self) -> set[str] | None:
         """The worker names of the harness instances on this machine now (None if unknown)."""
         try:
@@ -483,7 +495,7 @@ class WorklogService:
             return []
         idle = []
         for w in sorted(self.my_workers()):
-            if self.state.owned_by(w) or now - self._offered.get(w, 0) < OFFER_GAP:
+            if self.state.owned_by(w) or now - self._offered.get(w, 0) < OFFER_GAP or self.focus_of(w, now):
                 continue
             quiet = self.idle_for(w)
             if quiet is not None and quiet >= OFFER_AFTER:
@@ -672,7 +684,8 @@ class WorklogService:
             for task in self.state.owned_by(worker):
                 age = now - task.checkin_at
                 key = (task.num, task.checkin_at)
-                if age > REMIND_AT and self.active and self.active(worker):
+                # An agent in focus talks with the user: its claims get the heartbeat, not a reminder.
+                if age > REMIND_AT and ((self.active and self.active(worker)) or self.focus_of(worker, now)):
                     if key not in self._active_overdue or age > CHECKIN_EVERY:
                         await self.post({
                             "op": "checkin", "by": worker, "task": task.num,
@@ -772,6 +785,8 @@ class WorklogService:
             return web.json_response({"ok": ok, "text": outcome, "thread": None},
                                      status=200 if ok else 409,
                                      headers={"Cache-Control": "no-store"})
+        if body.get("focus") is True and (agent := self.focus_agent(task)):
+            await self.run(["focus", agent, str(num)], user)
         ok, outcome = await self.run(["send", task.owner, text, "--task", str(num)], user)
         latest = next((m for m in reversed(self.state.messages)
                        if m.task == num and m.sender == user), None)
@@ -785,6 +800,38 @@ class WorklogService:
             status=200 if ok else 409,
             headers={"Cache-Control": "no-store"},
         )
+
+    def focus_agent(self, task) -> str:
+        """The top-level agent a dashboard focus on this work item goes to."""
+        agent = task.owner if task.owner and not PERSON_RE.match(task.owner) else self._last_owner(task)
+        return agent.split("/")[0] if agent else ""
+
+    async def _dashboard_focus(self, request: web.Request) -> web.Response:
+        """Start or end a focus ({"agent" or "task", "off"}), or interrupt an agent ({"interrupt"})."""
+        if not self._dashboard_authorized(request):
+            return web.json_response({"ok": False, "text": "bad worklog token"}, status=403)
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        body = body if isinstance(body, dict) else {}
+        user = self._dashboard_user(request)
+        agent = body.get("agent") if isinstance(body.get("agent"), str) else ""
+        num = body.get("task") if type(body.get("task")) is int else 0
+        if not agent and num in self.state.tasks:
+            agent = self.focus_agent(self.state.tasks[num])
+        if not agent:
+            return web.json_response({"ok": False, "text": "an agent or a work item with an agent is required"},
+                                     status=400)
+        if body.get("interrupt") is True:
+            argv = ["interrupt", agent]
+        elif body.get("off") is True or not num:
+            argv = ["focus", agent, "off"]
+        else:
+            argv = ["focus", agent, str(num)]
+        ok, outcome = await self.run(argv, user)
+        return web.json_response({"ok": ok, "text": outcome}, status=200 if ok else 409,
+                                 headers={"Cache-Control": "no-store"})
 
     def _last_owner(self, task) -> str:
         """The agent that last held a work item: its owner, else the agent of its latest
@@ -959,6 +1006,7 @@ class WorklogService:
         app.router.add_get("/file", self._dashboard_file)
         app.router.add_post("/reply", self._dashboard_reply)
         app.router.add_post("/drop", self._dashboard_drop)
+        app.router.add_post("/focus", self._dashboard_focus)
         app.router.add_post("/topic", self._dashboard_topic)
         app.router.add_post("/area", self._dashboard_topic)  # the old endpoint
         app.router.add_post("/add", self._dashboard_add)
@@ -997,6 +1045,10 @@ class WorklogService:
             self.mark_read(worker, read)
         if ev is None:
             return True, text
+        if ev["op"] == "interrupt":  # this machine only: no event
+            if self.on_interrupt is None:
+                return False, "this bot runs no agents"
+            return True, self.on_interrupt(ev["agent"], ev["by"])
         if ev["op"] == "update_cancel":  # this machine only: no event
             if self.on_update_cancel is None:
                 return False, "this bot runs no harness updates"

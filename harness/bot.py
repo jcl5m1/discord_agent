@@ -26,6 +26,7 @@ from pathlib import Path
 
 import discord
 
+from . import focus as focus_mod
 from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
@@ -546,6 +547,10 @@ at all times to answer the user, other agents and worklog messages:
   it in a later turn.
 - Never wait for or poll a long job inside a turn. The harness stops a turn
   that works more than {turn_max} in the foreground.
+- A message from the user (a person) comes before all other work: answer it
+  first, then continue. While the user has you in focus (a "[Focus]" prompt;
+  their messages start with "[The user asks you about #N"), keep your main turn
+  short, give long work to subagents, and start no new work items.
 Writing style: follow ASD-STE100 Simplified Technical English as far as you
 can, in replies, worklog entries, commit messages and docs. Use short
 sentences (at most 20 words for instructions, 25 for descriptions), one
@@ -621,7 +626,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 17
+BRIEF_VERSION = 18
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -1026,6 +1031,7 @@ async def _run_turn(
                 except StopAsyncIteration:
                     break
                 turn["last_event_at"] = time.time()
+                turn["in_tool"] = event.kind == "status"  # a tool call runs until the next event
                 if event.kind == "text":
                     if reply_done:  # e.g. a background task's result: a new reply
                         await new_segment(None)
@@ -1299,6 +1305,7 @@ async def on_ready() -> None:
         _resumed = True
         _resume_cut_off_turns()
         _update_queue_startup()
+        asyncio.get_running_loop().create_task(_focus_loop())
         asyncio.get_running_loop().create_task(_health_loop())
         if limits.pending():
             _start_limit_resumer()  # turns cut off by a usage limit before the restart
@@ -1312,6 +1319,7 @@ async def on_ready() -> None:
             agents=_agent_statuses, report=_coordinator_report,
             hold_work=lambda: update_queue.active() is not None,
             on_update_cancel=_cancel_queued_update,
+            on_focus=_on_focus, on_interrupt=_wl_interrupt,
         )
         asyncio.get_running_loop().create_task(_start_worklog(g))
     elif worklog is not None and worklog.ready.is_set():
@@ -1795,6 +1803,11 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         update_queue.hold(worker, sender, text)
         log.info("[%s] worklog message from %s held until the pending harness update", inst.name, sender)
         return
+    focus = _focus(inst)
+    if focus and focus_mod.holds(sender):
+        focus_mod.hold(worker, sender, text)
+        log.info("[%s] worklog message from %s held until the focus on #%d ends", inst.name, sender, focus["task"])
+        return
     if sender == "harness":
         prompt, shown = f"[Worklog reminder] {text}", f"⏰ {text}"
     elif sender == "harness:offer":
@@ -1805,6 +1818,8 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     else:
         prompt = (f"[Worklog message from {sender}]\n{text}\n"
                   f'(Reply with `wl send {sender} "..."` if it needs an answer; don\'t reply to acks.)')
+        if focus and PERSON_RE.match(sender):
+            prompt = f"{focus_mod.priority_tag(focus['task'])}\n{prompt}"
         shown = f"✉️ **worklog** from `{sender}`: {text}"
     if len(shown) > DISCORD_MSG_LIMIT:  # the agent gets all of a long message; the channel shows its start
         shown = shown[:DISCORD_MSG_LIMIT - 60] + f"… ({len(text)} characters; the agent has all of it)"
@@ -1874,12 +1889,23 @@ async def on_message(message: discord.Message) -> None:
     if _is_stop_word(message.content) and _interrupt(inst, message.author.display_name, drop_queue=True):
         await _react(message, "⏹️")
         return
+    if (match := _FOCUS_TEXT.match(message.content.strip())):
+        await message.channel.send(await _focus_command(inst, message.author, match[1], match[2]))
+        return
     if (redirect := _redirect_text(message.content)) and _interrupt(
         inst, message.author.display_name, drop_queue=True
     ):
         await _react(message, "⏹️")
         turn = pending.add(message.id, redirect, channel_id=message.channel.id)
         await _process_user_message(inst, message, turn)
+        return
+    if focus := _focus(inst):
+        # The person talks to the agent in focus: their message goes first, and the focus stays on.
+        _renew_focus(inst, focus)
+        text = f"{focus_mod.priority_tag(focus['task'])}\n{message.content}"
+        if _steer(inst, message, text):
+            return
+        await _process_user_message(inst, message, pending.add(message.id, text, channel_id=message.channel.id))
         return
     if _steer(inst, message):
         if notice := _busy_notice(inst, steered=True):
@@ -3098,6 +3124,152 @@ async def cmd_interrupt(
     await interaction.response.send_message(discord_markdown.split_message("\n".join(lines), DISCORD_MSG_LIMIT)[0])
     if message:
         asyncio.get_running_loop().create_task(on_message_simple(interaction.channel, message))
+
+
+# ------------------------------------------------------------------ focus (#571, harness/focus.py)
+
+_FOCUS_TEXT = re.compile(r"^/focus(?:\s+#?(\d+|off|end|stop))?(?:\s+(\d+))?\s*$", re.IGNORECASE)
+
+
+def _focus(inst: Instance) -> dict | None:
+    """The focus of this instance's agent now, or None."""
+    worker = _worker(inst)
+    if not worker or worklog is None or not worklog.ready.is_set():
+        return None
+    return worklog.focus_of(worker)
+
+
+def _renew_focus(inst: Instance, focus: dict) -> None:
+    """A message of the person in the channel keeps the focus on (as a dashboard message does)."""
+    if worklog is None or focus["until"] - time.time() > focus["minutes"] * 30:
+        return  # more than half of the idle time is left: no event needed yet
+    asyncio.get_running_loop().create_task(worklog.run(
+        ["focus", _worker(inst), str(focus["task"]), "--minutes", str(focus["minutes"])], focus["by"]))
+
+
+async def _focus_command(inst: Instance, user, item: str | None, minutes: str | None) -> str:
+    """`/focus N [minutes]`, `/focus off` or `/focus` (show) in an agent's channel."""
+    worker = _worker(inst)
+    if worklog is None or not worklog.ready.is_set() or not worker:
+        return "❌ The worklog is not running, so focus is not available."
+    if not item:
+        focus = _focus(inst)
+        if focus is None:
+            return "No focus. Start one with `/focus <work item> [minutes]`."
+        return (f"🎯 focus on #{focus['task']} for {focus['by']} until "
+                f"{time.strftime('%H:%M', time.localtime(focus['until']))}. End it with `/focus off`.")
+    who = f"human:{getattr(user, 'name', None) or user}"
+    argv = ["focus", worker, "off" if not item.isdigit() else item]
+    if minutes and item.isdigit():
+        argv += ["--minutes", minutes]
+    ok, text = await worklog.run(argv, who)
+    return text if ok else f"❌ {text}"
+
+
+@tree.command(name="focus", description="This agent answers you first about one work item (`off` ends it)")
+@discord.app_commands.describe(item="The work item number, or off", minutes="End the focus this long after your last message (default 30)")
+async def cmd_focus(interaction: discord.Interaction, item: str | None = None, minutes: int | None = None) -> None:
+    inst = store.get(interaction.channel_id) if interaction.channel_id else None
+    if inst is None:
+        await interaction.response.send_message("❌ run this inside an agent channel", ephemeral=True)
+        return
+    await interaction.response.defer()
+    item = item.strip().lstrip("#").lower() if item else None
+    text = await _focus_command(inst, interaction.user, item, str(minutes) if minutes else None)
+    await interaction.followup.send(text[:DISCORD_MSG_LIMIT])
+
+
+async def _on_focus(ev: dict) -> None:
+    """A new "focus" event: for this bot's agent, post one line and give the focus prompt once;
+    at the end, deliver the worklog messages that waited."""
+    agent = str(ev.get("agent", "")).split("/")[0]
+    inst = _instance_for_worker(agent)
+    channel = client.get_channel(inst.channel_id) if inst else None
+    if inst is None or worklog is None or not isinstance(channel, discord.TextChannel):
+        return
+    focus = worklog.focus_of(agent)
+    if focus is None:
+        _focus_seen.pop(agent, None)
+        await _discord_cosmetic(channel.send(f"🎯 focus ended (by {ev.get('by')})"), "focus end line")
+        await _release_focus_hold(agent)
+        return
+    if time.time() - focus["since"] > 10:
+        return  # a renewal: the agent has the prompt already
+    task = worklog.state.tasks.get(focus["task"])
+    until = time.strftime("%H:%M", time.localtime(focus["until"]))
+    await _discord_cosmetic(channel.send(f"🎯 focus on #{focus['task']} for {focus['by']} until {until}"),
+                            "focus line")
+    prompt = focus_mod.focus_prompt(focus["task"], task.title if task else "", focus["by"], focus["until"])
+    anchor = await _worklog_anchor(channel, prompt, prompt)
+    if not _steer(inst, anchor, prompt):
+        asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
+
+
+async def _release_focus_hold(worker: str) -> None:
+    held = focus_mod.take_held(worker)
+    if held:
+        log.info("focus of %s ended; delivering %d held worklog message(s)", worker, len(held))
+    for sender, text in held:
+        try:
+            await _worklog_deliver(worker, sender, text)
+        except Exception:
+            log.exception("could not deliver a held worklog message to %s", worker)
+
+
+def _wl_interrupt(agent: str, by: str) -> str:
+    """`wl interrupt AGENT` and the dashboard "Interrupt and answer": stop its running turn."""
+    inst = _instance_for_worker(agent.split("/")[0])
+    if inst is None:
+        return f"{agent} does not run on {_machine()}"
+    result = _interrupt(inst, by, drop_queue=False)
+    if result is None:
+        return f"{agent} runs no turn now"
+    channel = client.get_channel(inst.channel_id)
+    if isinstance(channel, discord.TextChannel):
+        asyncio.get_running_loop().create_task(_discord_cosmetic(
+            channel.send(f"⏹️ **{by}** interrupted the agent from the dashboard."), "interrupt line"))
+    return f"{agent}: turn interrupted; the session is kept"
+
+
+def _focus_activity() -> dict[str, dict]:
+    """For the dashboard: per agent, since when its turn runs and since when it is in a tool call."""
+    out = {}
+    for channel_id, turn in list(_active_turns.items()):
+        inst = store.get(channel_id)
+        worker = _worker(inst) if inst else None
+        if worker:
+            out[worker] = {"turn_since": turn["started_at"], "background": bool(turn.get("waiting_background")),
+                           "tool_since": turn["last_event_at"] if turn.get("in_tool") else None}
+    return out
+
+
+_focus_seen: dict[str, int] = {}  # agent -> work item, while in focus (to post the end line once)
+
+
+async def _focus_loop() -> None:
+    """Every 15 s: deliver held messages of agents whose focus ended; write the activity file."""
+    while True:
+        await asyncio.sleep(15)
+        try:
+            focus_mod.write_activity(_focus_activity())
+            if worklog is None or not worklog.ready.is_set():
+                continue
+            for inst in store.all():
+                worker = _worker(inst)
+                if not worker:
+                    continue
+                if focus := worklog.focus_of(worker):
+                    _focus_seen[worker] = focus["task"]
+                elif (num := _focus_seen.pop(worker, None)) is not None:
+                    channel = client.get_channel(inst.channel_id)
+                    if isinstance(channel, discord.TextChannel):
+                        await _discord_cosmetic(channel.send(
+                            f"🎯 focus on #{num} ended: no message from the user for a while"), "focus end line")
+            for worker in focus_mod.held_workers():
+                if worklog.focus_of(worker) is None:
+                    await _release_focus_hold(worker)
+        except Exception:
+            log.exception("focus check failed")
 
 
 @tree.command(name="model", description="Show or change the primary and secondary models for this channel")

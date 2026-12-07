@@ -136,8 +136,30 @@ async def reply(request):
     if not task["owner"]:
         result = await _wl(request, ["note", str(num), f"[comment] {text}"])
     else:
+        if body.get("focus") is True and task.get("focus_agent"):
+            await _wl(request, ["focus", task["focus_agent"], str(num)])
         result = await _wl(request, ["send", task["owner"], text, "--task", str(num)])
     return _result(result)
+
+
+async def focus(request):
+    """Start or end a focus ({"agent" or "task", "off"}), or interrupt an agent ({"interrupt"})."""
+    body = await _body(request)
+    agent = body.get("agent") if isinstance(body.get("agent"), str) else ""
+    num = body.get("task") if type(body.get("task")) is int else 0
+    if not agent and num:
+        task = next((item for item in current_state()["tasks"] if item["num"] == num), None)
+        agent = (task or {}).get("focus_agent", "")
+    if not agent or not re.fullmatch(r"\w[\w.@:/-]{0,99}", agent):
+        return web.json_response({"ok": False, "text": "an agent or a work item with an agent is required"},
+                                 status=400)
+    if body.get("interrupt") is True:
+        argv = ["interrupt", agent]
+    elif body.get("off") is True or not num:
+        argv = ["focus", agent, "off"]
+    else:
+        argv = ["focus", agent, str(num)]
+    return _result(await _wl(request, argv))
 
 
 async def drop(request):
@@ -231,7 +253,7 @@ def make_app(token: str) -> web.Application:
         app.router.add_get(f"/{prefix}/state", state)
         app.router.add_get(f"/{prefix}/events", events)
         app.router.add_get(f"/{prefix}/file", file)
-        for name, handler in (("reply", reply), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
+        for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
             app.router.add_post(f"/{prefix}/{name}", handler)
     return app
 

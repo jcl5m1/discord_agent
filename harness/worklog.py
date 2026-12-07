@@ -33,7 +33,11 @@ STALE_AFTER = CHECKIN_EVERY  # a worker not seen for this long (or holding a lap
 DISCORD_EPOCH_MS = 1420070400000
 OPS = {"register", "add", "claim", "checkin", "note", "done", "block", "release",
        "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area",
-       "part", "long", "area_set", "topic_parent", "topic", "topic_set"}
+       "part", "long", "area_set", "topic_parent", "topic", "topic_set", "focus"}
+# Focus (`wl focus`, the dashboard "Talk to <agent> now", `/focus`): a person asks a top-level
+# agent to answer them first about one work item. It ends with "off", or FOCUS_IDLE_MIN (or the
+# given minutes) after the person's last message to that agent.
+FOCUS_IDLE_MIN = 30
 TOPIC_MAX = 100  # characters in a work item's topic (`wl topic-set`)
 # Topics (the "area" ops and fields in the wire events: the old names, kept so older
 # bots keep working; "topic"/"topic_set" ops and "topic"/"topics" fields are taken too)
@@ -146,6 +150,8 @@ class Worklog:
         self.topics: dict[str, dict] = {}
         # The parent of each topic that has one: norm_topic(topic) -> norm_topic(parent).
         self.topic_parents: dict[str, str] = {}
+        # Focus per top-level agent: {"task", "by", "since", "until", "minutes"} (see focus_of).
+        self.focus: dict[str, dict] = {}
         self.last_id = 0
         self._event_id = 0
         self._parts: dict[tuple[str, str], dict[int, str]] = {}  # (by, group) -> {k: text}
@@ -348,7 +354,34 @@ class Worklog:
             return False, f"no worker {to} (see `wl status`)"
         task = ev.get("task")
         self.messages.append(Message(self._event_id, by, to, int(task) if task else None, t, text))
+        focus = self.focus.get(to.split("/")[0])
+        if focus and PERSON_RE.match(by) and focus["until"] > t:
+            focus["until"] = max(focus["until"], t + focus["minutes"] * 60)  # the person still talks
         return True, f"sent to {to}"
+
+    def _op_focus(self, by, t, ev):
+        agent = str(ev.get("agent", "")).strip().split("/")[0]
+        if agent not in self.workers or PERSON_RE.match(agent):
+            return False, f"no agent {agent or '(none)'} (see `wl status`)"
+        task = _int(ev.get("task"))
+        if not task:
+            if self.focus.pop(agent, None) is None:
+                return True, f"{agent} has no focus"
+            return True, f"{by} ended the focus of {agent}"
+        if task not in self.tasks:
+            return False, f"no work item #{task}"
+        minutes = max(1, min(_int(ev.get("minutes")) or FOCUS_IDLE_MIN, 24 * 60))
+        old = self.focus.get(agent)
+        renew = bool(old and old["task"] == task and old["until"] > t)
+        self.focus[agent] = {"task": task, "by": old["by"] if renew else by, "since": old["since"] if renew else t,
+                             "until": t + minutes * 60, "minutes": minutes}
+        return True, (f"{agent} {'still focuses' if renew else 'focuses'} on #{task} for "
+                      f"{self.focus[agent]['by']} until {fmt_time(t + minutes * 60)}")
+
+    def focus_of(self, agent: str, now: float) -> dict | None:
+        """The focus of a top-level agent (or of the parent of a subagent) now, or None."""
+        focus = self.focus.get(agent.split("/")[0])
+        return focus if focus and focus["until"] > now else None
 
     def _op_part(self, by, t, ev):
         """One part of a long event's text; the "long" event that follows joins them."""
@@ -702,6 +735,9 @@ def _parser() -> _Parser:
     sub("log", lambda sp: sp.add_argument("-n", type=int, default=30))
     sub("update", force, lambda sp: sp.add_argument("--cancel", action="store_true"),
         lambda sp: sp.add_argument("--status", action="store_true"))
+    sub("focus", lambda sp: sp.add_argument("agent", nargs="?"), lambda sp: sp.add_argument("item", nargs="?"),
+        lambda sp: sp.add_argument("--minutes", type=int, default=0))
+    sub("interrupt", lambda sp: sp.add_argument("agent"))
     sub("help")
     return p
 
@@ -725,6 +761,8 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl send WORKER|all "text" [--task N]  |  wl inbox [--peek]
   wl update [--force]               update the harness on every machine (as `/update all:True`)
   wl update --status | --cancel     the last update's results per machine | drop this machine's queued update
+  wl focus [AGENT N|off] [--minutes M]   a person: AGENT answers you first about #N (ends M min after your last message)
+  wl interrupt AGENT                stop AGENT's running turn on this machine (session kept)
 Add --as NAME to act as another worker (e.g. a subagent: --as <you>/sub-1)."""
 
 
@@ -847,6 +885,19 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": "unlease", "by": who, "res": a.res, "force": a.force}, []
     if cmd == "send":
         return "", {"op": "send", "by": who, "to": a.to, "text": a.text, "task": a.task}, []
+    if cmd == "focus":
+        if not a.agent:
+            lines = [f"{agent}: #{f['task']} for {f['by']} until {fmt_time(f['until'])}"
+                     for agent, f in sorted(state.focus.items()) if f["until"] > now]
+            return "\n".join(lines) or "(no agent in focus)", None, []
+        item = str(a.item or "").strip().lstrip("#").lower()
+        if item in ("off", "end", "stop", "0"):
+            return "", {"op": "focus", "by": who, "agent": a.agent, "task": 0}, []
+        if not item.isdigit():
+            raise CommandError("usage: wl focus AGENT N [--minutes M] | wl focus AGENT off")
+        return "", {"op": "focus", "by": who, "agent": a.agent, "task": int(item), "minutes": a.minutes}, []
+    if cmd == "interrupt":  # this machine only: the service runs it here and posts no event
+        return "", {"op": "interrupt", "by": who, "agent": a.agent}, []
     if cmd == "update":
         if a.status:
             return update_status(state, now), None, []
@@ -919,6 +970,11 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
                 tasks = [t for t in state.ready(name) if topic_matches(t.topic, keys, state.topic_parents)]
                 if tasks:
                     held.append(f"  {name}: {activity}; ready: " + ", ".join(f"#{t.num}" for t in tasks))
+        focus = [f"  {agent}: #{f['task']} for {f['by']} until {fmt_time(f['until'])}"
+                 for agent, f in sorted(state.focus.items()) if f["until"] > now]
+        if focus:
+            out.append("Focus (the agent answers this person first):")
+            out += focus
         if held:
             out.append("Ready work items waiting on active turns:")
             out += held
@@ -1080,6 +1136,8 @@ def summary(ev: dict) -> str:
         "updated": ("✅" if ev.get("ok") else "❌") + f" {ev.get('machine')} update: {text[:300]}",
         "send": f"✉️ {by} → {ev.get('to')}" + (f" re #{ev['task']}" if ev.get("task") else "")
                 + f": {text[:300]}",
+        "focus": (f"🎯 {ev.get('agent')} focuses on #{ev.get('task')} for {by}"
+                  if _int(ev.get("task")) else f"🎯 {by} ends the focus of {ev.get('agent')}"),
         "part": f"🧩 {by}: part {_int(ev.get('k')) + 1}/{ev.get('n')} of a long message",
         "long": f"📨 {by}: long {ev.get('of')}" + (f" on #{num}" if num else "")
                 + (f" to {ev.get('to')}" if ev.get("to") else "") + f" [{ev.get('n')} parts]",
