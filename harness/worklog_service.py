@@ -380,9 +380,11 @@ class WorklogService:
 
     async def _block_notice(self, ev: dict, mine: set[str]) -> None:
         """A work item of one of this bot's agents (or of its subagent) is blocked on the user:
-        post the block text in that agent's channel. The user must see it, so
-        WORKLOG_CHANNEL_ECHO does not apply."""
+        post the block text in that agent's channel. Only with WORKLOG_CHANNEL_ECHO on:
+        else the dashboard To-do shows it."""
         num = ev.get("task")
+        if not config.WORKLOG_CHANNEL_ECHO:
+            return
         if type(num) is not int or not self.waits_for_user(num):
             return
         task = self.state.tasks[num]

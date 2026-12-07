@@ -667,19 +667,28 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(self.a.state.tasks[1].status, "open")  # the dashboard shows the release
         self.assertEqual(self.notified, [])
 
+    async def test_block_on_the_user_is_not_posted_by_default(self):
+        await self.a.run(["add", "Needs a decision", "--topic", "x"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await self.a.run(["block", "1", "Needs user OK: delete the old backups?"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.assertFalse(config.WORKLOG_CHANNEL_ECHO)  # the dashboard To-do shows it
+        self.assertEqual(self.notified, [])
+
+    @mock.patch.object(config, "WORKLOG_CHANNEL_ECHO", True)
     async def test_block_on_the_user_is_posted_in_the_agents_channel(self):
         await self.a.run(["add", "Needs a decision", "--topic", "x"], "alice@m1")
         await self.a.run(["claim", "1"], "alice@m1")
         ok, _ = await self.a.run(["block", "1", "Needs user OK: delete the old backups?"], "alice@m1")
         self.assertTrue(ok)
         await asyncio.sleep(0.3)
-        self.assertFalse(config.WORKLOG_CHANNEL_ECHO)  # posted with the echo off
         self.assertEqual(len(self.notified), 1)
         bot_id, worker, text = self.notified[0]
         self.assertEqual((bot_id, worker), (1, "alice@m1"))  # only the bot that runs the agent
         self.assertIn("#1 Needs a decision waits for you", text)
         self.assertIn("delete the old backups?", text)
 
+    @mock.patch.object(config, "WORKLOG_CHANNEL_ECHO", True)
     async def test_block_by_a_subagent_is_posted_in_its_parents_channel(self):
         await self.a.run(["add", "Sub work", "--topic", "x"], "alice@m1/sub-1")
         await self.a.run(["claim", "1"], "alice@m1/sub-1")
@@ -687,6 +696,7 @@ class TwoBotTests(TwoBotBase):
         await asyncio.sleep(0.3)
         self.assertEqual([n[:2] for n in self.notified], [(1, "alice@m1")])
 
+    @mock.patch.object(config, "WORKLOG_CHANNEL_ECHO", True)
     async def test_block_on_other_work_items_is_not_posted(self):
         await self.a.run(["add", "First"], "alice@m1")
         await self.a.run(["add", "Second", "--after", "1"], "alice@m1")

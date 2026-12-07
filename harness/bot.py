@@ -605,6 +605,8 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   when the ask changes; never leave "waiting for the user" without the ask.
   If the doc has a "Decisions for you" block, the `wl block` message repeats
   the same list, so the dashboard To-do shows the same decisions.
+  If nothing is needed from the user, do not use `wl block`; use `wl note`
+  (or `wl release`).
 - If a work item waits for the user to run a command that needs sudo or admin
   rights, put the command in the `wl block` message, so the latest status
   holds it. Give one line that the user can copy and run. If the command needs
@@ -648,7 +650,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 20
+BRIEF_VERSION = 21
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

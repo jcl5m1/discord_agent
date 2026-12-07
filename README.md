@@ -682,8 +682,8 @@ provides it, so sessions don't each build their own.
   "urgent", "stop", ...). `DIGEST_MIN=0` turns this off.
 - **Blocked on the user.** When a work item of an agent (or of its subagent) is blocked and
   waits on no unfinished work item (the dashboard's to-do), the agent's channel shows
-  "⛔ #N <title> waits for you: <block text>". This post does not depend on
-  `WORKLOG_CHANNEL_ECHO`.
+  "⛔ #N <title> waits for you: <block text>" only when `WORKLOG_CHANNEL_ECHO` is on.
+  Else the dashboard To-do shows it.
 - **Humans:** `/worklog` shows the status, or runs any `wl` command
   (`/worklog command:"show 8"`).
 - `wl import-legacy PATH [--map old=new …]` copies a per-project worklog database
