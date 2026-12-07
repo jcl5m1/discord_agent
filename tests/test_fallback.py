@@ -353,6 +353,16 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"Decisions for you" block', worklog_brief)
         self.assertIn("repeats\n  the same list", worklog_brief)
 
+    def test_brief_style_rule_covers_subagents_and_short_output(self):
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 20)
+        brief = " ".join(bot._HARNESS_BRIEF.split())
+        self.assertIn("and the writing-style rule below", brief)
+        self.assertIn("The subagent writes its report in that style.", brief)
+        self.assertIn("Writing style (all output:", brief)
+        self.assertIn("subagent reports): follow ASD-STE100", brief)
+        self.assertIn("Keep it short: give the result first.", brief)
+        self.assertIn("Do not repeat the question or the brief.", brief)
+
     async def test_sticky_fallback_consumes_cutoff_prompt_once_and_keeps_gate(self):
         now = time.time()
         inst = self.instance(secondary_session_id="kimi-session")

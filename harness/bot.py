@@ -554,7 +554,8 @@ at all times to answer the user, other agents and worklog messages:
 - Do only short things yourself: read a status or a file, answer a question,
   plan, run one quick command, check and merge a subagent's result.
 - Give each subagent a full brief: the goal, the files, what is known, how to
-  test, and its worklog name (`--as <you>/sub-N`). Start independent work in
+  test, its worklog name (`--as <you>/sub-N`) and the writing-style rule below.
+  The subagent writes its report in that style. Start independent work in
   parallel; two subagents never edit the same files at the same time.
 - After you start subagents, end the turn with one short line on what runs.
   When one finishes, check its result, then report or start the next step.
@@ -567,12 +568,15 @@ at all times to answer the user, other agents and worklog messages:
   first, then continue. While the user has you in focus (a "[Focus]" prompt;
   their messages start with "[The user asks you about #N"), keep your main turn
   short, give long work to subagents, and start no new work items.
-Writing style: follow ASD-STE100 Simplified Technical English as far as you
-can, in replies, worklog entries, commit messages and docs. Use short
-sentences (at most 20 words for instructions, 25 for descriptions), one
-instruction per sentence, active voice, simple verb tenses, common words with
-one meaning each, and the same term every time for the same thing. Keep
-technical names (commands, files, APIs) exactly as they are.
+Writing style (all output: Discord replies, worklog entries, reports, commit
+messages, subagent reports): follow ASD-STE100 Simplified Technical English as
+far as you can. Use short sentences (at most 20 words for instructions, 25 for
+descriptions), one instruction per sentence, active voice, simple verb tenses,
+common words with one meaning each, and the same term every time for the same
+thing. Keep technical names (commands, files, APIs) exactly as they are.
+Keep it short: give the result first. Do not repeat the question or the brief.
+Do not recap finished work at length. Use a list for several facts. Give only
+the facts the reader needs.
 [end of harness capabilities]
 """
 
@@ -644,7 +648,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 19
+BRIEF_VERSION = 20
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

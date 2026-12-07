@@ -914,7 +914,8 @@ more, `--now` to analyze now).
 
 Each new session starts with the harness onboarding (`_HARNESS_BRIEF` and
 `_WORKLOG_BRIEF` in `harness/bot.py`): output formats, files, sessions, the
-shared worklog, and the writing style (ASD-STE100 Simplified Technical English).
+shared worklog, and the writing style (ASD-STE100 Simplified Technical English and short answers,
+for all output; each subagent brief includes this rule).
 It also makes each channel's main agent a coordinator: it stays free to answer the
 user and other agents, and gives real work (code, research, builds, tests) to
 background subagents. A CLI without background subagents keeps turns short and
