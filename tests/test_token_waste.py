@@ -15,7 +15,7 @@ from unittest import mock
 
 import discord
 
-from harness import bot, config, mailbatch, tokenuse
+from harness import bot, config, mailbatch, tokenuse, update_queue
 from harness.providers.base import StreamEvent
 from harness.providers.claude import context_tokens
 from harness.worklog import Worklog, run_command
@@ -85,6 +85,8 @@ class DeliverTests(unittest.IsolatedAsyncioTestCase):
         self.turns = mock.AsyncMock(return_value=True)
         for p in [
             mock.patch.object(mailbatch, "PATH", Path(tmp.name) / "held.json"),
+            # A live harness update (data/update_queue.json) must not hold the test's mail.
+            mock.patch.object(update_queue, "PATH", Path(tmp.name) / "update_queue.json"),
             mock.patch.object(bot, "_active_turns", {}),
             mock.patch.object(bot, "worklog", None),
             mock.patch.object(bot, "_instance_for_worker", lambda w: self.inst),
@@ -239,10 +241,30 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(context_tokens(None), 0)
 
 
-def _entry(mid, ts, read, out=10, kind="assistant"):
+def _entry(mid, ts, read, out=10, kind="assistant", write=0):
     return json.dumps({"type": kind, "timestamp": ts, "message": {
         "id": mid, "usage": {"input_tokens": 1, "cache_read_input_tokens": read,
-                             "cache_creation_input_tokens": 0, "output_tokens": out}}})
+                             "cache_creation_input_tokens": write, "output_tokens": out}}})
+
+
+class CacheTtlTests(unittest.TestCase):
+    def test_cache_env(self):
+        from harness.providers.claude import ClaudeProvider
+        with mock.patch.object(config, "CLAUDE_CACHE_TTL", ""), \
+                mock.patch.object(config, "CLAUDE_SUBAGENT_CACHE_TTL", "1h"):
+            self.assertEqual(ClaudeProvider._cache_env(), {"CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL": "1h"})
+        with mock.patch.object(config, "CLAUDE_CACHE_TTL", "1h"), \
+                mock.patch.object(config, "CLAUDE_SUBAGENT_CACHE_TTL", ""):
+            self.assertEqual(ClaudeProvider._cache_env(), {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"})
+
+    def test_rewrite_and_hit_rate(self):
+        self.assertTrue(tokenuse.is_rewrite((0.0, 100_000), 600.0, 10_000))
+        self.assertFalse(tokenuse.is_rewrite((0.0, 100_000), 60.0, 10_000))  # no pause
+        self.assertFalse(tokenuse.is_rewrite((0.0, 100_000), 600.0, 90_000))  # a cache hit
+        self.assertFalse(tokenuse.is_rewrite((0.0, 5_000), 600.0, 0))  # small context
+        self.assertFalse(tokenuse.is_rewrite(None, 600.0, 0))
+        self.assertAlmostEqual(tokenuse.hit_rate(90, 10), 90.0)
+        self.assertEqual(tokenuse.hit_rate(0, 0), 0.0)
 
 
 class UsageTests(unittest.TestCase):
@@ -272,6 +294,20 @@ class UsageTests(unittest.TestCase):
             self.assertEqual(summary[0]["agent"], "pf@m")
             self.assertEqual(summary[0]["main_calls"], 2)
             self.assertIn("no Claude model calls", tokenuse.report([], 24))
+            self.assertIn("cache hit 100.0%", text)
+
+    def test_a_rewrite_after_a_pause_is_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "-p").mkdir()
+            now = time.time()
+            at = lambda s: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(now - s))  # noqa: E731
+            (root / "-p" / "s.jsonl").write_text("\n".join([
+                _entry("a", at(3000), 100_000), _entry("b", at(2990), 100_000),
+                _entry("c", at(1000), 0, write=101_000)]) + "\n")
+            row = tokenuse.collect(24, root=root, now=now)[0]
+            self.assertEqual((row["rewrites"], row["rewrite_tokens"], row["cache_write"]), (1, 101_000, 101_000))
+            self.assertIn("1 rewrites after a pause", tokenuse.report([row], 24))
 
     def test_wl_usage_is_a_local_command(self):
         _, ev, _ = run_command(Worklog(), ["usage", "--hours", "6"], "pf@m", set())

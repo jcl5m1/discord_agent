@@ -209,6 +209,20 @@ GDOC_WEB_REGISTRY: Path | None = (Path(os.path.expanduser(os.environ["GDOC_WEB_R
 # Context guard (#576): when a Claude agent session's last model call read this many tokens of
 # context or more, the harness sends the CLI /compact before the agent's next turn (0: off).
 CONTEXT_COMPACT_TOKENS: int = int(os.environ.get("CONTEXT_COMPACT_TOKENS", "200000"))
+# Prompt cache TTL (#577), passed to the Claude CLI as CLAUDE_CODE_PROMPT_CACHE_TTL (main session)
+# and CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL (its subagents): "5m", "1h", or "" (the CLI's default:
+# main 1h on a subscription within its limits, subagents 5m). A 1-hour write costs 2x the input
+# price, a 5-minute write 1.25x; a read costs 0.1x. Subagents often wait 5-15 min for a test run,
+# so with 5m their next call writes the whole context again.
+CLAUDE_CACHE_TTL: str = os.environ.get("CLAUDE_CACHE_TTL", "")
+CLAUDE_SUBAGENT_CACHE_TTL: str = os.environ.get("CLAUDE_SUBAGENT_CACHE_TTL", "1h")
+# Model switch-back (#577): after the own model's limit resets, a session on a lower model of the
+# chain stays there while its cache on that model is warm (last call less than CACHE_WARM_S ago)
+# and its context is MODEL_SWITCH_TOKENS or more, but at most MODEL_SWITCH_MAX_S after the reset.
+# A switch writes the whole context into the other model's cache.
+MODEL_SWITCH_TOKENS: int = int(os.environ.get("MODEL_SWITCH_TOKENS", "50000"))
+MODEL_SWITCH_MAX_S: float = float(os.environ.get("MODEL_SWITCH_MAX_S", "3600"))
+CACHE_WARM_S: float = float(os.environ.get("CACHE_WARM_S", "3300"))
 # Worklog mail that needs no answer (harness/mailbatch.py) waits for the agent's next turn, or a
 # digest turn when the oldest waited this many minutes (0: deliver such mail at once, as before).
 DIGEST_MIN: float = float(os.environ.get("DIGEST_MIN", "30"))

@@ -267,6 +267,36 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         await self.recover(inst, {"claude": claude}, "second")
         self.assertEqual(claude.calls[0]["model"], "fable")
 
+    async def test_a_warm_big_session_stays_on_the_lower_model_after_the_reset(self):
+        # #577: a switch back writes the whole context into the own model's cache.
+        self.chain()
+        inst = self.instance(model="fable", session_id="claude-session")
+        now = time.time()
+        limits.hit_model("claude-fable-5-2", now - 1200)  # reset 20 min ago
+        state = {inst.channel_id: ("claude-session", "claude-opus-5-5", now - 600)}
+        sizes = {inst.channel_id: ("claude-session", 300_000)}
+        with mock.patch.dict(bot._session_model, state, clear=True), \
+                mock.patch.dict(bot._context_size, sizes, clear=True):
+            claude = ScriptedProvider(done("on opus", "claude-session"))
+            status = await self.recover(inst, {"claude": claude}, "first")
+            self.assertEqual(claude.calls[0]["model"], "claude-opus-5-5")
+            self.assertIn("stays on Opus 5.5 while its cache is warm", status.edits[0]["content"])
+            chain = bot.coordinator.claude_chain(inst)
+            held = bot._held_model
+            self.assertEqual(held(inst, "claude-fable-5-2", chain, now), "claude-opus-5-5")
+            # Each of these ends the hold: an expired cache, a small (compacted) context, the time cap,
+            # another session.
+            self.assertIsNone(held(inst, "claude-fable-5-2", chain, now + config.CACHE_WARM_S))
+            self.assertIsNone(held(inst, "claude-fable-5-2", chain, limits.model_reset_at("claude-fable-5-2") + config.MODEL_SWITCH_MAX_S))
+            bot._context_size[inst.channel_id] = ("claude-session", 30_000)
+            self.assertIsNone(held(inst, "claude-fable-5-2", chain, now))
+            bot._context_size[inst.channel_id] = ("claude-session", 300_000)
+            bot._session_model[inst.channel_id] = ("other-session", "claude-opus-5-5", now - 600)
+            self.assertIsNone(held(inst, "claude-fable-5-2", chain, now))
+            # The own model is not held back when the session was already on it.
+            bot._session_model[inst.channel_id] = ("claude-session", "claude-fable-5-2", now - 600)
+            self.assertIsNone(held(inst, "claude-fable-5-2", chain, now))
+
     async def test_secondary_off_disables_immediate_fallback(self):
         inst = self.instance(secondary_provider="")
         claude = ScriptedProvider(limited(time.time() + 3600))

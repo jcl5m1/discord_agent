@@ -106,6 +106,9 @@ _reply_context: dict[str, str] = {}
 # (session id, tokens), from the provider's "context" events. In memory only: after a restart
 # the next turn measures it again.
 _context_size: dict[int, tuple[str, int]] = {}
+# Model switch-back (#577): the Claude model of each channel's session at its last model call
+# (session id, model, time). In memory only.
+_session_model: dict[int, tuple[str, str, float]] = {}
 # Channels whose session was just compacted: their next prompt repeats the onboarding.
 _rebrief: set[int] = set()
 _COMPACT_RETRY_S = 3600  # after a failed /compact, the guard waits this long before it tries again
@@ -690,7 +693,31 @@ def _primary_model(inst: Instance) -> str | None:
         return inst.model
     best = coordinator.claude_model(inst)
     chain = coordinator.claude_chain(inst)
+    if best is not None and (held := _held_model(inst, best, chain)):
+        best = held
     return inst.model if best is None or not chain or best == chain[0] else best
+
+
+def _held_model(inst: Instance, best: str, chain: list[str], now: float | None = None) -> str | None:
+    """The lower model of the chain that the session keeps although `best` is available again (#577).
+
+    Each model has its own prompt cache: a switch writes the whole context again. So after `best`
+    resets, the session stays on its last model while that model's cache is warm and the context is
+    big, for at most MODEL_SWITCH_MAX_S after the reset. A compaction or a pause longer than the
+    cache TTL (both make the next call write the context anyway) ends the hold at once."""
+    now = time.time() if now is None else now
+    sid, last, at = _session_model.get(inst.channel_id, ("", "", 0.0))
+    if not sid or sid != inst.session_id or last not in chain or chain.index(last) <= chain.index(best):
+        return None
+    if limits.model_resume_at(last, now) is not None or now - at >= config.CACHE_WARM_S:
+        return None
+    ctx_sid, tokens = _context_size.get(inst.channel_id, ("", 0))
+    if ctx_sid != sid or tokens < config.MODEL_SWITCH_TOKENS:
+        return None
+    reset = limits.model_reset_at(best)
+    if reset is None or now - reset >= config.MODEL_SWITCH_MAX_S:
+        return None
+    return last
 
 
 def _with_brief(inst: Instance, prompt: str, fallback: bool = False) -> str:
@@ -1136,6 +1163,8 @@ async def _run_turn(
                     capture_session(event.session_id)
                 elif event.kind == "context" and not use_fallback:
                     _context_size[inst.channel_id] = (inst.session_id or "", int(event.text or 0))
+                    if provider_name == "claude" and (used := coordinator.resolve_claude(model)):
+                        _session_model[inst.channel_id] = (inst.session_id or "", used, time.time())
                 elif event.kind == "compacted" and not use_fallback:  # the CLI's own auto-compact
                     after = int((event.text.split() or ["0", "0"])[-1])
                     _context_size[inst.channel_id] = (inst.session_id or "", after)
@@ -2794,9 +2823,13 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
     elif inst.provider == "claude" and (alt := _primary_model(inst)) != inst.model:
         own = coordinator.claude_chain(inst)[0]
         at = limits.model_resume_at(own)
+        note = (f"🔀 {coordinator.model_label(own)} limit: using {coordinator.model_label(alt)}"
+                + (f" until <t:{int(at)}:t>." if at else "."))
+        if at is None and _held_model(inst, coordinator.claude_model(inst) or own, coordinator.claude_chain(inst)):
+            note = (f"🔀 {coordinator.model_label(own)} is available again; this session stays on "
+                    f"{coordinator.model_label(alt)} while its cache is warm (a switch rewrites the context).")
         await _discord_cosmetic(
-            status_msg.edit(content=f"🔀 {coordinator.model_label(own)} limit: using "
-                                    f"{coordinator.model_label(alt)}" + (f" until <t:{int(at)}:t>." if at else ".")),
+            status_msg.edit(content=note),
             f"model fallback notice for {inst.name}",
         )
     elif inst.fallback_handoff and coordinator.secondary_settings(inst) is not None:

@@ -1179,9 +1179,39 @@ calls, as much as all 1,290 subagent calls.
   `/compact` fails, the guard tries again after 1 hour.
 - **Mail that needs no answer waits** for the next turn (see Shared worklog, `DIGEST_MIN`).
 - **`wl usage [--hours 24]`** shows, per agent session on this machine (main session and its
-  subagents apart): calls, average context per call, context sum, cache reads, output and
-  share, from the Claude Code transcripts (`~/.claude/projects`). The dashboard's "Models &
-  usage" panel shows the same per agent as "Usage (24 h)" (recomputed every 10 min).
+  subagents apart): calls, average context per call, context sum, cache reads, cache hit
+  (reads / (reads + writes)), rewrites, output and share, from the Claude Code transcripts
+  (`~/.claude/projects`). A rewrite is a call after a pause of 5 min or more that read less than
+  half of the previous call's context: the cache had expired and the call wrote the context
+  again. The first lines give the totals. The dashboard's "Models & usage" panel shows the
+  per-agent numbers as "Usage (24 h)" (recomputed every 10 min).
+
+### Prompt cache (#577)
+
+The API caches the prompt prefix (tools, system prompt, conversation). A call that continues
+the cached prefix reads it at 0.1x the input price; a call after the cache expired writes the
+whole context again at 1.25x (5-minute TTL) or 2x (1-hour TTL). A switch to another model also
+writes the whole context, because each model has its own cache.
+
+- **Cache TTL.** Claude Code 2.1.337 reads `CLAUDE_CODE_PROMPT_CACHE_TTL` (main conversation)
+  and `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` (subagents), values `5m` or `1h`, and the
+  settings `promptCacheTtl` / `subagentPromptCacheTtl`. Default: the main conversation uses 1 h
+  on a subscription within its usage limits (5 min on an API key); subagents use 5 min. The
+  harness passes `CLAUDE_SUBAGENT_CACHE_TTL` (default `1h`) and `CLAUDE_CACHE_TTL` (default
+  empty: the CLI's choice) to each `claude` process. Measured 12-06 (24 h): subagent calls wrote
+  13.5M tokens, 8.9M of them after a 5-60 min pause (mostly a long test run); with 1 h these
+  are reads, about 40% less subagent cache-write cost. Main sessions already got 1 h: their
+  rewrites come after pauses of more than 1 h.
+- **Model switch-back.** When the own model's limit resets, a session on a lower model of the
+  chain stays there while its cache is warm (last call less than `CACHE_WARM_S`, default 3300 s,
+  ago) and its context is `MODEL_SWITCH_TOKENS` (default 50000) or more, for at most
+  `MODEL_SWITCH_MAX_S` (default 3600 s) after the reset. A compaction or a longer pause ends
+  this at once, as the next call writes the context anyway. The model changes only at the start
+  of a turn; the chain order stays.
+- **Stable prefix.** Each turn starts a new `claude -p --resume` process with the same arguments
+  (`--model`, `--permission-mode`, stream-json flags) and environment. The onboarding text goes
+  into the user message of a turn (only for a new session, a new `BRIEF_VERSION` or after a
+  compaction), not into the system prompt, so it does not change the cached prefix.
 
 ## Liveness: progress updates and the watchdog
 

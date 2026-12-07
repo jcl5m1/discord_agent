@@ -143,6 +143,12 @@ def model_resume_at(model: str, now: float | None = None) -> float | None:
     return at if at and at > (now or time.time()) else None
 
 
+def model_reset_at(model: str) -> float | None:
+    """When this Claude model's last recorded limit ended or ends (None: no limit recorded)."""
+    rec = (_load().get("models") or {}).get(model) or {}
+    return rec.get("resume_at") or None
+
+
 def resume_at(now: float | None = None) -> float | None:
     """When Claude turns may run again, if they must wait now."""
     at = _load().get("resume_at")

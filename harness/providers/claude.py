@@ -121,6 +121,16 @@ class ClaudeProvider(AgentProvider):
         return cmd
 
     @staticmethod
+    def _cache_env() -> dict[str, str]:
+        """The CLI's prompt cache TTLs from config (#577); an empty value keeps the CLI's default."""
+        env = {}
+        if config.CLAUDE_CACHE_TTL:
+            env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = config.CLAUDE_CACHE_TTL
+        if config.CLAUDE_SUBAGENT_CACHE_TTL:
+            env["CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"] = config.CLAUDE_SUBAGENT_CACHE_TTL
+        return env
+
+    @staticmethod
     def _user_line(message_id: str, text: str) -> bytes:
         event = {"type": "user", "uuid": message_id, "message": {"role": "user", "content": text}}
         return (json.dumps(event) + "\n").encode()
@@ -144,7 +154,7 @@ class ClaudeProvider(AgentProvider):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=STREAM_LIMIT,
-            env={**os.environ, **env} if env else None,
+            env={**os.environ, **self._cache_env(), **(env or {})},
             **SPAWN_KWARGS,
         )
         relay_task: asyncio.Task | None = None
