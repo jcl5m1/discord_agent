@@ -187,6 +187,60 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bot._active_turns[1]["interrupt"].is_set())
 
 
+class FocusCommandTests(unittest.IsolatedAsyncioTestCase):
+    """`/focus` with the `agent` option targets another live instance."""
+
+    async def asyncSetUp(self):
+        self.here = NS(name="pf", channel_id=1, stopped=False)
+        self.there = NS(name="beta", channel_id=2, stopped=False)
+        self.wl = NS(ready=NS(is_set=lambda: True),
+                     worker_name=lambda n: f"{n}@m",
+                     run=mock.AsyncMock(return_value=(True, "ok")),
+                     focus_of=lambda w, now=None: None)
+        for p in [
+            mock.patch.object(bot, "worklog", self.wl),
+            mock.patch.object(bot.store, "get", lambda cid: self.here if cid == 1 else None),
+            mock.patch.object(bot.store, "all", lambda: [self.here, self.there]),
+        ]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def interaction(self):
+        return NS(user=NS(name="jo"), channel_id=1,
+                  response=NS(send_message=mock.AsyncMock(), defer=mock.AsyncMock()),
+                  followup=NS(send=mock.AsyncMock()))
+
+    async def test_without_the_option_the_channel_agent_is_focused(self):
+        i = self.interaction()
+        await bot.cmd_focus.callback(i, item="3")
+        self.wl.run.assert_awaited_once_with(["focus", "pf@m", "3"], "human:jo")
+        i.followup.send.assert_awaited_once_with("ok")
+
+    async def test_the_agent_option_focuses_the_named_instance(self):
+        i = self.interaction()
+        await bot.cmd_focus.callback(i, item="7", minutes=15, agent="beta")
+        self.wl.run.assert_awaited_once_with(["focus", "beta@m", "7", "--minutes", "15"], "human:jo")
+
+    async def test_the_agent_option_ends_the_named_instances_focus(self):
+        i = self.interaction()
+        await bot.cmd_focus.callback(i, item="off", agent="beta")
+        self.wl.run.assert_awaited_once_with(["focus", "beta@m", "off"], "human:jo")
+
+    async def test_an_unknown_agent_is_refused(self):
+        i = self.interaction()
+        await bot.cmd_focus.callback(i, item="7", agent="nobody")
+        self.wl.run.assert_not_awaited()
+        self.assertIn("no live instance named 'nobody'", i.response.send_message.await_args.args[0])
+        self.assertTrue(i.response.send_message.await_args.kwargs["ephemeral"])
+
+    async def test_showing_the_named_agents_focus_names_it_in_the_hints(self):
+        i = self.interaction()
+        await bot.cmd_focus.callback(i, agent="beta")
+        text = i.followup.send.await_args.args[0]
+        self.assertIn("**beta** has no focus", text)
+        self.assertIn("agent:beta", text)
+
+
 class DashboardTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()

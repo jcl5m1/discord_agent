@@ -3147,17 +3147,23 @@ def _renew_focus(inst: Instance, focus: dict) -> None:
         ["focus", _worker(inst), str(focus["task"]), "--minutes", str(focus["minutes"])], focus["by"]))
 
 
-async def _focus_command(inst: Instance, user, item: str | None, minutes: str | None) -> str:
-    """`/focus N [minutes]`, `/focus off` or `/focus` (show) in an agent's channel."""
+async def _focus_command(inst: Instance, user, item: str | None, minutes: str | None,
+                         other: bool = False) -> str:
+    """`/focus N [minutes]`, `/focus off` or `/focus` (show) for an agent.
+
+    `other`: the user named the agent instead of running the command in its
+    channel; the hints then carry the `agent` option."""
     worker = _worker(inst)
     if worklog is None or not worklog.ready.is_set() or not worker:
         return "❌ The worklog is not running, so focus is not available."
+    hint = f" agent:{inst.name}" if other else ""
     if not item:
         focus = _focus(inst)
         if focus is None:
-            return "No focus. Start one with `/focus <work item> [minutes]`."
+            return (f"**{inst.name}** has no focus. " if other else "No focus. ") + \
+                f"Start one with `/focus <work item> [minutes]{hint}`."
         return (f"🎯 focus on #{focus['task']} for {focus['by']} until "
-                f"{time.strftime('%H:%M', time.localtime(focus['until']))}. End it with `/focus off`.")
+                f"{time.strftime('%H:%M', time.localtime(focus['until']))}. End it with `/focus off{hint}`.")
     who = f"human:{getattr(user, 'name', None) or user}"
     argv = ["focus", worker, "off" if not item.isdigit() else item]
     if minutes and item.isdigit():
@@ -3167,15 +3173,29 @@ async def _focus_command(inst: Instance, user, item: str | None, minutes: str | 
 
 
 @tree.command(name="focus", description="This agent answers you first about one work item (`off` ends it)")
-@discord.app_commands.describe(item="The work item number, or off", minutes="End the focus this long after your last message (default 30)")
-async def cmd_focus(interaction: discord.Interaction, item: str | None = None, minutes: int | None = None) -> None:
+@discord.app_commands.describe(
+    item="The work item number, or off",
+    minutes="End the focus this long after your last message (default 30)",
+    agent="The agent to focus (default: this channel's agent)",
+)
+@discord.app_commands.autocomplete(agent=_live_name_autocomplete)
+async def cmd_focus(interaction: discord.Interaction, item: str | None = None,
+                    minutes: int | None = None, agent: str | None = None) -> None:
     inst = store.get(interaction.channel_id) if interaction.channel_id else None
+    if agent:
+        inst = next((i for i in store.all()
+                     if not i.stopped and (i.name == agent or _slug(i.name) == agent)), None)
+        if inst is None:
+            await interaction.response.send_message(f"❌ no live instance named '{agent}'", ephemeral=True)
+            return
     if inst is None:
-        await interaction.response.send_message("❌ run this inside an agent channel", ephemeral=True)
+        await interaction.response.send_message(
+            "❌ run this inside an agent channel, or name an agent", ephemeral=True)
         return
     await interaction.response.defer()
     item = item.strip().lstrip("#").lower() if item else None
-    text = await _focus_command(inst, interaction.user, item, str(minutes) if minutes else None)
+    text = await _focus_command(inst, interaction.user, item, str(minutes) if minutes else None,
+                                other=agent is not None)
     await interaction.followup.send(text[:DISCORD_MSG_LIMIT])
 
 
