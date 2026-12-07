@@ -738,6 +738,7 @@ def _parser() -> _Parser:
     sub("focus", lambda sp: sp.add_argument("agent", nargs="?"), lambda sp: sp.add_argument("item", nargs="?"),
         lambda sp: sp.add_argument("--minutes", type=int, default=0))
     sub("interrupt", lambda sp: sp.add_argument("agent"))
+    sub("usage", lambda sp: sp.add_argument("--hours", type=float, default=24))
     sub("help")
     return p
 
@@ -763,6 +764,7 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl update --status | --cancel     the last update's results per machine | drop this machine's queued update
   wl focus [AGENT N|off] [--minutes M]   a person: AGENT answers you first about #N (ends M min after your last message)
   wl interrupt AGENT                stop AGENT's running turn on this machine (session kept)
+  wl usage [--hours 24]             Claude tokens per agent session on this machine (calls, context)
 Add --as NAME to act as another worker (e.g. a subagent: --as <you>/sub-1)."""
 
 
@@ -898,6 +900,8 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": "focus", "by": who, "agent": a.agent, "task": int(item), "minutes": a.minutes}, []
     if cmd == "interrupt":  # this machine only: the service runs it here and posts no event
         return "", {"op": "interrupt", "by": who, "agent": a.agent}, []
+    if cmd == "usage":  # this machine only: the service reads its transcripts and posts no event
+        return "", {"op": "usage", "by": who, "hours": max(0.1, min(a.hours, 24 * 14))}, []
     if cmd == "update":
         if a.status:
             return update_status(state, now), None, []

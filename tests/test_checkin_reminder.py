@@ -293,10 +293,10 @@ class QuietChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bot.config.WORKLOG_CHANNEL_ECHO)
 
     async def test_mail_from_an_agent_is_a_turn_but_no_post(self):
-        simple, _ = await self.deliver("bob@m2", "#4 'x' done: merged")
+        simple, _ = await self.deliver("bob@m2", "#4 'x' blocked: needs the GPU")
         self.channel.send.assert_not_called()
         simple.assert_called_once()
-        self.assertIn("[Worklog message from bob@m2]\n#4 'x' done: merged", simple.call_args.args[1])
+        self.assertIn("[Worklog message from bob@m2]\n#4 'x' blocked: needs the GPU", simple.call_args.args[1])
 
     async def test_mail_steered_into_the_running_turn_with_no_post(self):
         simple, steered = await self.deliver("bob@m2", "rebase done", steer=True)
@@ -317,11 +317,16 @@ class QuietChannelTests(unittest.IsolatedAsyncioTestCase):
         dispatch.assert_called_once()
         self.assertIn("work item claimed for you", dispatch.call_args.args[3])
 
-    async def test_mail_from_a_person_is_still_shown(self):
-        simple, _ = await self.deliver("human:dashboard", "please also fix the README")
-        self.channel.send.assert_awaited_once()
-        self.assertIn("please also fix the README", self.channel.send.call_args.args[0])
-        simple.assert_called_once()
+    async def test_mail_from_a_person_is_not_posted_but_delivered(self):
+        # #576: no echo of dashboard mail; the agent's answer starts with a context line instead.
+        with mock.patch.dict(bot._reply_context, {}, clear=True):
+            simple, _ = await self.deliver("human:dashboard", "(re #12) please also fix the README")
+            self.channel.send.assert_not_called()
+            simple.assert_called_once()
+            prompt = simple.call_args.args[1]
+            self.assertIn("please also fix the README", prompt)
+            self.assertEqual(bot._reply_context[prompt],
+                             "-# ↩️ re #12 (your dashboard message): please also fix the README")
 
     async def test_echo_on_shows_the_old_posts(self):
         simple, _ = await self.deliver("bob@m2", "rebase done", echo=True)

@@ -41,7 +41,7 @@ from typing import Awaitable, Callable
 import discord
 from aiohttp import web
 
-from . import config, coordinator, worklog_dashboard
+from . import config, coordinator, tokenuse, worklog_dashboard
 from .worklog import (CHECKIN_EVERY, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
                       encode, fmt_time, run_command, split_event, topic_keys, topic_matches)
 
@@ -442,6 +442,10 @@ class WorklogService:
             return
         await self.post({"op": "register", "by": worker, "bot": me, "channel": channel_id,
                          "machine": self.machine, "session": session, "desc": desc})
+
+    def session_names(self) -> dict[str, str]:
+        """Each known agent session id with its worker name (for tokenuse)."""
+        return {w.session: name for name, w in self.state.workers.items() if w.session}
 
     def orphaned_subagents(self) -> dict[str, list]:
         """For each agent of this bot, the tasks its subagents (`<agent>/sub-N`) still hold. At startup these
@@ -1049,6 +1053,9 @@ class WorklogService:
             if self.on_interrupt is None:
                 return False, "this bot runs no agents"
             return True, self.on_interrupt(ev["agent"], ev["by"])
+        if ev["op"] == "usage":  # this machine only: no event
+            rows = await asyncio.to_thread(tokenuse.collect, ev["hours"], self.session_names())
+            return True, tokenuse.report(rows, ev["hours"])
         if ev["op"] == "update_cancel":  # this machine only: no event
             if self.on_update_cancel is None:
                 return False, "this bot runs no harness updates"

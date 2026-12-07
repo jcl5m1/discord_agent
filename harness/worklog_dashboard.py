@@ -2195,6 +2195,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       item.append(node('div', 'item-meta', parts.join(' · ')));
       container.append(item);
     });
+    const tokens = Array.isArray(usage.tokens) ? usage.tokens : [];
+    if (tokens.length) {
+      const kTok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : Math.round(n / 1e3) + 'k';
+      const item = node('div', 'worker');
+      item.append(node('div', 'worker-name', 'Usage (24 h): Claude tokens read'));
+      tokens.forEach(t => item.append(node('div', 'item-meta', t.agent + ': ' + kTok(t.context) + ' in ' + t.calls +
+        ' calls' + (t.main_calls ? ' · main ' + t.main_calls + ' calls, avg ' + kTok(t.main_context / t.main_calls) : ''))));
+      container.append(item);
+    }
     if (!providers.length && !instances.length && !gate)
       container.append(empty('No usage samples yet; the first one lands within 10 minutes of a bot restart.'));
   }

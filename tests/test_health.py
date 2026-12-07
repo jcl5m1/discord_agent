@@ -48,8 +48,19 @@ class RepeatWarnTests(unittest.TestCase):
     def test_steady_capped_top_user_is_held(self):
         why = self.hold(warn_state(avail=21.0, swap=46.0, ts=1600.0))
         self.assertIn("steady", why)
-        self.assertIn(BUILD, why)
+        self.assertIn(health.owner_group(BUILD), why)
         self.assertIsNotNone(self.hold(warn_state(avail=18.1)))  # a fall under 3 points
+
+    def test_a_new_instance_of_the_same_owner_group_is_held(self):
+        # Only the container number changed (pf-off482 -> pf-off445): same group, same level (#576).
+        snap = health.warn_snapshot(warn_state(top="container pf-off482 (MemoryMax 22G)"))
+        state = warn_state(top="container pf-off445 (MemoryMax 22G)", ts=1600.0)
+        self.assertIn("pf-off*", health.repeat_hold(state, snap, 1600.0, self.REPEAT))
+        self.assertIsNone(health.repeat_hold(dict(state, level="critical"), snap, 1600.0, self.REPEAT))
+        self.assertEqual(health.owner_group("unit pf-mapper-1796589970"), "unit pf-mapper*")
+        self.assertEqual(health.owner_group("unit pf-x-12 (MemoryMax 8G), started by agent a"),
+                         "unit pf-x* (MemoryMax 8G), started by agent a")
+        self.assertEqual(health.owner_group("heavy cpu job of agent a"), "heavy cpu job of agent a")
 
     def test_first_warn_is_sent(self):
         self.assertIsNone(health.repeat_hold(warn_state(), None, 1600.0, self.REPEAT))

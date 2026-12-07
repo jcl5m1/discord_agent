@@ -662,11 +662,24 @@ provides it, so sessions don't each build their own.
   includes the "#N done" and "#N blocked" notes to a work item's creator), offers (📥),
   dispatches ("work item claimed for you", 🛠️), check-in reminders and restart notices
   (⏰), released claims (⌛), the coordinator's findings to the health agent (🧭), and the
-  idle check's findings (📊; `bin/idle-report` shows them).
-  Still shown: mail that a person sent (for example a dashboard reply), a work item blocked
+  idle check's findings (📊; `bin/idle-report` shows them), and mail that a person sent
+  (a dashboard reply, OK or Done): the agent's answer to it starts with a short line
+  "↩️ re #N (your dashboard message): <its start>" instead.
+  Still shown: a work item blocked
   on the user (below), health and disk alerts, GPU and reboot alerts, usage-limit notices,
   `/update` results in the channel that asked, and the agents' replies.
   `WORKLOG_CHANNEL_ECHO=true` shows the worklog traffic again.
+- **Mail that needs no answer waits (`DIGEST_MIN`, default 30).** Each turn of an agent reads
+  its whole session context again (often 200k-500k tokens), so a turn only to read "OK,
+  understood" wastes much. Mail from an agent that needs no answer does not start a turn when
+  the agent has none running (`harness/mailbatch.py`, kept in `data/mail_held.json`): a short
+  acknowledgement ("OK", "thanks, noted", at most 160 characters), a message that says "FYI" or
+  "no reply needed", and the automatic "#N done" note to a work item's creator. The agent gets
+  it at the start of its next turn, under "[Worklog mail that needs no answer, held for this
+  turn]", or in a digest turn when the oldest waited `DIGEST_MIN` minutes. Into a running turn
+  it goes at once, as before. Always delivered at once: mail from a person, dispatches, offers,
+  reminders, "#N blocked" notes, and any message with a question mark or an ask ("please",
+  "urgent", "stop", ...). `DIGEST_MIN=0` turns this off.
 - **Blocked on the user.** When a work item of an agent (or of its subagent) is blocked and
   waits on no unfinished work item (the dashboard's to-do), the agent's channel shows
   "⛔ #N <title> waits for you: <block text>". This post does not depend on
@@ -730,6 +743,8 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   with MemoryMax, or a heavy job) stays the top user, no other owner grows 1 GB or enters the top 3,
   available RAM does not fall 3 points and swap does not rise 5 points; a reminder still goes every
   `HEALTH_WARN_REPEAT_MIN` (60) min, and the next WARN tells how many were held back.
+  Owners are compared by group: a new container or unit of the same kind (`container pf-off482`
+  and `container pf-off445` are both `container pf-off*`) is not a change. CRITICAL is never held.
 - **Disk stall or memory.** A saturated disk also makes tasks wait in page-cache reclaim, so the
   memory pressure rises while much RAM is free. The monitor reads the IO pressure
   (`/proc/pressure/io`), the IO of each cgroup (`io.stat`; `/proc/<pid>/io` for the processes under
@@ -1146,6 +1161,27 @@ no secondary, the channel shows "kimi weekly limit reached; this agent waits unt
 switch it with /model)", the turn continues by itself after the reset, and the agent gets no
 work items meanwhile. A kimi limit on the secondary of a Claude agent does not change the Claude
 gate; the turn then waits for the primary.
+
+## Token use: context guard and `wl usage`
+
+Each model call of a turn reads the session's whole context again (mostly cache reads). A
+coordinator session at 450k tokens costs 450k per call, also for a turn that only reads an
+acknowledgement. Measured on 28palomas (12-06, 24 h): the main sessions read 133M tokens in 366
+calls, as much as all 1,290 subagent calls.
+
+- **Context guard (`CONTEXT_COMPACT_TOKENS`, default 200000; 0: off).** The Claude provider
+  reports the context size of each model call (input + cache reads + cache writes). When the
+  last call of an agent's session read this much or more, the harness sends the CLI
+  `/compact` (with instructions to keep claims, running jobs and subagents, open asks and
+  current commits) before the agent's next turn, then posts "🧹 context compacted (450k → 30k
+  tokens)" in the channel. The next prompt repeats the harness onboarding. A new turn starts a
+  new CLI process, so no background task of the session runs then and none is lost. If
+  `/compact` fails, the guard tries again after 1 hour.
+- **Mail that needs no answer waits** for the next turn (see Shared worklog, `DIGEST_MIN`).
+- **`wl usage [--hours 24]`** shows, per agent session on this machine (main session and its
+  subagents apart): calls, average context per call, context sum, cache reads, output and
+  share, from the Claude Code transcripts (`~/.claude/projects`). The dashboard's "Models &
+  usage" panel shows the same per agent as "Usage (24 h)" (recomputed every 10 min).
 
 ## Liveness: progress updates and the watchdog
 

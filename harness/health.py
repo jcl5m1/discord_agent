@@ -112,11 +112,21 @@ def capped(owner: str) -> bool:
     return "(MemoryMax " in owner or owner.startswith("heavy ")
 
 
-def owner_sizes(top_mem: list[dict]) -> dict[str, int]:
-    """MiB (RSS + swap) per owner in the top list, biggest first."""
+_NUMBERED = re.compile(r"^((?:container|unit) )(\S+?)(?:[-_.]?\d+)+(?=$|[\s,])")
+
+
+def owner_group(owner: str) -> str:
+    """The owner without the number of its instance: "container pf-off482" and "container pf-off445"
+    are both "container pf-off*"; a memory limit or the starting agent stays in the name."""
+    return _NUMBERED.sub(r"\1\2*", owner)
+
+
+def owner_sizes(top_mem: list[dict], group: bool = False) -> dict[str, int]:
+    """MiB (RSS + swap) per owner (per owner group with group=True) in the top list, biggest first."""
     sizes: dict[str, int] = {}
     for p in top_mem:
-        o = p.get("owner") or f"pid {p.get('pid')}"
+        o = p.get("owner") or ("pid ?" if group else f"pid {p.get('pid')}")
+        o = owner_group(o) if group else o
         sizes[o] = sizes.get(o, 0) + p.get("rss_mib", 0) + p.get("swap_mib", 0)
     return dict(sorted(sizes.items(), key=lambda kv: -kv[1]))
 
@@ -124,7 +134,8 @@ def owner_sizes(top_mem: list[dict]) -> dict[str, int]:
 def warn_snapshot(state: dict) -> dict:
     """What a sent WARN saw; repeat_hold compares the next WARNs with it."""
     return {"ts": state.get("ts", time.time()), "avail_pct": state.get("avail_pct", 0.0),
-            "swap_used_pct": state.get("swap_used_pct") or 0.0, "owners": owner_sizes(state.get("top_mem", []))}
+            "swap_used_pct": state.get("swap_used_pct") or 0.0,
+            "owners": owner_sizes(state.get("top_mem", []), group=True)}
 
 
 def repeat_hold(state: dict, last: dict | None, now: float, repeat_s: float) -> str | None:
@@ -132,12 +143,14 @@ def repeat_hold(state: dict, last: dict | None, now: float, repeat_s: float) -> 
 
     Hold it only while the level is warn, the top owner is the same capped owner as at the last
     WARN, no other owner grew 1 GiB or entered the top 3 (at 1 GiB or more), available RAM did not
-    fall 3 points, swap did not rise 5 points, and the last WARN is less than repeat_s old."""
+    fall 3 points, swap did not rise 5 points, and the last WARN is less than repeat_s old.
+    Owners are compared by group (owner_group): a new container or unit of the same kind
+    ("container pf-off*") is not a change. A critical level is never held."""
     if state.get("level") != "warn" or not last:
         return None
     if now - last["ts"] >= repeat_s:
         return None
-    sizes, before = owner_sizes(state.get("top_mem", [])), last.get("owners", {})
+    sizes, before = owner_sizes(state.get("top_mem", []), group=True), last.get("owners", {})
     if not sizes or not before:
         return None
     top = next(iter(sizes))

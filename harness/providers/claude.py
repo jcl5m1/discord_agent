@@ -38,6 +38,14 @@ _SCAN_FILES = 200  # newest transcripts read per listing, so autocomplete stays 
 _SCAN_LINES = 50  # lines read per transcript looking for cwd and first prompt
 
 
+def context_tokens(usage: dict | None) -> int:
+    """The context one model call read: new input + cache reads + cache writes (0 if unknown)."""
+    if not isinstance(usage, dict):
+        return 0
+    return sum(int(usage.get(k) or 0) for k in
+               ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+
+
 def _first_prompt(entry: dict) -> str:
     content = (entry.get("message") or {}).get("content")
     if isinstance(content, list):
@@ -298,8 +306,16 @@ class ClaudeProvider(AgentProvider):
                     if event.get("uuid") in unread:
                         unread.discard(event["uuid"])
                         yield StreamEvent(kind="delivered", text=event["uuid"])
+                elif etype == "system" and event.get("subtype") == "compact_boundary":
+                    # /compact (the harness's context guard) or the CLI's own auto-compact ran.
+                    meta = event.get("compact_metadata") or {}
+                    prompt_unread = False
+                    yield StreamEvent(kind="compacted",
+                                      text=f"{int(meta.get('pre_tokens') or 0)} {int(meta.get('post_tokens') or 0)}")
                 elif etype == "assistant" and not event.get("parent_tool_use_id"):
                     prompt_unread = False  # in case the CLI didn't replay it: Claude works on it now
+                    if ctx := context_tokens((event.get("message") or {}).get("usage")):
+                        yield StreamEvent(kind="context", text=str(ctx))
                     for block in (event.get("message") or {}).get("content") or []:
                         if block.get("type") == "text" and block.get("text"):
                             # Separate successive messages (text between tool calls).

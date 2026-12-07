@@ -206,6 +206,12 @@ GDOC_SHARE_FILE: Path = Path(os.path.expanduser(
     os.environ.get("GDOC_SHARE_FILE", "") or "~/.config/discord-agent/gdoc_share"))
 GDOC_WEB_REGISTRY: Path | None = (Path(os.path.expanduser(os.environ["GDOC_WEB_REGISTRY"]))
                                   if os.environ.get("GDOC_WEB_REGISTRY") else None)
+# Context guard (#576): when a Claude agent session's last model call read this many tokens of
+# context or more, the harness sends the CLI /compact before the agent's next turn (0: off).
+CONTEXT_COMPACT_TOKENS: int = int(os.environ.get("CONTEXT_COMPACT_TOKENS", "200000"))
+# Worklog mail that needs no answer (harness/mailbatch.py) waits for the agent's next turn, or a
+# digest turn when the oldest waited this many minutes (0: deliver such mail at once, as before).
+DIGEST_MIN: float = float(os.environ.get("DIGEST_MIN", "30"))
 # Memory recorder in the uptime monitor (harness/memmon.py): top processes by memory, each minute.
 MEM_MONITOR: bool = os.environ.get("MEM_MONITOR", "1").lower() not in ("0", "false", "no", "off")
 # System health (harness/health.py): memory levels, the agent told to prevent a crash, the last-resort action.

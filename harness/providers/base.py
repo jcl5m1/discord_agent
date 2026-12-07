@@ -94,7 +94,7 @@ class StreamEvent:
     """Incremental event while a turn is running.
 
     kind is one of: "text", "status", "session", "delivered", "interrupted",
-    "done", "error", "background", "limit".
+    "done", "error", "background", "limit", "context", "compacted".
     "limit": the account's usage limit stopped the turn; reset_at is when it
     resets (None if unknown), text the CLI's message.
     "background" (text = a count): after the agent's reply, how many
@@ -106,6 +106,10 @@ class StreamEvent:
     message sent into the running turn. "interrupted": the turn stopped because
     TurnControl.interrupt asked it to.
     "done" events carry the final text and, when known, the provider session id.
+    "context" (text = a token count): the context size of the agent's last model call
+    (input + cache reads + cache writes); the harness's context guard compares it with
+    CONTEXT_COMPACT_TOKENS. "compacted" (text = "<before> <after>" tokens): the session's
+    context was compacted.
     """
 
     kind: str

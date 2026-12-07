@@ -27,6 +27,7 @@ from pathlib import Path
 import discord
 
 from . import focus as focus_mod
+from . import mailbatch, tokenuse
 from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
@@ -98,6 +99,17 @@ _disregard_notes: dict[int, str] = {}
 _person_mail: dict[int, tuple[str, int | None]] = {}
 PERSON_REPLY_MAX = 20_000  # the worklog's TEXT_MAX
 _RE_ITEM = re.compile(r"^\(re #(\d+)\) ")
+# A person's worklog message that the channel does not show (WORKLOG_CHANNEL_ECHO off), keyed by
+# its prompt: the line the agent's answer to it starts with, so the channel still has its context.
+_reply_context: dict[str, str] = {}
+# Context guard (#576): the context size of each channel's session at its last model call
+# (session id, tokens), from the provider's "context" events. In memory only: after a restart
+# the next turn measures it again.
+_context_size: dict[int, tuple[str, int]] = {}
+# Channels whose session was just compacted: their next prompt repeats the onboarding.
+_rebrief: set[int] = set()
+_COMPACT_RETRY_S = 3600  # after a failed /compact, the guard waits this long before it tries again
+_compact_failed: dict[int, float] = {}
 
 # Serialize turns within a channel; cap total concurrent turns globally.
 # Take the channel lock BEFORE the global slot, so messages queued behind a
@@ -288,7 +300,8 @@ def _dashboard_usage() -> dict:
             "active_model": (coordinator.model_label(coordinator.resolve_claude(_primary_model(inst)))
                              if inst.provider == "claude" else None),
         })
-    return {"gate": gate, "instances": instances, "providers": usage.provider_summaries()}
+    tokens = tokenuse.cached_summary(lambda: worklog.session_names() if worklog else {})
+    return {"gate": gate, "instances": instances, "providers": usage.provider_summaries(), "tokens": tokens}
 
 
 def _wa_task(coro) -> None:
@@ -609,7 +622,9 @@ The worklog is a list of work items. Each work item has a number (#<id>).
 - Shared resources (the GPU, a repo during a rebase, a service restart):
   `wl lease <name> --ttl 3600 --why "..."`, then `wl unlease <name>`.
 - Messages: `wl send <worker|all> "text" [--task <id>]`. The harness delivers
-  messages sent to you as they arrive; never block waiting for one.
+  messages sent to you as they arrive; never block waiting for one. Do not send
+  acknowledgement-only messages ("OK", "thanks"): each wakes the other agent's full
+  context. Mail that needs no answer may reach you with your next turn.
 - Subagents: have each use `--as {worker}/sub-1` (sub-2, ...) on its `wl` commands.
 `wl status` shows workers, work items and leases; `wl help` lists every command.
 [end of shared worklog]
@@ -626,12 +641,25 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 18
+BRIEF_VERSION = 19
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
 from now on. It replaces the earlier version.]
 """
+
+_BRIEF_COMPACTED = """\
+[your context was compacted to save tokens; the harness onboarding below repeats it.
+Follow it as before.]
+"""
+
+# The /compact instructions of the context guard: what the summary must keep.
+_COMPACT_PROMPT = (
+    "/compact Keep: the user's open requests and decisions; the work items you hold or created "
+    "(numbers, state, what is left); running subagents, background jobs, units and containers you "
+    "started (names, ids, what they do); messages you still owe an answer; commits and files of "
+    "current work. Drop: finished work details, old tool output, health reports already handled."
+)
 
 
 _secondary_settings = coordinator.secondary_settings
@@ -674,6 +702,10 @@ def _with_brief(inst: Instance, prompt: str, fallback: bool = False) -> str:
     briefed_attr = f"{prefix}worklog_briefed"
     current = getattr(inst, version_attr) >= BRIEF_VERSION
     if session_id is not None:
+        rebrief = not fallback and inst.channel_id in _rebrief
+        _rebrief.discard(inst.channel_id)
+        if current and rebrief:
+            return _BRIEF_COMPACTED + _harness_brief(inst) + worklog_brief + "\n" + prompt
         if not current:
             setattr(inst, version_attr, BRIEF_VERSION)
             setattr(inst, briefed_attr, bool(worklog_brief))
@@ -714,6 +746,55 @@ def _harness_brief(inst: Instance) -> str:
     )
 
 
+def _needs_compact(inst: Instance, session_id: str, now: float | None = None) -> int:
+    """The context size (tokens) that asks for a /compact before this session's next turn, else 0."""
+    if config.CONTEXT_COMPACT_TOKENS <= 0:
+        return 0
+    sid, tokens = _context_size.get(inst.channel_id, ("", 0))
+    now = time.time() if now is None else now
+    if sid != session_id or tokens < config.CONTEXT_COMPACT_TOKENS:
+        return 0
+    if now - _compact_failed.get(inst.channel_id, 0.0) < _COMPACT_RETRY_S:
+        return 0
+    return tokens
+
+
+async def _guard_context(inst: Instance, provider, session_id: str, model: str | None, channel) -> bool:
+    """Context guard (#576): compact a big session before the turn starts.
+
+    Each model call of a turn reads the whole context again, so a session of 450k tokens costs
+    450k per call. A new turn starts a new CLI process, so no background task of the session
+    runs now: none is lost. Returns True if the session was compacted."""
+    tokens = _needs_compact(inst, session_id)
+    if not tokens:
+        return False
+    log.info("[%s] context guard: %dk tokens (limit %dk); compacting session %s", inst.name,
+             tokens // 1000, config.CONTEXT_COMPACT_TOKENS // 1000, session_id)
+    before = after = 0
+    try:
+        async def run() -> None:
+            nonlocal before, after
+            async for ev in provider.run_turn(inst.workdir, _COMPACT_PROMPT, session_id, model):
+                if ev.kind == "compacted":
+                    parts = (ev.text or "").split()
+                    before, after = int(parts[0]), int(parts[1])
+                elif ev.kind in ("error", "limit"):
+                    log.warning("[%s] context guard: /compact failed: %.200s", inst.name, ev.text)
+        await asyncio.wait_for(run(), 900)
+    except Exception as e:  # noqa: BLE001 - the turn runs anyway
+        log.warning("[%s] context guard: /compact failed: %s", inst.name, e)
+    if not after:
+        _compact_failed[inst.channel_id] = time.time()
+        return False
+    _context_size[inst.channel_id] = (session_id, after)
+    _rebrief.add(inst.channel_id)
+    log.info("[%s] context compacted: %dk -> %dk tokens", inst.name, (before or tokens) // 1000, after // 1000)
+    await _discord_cosmetic(
+        channel.send(f"🧹 context compacted ({(before or tokens) // 1000}k → {after // 1000}k tokens)"),
+        f"compact notice for {inst.name}")
+    return True
+
+
 async def _run_turn(
     inst: Instance,
     prompt: str,
@@ -731,6 +812,10 @@ async def _run_turn(
     loop = asyncio.get_running_loop()
     started = loop.time()
     model_label = provider.resolve_model(model) or "CLI default"
+    seg_prefix = _reply_context.pop(prompt, "")  # the context line of the first reply (a quiet person mail)
+    if (held_worker := _worker(inst)) and (held_mail := mailbatch.take(held_worker)):
+        prompt = mailbatch.digest(held_mail) + "\n\n" + prompt
+        log.info("[%s] %d held worklog message(s) given with this turn", inst.name, len(held_mail))
     raw_prompt = prompt
     handoff = inst.fallback_handoff if not use_fallback else None
     if handoff:
@@ -844,6 +929,9 @@ async def _run_turn(
 
         Renders html blocks and wide tables as images, mirrors to WhatsApp, and retries a
         delivery that Discord refused after the turn."""
+        nonlocal seg_prefix
+        if seg_prefix:  # the answer to a person's worklog message that the channel does not show
+            final_text, seg_prefix = f"{seg_prefix}\n{final_text}", ""
         # Rich output: if the reply contains a fenced ```html block, screenshot it
         # and attach the PNG (Discord can't render HTML inline).
         image: discord.File | None = None
@@ -944,12 +1032,14 @@ async def _run_turn(
         A turn that waits for background tasks answers later messages too (#520). Each answer
         gets its own message at the end of the channel: a reply to the Discord message it
         answers, else a plain message. The current segment is posted complete first."""
-        nonlocal buf, prior, status_msg, segmented, reply_done, seg_anchors, seg_started, last_edit
+        nonlocal buf, prior, status_msg, segmented, reply_done, seg_anchors, seg_started, last_edit, seg_prefix
         was_done, reply_done = reply_done, False
         text = buf.strip()
         if not text and not was_done:
             # Nothing in the current message yet (e.g. two messages read at once): it answers this one too.
             seg_anchors += [anchor] if anchor is not None else []
+            if anchor is not None and not seg_prefix:
+                seg_prefix = _reply_context.pop(getattr(anchor, "content", None), "")
             return
         record_person_reply(text)
         if text:
@@ -960,6 +1050,7 @@ async def _run_turn(
         prior += buf
         buf = ""
         segmented = True
+        seg_prefix = _reply_context.pop(getattr(anchor, "content", None), "") if anchor is not None else ""
         seg_anchors, seg_started, last_edit = [anchor] if anchor is not None else [], time.time(), 0.0
         reference = anchor if anchor is not None and not isinstance(anchor, _QuietAnchor) else None
         for ref in ([reference] if reference is not None else []) + [None]:
@@ -990,6 +1081,8 @@ async def _run_turn(
                 asyncio.get_running_loop().create_task(worklog.register(
                     worker, inst.channel_id, session_id or "", f"{provider_name} in {inst.workdir}"
                 ))
+            if not use_fallback and provider_name == "claude" and session_id:
+                await _guard_context(inst, provider, session_id, model, status_msg.channel)
             agen = provider.run_turn(
                 inst.workdir, _with_brief(inst, prompt, use_fallback), session_id, model, **extra
             )
@@ -1041,6 +1134,11 @@ async def _run_turn(
                     log.info("[%s] %s", inst.name, event.text)
                 elif event.kind == "session":
                     capture_session(event.session_id)
+                elif event.kind == "context" and not use_fallback:
+                    _context_size[inst.channel_id] = (inst.session_id or "", int(event.text or 0))
+                elif event.kind == "compacted" and not use_fallback:  # the CLI's own auto-compact
+                    after = int((event.text.split() or ["0", "0"])[-1])
+                    _context_size[inst.channel_id] = (inst.session_id or "", after)
                 elif event.kind == "background":
                     # After the reply, only background work is left: other channels' turns may run meanwhile.
                     turn["background"] = int(event.text or 0)
@@ -1307,6 +1405,7 @@ async def on_ready() -> None:
         _update_queue_startup()
         asyncio.get_running_loop().create_task(_focus_loop())
         asyncio.get_running_loop().create_task(_health_loop())
+        asyncio.get_running_loop().create_task(_digest_loop())
         if limits.pending():
             _start_limit_resumer()  # turns cut off by a usage limit before the restart
     for inst in store.all():
@@ -1808,6 +1907,13 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         focus_mod.hold(worker, sender, text)
         log.info("[%s] worklog message from %s held until the focus on #%d ends", inst.name, sender, focus["task"])
         return
+    if config.DIGEST_MIN > 0 and (why := mailbatch.low_value(sender, text)):
+        turn = _active_turns.get(inst.channel_id)
+        if not (_can_steer(inst) and turn is not None and not turn.get("waiting_background")):
+            # No turn works now: this message alone would start one (a full context read). It waits.
+            mailbatch.hold(worker, sender, text)
+            log.info("[%s] worklog message from %s held for the next turn (%s)", inst.name, sender, why)
+            return
     if sender == "harness":
         prompt, shown = f"[Worklog reminder] {text}", f"⏰ {text}"
     elif sender == "harness:offer":
@@ -1823,9 +1929,15 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         shown = f"✉️ **worklog** from `{sender}`: {text}"
     if len(shown) > DISCORD_MSG_LIMIT:  # the agent gets all of a long message; the channel shows its start
         shown = shown[:DISCORD_MSG_LIMIT - 60] + f"… ({len(text)} characters; the agent has all of it)"
-    anchor = await _worklog_anchor(channel, shown, prompt, echo=bool(PERSON_RE.match(sender)))
+    # A person's mail (a dashboard reply, OK or Done) is not posted either: the agent's answer
+    # starts with a short context line instead (_reply_context).
+    anchor = await _worklog_anchor(channel, shown, prompt)
     if PERSON_RE.match(sender):
         item = _RE_ITEM.match(text)
+        if isinstance(anchor, _QuietAnchor):
+            _reply_context[prompt] = _reply_line(text)
+            while len(_reply_context) > 200:  # answers that never came
+                _reply_context.pop(next(iter(_reply_context)))
         _person_mail[anchor.id] = (sender, int(item.group(1)) if item else None)
         while len(_person_mail) > 200:  # answers that never came
             _person_mail.pop(next(iter(_person_mail)))
@@ -1845,6 +1957,37 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     else:
         asyncio.get_running_loop().create_task(
             on_message_simple(channel, prompt, skip_if=lambda: _held_for_update(*held)))
+
+
+def _reply_line(text: str) -> str:
+    """The first line of an agent's answer to a person's worklog message that the channel did not show."""
+    item = _RE_ITEM.match(text)
+    body = " ".join(text[item.end() if item else 0:].split())
+    snippet = body[:80] + ("…" if len(body) > 80 else "")
+    return f"-# ↩️ re {f'#{item.group(1)} ' if item else ''}(your dashboard message): {snippet}"
+
+
+async def _digest_loop() -> None:
+    """Deliver held no-answer worklog mail (harness/mailbatch.py) when the oldest waited
+    DIGEST_MIN minutes and the agent has no turn that would take it first."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            for worker in mailbatch.due():
+                inst = _instance_for_worker(worker)
+                channel = client.get_channel(inst.channel_id) if inst else None
+                if inst is None or inst.stopped or not isinstance(channel, discord.TextChannel):
+                    continue
+                lock = _channel_locks.get(inst.channel_id)
+                if inst.channel_id in _active_turns or (lock is not None and lock.locked()):
+                    continue  # the turn that runs or waits takes the mail at its start
+                items = mailbatch.take(worker)
+                if not items:
+                    continue
+                log.info("[%s] digest of %d held worklog message(s)", inst.name, len(items))
+                asyncio.get_running_loop().create_task(on_message_simple(channel, mailbatch.digest(items)))
+        except Exception:
+            log.exception("worklog digest loop failed")
 
 
 def _held_for_update(worker: str, sender: str, text: str) -> str | None:
