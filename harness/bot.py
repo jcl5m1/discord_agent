@@ -91,6 +91,12 @@ worklog: WorklogService | None = None
 # kept in _disregard_notes.
 _running_message: dict[int, tuple[int, str]] = {}
 _disregard_notes: dict[int, str] = {}
+# A person's worklog message posted in an agent's channel (anchor message id): (person, work item).
+# The agent's answer to it, if steered into a running turn, is also recorded as a worklog message
+# to the person, so the dashboard shows it (see _run_turn).
+_person_mail: dict[int, tuple[str, int | None]] = {}
+PERSON_REPLY_MAX = 20_000  # the worklog's TEXT_MAX
+_RE_ITEM = re.compile(r"^\(re #(\d+)\) ")
 
 # Serialize turns within a channel; cap total concurrent turns globally.
 # Take the channel lock BEFORE the global slot, so messages queued behind a
@@ -708,7 +714,7 @@ async def _run_turn(
     prompt: str,
     status_msg: discord.Message,
     use_fallback: bool = False,
-    fallback_context: dict[str, str] | None = None,
+    fallback_context: dict | None = None,
 ) -> str:
     """Run one primary or secondary provider turn, streaming into status_msg.
 
@@ -742,7 +748,12 @@ async def _run_turn(
     )
     ports_before = _listening_ports()
 
-    buf = ""
+    buf = ""  # the text of the current reply segment (see new_segment)
+    prior = ""  # the text of earlier segments of this turn, already posted
+    segmented = False
+    reply_done = False  # the agent ended a reply; text after this answers something new
+    seg_anchors: list = []  # the steered messages the current segment answers
+    seg_started = time.time()
     last_edit = 0.0
     error: str | None = None
     turn = {
@@ -771,7 +782,7 @@ async def _run_turn(
     def record_fallback(outcome: str) -> None:
         if not use_fallback or store.get(inst.channel_id) is not inst:
             return
-        reply = buf.strip()[:8000]
+        reply = (prior + buf).strip()[:8000]
         if not reply:
             reply = "(pending)" if outcome == "started" else "(no reply)"
         result = outcome + (f"; {turn['tools']} tool events" if turn["tools"] else "")
@@ -822,6 +833,141 @@ async def _run_turn(
             setattr(inst, attr, new_session_id)
             store.put(inst)
             log.info("[%s] %s session id captured: %s", inst.name, provider_name, new_session_id)
+
+    async def post_reply(final_text: str, msg) -> None:
+        """Post a finished reply in msg (its first part) and new messages after it (the rest).
+
+        Renders html blocks and wide tables as images, mirrors to WhatsApp, and retries a
+        delivery that Discord refused after the turn."""
+        # Rich output: if the reply contains a fenced ```html block, screenshot it
+        # and attach the PNG (Discord can't render HTML inline).
+        image: discord.File | None = None
+        source: discord.File | None = None
+        png: bytes | None = None
+        html_block = _extract_html_block(final_text)
+        if html_block:
+            try:
+                png = await render_html_to_png(html_block)
+                image = discord.File(io.BytesIO(png), filename=f"{_slug(inst.name)}-output.png")
+                source = discord.File(
+                    io.BytesIO(html_block.encode()), filename=f"{_slug(inst.name)}-output.html"
+                )
+                final_text = _strip_html_block(final_text) + "\n\n📎 rendered above · HTML source attached"
+            except Exception:
+                log.exception("HTML render failed for %s; falling back to text", inst.name)
+                png = None
+                final_text += "\n\n(html rendering failed — see raw source above)"
+
+        # Discord has no tables: those too wide for a phone become images, the
+        # rest code blocks or lists (as do deep headings, in Discord and WhatsApp).
+        tables: list[discord_markdown.Table] = []
+        adapted = discord_markdown.adapt(final_text, tables)
+        table_pngs: list[bytes] = []
+        if tables:
+            try:
+                for t in tables:
+                    table_pngs.append(await render_table_png(table_html(t.header, t.align, t.rows)))
+            except Exception:
+                log.exception("[%s] table rendering failed; sending tables as text", inst.name)
+                adapted, tables, table_pngs = discord_markdown.adapt(final_text), [], []
+        final_text = adapted
+
+        if wa:
+            _wa_task(_mirror_reply(inst, final_text, png, html_block, table_pngs))
+
+        # Split over the limit at line breaks, keeping code blocks intact.
+        chunks = discord_markdown.split_message(final_text, DISCORD_MSG_LIMIT)
+        # Keep raw attachment bytes so a deferred delivery can recreate File objects.
+        attachment_data: dict[int, list[tuple[bytes, str]]] = {}
+        if image:
+            attachment_data[0] = [(png, f"{_slug(inst.name)}-output.png")]
+        for n, (t, table_png) in enumerate(zip(tables, table_pngs), 1):
+            k = next((i for i, c in enumerate(chunks) if t.marker in c), len(chunks) - 1)
+            attachment_data.setdefault(k, []).append((table_png, f"table-{n}.png"))
+        files = [
+            [discord.File(io.BytesIO(data), filename=name) for data, name in attachment_data.get(i, [])]
+            for i in range(len(chunks))
+        ]
+        first = files[0]
+        source_data = (html_block.encode(), f"{_slug(inst.name)}-output.html") if source else None
+        sent = 1
+        deferred = False
+        try:
+            if first:
+                await asyncio.wait_for(
+                    msg.edit(content=chunks[0], attachments=first[:10], view=None),
+                    DISCORD_REPLY_TIMEOUT,
+                )
+            else:
+                await asyncio.wait_for(
+                    msg.edit(content=chunks[0], view=None), DISCORD_REPLY_TIMEOUT
+                )
+            for chunk, chunk_files in zip(chunks[1:], files[1:]):
+                await asyncio.wait_for(
+                    msg.channel.send(chunk, files=chunk_files[:10]), DISCORD_REPLY_TIMEOUT
+                )
+                sent += 1
+        except (asyncio.TimeoutError, discord.HTTPException) as e:
+            deferred = True
+            log.warning("[%s] reply delivery deferred after Discord failure: %s", inst.name, e)
+            _schedule_reply_retry(
+                msg, chunks, list(range(sent, len(chunks))), attachment_data, source_data
+            )
+        if source and not deferred:
+            await _discord_cosmetic(
+                msg.channel.send(file=source), f"HTML source attachment for {inst.name}"
+            )
+
+    def record_person_reply(text: str) -> None:
+        """A reply to a person's worklog message also goes on the dashboard, as a worklog message
+        to that person with the work item, unless the agent sent one itself (`wl send`)."""
+        for anchor in seg_anchors:
+            mail = _person_mail.pop(getattr(anchor, "id", None), None)
+            if mail is None or not text.strip() or not worklog or not worklog.ready.is_set():
+                continue
+            person, task = mail
+            worker = _worker(inst) or ""
+            if any(m.at >= seg_started and m.to == person and m.sender.split("/")[0] == worker
+                   for m in worklog.state.messages):
+                continue
+            argv = ["send", person, text.strip()[:PERSON_REPLY_MAX]] + (["--task", str(task)] if task else [])
+            asyncio.get_running_loop().create_task(worklog.run(argv, worker))
+
+    async def new_segment(anchor) -> None:
+        """Start the next reply of this turn in a new message.
+
+        A turn that waits for background tasks answers later messages too (#520). Each answer
+        gets its own message at the end of the channel: a reply to the Discord message it
+        answers, else a plain message. The current segment is posted complete first."""
+        nonlocal buf, prior, status_msg, segmented, reply_done, seg_anchors, seg_started, last_edit
+        was_done, reply_done = reply_done, False
+        text = buf.strip()
+        if not text and not was_done:
+            # Nothing in the current message yet (e.g. two messages read at once): it answers this one too.
+            seg_anchors += [anchor] if anchor is not None else []
+            return
+        record_person_reply(text)
+        if text:
+            await post_reply(text, status_msg)
+        else:
+            await _discord_cosmetic(status_msg.edit(content="(no text reply)", view=None),
+                                    f"segment end for {inst.name}")
+        prior += buf
+        buf = ""
+        segmented = True
+        seg_anchors, seg_started, last_edit = [anchor] if anchor is not None else [], time.time(), 0.0
+        reference = anchor if anchor is not None and not isinstance(anchor, _QuietAnchor) else None
+        for ref in ([reference] if reference is not None else []) + [None]:
+            try:
+                status_msg = await asyncio.wait_for(
+                    status_msg.channel.send("🤔 …", view=stop_view, **({"reference": ref} if ref else {})),
+                    DISCORD_CALL_TIMEOUT,
+                )
+                break
+            except Exception as e:  # a deleted reference, or Discord down: the next try, else the old message
+                log.warning("[%s] new reply message failed: %s", inst.name, e)
+        if fallback_context is not None:
+            fallback_context["status_msg"] = status_msg  # a continuation edits this message
 
     interrupted = False
     stalled = False
@@ -881,6 +1027,8 @@ async def _run_turn(
                     break
                 turn["last_event_at"] = time.time()
                 if event.kind == "text":
+                    if reply_done:  # e.g. a background task's result: a new reply
+                        await new_segment(None)
                     buf += event.text
                 elif event.kind == "status":
                     turn["tools"] += 1
@@ -890,6 +1038,7 @@ async def _run_turn(
                 elif event.kind == "background":
                     # After the reply, only background work is left: other channels' turns may run meanwhile.
                     turn["background"] = int(event.text or 0)
+                    reply_done = True
                     coordinator.set_waiting_background(turn, turn["background"] > 0)
                     if turn["waiting_background"] and not turn["slot_freed"]:
                         turn["slot_freed"] = True
@@ -905,9 +1054,10 @@ async def _run_turn(
                             turn["slot_freed"] = False
                     if (msg := turn["steered"].pop(event.text, None)) is not None:
                         _wa_task(_react(msg, "✅"))
+                        await new_segment(msg)  # the answer to it goes in a message of its own
                 elif event.kind == "interrupted":
                     interrupted = True
-                    buf = event.text or buf
+                    buf = buf if segmented else event.text or buf  # the event has the text of all segments
                     capture_session(event.session_id)
                 elif event.kind == "error":
                     error = event.text
@@ -915,7 +1065,7 @@ async def _run_turn(
                     limited = event
                     capture_session(event.session_id)
                 elif event.kind == "done":
-                    buf = event.text or buf
+                    buf = buf if segmented else event.text or buf
                     capture_session(event.session_id)
 
                 now = loop.time()
@@ -1043,7 +1193,8 @@ async def _run_turn(
                 inst.name, loop.time() - started, error,
             )
             crashed = (
-                not buf.strip()
+                not segmented
+                and not buf.strip()
                 and turn["tools"] == 0
                 and not error.startswith("harness error")
                 and not _SESSION_IN_USE_RE.search(error)
@@ -1088,91 +1239,15 @@ async def _run_turn(
             "[%s] turn done in %.0fs, %d chars of reply",
             inst.name, loop.time() - started, len(buf.strip()),
         )
-        final_text = buf.strip() or "(no reply)"
+        record_person_reply(buf)
+        final_text = buf.strip() or ("(no further reply)" if segmented else "(no reply)")
 
         # Live web servers: if the turn started listening on new ports, post links.
         urls = _new_server_urls(inst, ports_before, _listening_ports())
         if urls:
             final_text += "\n\n🌐 live:" + "".join(f"\n<{u}>" for u in urls)
 
-        # Rich output: if the reply contains a fenced ```html block, screenshot it
-        # and attach the PNG (Discord can't render HTML inline).
-        image: discord.File | None = None
-        source: discord.File | None = None
-        png: bytes | None = None
-        html_block = _extract_html_block(final_text)
-        if html_block:
-            try:
-                png = await render_html_to_png(html_block)
-                image = discord.File(io.BytesIO(png), filename=f"{_slug(inst.name)}-output.png")
-                source = discord.File(
-                    io.BytesIO(html_block.encode()), filename=f"{_slug(inst.name)}-output.html"
-                )
-                final_text = _strip_html_block(final_text) + "\n\n📎 rendered above · HTML source attached"
-            except Exception:
-                log.exception("HTML render failed for %s; falling back to text", inst.name)
-                png = None
-                final_text += "\n\n(html rendering failed — see raw source above)"
-
-        # Discord has no tables: those too wide for a phone become images, the
-        # rest code blocks or lists (as do deep headings, in Discord and WhatsApp).
-        tables: list[discord_markdown.Table] = []
-        adapted = discord_markdown.adapt(final_text, tables)
-        table_pngs: list[bytes] = []
-        if tables:
-            try:
-                for t in tables:
-                    table_pngs.append(await render_table_png(table_html(t.header, t.align, t.rows)))
-            except Exception:
-                log.exception("[%s] table rendering failed; sending tables as text", inst.name)
-                adapted, tables, table_pngs = discord_markdown.adapt(final_text), [], []
-        final_text = adapted
-
-        if wa:
-            _wa_task(_mirror_reply(inst, final_text, png, html_block, table_pngs))
-
-        # Split over the limit at line breaks, keeping code blocks intact.
-        chunks = discord_markdown.split_message(final_text, DISCORD_MSG_LIMIT)
-        # Keep raw attachment bytes so a deferred delivery can recreate File objects.
-        attachment_data: dict[int, list[tuple[bytes, str]]] = {}
-        if image:
-            attachment_data[0] = [(png, f"{_slug(inst.name)}-output.png")]
-        for n, (t, table_png) in enumerate(zip(tables, table_pngs), 1):
-            k = next((i for i, c in enumerate(chunks) if t.marker in c), len(chunks) - 1)
-            attachment_data.setdefault(k, []).append((table_png, f"table-{n}.png"))
-        files = [
-            [discord.File(io.BytesIO(data), filename=name) for data, name in attachment_data.get(i, [])]
-            for i in range(len(chunks))
-        ]
-        first = files[0]
-        source_data = (html_block.encode(), f"{_slug(inst.name)}-output.html") if source else None
-        sent = 1
-        deferred = False
-        try:
-            if first:
-                await asyncio.wait_for(
-                    status_msg.edit(content=chunks[0], attachments=first[:10], view=None),
-                    DISCORD_REPLY_TIMEOUT,
-                )
-            else:
-                await asyncio.wait_for(
-                    status_msg.edit(content=chunks[0], view=None), DISCORD_REPLY_TIMEOUT
-                )
-            for chunk, chunk_files in zip(chunks[1:], files[1:]):
-                await asyncio.wait_for(
-                    status_msg.channel.send(chunk, files=chunk_files[:10]), DISCORD_REPLY_TIMEOUT
-                )
-                sent += 1
-        except (asyncio.TimeoutError, discord.HTTPException) as e:
-            deferred = True
-            log.warning("[%s] reply delivery deferred after Discord failure: %s", inst.name, e)
-            _schedule_reply_retry(
-                status_msg, chunks, list(range(sent, len(chunks))), attachment_data, source_data
-            )
-        if source and not deferred:
-            await _discord_cosmetic(
-                status_msg.channel.send(file=source), f"HTML source attachment for {inst.name}"
-            )
+        await post_reply(final_text, status_msg)
         return "done"
     except asyncio.CancelledError:
         cut_off = True  # the harness is shutting down: keep the record for the resume
@@ -1734,6 +1809,11 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     if len(shown) > DISCORD_MSG_LIMIT:  # the agent gets all of a long message; the channel shows its start
         shown = shown[:DISCORD_MSG_LIMIT - 60] + f"… ({len(text)} characters; the agent has all of it)"
     anchor = await _worklog_anchor(channel, shown, prompt, echo=bool(PERSON_RE.match(sender)))
+    if PERSON_RE.match(sender):
+        item = _RE_ITEM.match(text)
+        _person_mail[anchor.id] = (sender, int(item.group(1)) if item else None)
+        while len(_person_mail) > 200:  # answers that never came
+            _person_mail.pop(next(iter(_person_mail)))
     log.info("[%s] worklog message from %s delivered", inst.name, sender)
     if _steer(inst, anchor, prompt):
         return
@@ -2568,8 +2648,9 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
                 status_msg.edit(content=f"🔀 {label} is available again. Returning to the primary session."),
                 f"primary return notice for {inst.name}",
             )
-        fallback_context: dict[str, str] = {}
+        fallback_context: dict = {}
         result = await _run_turn(inst, prompt, status_msg, use_fallback, fallback_context)
+        status_msg = fallback_context.pop("status_msg", status_msg)  # the turn's last reply message
         if result == "model_limited":
             prompt = fallback_context.get("prompt", prompt)  # the next Claude model of the chain
             continue
