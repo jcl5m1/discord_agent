@@ -505,9 +505,9 @@ class TopicTests(unittest.TestCase):
 
     def test_page_previews_a_work_item_below_the_todo_panel(self):
         html = page()
-        # The panel is between "Work items for you" and the controls.
+        # The panel is right below "Work items for you".
         self.assertLess(html.index('<details id="todo"'), html.index('<section id="preview"'))
-        self.assertLess(html.index('<section id="preview"'), html.index('<section class="controls"'))
+        self.assertLess(html.index('<section id="preview"'), html.index('<section id="stats"'))
         for piece in ('id="preview-next"', 'id="preview-close"', 'id="preview-list"', 'id="preview-body"',
                       ">Next waiting", ">Close", ">Show in list<"):
             self.assertIn(piece, html)
@@ -586,8 +586,27 @@ class TopicDetailTests(unittest.TestCase):
         self.assertIn("renderTopicList(data);", html)
         # The form is static HTML, outside the containers that live updates rebuild.
         form = html.index('<section id="new-item"')
-        self.assertLess(html.index('id="todo-groups"'), form)
+        self.assertLess(form, html.index('id="todo-groups"'))
         self.assertLess(form, html.index('<div id="topic-list">'))
+
+    def test_page_puts_search_and_new_item_at_the_top(self):
+        html = page()
+        # Header first, then search and the New item toggle and form, then "Work items for you".
+        header = html.index('<header class="topbar">')
+        search = html.index('<input id="search" type="search"')
+        toggle = html.index('id="new-item-toggle"')
+        form = html.index('<section id="new-item"')
+        todo = html.index('<details id="todo"')
+        self.assertLess(header, html.index('</header>'))
+        self.assertLess(html.index('</header>'), search)
+        self.assertLess(search, toggle)
+        self.assertLess(toggle, form)
+        self.assertLess(form, todo)
+        self.assertLess(todo, html.index('<section id="preview"'))
+        # The form stays collapsed by default; its open state is remembered.
+        self.assertIn('<section id="new-item" class="new-item" aria-label="New work item" hidden>', html)
+        self.assertIn("setOpen('new', open);", html)
+        self.assertIn("if (isOpen('new') || newTitle.value || newDesc.value) showNewForm(true, false);", html)
 
 
 if __name__ == "__main__":

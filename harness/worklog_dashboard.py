@@ -384,7 +384,7 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .stat.status-chip[aria-pressed="false"] { opacity: .45; border-style: dashed; }
 .stat.status-chip[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .16); }
 .stat-label { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
-.todo { margin: 0 0 18px; padding: 16px; border: 1px solid #3c7d6e; border-radius: var(--radius); background: rgba(22, 48, 44, .45); }
+.todo { margin: 18px 0; padding: 16px; border: 1px solid #3c7d6e; border-radius: var(--radius); background: rgba(22, 48, 44, .45); }
 .todo .section-head { margin: 0; }
 .todo[open] > .section-head { margin: 0 0 12px; }
 summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style: none; }
@@ -437,7 +437,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .entry-kind.message { border: 1px solid #3d7f73; color: var(--accent-strong); }
 .note-meta { margin-bottom: 4px; }
 .copy { flex: none; padding: 4px 9px; cursor: pointer; font-size: 11px; }
-.preview { margin: 0 0 18px; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: rgba(20, 34, 54, .7); box-shadow: 0 14px 40px rgba(0, 0, 0, .16); }
+.preview { margin: 18px 0; scroll-margin-top: 12px; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: rgba(20, 34, 54, .7); box-shadow: 0 14px 40px rgba(0, 0, 0, .16); }
 .preview-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 10px; }
 .preview-head h2 { margin-right: auto; }
 .preview-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -575,23 +575,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <div id="usage-line" class="usage-line"></div>
   </div>
 </header>
-<details id="todo" class="todo" aria-label="Work items for you" hidden>
-  <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
-  <div id="todo-groups" class="todo-groups"></div>
-</details>
-<section id="preview" class="preview" aria-label="Work item preview" hidden>
-  <div class="preview-head">
-    <h2 id="preview-title">Preview</h2>
-    <span id="preview-count" class="section-count"></span>
-    <span class="preview-buttons">
-      <button id="preview-next" class="preview-button" type="button">Next waiting ▶</button>
-      <button id="preview-list" class="preview-button" type="button" title="Close the preview and show this work item in the topic list">Show in list</button>
-      <button id="preview-close" class="preview-button" type="button" title="Close the preview. The work item goes back to the topic list.">Close ✕</button>
-    </span>
-  </div>
-  <p id="preview-meta" class="preview-meta"></p>
-  <div id="preview-body"></div>
-</section>
 <section class="controls" aria-label="Dashboard controls">
   <label class="control-label search-control">Search work items
     <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
@@ -624,6 +607,23 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     </div>
     <p id="new-status" class="reply-status" role="status"></p>
   </form>
+</section>
+<details id="todo" class="todo" aria-label="Work items for you" hidden>
+  <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
+  <div id="todo-groups" class="todo-groups"></div>
+</details>
+<section id="preview" class="preview" aria-label="Work item preview" hidden>
+  <div class="preview-head">
+    <h2 id="preview-title">Preview</h2>
+    <span id="preview-count" class="section-count"></span>
+    <span class="preview-buttons">
+      <button id="preview-next" class="preview-button" type="button">Next waiting ▶</button>
+      <button id="preview-list" class="preview-button" type="button" title="Close the preview and show this work item in the topic list">Show in list</button>
+      <button id="preview-close" class="preview-button" type="button" title="Close the preview. The work item goes back to the topic list.">Close ✕</button>
+    </span>
+  </div>
+  <p id="preview-meta" class="preview-meta"></p>
+  <div id="preview-body"></div>
 </section>
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
