@@ -18,7 +18,7 @@ from harness import health
 class ClassifyTests(unittest.TestCase):
     def test_levels(self):
         self.assertEqual(health.classify(50, 10, 1, 0)[0], "ok")
-        self.assertEqual(health.classify(15, 10, 1, 0)[0], "warn")
+        self.assertEqual(health.classify(8, 10, 1, 0)[0], "warn")
         self.assertEqual(health.classify(25, 85, 1, 0)[0], "warn")  # swap nearly full, RAM getting low
         self.assertEqual(health.classify(50, 10, 25, 0)[0], "warn")  # memory pressure
         level, reasons = health.classify(4, 99, 60, 10)
@@ -151,7 +151,7 @@ class IoIncidentTests(unittest.TestCase):
 
     def test_low_ram_or_low_io_is_memory(self):
         self.assertEqual(health.cause(4, 95), "memory")  # real memory critical, even with the disk busy
-        self.assertEqual(health.cause(30, 95), "memory")  # under 2 x HEALTH_WARN_PCT
+        self.assertEqual(health.cause(15, 95), "memory")  # under 2 x HEALTH_WARN_PCT
         self.assertEqual(health.cause(65, 30), "memory")
         self.assertNotIn("disk stall", health.classify(4, 90, 60, 40, io_some=95)[1][0])
 

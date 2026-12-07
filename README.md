@@ -729,7 +729,7 @@ so the minutes before an out-of-memory freeze are kept (synced to disk).
 Hard crashes here came from memory: programs fill the RAM and the swap, the
 machine thrashes, and it freezes. `harness/health.py` watches for it:
 
-- **Levels.** `warn`: under `HEALTH_WARN_PCT` (20%) of RAM available, swap 80%
+- **Levels.** `warn`: under `HEALTH_WARN_PCT` (10%) of RAM available, swap 80%
   used with under 30% available, or memory pressure (PSI some avg10) at 20%.
   `critical`: under `HEALTH_CRIT_PCT` (6%) available, or PSI full avg10 at 30%.
   The process recorder checks every 10 s (every 2 s when not ok) and writes
@@ -750,7 +750,7 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   (`/proc/pressure/io`), the IO of each cgroup (`io.stat`; `/proc/<pid>/io` for the processes under
   `user@UID.service`) and how busy each disk is (`/proc/diskstats`); it reads no disk
   (`harness/iomon.py`). When IO PSI some avg10 is at `HEALTH_IO_PSI_PCT` (50%) or more and at least
-  2 x `HEALTH_WARN_PCT` (40%) of RAM is available, the cause is `io`: the reasons say "disk stall",
+  2 x `HEALTH_WARN_PCT` (20%) of RAM is available, the cause is `io`: the reasons say "disk stall",
   the alert and the health agent's order list the top IO users (MB/s read and write, device, owner,
   command) and the busy disks, and the health agent asks the owner to stop or limit the job (one large
   read at a time, under `heavy`, `ionice -c3`). The monitor takes no memory action then (no stop, no

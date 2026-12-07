@@ -576,7 +576,9 @@ common words with one meaning each, and the same term every time for the same
 thing. Keep technical names (commands, files, APIs) exactly as they are.
 Keep it short: give the result first. Do not repeat the question or the brief.
 Do not recap finished work at length. Use a list for several facts. Give only
-the facts the reader needs.
+the facts the reader needs. Do not list the work items that wait for the user
+in your replies: the user sees them on the worklog dashboard (To-do). Name such
+a work item only when it is new or the user asks about it.
 [end of harness capabilities]
 """
 
@@ -650,7 +652,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 21
+BRIEF_VERSION = 22
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

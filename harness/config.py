@@ -229,7 +229,7 @@ DIGEST_MIN: float = float(os.environ.get("DIGEST_MIN", "30"))
 # Memory recorder in the uptime monitor (harness/memmon.py): top processes by memory, each minute.
 MEM_MONITOR: bool = os.environ.get("MEM_MONITOR", "1").lower() not in ("0", "false", "no", "off")
 # System health (harness/health.py): memory levels, the agent told to prevent a crash, the last-resort action.
-HEALTH_WARN_PCT: float = float(os.environ.get("HEALTH_WARN_PCT", "20"))  # available RAM % for `warn`
+HEALTH_WARN_PCT: float = float(os.environ.get("HEALTH_WARN_PCT", "10"))  # available RAM % for `warn`
 HEALTH_CRIT_PCT: float = float(os.environ.get("HEALTH_CRIT_PCT", "6"))  # available RAM % for `critical`
 # Minutes between WARN turns while one capped owner is the top user and nothing else changes (health.repeat_hold).
 HEALTH_WARN_REPEAT_MIN: float = float(os.environ.get("HEALTH_WARN_REPEAT_MIN", "60"))
