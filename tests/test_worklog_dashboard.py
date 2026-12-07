@@ -10,13 +10,13 @@ from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
 
-from harness import update_queue
+from harness import focus, update_queue
 from harness.worklog import TEXT_MAX, Lease, Message, Task, Worker, Worklog
 from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo
 
 TASK_FIELDS = {
     "num", "title", "desc", "topic", "topic_path", "files", "prio", "status", "owner", "created_by",
-    "created", "updated", "checkin_at", "progress", "result", "after", "notes", "thread",
+    "created", "updated", "checkin_at", "progress", "result", "after", "notes", "thread", "focus_agent",
 }
 
 
@@ -132,10 +132,11 @@ class SnapshotTests(unittest.TestCase):
 
     def test_empty_state_is_json_safe(self):
         with tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.object(update_queue, "PATH", Path(tmp) / "queue.json"):
+                mock.patch.object(update_queue, "PATH", Path(tmp) / "queue.json"), \
+                mock.patch.object(focus, "ACTIVITY_PATH", Path(tmp) / "activity.json"):
             self.assertEqual(snapshot(Worklog(), "none", now=0.0), {
                 "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "topics": {}, "topic_parents": {},
-                "workers": [], "leases": [], "history": [], "update": "",
+                "workers": [], "leases": [], "history": [], "update": "", "focus": {}, "activity": {},
             })
 
     def test_a_pending_update_shows_what_it_waits_for(self):
