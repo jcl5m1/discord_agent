@@ -123,6 +123,20 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(self.b.state.tasks[1].owner, winner)
         self.assertTrue(any(m.content.startswith("❌ refused") for m in self.channel.msgs))
 
+    async def test_feed_key_local_only_and_not_posted(self):
+        keys = Path(self.tmp.name) / "feed_keys.json"
+        with mock.patch.object(config, "FEED_KEYS_FILE", keys):
+            posted = len(self.channel.msgs)
+            ok, text = await self.a.run(["feed-key", "add", "do", "--topic", "placeframe"], "human:me")
+            self.assertFalse(ok)  # /worklog in Discord: the key would be posted
+            self.assertFalse(keys.exists())
+            ok, text = await self.a.run(["feed-key", "add", "do", "--topic", "placeframe"], "human:me", private=True)
+            self.assertTrue(ok)
+            key = text.split("\n")[1]
+            self.assertNotIn(key, keys.read_text())
+            self.assertEqual(len(self.channel.msgs), posted)  # no worklog event
+            self.assertTrue((await self.a.run(["feed-key", "revoke", "do"], "human:me"))[0])
+
     async def test_checkin_updates_dashboard_without_chat_repost_and_mail_delivered(self):
         await self.b.run(["add", "Rebase", "--topic", "harness", "--files", "x.py"], "bob@m2")
         await self.b.run(["claim", "1"], "bob@m2")

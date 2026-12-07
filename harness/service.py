@@ -100,7 +100,7 @@ WantedBy=default.target
 _DASHBOARD_TEMPLATE = """\
 # Managed by harness/service.py — local edits are overwritten on the next sync.
 [Unit]
-Description=Worklog dashboard (port {dashboard_port}, Tailscale Serve :{dashboard_port})
+Description=Worklog dashboard (port {dashboard_port}, Tailscale Serve :{dashboard_port}; topic feed port {feed_port})
 After=network-online.target
 # Deliberately not bound to the bot: the dashboard reads data/worklog.db and works while the harness is down.
 
@@ -157,6 +157,7 @@ def render() -> dict[str, str]:
         name: tpl.format(
             repo=config.BASE_DIR, python=python, path=path,
             bot_unit=BOT_UNIT, watchdog_unit=WATCHDOG_UNIT, dashboard_port=config.DASHBOARD_PORT,
+            feed_port=config.FEED_PORT or "off",
         )
         for name, tpl in templates.items()
     }

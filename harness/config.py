@@ -202,6 +202,14 @@ DASHBOARD_TOKEN_FILE: Path = Path(os.path.expanduser(
     os.environ.get("DASHBOARD_TOKEN_FILE", "") or str(DATA_DIR / "dashboard_token")))
 # Token of the earlier hand-run preview server, copied on first start so its link keeps working.
 DASHBOARD_LEGACY_TOKEN_FILE: Path = DATA_DIR / "files" / "harness-2" / "worklog" / ".preview_token"
+# Read-only topic feed (harness/feed.py) for a trusted outside computer: the dashboard server
+# also listens here and serves only GET /api/feed (Bearer key from `wl feed-key add`). Port 0: off.
+# It is a separate port so that it can be published (Tailscale Funnel) without the dashboard.
+FEED_HOST: str = os.environ.get("FEED_HOST", "127.0.0.1")
+FEED_PORT: int = int(os.environ.get("FEED_PORT", "8092"))
+# Hashes of the feed keys (never the keys).
+FEED_KEYS_FILE: Path = Path(os.path.expanduser(
+    os.environ.get("FEED_KEYS_FILE", "") or str(DATA_DIR / "feed_keys.json")))
 GDOC_SHARE_FILE: Path = Path(os.path.expanduser(
     os.environ.get("GDOC_SHARE_FILE", "") or "~/.config/discord-agent/gdoc_share"))
 GDOC_WEB_REGISTRY: Path | None = (Path(os.path.expanduser(os.environ["GDOC_WEB_REGISTRY"]))

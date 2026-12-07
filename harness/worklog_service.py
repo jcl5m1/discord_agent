@@ -41,7 +41,7 @@ from typing import Awaitable, Callable
 import discord
 from aiohttp import web
 
-from . import config, coordinator, tokenuse, worklog_dashboard
+from . import config, coordinator, feed, tokenuse, worklog_dashboard
 from .worklog import (CHECKIN_EVERY, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
                       encode, fmt_time, run_command, split_event, topic_keys, topic_matches)
 
@@ -1028,11 +1028,13 @@ class WorklogService:
         if not self.ready.is_set():
             return web.json_response({"ok": False, "text": "the worklog is still starting; retry"})
         body = await request.json()
-        ok, text = await self.run(body.get("argv") or [], str(body.get("worker") or ""))
+        ok, text = await self.run(body.get("argv") or [], str(body.get("worker") or ""), private=True)
         return web.json_response({"ok": ok, "text": text})
 
-    async def run(self, argv: list[str], worker: str) -> tuple[bool, str]:
-        """Run a `wl` command as `worker` (also used by /worklog)."""
+    async def run(self, argv: list[str], worker: str, private: bool = False) -> tuple[bool, str]:
+        """Run a `wl` command as `worker` (also used by /worklog).
+
+        private: the output goes only to the caller (`bin/wl`), not to a Discord channel."""
         if argv[:1] == ["import-legacy"]:
             return await self.import_legacy(argv[1:])
         if argv[:1] == ["wait"] and not self._has_harness(worker):
@@ -1058,6 +1060,10 @@ class WorklogService:
         if ev["op"] == "usage":  # this machine only: no event
             rows = await asyncio.to_thread(tokenuse.collect, ev["hours"], self.session_names())
             return True, tokenuse.report(rows, ev["hours"])
+        if ev["op"] == "feed_key":  # this machine only: no event
+            if ev["action"] == "add" and not private:
+                return False, "run `wl feed-key add` in a terminal on this machine: the key must not be posted in Discord"
+            return feed.command(ev)
         if ev["op"] == "update_cancel":  # this machine only: no event
             if self.on_update_cancel is None:
                 return False, "this bot runs no harness updates"

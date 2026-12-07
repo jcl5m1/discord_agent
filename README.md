@@ -420,6 +420,37 @@ To open it from other devices, map the port with Tailscale Serve
 login (else as `human:dashboard`). Set `DASHBOARD_ENABLED=false` to stop and remove the
 unit on the next sync. Windows and macOS do not get the unit.
 
+#### Topic feed for an outside computer
+
+A trusted outside computer (for example a web server) can read one topic: its work items
+and the agents that work in it. It gets a read-only feed key for that topic. The key reads
+the topic and its subtopics (`wl topic-parent`, and names like `placeframe-insta360`) only.
+It cannot write, and it cannot read other topics, messages, notes, leases or files.
+
+- Make a key (in a terminal on this machine; `/worklog` in Discord refuses, so the key is
+  not posted): `wl feed-key add do-server --topic placeframe`. It prints the key once.
+  Only its SHA-256 is kept, in `data/feed_keys.json` (`FEED_KEYS_FILE`).
+- `wl feed-key list` shows the keys; `wl feed-key revoke do-server` stops a key at once.
+  When the harness bot is down, use `.venv/bin/python -m harness.feed add|list|revoke ...`.
+- The dashboard server serves `GET /api/feed` with `Authorization: Bearer <key>` on its own
+  port, `127.0.0.1:8092` (`FEED_HOST`, `FEED_PORT`; `FEED_PORT=0` turns it off). That port
+  serves nothing else, so it can be published without the dashboard. `/api/feed` also works
+  on the dashboard port (tailnet). Do not publish the dashboard port itself.
+- The JSON has `items` (id, title, topic, topic_path, state, prio, owner, status_text,
+  last_checkin, updated, waiting_on, blocked_on_user) and `agents` (name, machine, state
+  active/idle/stale, claims in the topic, last_seen). Finished items stay 7 days
+  (`?days=N`, at most 90). Each response has an `ETag`; send it back in `If-None-Match`
+  and an unchanged feed costs a 304. A missing, wrong or revoked key gets 401;
+  `?topic=` of another topic gets 403.
+- To reach it from the internet, publish the feed port with Tailscale Funnel (a person
+  runs this once): `tailscale funnel --bg --https=8443 http://127.0.0.1:8092`. The URL is
+  then `https://<machine>.<tailnet>.ts.net:8443/api/feed`. Set `FEED_PUBLIC_URL` to that
+  base (without `/api/feed`) and `wl feed-key add` prints the full curl line.
+- On the outside computer: `curl -H "Authorization: Bearer $FEED_KEY" <url>/api/feed`, or
+  copy `tools/feed_client.py` (stdlib only) and run it from cron:
+  `FEED_URL=<url>/api/feed FEED_KEY=wlf_... python3 feed_client.py --html /var/www/html/worklog.html`.
+  It writes a plain HTML page (and `--json` the JSON) and polls with the ETag.
+
 ### Rich output (tables, dashboards, styled HTML)
 
 Discord can't render HTML in messages. If the agent's reply contains a fenced

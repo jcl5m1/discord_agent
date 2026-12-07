@@ -6,6 +6,11 @@ port to it and adds the Tailscale-User-Login header, which names the sender of
 a reply, drop, topic note or new work item. It reads data/worklog.db directly
 and makes changes with `bin/wl`, so it runs without the bot.
 
+It also serves the read-only topic feed (harness/feed.py, GET /api/feed with a key from
+`wl feed-key add`) on its own port, FEED_HOST:FEED_PORT (default 127.0.0.1:8092), and at
+/api/feed on the dashboard port. The feed port serves nothing else, so it can be published
+(Tailscale Funnel) without the dashboard.
+
     python -m harness.dashboard_server
 """
 
@@ -24,7 +29,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import config
+from . import config, feed as feed_mod
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
 
@@ -238,6 +243,44 @@ async def events(request):
     return response
 
 
+async def feed(request):
+    """GET /api/feed: the work items and agents of the key's topic (read-only, harness/feed.py).
+
+    Authorization: Bearer <key>. ?days=N keeps finished work items N days (default 7).
+    Send If-None-Match with the last ETag to get 304 when nothing changed."""
+    auth = request.headers.get("Authorization", "")
+    key = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
+    headers = {**NO_STORE, "WWW-Authenticate": 'Bearer realm="worklog-feed"'}
+    if not key:
+        return web.json_response({"error": "Authorization: Bearer <feed key> required"}, status=401, headers=headers)
+    found = feed_mod.lookup(key)
+    if found is None:
+        return web.json_response({"error": "unknown or revoked feed key"}, status=401, headers=headers)
+    scope = found[1]["topic"]
+    asked = request.query.get("topic", "").strip()
+    if asked and feed_mod.norm_topic(feed_mod.topic_leaf(asked)) != scope:
+        return web.json_response({"error": f"this key reads only topic {scope}"}, status=403, headers=NO_STORE)
+    try:
+        days = float(request.query.get("days", feed_mod.FINISHED_DAYS))
+    except ValueError:
+        days = -1.0
+    if not 0 <= days <= feed_mod.FINISHED_MAX_DAYS:  # also NaN
+        return web.json_response({"error": f"days must be 0-{feed_mod.FINISHED_MAX_DAYS}"}, status=400, headers=NO_STORE)
+    data = await asyncio.to_thread(lambda: feed_mod.build(load_state(), scope, days=days, machine=MACHINE))
+    tag = feed_mod.etag(data)
+    cache = {"Cache-Control": "no-cache", "ETag": tag}
+    if tag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
+        return web.Response(status=304, headers=cache)
+    return web.json_response(data, headers=cache)
+
+
+def make_feed_app() -> web.Application:
+    """The feed port: GET /api/feed only (everything else is 404)."""
+    app = web.Application()
+    app.router.add_get("/api/feed", feed)
+    return app
+
+
 def make_app(token: str) -> web.Application:
     async def to_current(request):
         # "/" and a link with an old token (from before a restart) go to the current page.
@@ -245,6 +288,7 @@ def make_app(token: str) -> web.Application:
 
     app = web.Application()
     app.router.add_get("/", to_current)
+    app.router.add_get("/api/feed", feed)
     for prefix in (token, "{old}"):
         if prefix == token:
             app.router.add_get(f"/{prefix}/", dashboard)
@@ -258,8 +302,20 @@ def make_app(token: str) -> web.Application:
     return app
 
 
+async def serve() -> None:
+    sites = [(make_app(load_token()), config.DASHBOARD_HOST, config.DASHBOARD_PORT)]
+    if config.FEED_PORT:
+        sites.append((make_feed_app(), config.FEED_HOST, config.FEED_PORT))
+    for app, host, port in sites:
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, host, port).start()
+        print(f"serving on http://{host}:{port}", flush=True)
+    await asyncio.Event().wait()
+
+
 def main() -> None:
-    web.run_app(make_app(load_token()), host=config.DASHBOARD_HOST, port=config.DASHBOARD_PORT)
+    asyncio.run(serve())
 
 
 if __name__ == "__main__":

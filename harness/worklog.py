@@ -739,6 +739,9 @@ def _parser() -> _Parser:
         lambda sp: sp.add_argument("--minutes", type=int, default=0))
     sub("interrupt", lambda sp: sp.add_argument("agent"))
     sub("usage", lambda sp: sp.add_argument("--hours", type=float, default=24))
+    sub("feed-key", lambda sp: sp.add_argument("action", choices=("add", "list", "revoke")),
+        lambda sp: sp.add_argument("name", nargs="?", default=""),
+        lambda sp: sp.add_argument("--topic", default=""))
     sub("help")
     return p
 
@@ -765,6 +768,7 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl focus [AGENT N|off] [--minutes M]   a person: AGENT answers you first about #N (ends M min after your last message)
   wl interrupt AGENT                stop AGENT's running turn on this machine (session kept)
   wl usage [--hours 24]             Claude tokens per agent session on this machine (calls, context)
+  wl feed-key add NAME --topic T | list | revoke NAME   read-only key for GET /api/feed (topic T only)
 Add --as NAME to act as another worker (e.g. a subagent: --as <you>/sub-1)."""
 
 
@@ -902,6 +906,12 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": "interrupt", "by": who, "agent": a.agent}, []
     if cmd == "usage":  # this machine only: the service reads its transcripts and posts no event
         return "", {"op": "usage", "by": who, "hours": max(0.1, min(a.hours, 24 * 14))}, []
+    if cmd == "feed-key":  # this machine only: the service keeps the key hashes here, no event
+        if a.action in ("add", "revoke") and not a.name:
+            raise CommandError(f"usage: wl feed-key {a.action} NAME" + (" --topic TOPIC" if a.action == "add" else ""))
+        if a.action == "add" and not a.topic.strip():
+            raise CommandError("usage: wl feed-key add NAME --topic TOPIC")
+        return "", {"op": "feed_key", "by": who, "action": a.action, "name": a.name, "topic": a.topic}, []
     if cmd == "update":
         if a.status:
             return update_status(state, now), None, []
