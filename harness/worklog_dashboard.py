@@ -335,7 +335,7 @@ body {
   color: var(--text);
   font: 14px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
-button, input, select, textarea { font: inherit; }
+button, input, select, textarea { font: inherit; font-weight: normal; }
 button.stat { color: inherit; text-align: left; cursor: pointer; }
 button, input[type="search"], select, textarea {
   border: 1px solid var(--line);
@@ -351,12 +351,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 .shell { width: min(1440px, 100%); margin: 0 auto; padding: 30px clamp(16px, 3vw, 42px) 40px; }
 .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
-.eyebrow { margin: 0 0 5px; color: var(--accent); font-size: 11px; font-weight: 750; letter-spacing: .16em; text-transform: uppercase; }
+.eyebrow { margin: 0 0 5px; color: var(--accent); font-size: 11px; letter-spacing: .16em; text-transform: uppercase; }
 h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spacing: -.035em; }
 .subtitle { margin: 8px 0 0; color: var(--muted); }
 .live-meta { min-width: 210px; text-align: right; color: var(--muted); font-size: 12px; }
 .live-dot { display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px rgba(112, 215, 189, .6); }
-.machine { margin-bottom: 6px; color: var(--text); font-weight: 650; overflow-wrap: anywhere; }
+.machine { margin-bottom: 6px; color: var(--text); overflow-wrap: anywhere; }
 .usage-line { margin-top: 6px; }
 .controls {
   display: grid;
@@ -369,8 +369,8 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
   background: var(--panel);
   box-shadow: 0 14px 40px rgba(0, 0, 0, .16);
 }
-.control-label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; font-weight: 650; }
-.refresh { min-height: 41px; padding: 9px 17px; border-color: #3d7f73; background: #193b37; cursor: pointer; font-weight: 700; }
+.control-label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; }
+.refresh { min-height: 41px; padding: 9px 17px; border-color: #3d7f73; background: #193b37; cursor: pointer; }
 .refresh:hover { background: #225049; }
 .refresh:disabled { cursor: wait; opacity: .6; }
 .auto { display: flex; align-items: center; gap: 8px; min-height: 41px; color: var(--muted); white-space: nowrap; cursor: pointer; font-size: 12px; }
@@ -379,7 +379,7 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .loading { color: var(--muted); }
 .stats { display: grid; grid-template-columns: repeat(6, minmax(90px, 1fr)); gap: 10px; margin: 18px 0; }
 .stat { padding: 13px 15px; border: 1px solid var(--line); border-radius: 11px; background: rgba(18, 25, 38, .68); }
-.stat-value { display: block; font-size: 24px; font-weight: 750; line-height: 1.15; }
+.stat-value { display: block; font-size: 24px; line-height: 1.15; }
 .stat:hover { border-color: #4b5b75; }
 .stat.status-chip[aria-pressed="false"] { opacity: .45; border-style: dashed; }
 .stat.status-chip[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .16); }
@@ -392,7 +392,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .panel-summary > .disclosure { flex: none; align-self: center; }
 .panel-summary > .section-count { margin-left: auto; }
 .bulk { display: flex; gap: 6px; }
-.bulk-button { padding: 3px 10px; cursor: pointer; font-size: 11px; font-weight: 650; }
+.bulk-button { padding: 3px 10px; cursor: pointer; font-size: 11px; }
 .bulk-button:hover { background: #172234; }
 .todo-groups { display: flex; gap: 12px; align-items: flex-start; }
 .todo-col { display: flex; flex: 1 1 0; flex-direction: column; gap: 12px; min-width: 0; }
@@ -402,23 +402,21 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .todo-group > summary .topic-total { margin-left: auto; }
 .todo-items { margin: 0; padding: 0 13px 10px; list-style: none; }
 .todo-item { padding: 8px 0; border-top: 1px solid rgba(40, 52, 73, .7); }
-.todo-item a { color: var(--blue); font-weight: 700; text-decoration: none; font-variant-numeric: tabular-nums; }
+.todo-item a { color: var(--blue); text-decoration: none; font-variant-numeric: tabular-nums; }
 .todo-item a:hover { text-decoration: underline; }
 .todo-action { overflow-wrap: anywhere; }
-.todo-topic { display: inline-block; padding: 0 7px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 11px; font-weight: 650; vertical-align: 1px; }
+.todo-topic { display: inline-block; padding: 0 7px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 11px; vertical-align: 1px; }
 .todo-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-.topic-link { flex: none; padding: 2px 9px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 12px; font-weight: 650; text-decoration: none; }
+.topic-link { flex: none; padding: 2px 9px; border: 1px solid #3f6e91; border-radius: 999px; color: var(--blue); font-size: 12px; text-decoration: none; }
 .topic-link:hover { background: rgba(52, 105, 145, .2); }
 .topic-details { margin: 0 4px 12px; padding: 4px 10px 8px; border: 1px dashed #334158; border-radius: 10px; }
 .topic-links { margin: 6px 0; padding-left: 18px; }
-.topic-links a { color: var(--blue); font-weight: 650; }
+.topic-links a { color: var(--blue); }
 .link-remove { padding: 1px 7px; cursor: pointer; font-size: 11px; }
 .topic-link-form { display: grid; grid-template-columns: minmax(120px, 1fr) minmax(160px, 2fr) auto; gap: 8px; margin: 8px 0; }
 .topic-link-form input { padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
 .todo-answer { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 .quick-answer { padding: 5px 12px; }
-.quick-extra { flex: 1 1 150px; min-width: 130px; max-width: 340px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
-.quick-extra::placeholder { color: #718299; }
 .live-status.on { color: var(--accent-strong); }
 .live-status.off { color: var(--amber); }
 .draft-saved { min-height: 14px; color: var(--muted); font-size: 11px; }
@@ -432,7 +430,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .rich-text { margin: 0 0 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .inline-code { padding: 1px 5px; border-radius: 5px; background: #0a111b; font-size: .92em; cursor: copy; }
 .section-hint { margin: 0 0 6px; color: var(--muted); font-size: 11px; font-style: italic; }
-.entry-kind { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; }
+.entry-kind { display: inline-block; margin-right: 4px; padding: 0 6px; border-radius: 999px; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; }
 .entry-kind.log { border: 1px solid #44516a; color: #bac7da; }
 .entry-kind.message { border: 1px solid #3d7f73; color: var(--accent-strong); }
 .note-meta { margin-bottom: 4px; }
@@ -441,7 +439,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .preview-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 10px; }
 .preview-head h2 { margin-right: auto; }
 .preview-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
-.preview-button { padding: 5px 12px; cursor: pointer; font-size: 12px; font-weight: 700; }
+.preview-button { padding: 5px 12px; cursor: pointer; font-size: 12px; }
 .preview-button:hover { background: #172234; }
 .preview-button:disabled { cursor: not-allowed; opacity: .5; }
 .preview-meta { margin: 0 0 10px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
@@ -449,7 +447,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .preview .task > summary { cursor: default; }
 .preview-here { padding: 9px 14px; border: 1px dashed #3f6e91; border-radius: 10px; color: var(--muted); font-size: 12px; }
 .preview-here + .task, .task + .preview-here { margin-top: 8px; }
-.preview-here a { color: var(--blue); font-weight: 700; }
+.preview-here a { color: var(--blue); }
 .task.flash { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(112, 215, 189, .35); }
 .content { display: grid; grid-template-columns: minmax(0, 1fr) 330px; align-items: start; gap: 18px; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 8px 2px 12px; }
@@ -460,20 +458,20 @@ h2 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
 .topic > summary::-webkit-details-marker, .task > summary::-webkit-details-marker { display: none; }
 .disclosure { width: 14px; color: var(--muted); transition: transform .15s ease; }
 details[open] > summary > .disclosure { transform: rotate(90deg); }
-.topic-name { flex: 1; min-width: 0; font-weight: 720; overflow-wrap: anywhere; }
+.topic-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .topic-total { color: var(--muted); font-size: 12px; }
 .topic-tasks { padding: 10px; }
 .topic.subtopic { margin: 10px 0 0; border-radius: 10px; background: rgba(17, 26, 40, .9); }
 .topic.subtopic > summary { padding: 10px 13px; background: rgba(30, 42, 61, .6); }
-.topic.subtopic .topic-name { font-weight: 680; }
+.topic.subtopic .topic-name { }
 .task { border: 1px solid transparent; border-radius: 10px; background: #101824; }
 .task + .task { margin-top: 8px; }
 .task[open] { border-color: var(--line); }
 .task > summary { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 9px 14px; padding: 13px 14px; cursor: pointer; list-style: none; }
 .task-heading { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.task-title { min-width: 0; font-weight: 680; overflow-wrap: anywhere; }
+.task-title { min-width: 0; overflow-wrap: anywhere; }
 .task-number { color: var(--blue); font-variant-numeric: tabular-nums; }
-.status { flex: none; padding: 2px 7px; border: 1px solid #44516a; border-radius: 999px; color: #bac7da; font-size: 10px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; }
+.status { flex: none; padding: 2px 7px; border: 1px solid #44516a; border-radius: 999px; color: #bac7da; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
 .status.open { border-color: #3f6e91; color: var(--blue); background: rgba(52, 105, 145, .12); }
 .status.claimed { border-color: #3c7d6e; color: var(--accent-strong); background: rgba(47, 119, 98, .13); }
 .status.blocked { border-color: #865a45; color: var(--amber); background: rgba(133, 82, 46, .12); }
@@ -505,8 +503,8 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .reply-form { display: grid; gap: 9px; margin-top: 12px; }
 .reply-form textarea { width: 100%; min-height: 84px; padding: 10px 12px; resize: vertical; }
 .reply-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.reply-submit { padding: 8px 14px; border-color: #3d7f73; background: #193b37; cursor: pointer; font-weight: 700; }
-.drop-task { margin-left: auto; padding: 8px 14px; border-color: #70454d; background: rgba(93, 39, 47, .35); color: var(--red); cursor: pointer; font-weight: 700; }
+.reply-submit { padding: 8px 14px; border-color: #3d7f73; background: #193b37; cursor: pointer; }
+.drop-task { margin-left: auto; padding: 8px 14px; border-color: #70454d; background: rgba(93, 39, 47, .35); color: var(--red); cursor: pointer; }
 .drop-task:hover { background: rgba(120, 45, 55, .5); }
 .drop-task:disabled { cursor: not-allowed; opacity: .6; }
 .reply-submit:disabled, .reply-form textarea:disabled { cursor: not-allowed; opacity: .6; }
@@ -525,7 +523,7 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .side-section[open] > .section-head { margin: 0 0 11px; }
 .worker, .lease, .history-item { padding: 11px 0; border-top: 1px solid var(--line); }
 .worker:first-child, .lease:first-child, .history-item:first-child { border-top: 0; padding-top: 2px; }
-.worker-name, .lease-name { font-weight: 680; overflow-wrap: anywhere; }
+.worker-name, .lease-name { overflow-wrap: anywhere; }
 .worker-desc, .lease-why, .history-text { margin: 4px 0; color: #c6d2e1; overflow-wrap: anywhere; white-space: pre-wrap; }
 .item-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
@@ -817,6 +815,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       for (let i = 0; i < localStorage.length; i++) {
         const name = localStorage.key(i);
         if (!name || !name.startsWith(DRAFT_PREFIX)) continue;
+        if (name.startsWith(DRAFT_PREFIX + 'quick:')) {  // the old separate note box of Send OK / Done: gone
+          localStorage.removeItem(name); i--; continue;
+        }
         const value = JSON.parse(localStorage.getItem(name) || 'null');
         if (value && typeof value.text === 'string' && value.text) {
           const key = name.slice(DRAFT_PREFIX.length);
@@ -1062,30 +1063,30 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return null;
   }
 
-  // The optional note next to a one-tap answer ("OK, but only for X"). Its text is a
-  // draft ('quick:N'), so a reload or a live update does not lose it. Empty: the
-  // button sends just its canned text, one tap as before.
-  function quickInput(num, quick) {
-    const input = node('input', 'quick-extra');
-    input.type = 'text';
-    input.autocomplete = 'off';
-    input.placeholder = 'optional note, sent along (e.g. "but only for X")';
-    input.title = 'Optional: a note ' + quick.label + ' sends along with "' + quick.text + '"';
-    input.setAttribute('aria-label', 'Optional note for ' + quick.label + ' on work item #' + num);
-    draftBox('quick:' + num, input);
-    return input;
+  // A one-tap answer has no text box of its own: its optional note ("OK, but only
+  // for X") is the text in the work item's one reply box (its draft 'task:N' when
+  // the box is not on the page). Empty: the button sends just its canned text.
+  function replyText(num) {
+    const f = replyForms.get(num);
+    return f ? f.textarea.value : (drafts.get('task:' + num) || '');
   }
 
-  function quickButton(num, owner, answer, onStatus, extra) {
+  function clearReply(num) {
+    const f = replyForms.get(num);
+    if (f) f.textarea.value = '';
+    clearDraft('task:' + num);
+  }
+
+  function quickButton(num, owner, answer, onStatus) {
     const quick = QUICK[answer];
     const button = node('button', 'reply-submit quick-answer', quick.label);
     button.type = 'button';
-    button.title = quick.title + ' (sends: "' + quick.text + '")';
+    button.title = quick.title + ' (sends: "' + quick.text + '", then the text in the reply box of #' + num + ' if any)';
     button.disabled = !owner || replyPending.has(num);
     button.addEventListener('click', async event => {
       event.preventDefault();
       event.stopPropagation();
-      const note = extra ? extra.value.trim() : '';
+      const note = replyText(num).trim();
       const text = note ? quick.text + ' ' + note : quick.text;
       if (overLimit(text)) {  // the note is too long: keep it, send nothing
         replyFeedback.set(num, {kind: 'error', text: limitText(text)});
@@ -1103,7 +1104,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         const data = await readJson(response);
         if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
         replyFeedback.set(num, {kind: 'success', text: '"' + text + '" sent to ' + owner + '.'});
-        if (note && extra) { extra.value = ''; clearDraft('quick:' + num); }
+        if (note) clearReply(num);
       } catch (error) {
         replyFeedback.set(num, {kind: 'error', text: quick.label + ' failed: ' +
           (error instanceof Error ? error.message : String(error))});
@@ -1183,8 +1184,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       status.textContent = 'You answered ' + formatTime(quick.answered.at) + '. ' +
         (quick.ack ? quick.ack.by + ' replied ' + formatTime(quick.ack.at) + '.' : 'Waiting for the agent.');
     } else if (quick && QUICK[quick.answer]) {
-      const extra = quickInput(task.num, QUICK[quick.answer]);
-      buttons.push(extra, quickButton(task.num, task.owner, quick.answer, null, extra));
+      buttons.push(quickButton(task.num, task.owner, quick.answer, null));
     }
     buttons.push(status);
     if (!finished) buttons.push(dropButton(task, status));
@@ -1496,10 +1496,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
           const row = node('div', 'todo-answer');
           const feedback = replyFeedback.get(item.num);
           const note = node('span', 'reply-status' + (feedback ? ' ' + feedback.kind : ''), feedback ? feedback.text : '');
-          const extra = quickInput(item.num, QUICK[item.answer]);
-          row.append(extra, quickButton(item.num, item.owner, item.answer, result => {
+          row.append(quickButton(item.num, item.owner, item.answer, result => {
             if (result) { note.textContent = result.text; note.className = 'reply-status ' + result.kind; }
-          }, extra), note);
+          }), note);
           li.append(row);
         }
         list.append(li);

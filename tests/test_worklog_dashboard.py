@@ -349,26 +349,44 @@ class AnswerTests(unittest.TestCase):
         html = page()
         self.assertIn("label: 'Send OK', text: 'OK, go ahead.'", html)
         self.assertIn("label: 'Done', text: 'Done: I ran the command.", html)
-        self.assertIn("} else if (quick && QUICK[quick.answer]) {\n      const extra = quickInput(", html)
+        self.assertIn("} else if (quick && QUICK[quick.answer]) {\n      buttons.push(quickButton(", html)
         self.assertIn("if (QUICK[item.answer]) {", html)
 
-    def test_quick_answers_take_an_optional_note(self):
+    def test_quick_answers_take_their_note_from_the_reply_box(self):
         html = page()
-        # A small text input next to each one-tap button, kept as a per-item draft.
-        self.assertIn("function quickInput(num, quick)", html)
-        self.assertIn("draftBox('quick:' + num, input)", html)
-        self.assertIn("const note = extra ? extra.value.trim() : '';", html)
-        # Empty note: the canned text goes unchanged (one tap as before).
+        # No separate note input next to Send OK / Done anywhere.
+        self.assertNotIn("quickInput", html)
+        self.assertNotIn("quick-extra", html)
+        self.assertNotIn("optional note, sent along", html)
+        # The note is the text in the work item's one reply box (or its draft).
+        self.assertIn("return f ? f.textarea.value : (drafts.get('task:' + num) || '');", html)
+        self.assertIn("const note = replyText(num).trim();", html)
+        # Empty: the canned text goes unchanged (one tap as before).
         self.assertIn("const text = note ? quick.text + ' ' + note : quick.text;", html)
-        # A note that makes the reply too long stops the send and is kept.
         self.assertIn("if (overLimit(text)) {  // the note is too long: keep it, send nothing", html)
-        # After a send the note is cleared with its draft.
-        self.assertIn("if (note && extra) { extra.value = ''; clearDraft('quick:' + num); }", html)
-        # Both places with a one-tap button have the input: the to-do row and the reply form.
-        self.assertIn("const extra = quickInput(item.num, QUICK[item.answer]);", html)
-        self.assertIn("const extra = quickInput(task.num, QUICK[quick.answer]);", html)
-        self.assertIn("buttons.push(extra, quickButton(task.num, task.owner, quick.answer, null, extra));", html)
-        self.assertIn(".quick-extra {", html)
+        # After a send the reply box and its draft are cleared, as Send reply does.
+        self.assertIn("if (note) clearReply(num);", html)
+        self.assertIn("if (f) f.textarea.value = '';\n    clearDraft('task:' + num);", html)
+        # Both places use the same button: the reply form and the to-do row.
+        self.assertIn("buttons.push(quickButton(task.num, task.owner, quick.answer, null));", html)
+        self.assertIn("row.append(quickButton(item.num, item.owner, item.answer, result => {", html)
+        # Old 'quick:N' drafts are removed.
+        self.assertIn("name.startsWith(DRAFT_PREFIX + 'quick:')", html)
+
+    def test_no_bold_text_outside_headings(self):
+        import re
+        html = page()
+        css = html[html.index("<style>"):html.index("</style>")]
+        bold = [line.split("{")[0].strip() for line in css.splitlines() if re.search(r"font-weight: *(bold|[6-9]\d\d)", line)]
+        # Only section titles may be bold (and h1/h2/h3 by browser default).
+        self.assertEqual(bold, [".todo-group > summary", ".section > summary"])
+        self.assertIn("button, input, select, textarea { font: inherit; font-weight: normal; }", css)
+        for rule in (".task-title {", ".control-label {", ".topic-name {", ".todo-topic {", ".topic-link {",
+                     ".status {", ".reply-submit {", ".field-value {", ".description {", ".priority {"):
+            line = next(l for l in css.splitlines() if l.startswith(rule))
+            self.assertNotIn("font-weight", line, rule)
+        self.assertNotIn("<strong", html)
+        self.assertNotIn("<b>", html)
 
 
 class AnsweredTests(unittest.TestCase):
