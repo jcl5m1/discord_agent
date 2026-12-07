@@ -330,7 +330,9 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
 - `/update` (server admins) runs `git pull --ff-only`, reinstalls
   `requirements.txt` if it changed, and restarts the harness — the systemd unit
   if it runs under one, otherwise an in-place re-exec. It skips the restart when already up to
-  date, and posts a confirmation once the new code is back online.
+  date, and posts a confirmation once the new code is back online. "Up to date" means that the
+  process runs the checkout's HEAD: when an agent commits in this repo and pushes, `git pull` brings
+  nothing, but the process still runs the commit it started from, so it restarts (#560).
   Before restarting it syncs the systemd unit files from `harness/service.py`
   (see below), so unit changes ship with the pull.
 - **Queued update.** When agent turns run (also turns that only wait for background subagents,
@@ -366,6 +368,17 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
   `harness starting` with its PID and commit. If the old process still runs 3 minutes
   after a restart request, it logs an error. A machine
   must already run this code to answer, so run `/update` once on each machine first.
+  The machine that posts the request also reads its own event (from the gateway, or at once when
+  it posts through its API) and runs it once. Thus a request from any path updates that machine too.
+- `wl update` does the same as `/update all:True` from a shell or an agent: the local bot posts
+  the `update` event and runs this machine's part (queued if agent turns run). It prints the
+  request id. `wl update --status` shows the last request and the result of each machine (and the
+  machines with no answer yet). `wl update --cancel` drops this machine's queued update, as
+  `/update cancel:True`. Agents may run `wl update`; the event records the agent as `by` (the
+  audit line in #worklog and `wl log`), and the bot logs it. `wl update --force` restarts busy
+  machines at once and stops their turns, so it is only for persons (`--as human:NAME`, or a
+  login) and agents of the harness topic (`topic_matches("harness", ...)`, e.g. `harness-2@...`).
+  Other agents get an error and use `wl update`, which waits for the agents to stop.
 
 ### Running as a systemd user service
 

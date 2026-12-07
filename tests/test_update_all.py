@@ -134,6 +134,17 @@ class WorklogUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.wl.reports[0][1:3], (True, "already up to date"))
         self.assertEqual(self.restarts, [])
 
+    async def test_busy_machine_running_older_code_than_its_checkout_queues(self):
+        """#560: an agent committed here and pushed: `git pull` brings nothing, but this process
+        still runs the old commit, so the update is due."""
+        req, request = self.request()
+        with mock.patch.object(bot, "_busy_turns", lambda: ["harness 2"]), \
+                mock.patch.object(bot, "_upstream_ahead", mock.AsyncMock(return_value=0)), \
+                mock.patch.object(bot, "_running_stale", mock.AsyncMock(return_value=True)):
+            await bot._worklog_update(req, request)
+        self.assertEqual(update_queue.draining()["reqs"][str(req)], {"asker": False, "channel": 7})
+        self.steps.assert_not_called()
+
     async def test_force_updates_a_busy_machine(self):
         req, request = self.request(force=True)
         with mock.patch.object(bot, "_busy_turns", lambda: ["harness 2"]):
@@ -168,6 +179,33 @@ class WorklogUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.restarts, [])
         self.assertEqual(self.wl.reports[0][:3], (req, False, "`git pull` failed, not restarting:"))
         self.assertIn("⏳ no answer yet: m2, m3", self.channel.sent[0])
+
+
+class UpdateStepsTests(unittest.IsolatedAsyncioTestCase):
+    async def steps(self, running, heads):
+        """_update_steps with git mocked: `heads` are the short HEADs before and after the pull."""
+        calls = []
+
+        async def run_cmd(*args, timeout=300):
+            calls.append(args)
+            if args[:3] == ("git", "rev-parse", "--short"):
+                return 0, heads.pop(0) if args[3] == "HEAD" else "run1234"
+            if args == ("git", "rev-parse", "HEAD"):
+                return 0, "full-new"
+            return 0, ""
+
+        with mock.patch.object(bot, "_run_cmd", run_cmd), mock.patch.object(bot, "_RUNNING_HEAD", running), \
+                mock.patch.object(bot.os, "name", "nt"):
+            return await bot._update_steps(False), calls
+
+    async def test_checkout_newer_than_the_running_code_restarts(self):
+        (outcome, lines, old, new), calls = await self.steps("full-old", ["new5678", "new5678"])
+        self.assertEqual((outcome, old, new), ("restart", "run1234", "new5678"))
+        self.assertIn(("git", "log", "--format=• %h %s", "run1234..new5678"), calls)
+
+    async def test_running_the_checkout_and_nothing_to_pull_is_current(self):
+        (outcome, _, old, new), _ = await self.steps("full-new", ["new5678", "new5678"])
+        self.assertEqual((outcome, old, new), ("current", "new5678", "new5678"))
 
 
 class WindowsRestartTests(unittest.TestCase):

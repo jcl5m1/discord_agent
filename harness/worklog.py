@@ -537,6 +537,11 @@ class Worklog:
         return [m for m in self.messages
                 if (m.to == worker or (m.to == "all" and m.sender != worker)) and m.id not in read]
 
+    def bot_machines(self, now: float) -> set[str]:
+        """Machines with a harness bot seen recently: the ones an `/update all` should reach."""
+        return {w.machine for w in self.workers.values()
+                if w.bot and w.machine and now - w.seen < GONE_AFTER}
+
     def is_stale(self, worker: str, now: float) -> bool:
         """Not seen for CHECKIN_EVERY, or holding a claim it hasn't checked in on."""
         w = self.workers.get(worker)
@@ -695,6 +700,8 @@ def _parser() -> _Parser:
     sub("status", lambda sp: sp.add_argument("--all", action="store_true"))
     sub("workers", lambda sp: sp.add_argument("--all", action="store_true"))
     sub("log", lambda sp: sp.add_argument("-n", type=int, default=30))
+    sub("update", force, lambda sp: sp.add_argument("--cancel", action="store_true"),
+        lambda sp: sp.add_argument("--status", action="store_true"))
     sub("help")
     return p
 
@@ -716,6 +723,8 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl done N "result" | block N "what you need" | release N | drop N | reopen N
   wl lease NAME --ttl 3600 --why ".."  |  wl unlease NAME
   wl send WORKER|all "text" [--task N]  |  wl inbox [--peek]
+  wl update [--force]               update the harness on every machine (as `/update all:True`)
+  wl update --status | --cancel     the last update's results per machine | drop this machine's queued update
 Add --as NAME to act as another worker (e.g. a subagent: --as <you>/sub-1)."""
 
 
@@ -757,7 +766,8 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return HELP, None, []
     a = _parser().parse_args(argv)
     who = as_ or a.as_ or worker
-    if not who and a.cmd not in ("status", "list", "show", "log", "workers"):
+    if not who and a.cmd not in ("status", "list", "show", "log", "workers") \
+            and not (a.cmd == "update" and a.status):
         raise CommandError("who are you? pass --as NAME (WORKLOG_WORKER isn't set)")
     cmd = {"ci": "checkin", "areas": "topics", "area": "topic", "area-set": "topic-set"}.get(a.cmd, a.cmd)
 
@@ -837,6 +847,15 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": "unlease", "by": who, "res": a.res, "force": a.force}, []
     if cmd == "send":
         return "", {"op": "send", "by": who, "to": a.to, "text": a.text, "task": a.task}, []
+    if cmd == "update":
+        if a.status:
+            return update_status(state, now), None, []
+        if a.cancel:  # this machine only: the service runs it here and posts no event
+            return "", {"op": "update_cancel", "by": who}, []
+        if a.force and not may_force_update(state, who):
+            raise CommandError("`wl update --force` stops running agent turns: only a person or an agent "
+                               "of the harness topic may use it. Use `wl update` (it waits for the agents).")
+        return "", {"op": "update", "by": who, "force": a.force, "machine": machine}, []
 
     # read-only commands
     if cmd in ("inbox", "wait"):
@@ -910,6 +929,33 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "\n".join(f"[{fmt_time(at)}] {who_}: {what}" for at, who_, what in state.history[-a.n:]) \
             or "(empty)", None, []
     return HELP, None, []
+
+
+def may_force_update(state: Worklog, who: str) -> bool:
+    """`wl update --force` restarts busy machines at once (it stops their turns): a person may
+    (as `/update force:True`, which is for server admins), and an agent of the harness topic."""
+    if PERSON_RE.match(who):
+        return True
+    base = who.split("/")[0]
+    w = state.workers.get(base) or Worker(base)
+    from . import config
+    return topic_matches("harness", topic_keys(w, config.WORKLOG_TOPIC_ALIASES), state.topic_parents)
+
+
+def update_status(state: Worklog, now: float) -> str:
+    """`wl update --status`: the last `/update all` request and each machine's result."""
+    if not state.updates:
+        return "(no update request yet)"
+    req = max(state.updates)
+    u = state.updates[req]
+    lines = [f"update request {req}: {u['by']} at {fmt_time(u['at'])}" + (" (force)" if u["force"] else "")]
+    for machine, r in sorted(u["results"].items()):
+        move = f" {r['old']} -> {r['new']}" if r["old"] and r["new"] and r["old"] != r["new"] else ""
+        lines.append(f"  {'ok  ' if r['ok'] else 'FAIL'} {machine}{move}: {r['text']} ({fmt_time(r['at'])})")
+    missing = sorted(state.bot_machines(now) - set(u["results"]))
+    if missing:
+        lines.append("  no answer yet: " + ", ".join(missing))
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------- event encoding

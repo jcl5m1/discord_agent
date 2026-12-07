@@ -407,6 +407,78 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(late, [req])
         self.assertEqual(c.missed_updates(now=time.time() + svc.UPDATE_CATCH_UP + 1), [])
 
+    async def test_wl_update_asks_every_bot_and_runs_here_once(self):
+        calls, cancels = [], []
+
+        def on_update(service):
+            async def run(req, request):
+                calls.append((service.machine, req, request["force"], request["by"]))
+                await service.report_update(req, True, "pulled; restarting", "aaa", "bbb")
+            return run
+
+        async def cancel(who):
+            cancels.append(who)
+            return "dropped here"
+
+        self.a.on_update, self.b.on_update = on_update(self.a), on_update(self.b)
+        self.a.on_update_cancel = cancel
+        self.assertEqual(await self.a.run(["update", "--status"], ""), (True, "(no update request yet)"))
+        ok, text = await self.a.run(["update"], "alice@m1")
+        self.assertTrue(ok, text)
+        req = next(iter(self.a.state.updates))
+        self.assertIn(f"update request {req}:", text)
+        self.assertIn("Asked: m1, m2", text)
+        self.assertIn("wl update --status", text)
+        await asyncio.sleep(1.0)
+        # The poster's own event comes back from the gateway too: it runs once on each machine.
+        self.assertEqual(sorted(calls), [("m1", req, False, "alice@m1"), ("m2", req, False, "alice@m1")])
+        await self.a.ingest(next(m for m in self.channel.msgs if m.id == req))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.a.state.updates[req]["machine"], "m1")
+        ok, status = await self.a.run(["update", "--status"], "alice@m1")
+        self.assertTrue(ok)
+        self.assertIn(f"update request {req}: alice@m1", status)
+        self.assertIn("ok   m1 aaa -> bbb: pulled; restarting", status)
+        self.assertIn("ok   m2 aaa -> bbb: pulled; restarting", status)
+        self.assertNotIn("no answer", status)
+
+        # --force: a person, or an agent of the harness topic; not other agents.
+        ok, text = await self.a.run(["update", "--force"], "alice@m1")
+        self.assertFalse(ok)
+        self.assertIn("harness topic", text)
+        self.assertEqual(len(self.a.state.updates), 1)
+        ok, _ = await self.a.run(["update", "--force", "--as", "harness-2@m1/sub-1"], "alice@m1")
+        self.assertTrue(ok)
+        ok, _ = await self.a.run(["update", "--force"], "human:jo")
+        self.assertTrue(ok)
+        await asyncio.sleep(1.0)
+        forced = sorted(r for r, u in self.a.state.updates.items() if u["force"])
+        self.assertEqual(len(forced), 2)
+        self.assertEqual([u["by"] for r, u in sorted(self.a.state.updates.items())][1:],
+                         ["harness-2@m1/sub-1", "human:jo"])
+        self.assertEqual(sum(1 for c in calls if c[0] == "m1"), 3)  # each request ran here once
+
+        # --cancel stays on this machine: no event.
+        before = len(self.channel.msgs)
+        self.assertEqual(await self.a.run(["update", "--cancel"], "alice@m1"), (True, "dropped here"))
+        self.assertEqual(cancels, ["alice@m1"])
+        self.assertEqual(len(self.channel.msgs), before)
+
+    async def test_update_event_posted_by_a_script_with_this_bots_token_runs_here(self):
+        """#560: an update event this bot did not post through its API (a script that used this
+        machine's token) still reaches it through the gateway, and runs once."""
+        calls = []
+
+        async def run(req, request):
+            calls.append(req)
+
+        self.a.on_update = run
+        ev = {"op": "update", "by": "harness-2@m1", "force": False, "machine": "m1"}
+        m = await self.channel.send(encode(ev, summary(ev)), 1)
+        await asyncio.sleep(0.5)
+        await self.a.ingest(m)  # the same message again (a resync): not run again
+        self.assertEqual(calls, [m.id])
+
     async def test_dashboard_topic_note_and_link_from_tailscale_user(self):
         auth = {"X-Worklog-Token": self.b.token, "Tailscale-User-Login": "jo@example.com"}
         async with ClientSession() as client:

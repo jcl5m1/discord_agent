@@ -21,7 +21,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import discord
@@ -1236,6 +1236,7 @@ async def on_ready() -> None:
             on_update=_worklog_update, activity=_worklog_activity, usage=_dashboard_usage,
             agents=_agent_statuses, report=_coordinator_report,
             hold_work=lambda: update_queue.active() is not None,
+            on_update_cancel=_cancel_queued_update,
         )
         asyncio.get_running_loop().create_task(_start_worklog(g))
     elif worklog is not None and worklog.ready.is_set():
@@ -3555,6 +3556,10 @@ async def _update_steps(force: bool) -> tuple[str, list[str], str, str]:
     if rc != 0:
         return "error", [f"❌ `git pull` failed, not restarting:\n```\n{pull_out[-1500:]}\n```"], old, old
     _, new = await _run_cmd("git", "rev-parse", "--short", "HEAD")
+    if old == new and await _running_stale():
+        # The checkout is current, but this process runs older code (an agent committed
+        # here and pushed, #560): restart onto it, and report from the running commit.
+        _, old = await _run_cmd("git", "rev-parse", "--short", _RUNNING_HEAD)
     if old == new and not force:
         return "current", [f"✅ already up to date at `{new}` — not restarting."], old, new
 
@@ -3592,6 +3597,25 @@ def _busy_turns() -> list[str]:
             inst = store.get(channel_id)
             out.append(f"{inst.name if inst else channel_id} (queued)")
     return sorted(out)
+
+
+# The commit this process runs (set in main). The checkout can be newer than it: agents
+# commit in this repo and push, so `git pull` then brings nothing, yet a restart is due.
+_RUNNING_HEAD = ""
+
+
+async def _running_stale() -> bool:
+    """True when the checkout's HEAD is not the commit this process started from."""
+    if not _RUNNING_HEAD:
+        return False
+    rc, head = await _run_cmd("git", "rev-parse", "HEAD")
+    return rc == 0 and head.strip() != _RUNNING_HEAD
+
+
+async def _needs_update() -> bool:
+    """An update would change the code this process runs: new upstream commits (or unknown),
+    or a checkout newer than this process."""
+    return await _upstream_ahead() != 0 or await _running_stale()
 
 
 async def _upstream_ahead() -> int | None:
@@ -3760,6 +3784,29 @@ async def _report_forced(rec: dict | None, old: str, new: str) -> None:
         await worklog.report_update(int(req), True, "pulled; restarting", old, new)
 
 
+async def _cancel_queued_update(who: str, answer: Callable[[str], Awaitable[object]] | None = None) -> str:
+    """`/update cancel:True` and `wl update --cancel`: drop this machine's queued update, answer
+    its `/update all` requests, and deliver the worklog messages it held. Returns the answer
+    (also given to answer() before the held messages go out)."""
+    rec = update_queue.active()
+    if rec is None:
+        text = f"No harness update is pending on {_machine()}."
+        if answer is not None:
+            await answer(text)
+        return text
+    held = update_queue.take_held()
+    log.info("/update cancel by %s (%d held messages)", who, len(held))
+    text = (f"⏹️ The pending update on {_machine()} is dropped. Work dispatch starts again; "
+            f"{len(held)} held worklog message(s) go to the agents now.")
+    if answer is not None:
+        await answer(text)
+    if worklog is not None:
+        for req in rec.get("reqs", {}):
+            await worklog.report_update(int(req), False, f"queued update cancelled by {who}")
+    await _deliver_held(held)
+    return text
+
+
 @tree.command(name="update", description="Pull the latest harness code from GitHub and restart")
 @discord.app_commands.describe(
     force="Restart now, even if already up to date or while agent turns are running (stops them)",
@@ -3770,19 +3817,7 @@ async def _report_forced(rec: dict | None, old: str, new: str) -> None:
 async def cmd_update(interaction: discord.Interaction, force: bool = False, all: bool = False,
                      cancel: bool = False) -> None:
     if cancel:
-        rec = update_queue.active()
-        if rec is None:
-            await interaction.response.send_message(f"No harness update is pending on {_machine()}.")
-            return
-        held = update_queue.take_held()
-        log.info("/update cancel by %s (%d held messages)", interaction.user, len(held))
-        await interaction.response.send_message(
-            f"⏹️ The pending update on {_machine()} is dropped. Work dispatch starts again; "
-            f"{len(held)} held worklog message(s) go to the agents now.")
-        if worklog is not None:
-            for req in rec.get("reqs", {}):
-                await worklog.report_update(int(req), False, f"queued update cancelled by {interaction.user.name}")
-        await _deliver_held(held)
+        await _cancel_queued_update(interaction.user.name, interaction.response.send_message)
         return
     if all:
         if worklog is None or not worklog.ready.is_set():
@@ -3813,7 +3848,7 @@ async def cmd_update(interaction: discord.Interaction, force: bool = False, all:
             return
         await interaction.response.defer()
         ahead = await _upstream_ahead()
-        if ahead == 0:
+        if ahead == 0 and not await _running_stale():
             _, head = await _run_cmd("git", "rev-parse", "--short", "HEAD")
             await interaction.followup.send(f"✅ already up to date at `{head}` — nothing to queue.")
             return
@@ -3821,7 +3856,7 @@ async def cmd_update(interaction: discord.Interaction, force: bool = False, all:
         update_queue.queue(f"human:{interaction.user.name}", channel_id=interaction.channel_id)
         _start_drain()
         await interaction.followup.send(
-            f"⏸️ Update queued ({ahead if ahead is not None else 'unknown number of'} new commit(s)). "
+            f"⏸️ Update queued ({'the running code is older than the checkout' if ahead == 0 else f'{ahead} new commit(s)' if ahead is not None else 'unknown number of new commits'}). "
             f"Still running: {', '.join(working)}. Each agent gets a prompt to reach a safe point and end "
             "its turn; no new work items start. The update runs when no turn runs (checked every "
             f"{update_queue.DRAIN_CHECK_S} s). After {config.UPDATE_DRAIN_MAX_MIN:.0f} min I post here and wait "
@@ -3890,7 +3925,7 @@ async def _worklog_update(req: int, request: dict) -> None:
             await asyncio.sleep(5)
     channel = client.get_channel(request.get("channel") or 0) if asker else None
     working = _busy_turns()
-    if working and not force and await _upstream_ahead() != 0:
+    if working and not force and await _needs_update():
         # Queue it: the agents stop at a safe point, then _drain_loop updates (#524).
         update_queue.queue(str(request.get("by") or ""), channel_id=request.get("channel"), req=req,
                            asker=asker)
@@ -3938,6 +3973,12 @@ def main() -> None:
         raise SystemExit("DISCORD_BOT_TOKEN is not set — copy .env.example to .env and fill it in")
     if not config.GUILD_ID or not config.CATEGORY_ID:
         raise SystemExit("DISCORD_GUILD_ID and DISCORD_CATEGORY_ID must be set in .env")
+    global _RUNNING_HEAD
+    try:
+        _RUNNING_HEAD = subprocess.run(["git", "rev-parse", "HEAD"], cwd=config.BASE_DIR, capture_output=True,
+                                       text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        _RUNNING_HEAD = ""
     log.warning("harness starting: pid %d (parent %d), commit %s, python %s",
                 os.getpid(), os.getppid(), logfile._git_head(), sys.executable)
     # A plain `git pull` + restart (no /update) should still bring unit changes in.

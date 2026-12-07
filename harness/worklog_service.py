@@ -42,7 +42,7 @@ import discord
 from aiohttp import web
 
 from . import config, coordinator, worklog_dashboard
-from .worklog import (CHECKIN_EVERY, GONE_AFTER, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
+from .worklog import (CHECKIN_EVERY, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
                       encode, fmt_time, run_command, split_event, topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
@@ -91,6 +91,7 @@ class WorklogService:
         agents: Callable[[], list] | None = None,
         report: Callable[[str], Awaitable[None]] | None = None,
         hold_work: Callable[[], bool] | None = None,
+        on_update_cancel: Callable[[str], Awaitable[str]] | None = None,
     ):
         """deliver(worker, sender, text) hands a message to that worker's agent;
         notify(worker, text) posts a line in that worker's Discord channel;
@@ -102,8 +103,10 @@ class WorklogService:
         bot's agents (coordinator.AgentStatus); without it, idle_for() is used. report(text)
         tells the health agent about work items the assignment rule could not place.
         hold_work() is true while a harness update is pending (update_queue): no dispatches
-        and no offers then; check-in reminders and releases go on."""
+        and no offers then; check-in reminders and releases go on. on_update_cancel(who)
+        drops this machine's queued update (`wl update --cancel`) and returns the answer."""
         self.hold_work = hold_work
+        self.on_update_cancel = on_update_cancel
         self.agents = agents
         self.report = report
         self.reporter = coordinator.Reporter()
@@ -302,9 +305,7 @@ class WorklogService:
 
     def bot_machines(self, now: float | None = None) -> set[str]:
         """Machines with a harness bot seen recently: the ones an update should reach."""
-        now = time.time() if now is None else now
-        return {w.machine for w in self.state.workers.values()
-                if w.bot and w.machine and now - w.seen < GONE_AFTER}
+        return self.state.bot_machines(time.time() if now is None else now)
 
     async def report_update(self, req: int, ok: bool, text: str, old: str = "", new: str = "") -> None:
         await self.post({
@@ -996,9 +997,26 @@ class WorklogService:
             self.mark_read(worker, read)
         if ev is None:
             return True, text
+        if ev["op"] == "update_cancel":  # this machine only: no event
+            if self.on_update_cancel is None:
+                return False, "this bot runs no harness updates"
+            log.warning("wl update --cancel by %s", ev["by"])
+            return True, await self.on_update_cancel(ev["by"])
+        if ev["op"] == "update":
+            # Like `/update all:True`: every bot (this one too: ingest runs it) updates.
+            log.warning("wl update by %s (force=%s)", ev["by"], ev["force"])
         ok, outcome = await self.post(ev)
         if ok and ev["op"] == "claim":
             outcome += self._overlaps(ev["task"])
+        if ok and ev["op"] == "update":
+            reqs = [r for r, u in self.state.updates.items()
+                    if u["by"] == ev["by"] and u["machine"] == self.machine]
+            machines = sorted(self.bot_machines())
+            outcome = (f"update request {max(reqs) if reqs else '?'}: {outcome}. Asked: "
+                       f"{', '.join(machines) or '(no machine seen)'}; this machine updates last. "
+                       "A machine with agent turns running queues the update and updates when no turn "
+                       "runs" + (" (force: it does not wait)" if ev["force"] else "")
+                       + ". Results: `wl update --status`.")
         return ok, outcome
 
     def _has_harness(self, worker: str) -> bool:
