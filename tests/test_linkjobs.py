@@ -124,6 +124,83 @@ class ProbeTests(unittest.TestCase):
             self.assertTrue(linkjobs.probe_job(str(job), T0)["ended"])  # an absolute job folder works too
             self.assertEqual(linkjobs.probe_job("nope", T0)["fp"], "missing")
 
+    def _redo(self, ticket: dict | None = None):
+        """A redo job folder as a leased part makes it (#938): log.txt and work/, no job.json."""
+        jobs = self.dir / "jobs"
+        job = jobs / "6dd16243f8e3-r1"
+        (job / "work").mkdir(parents=True)
+        (job / "log.txt").write_text("     mapping: 257 frames registered, global bundle adjustment\n")
+        (job / "work" / "sampling.json").write_text("{}")
+        for p in (job / "log.txt", job / "work" / "sampling.json"):
+            os.utime(p, (T0 - 120, T0 - 120))
+        if ticket is not None:
+            lease = self.dir / "leases" / f"ingest-{job.name}"
+            lease.mkdir(parents=True)
+            (lease / "ticket.json").write_text(json.dumps(ticket))
+            other = self.dir / "leases" / "ingest-x-6dd16243f8e3-r1"  # another job's ticket: not read as this one
+            other.mkdir()
+            (other / "ticket.json").write_text(json.dumps({"state": "failed", "dir": "x-6dd16243f8e3-r1"}))
+        return jobs, job
+
+    def test_redo_job_without_job_json_is_a_job(self):
+        """#938: a folder with log.txt and no job.json resolves; its log.txt / work/ mtimes are its progress."""
+        jobs, job = self._redo({"state": "leased", "part": "ingest", "dir": "6dd16243f8e3-r1", "exit_code": None})
+        with mock.patch.object(config, "IDLEMON_JOB_DIRS", [str(jobs)]):
+            self.assertEqual(linkjobs.resolve_job("6dd16243f8e3-r1"), (job, ""))
+            self.assertEqual(linkjobs.resolve_job(str(job)), (job, ""))
+            p = linkjobs.probe_job("6dd16243f8e3-r1", T0)
+            self.assertFalse(p["ended"] or p.get("missing"))
+            self.assertIn("no job.json, lease ingest leased", p["evidence"])
+            self.assertIn("257 frames registered", p["evidence"])
+            self.assertEqual(linkjobs.probe_job("6dd16243f8e3-r1", T0 + 60)["fp"], p["fp"])  # no change
+            os.utime(job / "log.txt", (T0, T0))  # new log output
+            q = linkjobs.probe_job("6dd16243f8e3-r1", T0)
+            self.assertNotEqual(q["fp"], p["fp"])
+            (job / "work" / "fisheye").mkdir()  # a new entry in work/ (top level)
+            os.utime(job / "work" / "fisheye", (T0 + 30, T0 + 30))
+            self.assertNotEqual(linkjobs.probe_job("6dd16243f8e3-r1", T0 + 30)["fp"], q["fp"])
+            # The ingest part succeeded: the build part follows, the job has not ended.
+            t = self.dir / "leases" / "ingest-6dd16243f8e3-r1" / "ticket.json"
+            t.write_text(json.dumps({"state": "succeeded", "part": "ingest", "dir": "6dd16243f8e3-r1"}))
+            self.assertFalse(linkjobs.probe_job("6dd16243f8e3-r1", T0 + 3600)["ended"])
+            t.write_text(json.dumps({"state": "failed", "part": "ingest", "dir": "6dd16243f8e3-r1", "exit_code": 1}))
+            self.assertFalse(linkjobs.probe_job("6dd16243f8e3-r1", T0 + 60)["ended"])  # its log is not quiet yet
+            end = linkjobs.probe_job("6dd16243f8e3-r1", T0 + 3600)
+            self.assertTrue(end["ended"])
+            self.assertIn("lease ingest failed (exit 1)", end["evidence"])
+            # Still refused: an id with no folder, and a folder with neither job.json nor log.txt.
+            (jobs / "empty").mkdir()
+            for bad in ("6dd16243f8e3-r2", "empty"):
+                d, why = linkjobs.resolve_job(bad)
+                self.assertIsNone(d)
+                self.assertIn("no job.json or log.txt", why)
+
+    def test_redo_job_without_job_json_stalls_and_unreadable_is_not_found(self):
+        """#938: a redo folder (no lease ticket) whose log.txt and work/ do not change for the limit is stalled;
+        one that cannot be read is said once as not found, never as a stall."""
+        jobs, job = self._redo()
+        task = mock.Mock(num=1, status="claimed", owner=A, links=[{"kind": "job", "target": job.name}])
+        st = mock.Mock(tasks={1: task})
+        limit = linkjobs.stall_limit("job")
+        with mock.patch.object(config, "IDLEMON_JOB_DIRS", [str(jobs)]):
+            poller = linkjobs.Poller(self.dir / "idle")
+            self.assertEqual(poller.tick(st, "", T0), [])
+            os.utime(job / "log.txt", (T0 + limit / 2, T0 + limit / 2))  # alive: new log output
+            self.assertEqual(poller.tick(st, "", T0 + limit / 2), [])
+            self.assertEqual(poller.tick(st, "", T0 + limit), [])  # changed limit/2 ago: not stalled
+            ev = poller.tick(st, "", T0 + 1.5 * limit)
+            self.assertEqual([e["kind"] for e in ev], ["stalled"])
+            self.assertIn("no job.json, no lease ticket", ev[0]["rec"]["evidence"])
+            with mock.patch.object(linkjobs, "probe_job", side_effect=PermissionError("denied")):
+                poller = linkjobs.Poller(self.dir / "idle2")
+                kinds = []
+                for m in range(0, 3 * int(limit), int(limit) // 2):
+                    for e in poller.tick(st, "", T0 + m):
+                        kinds.append(e["kind"])
+                        poller.mark(e)
+            self.assertEqual(kinds, ["missing"])
+            self.assertEqual(linkjobs.claim_progress(poller.jobs, T0), {})
+
     def test_watch_touch_is_not_progress(self):
         f = self.dir / "progress.txt"
         f.write_text("stage 1/3\n")

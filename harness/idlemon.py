@@ -51,7 +51,8 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
 4. A linked job of a claim of this bot's agents (polled each minute on the machine that runs it) that
    shows no change for IDLEMON_LINK_STALL_<KIND>_MIN: one flag with the job's own evidence (a note on
    the work item, a message to the agent, an alert). A linked job that ends: one message to the agent.
-   A linked job that is not found (a `--job` id with no job folder, #850): one message to the agent at once.
+   A linked job that is not found (a `--job` id with no job folder, #850) or cannot be read (#938): one message
+   to the agent at once, never a stall.
 5. A stale block (#885): a block is for the user only. A blocked work item of this bot's agent (or its subagent,
    also one that is gone) blocked for WORKLOG_BLOCK_STALE_HOURS, whose block text has no ask for the user
    (worklog_dashboard.user_ask: the dashboard To-do's own rule): when the text says it waits (WAIT_RE, "revisit",
@@ -594,7 +595,7 @@ class Monitor:
                         f"link (wl link {task.num} --off --{link['kind']} {link['target']}) and release or block the "
                         "work item. The claim's idle clock runs from the job's last change.")
             elif e["kind"] == "missing":
-                head = f"linked job {what} is not found: the link gives no progress"
+                head = f"linked job {what} is not found or cannot be read: the link gives no progress"
                 tell = (f"[Idle monitor: linked job not found] #{task.num} ({task.owner}): {head}.\n"
                         f"Evidence: {rec['evidence']}\n"
                         f"Link the job folder instead: wl link {task.num} --off --{link['kind']} {link['target']}, "

@@ -10,6 +10,10 @@ on this machine:
   not the journal, works quietly; its CPU time grows). Active with no growth for the stall limit: stalled.
 - job: the map updater's state files (<IDLEMON_JOB_DIRS>/<id>/job.json "state", work/.done-<stage>,
   the size and last line of log.txt). A new state, a new done stage or new log output is a change.
+  A job folder with no job.json is a job too (#938: a leased part, e.g. a redo "<id>-r1", runs on this
+  machine while the map updater and its job.json are on the VPS): the newest mtime of log.txt and of the
+  entries of work/ (top level only) is its progress, and its lease ticket (<jobs dir>/../leases/<id> or
+  <part>-<id>, ticket.json "state", "part") gives its state.
 - watch: the size and the last line of the file (a stage or progress line). A new last line or a new
   size is a change; only a new mtime is not (a "touch" is not progress).
 
@@ -17,7 +21,8 @@ A change is progress on the claim: while a linked job runs and changed less than
 (IDLEMON_LINK_STALL_<KIND>_MIN), the claim is not idle (idlemon.measure and the worklog's stalled-claims
 check read progress()). A running job with no change for its limit is stalled: the idle monitor flags it
 ONCE (per last change) with the job's own evidence. A `--job` link whose job folder is not found (#850) is
-no progress and is flagged at once (one message to the claim holder). A job that ends (unit inactive or failed, job state
+no progress and is flagged at once (one message to the claim holder); so is a job that cannot be read
+(never a stall). A job that ends (unit inactive or failed, job state
 done or failed) is a change too; the agent gets one message, and the claim's idle clock starts then.
 Only the state files and the newest log/journal line are read.
 """
@@ -130,13 +135,18 @@ def probe_unit(unit: str, now: float, run=_run) -> dict:
             "evidence": f"unit {unit}: {state}{usage}{last}"}
 
 
+def _is_job(p: Path) -> bool:
+    """A job folder: it has job.json, or log.txt (a leased part with no job.json here, #938)."""
+    return (p / "job.json").exists() or (p / "log.txt").is_file()
+
+
 def find_job(target: str) -> Path | None:
     if target.startswith("/"):
         p = Path(target)
-        return p if (p / "job.json").exists() else None
+        return p if _is_job(p) else None
     for d in config.IDLEMON_JOB_DIRS:
         p = Path(os.path.expanduser(d)) / target
-        if (p / "job.json").exists():
+        if _is_job(p):
             return p
     return None
 
@@ -144,7 +154,7 @@ def find_job(target: str) -> Path | None:
 RECON_MIN = 8  # characters: the shortest reconstruction id prefix that `--job` accepts
 RECON_SCAN = 200  # job folders read (newest first) when an id is not a job folder
 JOB_FORMS = ("a job id (the folder name in IDLEMON_JOB_DIRS, e.g. 0cd733e254a4)",
-             "the absolute path of a job folder (it has job.json)",
+             "the absolute path of a job folder (it has job.json or log.txt)",
              f"a reconstruction id or its first {RECON_MIN}+ characters (work/reconstruct.json or the job's "
              "result names it)")
 
@@ -178,7 +188,7 @@ def resolve_job(target: str) -> tuple[Path | None, str]:
     where = ", ".join(config.IDLEMON_JOB_DIRS) or "(IDLEMON_JOB_DIRS is empty)"
     t = target.lower()
     if target.startswith("/") or len(t) < RECON_MIN or not re.fullmatch(r"[0-9a-f-]+", t):
-        return None, f"no job folder {target} (no job.json) in {where}"
+        return None, f"no job folder {target} (no job.json or log.txt) in {where}"
     folders = []
     for jd in config.IDLEMON_JOB_DIRS:
         try:
@@ -200,11 +210,81 @@ def resolve_job(target: str) -> tuple[Path | None, str]:
     return None, f"no job folder {target} in {where}, and no job there names reconstruction {target}"
 
 
+LEASE_DONE = {"succeeded", "failed"}  # lease ticket states that have ended (others: waiting, leased, parked)
+
+
+def _mtime(p: Path) -> float:
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _lease(d: Path) -> dict | None:
+    """The newest lease ticket of a job folder: <jobs dir>/../leases/<id> or <part>-<id> (ticket.json, whose "dir"
+    is the job folder's name). Only the names of the leases folder and the matching tickets are read."""
+    leases = d.parent.parent / "leases"
+    best, best_at = None, -1.0
+    try:
+        names = [x.name for x in leases.iterdir() if x.name == d.name or x.name.endswith("-" + d.name)]
+    except OSError:
+        return None
+    for name in names:
+        f = leases / name / "ticket.json"
+        try:
+            t = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(t, dict) or (t.get("dir") or (d.name if name == d.name else None)) != d.name:
+            continue  # e.g. ingest-rtest1-<id> is the job rtest1-<id>
+        at = _mtime(f)
+        if at > best_at:
+            best, best_at = t, at
+    return best
+
+
+def _probe_no_json(d: Path, now: float, done: list[str], done_stage: str) -> dict:
+    """A job folder with no job.json (#938): progress is the newest mtime of log.txt and of the entries of
+    work/ (top level only); the state is the newest lease ticket's (none: it runs until it stalls)."""
+    size, line = _last_line(d / "log.txt")
+    log_at = _mtime(d / "log.txt")
+    work_at = 0.0
+    try:
+        for x in (d / "work").iterdir():
+            work_at = max(work_at, _mtime(x))
+    except OSError:
+        pass
+    if size < 0 and not work_at:
+        return {"fp": "missing", "ended": False, "missing": True, "stage": "cannot be read",
+                "evidence": f"job {d.name}: no job.json, and neither log.txt nor work/ can be read"}
+    newest = max(log_at, work_at)
+    t = _lease(d)
+    lstate = str(t.get("state") or "?") if t else ""
+    part = str(t.get("part") or "") if t else ""
+    if t:
+        stage = f"no job.json, lease {part + ' ' if part else ''}{lstate}"
+        if t.get("exit_code") not in (None, 0):
+            stage += f" (exit {t['exit_code']})"
+    else:
+        stage = "no job.json, no lease ticket"
+    stage += done_stage
+    # An ingest part that succeeded is followed by the build part: the job has not ended.
+    ended = (lstate in LEASE_DONE and not (lstate == "succeeded" and part == "ingest")
+             and now - newest >= LOG_QUIET)
+    log = f"; log {_ago(log_at, now)}: {line[:200]}" if size >= 0 else "; no log.txt"
+    return {"fp": f"nojson|{lstate}|{part}|{','.join(done)}|{newest:.0f}", "ended": ended, "stage": stage,
+            "evidence": f"job {d.name}: {stage}; last change (log.txt, work/) {_ago(newest, now)}{log}"}
+
+
 def probe_job(target: str, now: float) -> dict:
     d, why = resolve_job(target)
     if d is None:
         return {"fp": "missing", "ended": False, "missing": True, "stage": "not found",
                 "evidence": f"job {target}: {why}"}
+    if not (d / "job.json").exists():
+        done = sorted(p.name[len(".done-"):] for p in (d / "work").glob(".done-*")) if (d / "work").is_dir() else []
+        last = max(done, key=lambda s: _mtime(d / "work" / f".done-{s}")) if done else ""
+        return _probe_no_json(d, now, done, f", {len(done)} stage(s) done" + (f" (last: {last})" if last else ""))
     try:
         state = str(json.loads((d / "job.json").read_text()).get("state") or "?")
     except (OSError, ValueError):
@@ -280,7 +360,9 @@ class Poller:
                 try:
                     p = probe(link, now, self.run)
                 except Exception as e:  # noqa: BLE001  a probe must not stop the idle monitor
-                    p = {"fp": "error", "ended": False, "stage": "error", "evidence": f"probe failed: {e}"}
+                    # A job that cannot be read is said once (as not found), never a stall (#938).
+                    p = {"fp": "error", "ended": False, "missing": True, "stage": "cannot be read",
+                         "evidence": f"{link.get('kind')} {link.get('target')}: probe failed: {e}"}
                 rec = self.jobs.get(k)
                 if rec is None:  # first seen: the link itself is the start
                     rec = self.jobs[k] = {"task": t.num, "kind": link["kind"], "target": link["target"],

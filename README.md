@@ -1022,7 +1022,11 @@ monitor of that machine polls the job each minute (`harness/linkjobs.py`; state 
   so a quiet unit that works (it logs to a file, not the journal) is not stalled; an active unit with no
   new journal line, state, CPU time or IO for the stall limit is stalled (#858);
 - job: the map updater's state files under `IDLEMON_JOB_DIRS` (default `~/pf_mapper/jobs`):
-  `job.json` state, the `work/.done-<stage>` files, and the size and last line of `log.txt`;
+  `job.json` state, the `work/.done-<stage>` files, and the size and last line of `log.txt`. A job
+  folder with `log.txt` and no `job.json` is a job too (#938: a leased part such as a redo `<id>-r1`;
+  its `job.json` is on the VPS): the newest mtime of `log.txt` and of the top-level entries of `work/`
+  is its progress, and its lease ticket (`~/pf_mapper/leases/<id>` or `<part>-<id>`) gives its state
+  (a succeeded ingest part is not the end: the build part follows);
 - watch: the file's size and last line (a new mtime alone is not progress).
 
 A unit whose program writes its log to a file (not to the journal) shows no journal activity; its CPU
@@ -1033,7 +1037,8 @@ updater job (`--job`) too.
 job folder is refused, with the accepted forms. A reconstruction id (or its first 8+ characters) is
 linked as the job folder whose `work/reconstruct.json` or `job.json` result names it (only the
 newest 200 job folders are read). A linked job that is not found later (its folder is gone) is no
-progress, and the idle monitor tells the agent at once (one message), not after the stall limit.
+progress, and the idle monitor tells the agent at once (one message), not after the stall limit. A job
+that cannot be read (a probe error) is told the same way, never as a stall.
 
 A change is progress. While a linked job runs and changed less than its stall limit ago, the claim
 is not idle (also for the worklog's `WORKLOG_STALL_HOURS` check). A running job with no change for
