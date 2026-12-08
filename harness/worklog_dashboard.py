@@ -475,6 +475,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .preview-here a { color: var(--blue); }
 .task.flash { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(112, 215, 189, .35); }
 .content { display: grid; grid-template-columns: minmax(0, 1fr) 330px; align-items: start; gap: 18px; }
+main > .controls { margin-top: 0; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 8px 2px 12px; }
 h2 { margin: 0; font-size: 17px; letter-spacing: -.01em; }
 .section-count { color: var(--muted); font-size: 12px; }
@@ -677,12 +678,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <div id="preview-body"></div>
   </section>
 </details>
-<section class="controls" aria-label="Dashboard controls">
-  <label class="control-label search-control">Search work items
-    <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
-  </label>
-  <span id="live-status" class="auto live-status off" title="The page updates in place when the worklog changes">Connecting…</span>
-</section>
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
 <section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
@@ -696,6 +691,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 </details>
 <div class="content">
   <main>
+    <section class="controls" aria-label="Dashboard controls">
+      <label class="control-label search-control">Search work items
+        <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
+      </label>
+      <span id="live-status" class="auto live-status off" title="The page updates in place when the worklog changes">Connecting…</span>
+    </section>
     <details id="topics" class="topics">
       <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items by topic</h2><span id="visible-count" class="section-count"></span>
         <span class="bulk"><button id="collapse-all" class="bulk-button" type="button" title="Close the topic list, every topic and every work item">Collapse all</button><button id="expand-all" class="bulk-button" type="button" title="Open the topic list and every topic and subtopic">Expand all</button></span></summary>

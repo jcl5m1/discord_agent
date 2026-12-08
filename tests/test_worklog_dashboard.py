@@ -622,10 +622,10 @@ class TopicDetailTests(unittest.TestCase):
         self.assertLess(form, html.index('id="todo-groups"'))
         self.assertLess(form, html.index('<div id="topic-list">'))
 
-    def test_page_puts_new_item_top_right_and_search_below_work_items(self):
+    def test_page_puts_new_item_top_right_and_search_above_topic_list(self):
         html = page()
         # Header (with the New item toggle at the right), then the form, then "Work items for you",
-        # then search, then the counts and the topic list.
+        # then the counts and the "Over time" charts, then search directly above the topic list.
         header = html.index('<header class="topbar">')
         header_end = html.index('</header>')
         toggle = html.index('id="new-item-toggle"')
@@ -639,8 +639,18 @@ class TopicDetailTests(unittest.TestCase):
         self.assertLess(header_end, form)
         self.assertLess(form, todo)
         self.assertLess(todo, html.index('<section id="preview"'))
-        self.assertLess(todo_end, search)
-        self.assertLess(search, html.index('<section id="stats"'))
+        self.assertLess(todo_end, html.index('<section id="stats"'))
+        self.assertLess(html.index('<section id="stats"'), html.index('<details id="trends"'))
+        main = html.index('<main>')
+        self.assertLess(html.index('</details>', html.index('<details id="trends"')), main)
+        controls = html.index('<section class="controls"')
+        self.assertLess(main, controls)
+        self.assertLess(controls, search)
+        self.assertLess(search, html.index('id="live-status"'))
+        # Nothing but the search section sits between <main> and the topic list.
+        topics = html.index('<details id="topics"')
+        self.assertEqual(html[main:topics].count('<section'), 1)
+        self.assertEqual(html.index('</section>', controls), html.rindex('</section>', 0, topics))
         self.assertLess(search, html.index('<div id="topic-list">'))
         # The form stays collapsed by default; its open state is remembered.
         self.assertIn('<section id="new-item" class="new-item" aria-label="New work item" hidden>', html)
