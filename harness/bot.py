@@ -1782,10 +1782,9 @@ async def _coordinator_report(text: str) -> None:
 
 
 async def _idlewatch_tick(watcher, monitor=None) -> None:
-    """Sample the agents and the worklog; every 30 min post notable findings to the health agent's
-    channel. Then the idle monitor (harness/idlemon.py) measures and acts; its alerts go to the same
-    channel. These are posts only (no agent turn reads them), so they are posted also with
-    WORKLOG_CHANNEL_ECHO off: an alert that nobody can see does not help."""
+    """Sample the agents and the worklog; every 30 min log notable findings.
+    Then the idle monitor (harness/idlemon.py) measures and acts. Findings and alerts go to the log
+    only, not to Discord: the user found those posts noise."""
     if worklog is None or not worklog.ready.is_set():
         return
     agents = _idlewatch_agents()
@@ -1797,17 +1796,10 @@ async def _idlewatch_tick(watcher, monitor=None) -> None:
                                         update_rec=update_queue.active())
         except Exception:
             log.exception("idle monitor failed")
-    if alerts:
-        message = (message + "\n" if message else "") + "⏱️ **idle monitor**\n" + "\n".join(f"- {a}" for a in alerts)
-    if not message:
-        return
-    inst = _health_agent()
-    channel = client.get_channel(inst.channel_id) if inst else None
-    if isinstance(channel, discord.TextChannel):
-        await channel.send(message[:DISCORD_MSG_LIMIT])
-        log.info("[%s] idle check: findings posted", inst.name)
-    else:
-        log.warning("idle check: findings, but no health agent channel (set HEALTH_AGENT): %s", message[:300])
+    for a in alerts:  # the log only: the user found these posts noise (the agents get their own prompts)
+        log.info("idle monitor alert: %s", a)
+    if message:  # the log only: the user found the idle check posts noise
+        log.info("idle check findings: %s", message[:2000])
 
 
 def _worklog_active(worker: str) -> bool:

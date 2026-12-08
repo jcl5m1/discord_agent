@@ -70,7 +70,7 @@ preventive fix. A repeat adds to that work item: at most one note per IDLEMON_RE
 the events since the last note. A repeat after the review item was closed makes a new one that
 names the old one.
 
-The visible alerts go to the health agent's channel as a post (no agent turn); escalations go to
+The alerts go to the harness log only (not to Discord); escalations go to
 the health agent as a prompt (one per cause, through the worklog report).
 """
 
