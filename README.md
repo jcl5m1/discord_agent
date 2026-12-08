@@ -648,6 +648,31 @@ provides it, so sessions don't each build their own.
   last check-in (or by any bot an hour later, if that one is down), and the session gets
   a message saying so. `wl status` shows an agent as stale after 30 minutes without activity,
   or while it holds a lapsed claim.
+- **Leases and their priority (`wl lease`, #993).** `wl lease NAME --ttl 3600 --why ".."` takes a
+  shared resource (the GPU, the phone, a repo during a rebase); `wl unlease NAME` gives it back. A lease
+  held by another agent is refused until it ends, unless the request has a higher priority:
+  `--prio research` (measurements, benchmarks) < `normal` (the default, also for an old `wl` and old
+  events) < `user-test` (an install or a test that the user waits for).
+  - **Yield request.** A request with a higher priority than the holder's lease asks the holder to yield:
+    the holder gets a worklog message ("YIELD NAME"), `wl lease-check NAME` exits 3, and each bot keeps the
+    flag file `data/lease_yield/NAME` (JSON: holder, requester, priority, why, end of the lease). The holder's
+    lease ends 2 min after the request at the latest. The request itself answers "refused: yield requested"
+    (exit 1), so a script that runs `wl lease NAME && ...` does not go on. When the holder runs
+    `wl unlease NAME`, the requester gets a message; if the holder does not, the requester's bot tells it when
+    the 2 min end. Then the requester runs its `wl lease` again. For 10 min, only the requester (or a higher
+    priority) can take NAME. `wl yield NAME --why ".."` is the same as `wl lease NAME --prio user-test
+    --preempt`. `--preempt` with no higher priority is refused. `wl status` shows "YIELD requested by ..."
+    on the lease, and "kept for ..." for a reservation.
+  - **Research leases are short.** A `--prio research` lease lasts at most 20 min. The holder renews it with
+    `wl lease NAME` (a renewal with no `--prio` keeps the priority) only while no higher-priority request
+    waits.
+  - **A long job checks between steps.** `wl lease-check NAME [--as HOLDER]`: exit 0 = go on, exit 3 = a yield
+    is requested (stop at this safe point, restore what the job changed, e.g. the phone's Wi-Fi or app
+    network, then `wl unlease NAME`), exit 4 = HOLDER does not hold NAME (it ended or another agent has it).
+    It reads this bot's state (one local HTTP call); a job on this machine can test the flag file instead.
+  - **Old bots.** The priority and the yield are fields of the "lease" event. A bot with older code
+    ignores them: there the request is refused as before and the holder's lease runs to its own end. Update
+    every machine (`wl update`) so that all agree.
 - **"Not before" time (`wl defer`).** `wl defer N --until YYYY-MM-DD[THH:MM]` (UTC) sets a
   time before which work item N is not ready; `wl defer N --clear` removes it, and
   `wl add ... --until DATE` sets it when the item is made. Until that time, dispatch, offers,
