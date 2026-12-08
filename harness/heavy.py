@@ -22,6 +22,11 @@ Every agent on the machine shares it, so jobs stop colliding:
 - Room next to running big jobs: the sum also keeps (--mem - used now) of each running heavy job with
   --mem >= 4G free ("used now": memory.current of its scope + its labelled containers; never below 0).
   A running job with no limit keeps 0 (unknown) but the waiting reason lists it.
+- Reserve (HEAVY_RESERVE, default "ingest=6"): memory kept for one class that holds cannot take. A big job of a
+  reserved class whose --mem, plus the --mem of the running jobs of its class, fits in the reserve does not count
+  the holds' kept room; it still needs --mem + what running big jobs may still take <= MemAvailable - margin. The
+  owner of a hold keeps its build's cap below the machine's RAM less the reserve (placeframe #728: the ingest part of
+  an upload, the frames of a recording, runs while a big reconstruction holds the machine).
 - Limits: the job runs in its own systemd scope (systemd-run --user --scope) with MemoryMax (--mem),
   MemorySwapMax (--swap) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
   machine. The scope is named heavy-<class>-<pid>; HEAVY_UNIT holds the name.
@@ -258,6 +263,19 @@ def running(held: list[dict] | None = None) -> list[dict]:
     return out
 
 
+def reserve() -> dict[str, int]:
+    """The reserve of each class (bytes), from HEAVY_RESERVE."""
+    out = {}
+    for pair in config.HEAVY_RESERVE.split(","):
+        name, _, gib = pair.partition("=")
+        try:
+            if name.strip():
+                out[_cls(name)] = int(float(gib) * GIB)
+        except ValueError:
+            continue
+    return out
+
+
 def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None = None) -> str | None:
     """Why a big job of --mem cannot start now next to the active holds and the running big jobs (None: it fits)."""
     need = parse_mem(mem)
@@ -270,7 +288,13 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
         if h["peak"] is None and "big" in h["reason"].lower():
             return f"{h['reason']} holds the machine (no declared peak); this job is big (--mem {mem})"
     jobs = running(held)
-    if not declared and not jobs:
+    kept, in_reserve = reserve().get(cls), False
+    if kept and need is not None:
+        same = [h for h in held if h.get("unit", "").startswith(f"heavy-{cls}-") and parse_mem(h.get("mem") or "")]
+        if need + sum(parse_mem(h["mem"]) for h in same) <= kept:
+            declared = []  # the reserve: the holds' kept room does not count for this class
+            in_reserve = bool(hs)  # the job itself must still fit in the free memory now (below)
+    if not declared and not jobs and not in_reserve:
         return None
     avail = mem_available() if avail is None else avail
     if avail is None:
@@ -287,6 +311,8 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
         parts.append("running " + ", ".join(
             f"{j['unit']} " + ("has no limit" if j["limit"] is None else f"may still use {j['left'] / GIB:.1f} GiB")
             for j in jobs))
+    if in_reserve:
+        parts.append(f"in the {cls} reserve ({kept / GIB:g} GiB; holds not counted)")
     if declared:
         first = declared[0]
         short = re.sub(r"\s*\(.*\)$", "", first["reason"])  # without "(15252 images, up to 21 GiB)"

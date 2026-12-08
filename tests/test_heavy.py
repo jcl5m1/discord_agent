@@ -170,6 +170,29 @@ class RoomNextToHoldsTests(unittest.TestCase):
         self.assertIsNone(heavy.room("default", "6G", [{**hold, "name": "hold: a small build"}], avail=GIB))
 
 
+class ReserveTests(unittest.TestCase):
+    """HEAVY_RESERVE: a class with memory that holds cannot take (placeframe #728: the ingest part of an upload)."""
+
+    def test_reserved_class_does_not_count_the_hold(self):
+        with mock.patch.object(heavy.config, "HEAVY_RESERVE", "ingest=6"), \
+                mock.patch.dict(os.environ, {"HEAVY_MEM_MARGIN_GIB": "2"}):
+            self.assertIsNone(heavy.room("ingest", "5G", [HOLD], avail=int(12.5 * GIB)))  # 5 <= 10.5
+            self.assertIsNotNone(heavy.room("ml-cpu", "5G", [HOLD], avail=int(12.5 * GIB)))  # 5+21 > 10.5
+            why = heavy.room("ingest", "5G", [HOLD], avail=6 * GIB)  # 5 > 4: the free memory still counts
+            self.assertIn("in the ingest reserve (6 GiB; holds not counted)", why)
+
+    def test_reserve_is_shared_by_the_class(self):
+        running = {"who": "a", "name": "conv", "unit": "heavy-ingest-9", "mem": "5G"}
+        with mock.patch.object(heavy.config, "HEAVY_RESERVE", "ingest=6"), \
+                mock.patch.object(heavy, "running", lambda held=None: []):
+            self.assertIsNotNone(heavy.room("ingest", "5G", [HOLD, running], avail=25 * GIB))  # 5+5 > 6: the hold counts
+            self.assertIsNone(heavy.room("ingest", "1G", [HOLD, running], avail=40 * GIB))  # small: not checked
+
+    def test_no_reserve(self):
+        with mock.patch.object(heavy.config, "HEAVY_RESERVE", ""):
+            self.assertIsNotNone(heavy.room("ingest", "5G", [HOLD], avail=int(12.5 * GIB)))
+
+
 class RoomNextToRunningJobsTests(unittest.TestCase):
     """A big job also keeps free (--mem - used now) of each running big heavy job (#452)."""
 
