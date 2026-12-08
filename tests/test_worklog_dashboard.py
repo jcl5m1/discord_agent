@@ -522,11 +522,19 @@ class TopicTests(unittest.TestCase):
         for old in ("openTasks", "openAreas", "openSections", "openTodoGroups", "group.key !== 'later'"):
             self.assertNotIn(old, html)
 
-    def test_page_previews_a_work_item_below_the_todo_panel(self):
+    def test_page_previews_a_work_item_in_the_todo_panel(self):
         html = page()
-        # The panel is right below "Work items for you".
-        self.assertLess(html.index('<details id="todo"'), html.index('<section id="preview"'))
-        self.assertLess(html.index('<section id="preview"'), html.index('<section id="stats"'))
+        # The panel is in "Work items for you", below its groups: it collapses with the section.
+        todo = html.index('<details id="todo"')
+        self.assertLess(todo, html.index('id="todo-groups"'))
+        self.assertLess(html.index('id="todo-groups"'), html.index('<section id="preview"'))
+        self.assertLess(html.index('<section id="preview"'), html.index('</details>', todo))
+        self.assertLess(html.index('</details>', todo), html.index('<section id="stats"'))
+        # The section shows while the preview has a work item, also when nothing waits for the user.
+        self.assertIn("document.getElementById('todo').hidden = !todoTotal && previewNum === null;", html)
+        # A user action opens the section; a stored preview at page load does not.
+        self.assertIn("if (reveal) document.getElementById('todo').open = true;", html)
+        self.assertIn("showTask(num, true, hashTask() !== null)", html)
         for piece in ('id="preview-next"', 'id="preview-close"', 'id="preview-list"', 'id="preview-body"',
                       ">Next waiting", ">Close", ">Show in list<"):
             self.assertIn(piece, html)

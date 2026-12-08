@@ -460,6 +460,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .note-meta { margin-bottom: 4px; }
 .copy { flex: none; padding: 4px 9px; cursor: pointer; font-size: 11px; }
 .preview { margin: 18px 0; scroll-margin-top: 12px; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: rgba(20, 34, 54, .7); box-shadow: 0 14px 40px rgba(0, 0, 0, .16); }
+.todo .preview { margin: 12px 0 0; }
 .preview-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 10px; }
 .preview-head h2 { margin-right: auto; }
 .preview-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -633,20 +634,20 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 <details id="todo" class="todo" aria-label="Work items for you" hidden>
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
   <div id="todo-groups" class="todo-groups"></div>
+  <section id="preview" class="preview" aria-label="Work item preview" hidden>
+    <div class="preview-head">
+      <h2 id="preview-title">Preview</h2>
+      <span id="preview-count" class="section-count"></span>
+      <span class="preview-buttons">
+        <button id="preview-next" class="preview-button" type="button">Next waiting ▶</button>
+        <button id="preview-list" class="preview-button" type="button" title="Close the preview and show this work item in the topic list">Show in list</button>
+        <button id="preview-close" class="preview-button" type="button" title="Close the preview. The work item goes back to the topic list.">Close ✕</button>
+      </span>
+    </div>
+    <p id="preview-meta" class="preview-meta"></p>
+    <div id="preview-body"></div>
+  </section>
 </details>
-<section id="preview" class="preview" aria-label="Work item preview" hidden>
-  <div class="preview-head">
-    <h2 id="preview-title">Preview</h2>
-    <span id="preview-count" class="section-count"></span>
-    <span class="preview-buttons">
-      <button id="preview-next" class="preview-button" type="button">Next waiting ▶</button>
-      <button id="preview-list" class="preview-button" type="button" title="Close the preview and show this work item in the topic list">Show in list</button>
-      <button id="preview-close" class="preview-button" type="button" title="Close the preview. The work item goes back to the topic list.">Close ✕</button>
-    </span>
-  </div>
-  <p id="preview-meta" class="preview-meta"></p>
-  <div id="preview-body"></div>
-</section>
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
 <section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
@@ -1557,7 +1558,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const total = groups.reduce((sum, group) => sum + group.items.length, 0);
     const answered = groups.filter(group => group.key === 'answered').reduce((sum, group) => sum + group.items.length, 0);
     const waiting = total - answered;
-    section.hidden = !total;
+    todoTotal = total;
+    showTodoSection();
     document.getElementById('todo-count').textContent = waiting + (waiting === 1 ? ' work item waits' : ' work items wait') +
       ' for you' + (answered ? ' · ' + answered + ' answered' : '');
     groups.forEach(group => {
@@ -1624,6 +1626,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const TODO_MIN_COLUMN = 320;
   const TODO_GAP = 12;
   let todoPanels = [];
+  let todoTotal = 0;  // the work items in "Work items for you"
+
+  // The section shows when work items wait for the user or the preview (in the section) has a work item.
+  function showTodoSection() {
+    document.getElementById('todo').hidden = !todoTotal && previewNum === null;
+  }
 
   function packTodo() {
     const container = document.getElementById('todo-groups');
@@ -1705,7 +1713,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       line = node('div', 'preview-here');
       const link = node('a', '', '#' + task.num);
       link.href = '#task-' + task.num;
-      link.addEventListener('click', event => { event.preventDefault(); showPreviewPanel(true); });
+      link.addEventListener('click', event => {
+        event.preventDefault();
+        document.getElementById('todo').open = true;  // the preview is in it
+        showPreviewPanel(true);
+      });
       line.append(link, document.createTextNode(' is open in the preview above.'));
       placeholders.set(task.num, line);
     }
@@ -1725,6 +1737,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function renderPreview() {
+    showTodoSection();
     if (previewNum === null) { previewPanel.hidden = true; previewBody.replaceChildren(); return; }
     const task = findTask(previewNum) || previewTask;
     if (!task) return;
@@ -1748,7 +1761,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   // Show a work item in the preview. False when it is not in the worklog.
-  function showTask(num, scroll = true) {
+  // reveal: open "Work items for you" (the preview is in it) when it is closed.
+  function showTask(num, scroll = true, reveal = true) {
     const task = findTask(num);
     if (!task) return false;
     const old = previewNum;
@@ -1760,6 +1774,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     renderTasks();  // the old one goes back to the list; the new one leaves a line there
     const t = taskEls.get(num);
     renderPreview();
+    if (reveal) document.getElementById('todo').open = true;  // stored, as a user change
     if (old !== num) {
       sectionEls.forEach((el, id) => {
         if (Number(id.split(':')[0]) === num && !id.endsWith(':information')) setQuiet(el, true);
@@ -2288,8 +2303,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     });
     if (!hashHandled) {
       hashHandled = true;
+      // A #task-N link opens "Work items for you"; a stored preview keeps the stored state of the section.
       const num = hashTask() !== null ? hashTask() : storedPreview();
-      if (num !== null && !showTask(num)) closePreview();  // a stored work item that is gone
+      if (num !== null && !showTask(num, true, hashTask() !== null)) closePreview();  // a stored work item that is gone
     }
   }
 
