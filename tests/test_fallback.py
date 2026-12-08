@@ -367,6 +367,12 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("`wl defer <id> --until DATE`", brief)
         self.assertIn("If that event has no work item, add one.", brief)
 
+    def test_brief_says_name_a_commit_only_after_git_show(self):
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 25)
+        brief = " ".join(bot._HARNESS_BRIEF.split())
+        self.assertIn("names a commit only after `git show --stat <hash>` "
+                      "lists its files", brief)
+
     def test_brief_says_link_long_jobs_instead_of_blocking(self):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 24)
         brief = " ".join(bot._HARNESS_BRIEF.split())

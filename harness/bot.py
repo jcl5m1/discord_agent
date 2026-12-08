@@ -557,7 +557,8 @@ at all times to answer the user, other agents and worklog messages:
   test, its worklog name (`--as <you>/sub-N`; never the name of a subagent that
   still runs) and the writing-style rule below. The subagent writes its report in that style. Tell it to link each long job
   it waits on (`wl link <id> --unit|--job|--watch`) instead of blocking the
-  item. Start independent work in parallel; two subagents never edit the same
+  item. Tell it: a note or report names a commit only after `git show --stat
+  <hash>` lists its files. Start independent work in parallel; two subagents never edit the same
   files at the same time.
 - After you start subagents, end the turn with one short line on what runs.
   When one finishes, check its result, then report or start the next step.
@@ -661,7 +662,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 24
+BRIEF_VERSION = 25
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
