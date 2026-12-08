@@ -80,6 +80,12 @@ def agent_row(w, state="busy", idle=None, last_event=None, session="", bg_ok=Tru
 
 class Base(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # the tests use fixed limits; the live defaults (config.py) can change without breaking them
+        for k, v in {"IDLEMON_CLAIM_IDLE_MIN": 60, "IDLEMON_CLAIM_GRACE_MIN": 30, "IDLEMON_P1_UNCLAIMED_MIN": 30,
+                     "IDLEMON_P2_UNCLAIMED_MIN": 120, "IDLEMON_P3_UNCLAIMED_MIN": 0, "IDLEMON_ESCALATE_MIN": 60}.items():
+            p = mock.patch.object(config, k, v)
+            p.start()
+            self.addCleanup(p.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
