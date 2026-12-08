@@ -130,11 +130,13 @@ class QueueRecordTests(Base):
 class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_dispatch_and_no_offers_while_an_update_is_pending(self):
         svc = NS(_check_claims=mock.AsyncMock(), _dispatch_work=mock.AsyncMock(),
-                 _offer_work=mock.AsyncMock(), hold_work=lambda: True)
+                 _offer_work=mock.AsyncMock(), hold_work=lambda: True, sync_lease_flags=mock.Mock(),
+                 _tell_lease_waiters=mock.AsyncMock())
         with mock.patch.object(config, "WORKLOG_DISPATCH", True), \
                 mock.patch.object(config, "WORKLOG_OFFERS", True):
             await WorklogService._duty_once(svc)
             svc._check_claims.assert_awaited_once()  # reminders and releases go on
+            svc._tell_lease_waiters.assert_awaited_once()  # and lease yields (#993)
             svc._dispatch_work.assert_not_awaited()
             svc._offer_work.assert_not_awaited()
             svc.hold_work = lambda: False
