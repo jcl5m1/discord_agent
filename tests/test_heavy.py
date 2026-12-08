@@ -17,6 +17,8 @@ from unittest import mock
 
 from harness import config, heavy
 
+os.environ.pop("HEAVY_RAM_MAX_FRACTION", None)  # the margin rule in these tests; RamFractionTests set it
+
 ROOT = Path(__file__).resolve().parent.parent
 HAS_SYSTEMD = shutil.which("systemd-run") and subprocess.run(
     ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
@@ -537,6 +539,49 @@ class PriorityTests(unittest.TestCase):
         rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
         self.assertEqual((rec["yielded"], rec["prio"]), (1, "low"))
         self.assertIn("yielding the gpu slot", "".join(c.args[0] for c in err.write.call_args_list))
+
+
+class RamFractionTests(unittest.TestCase):
+    """placeframe #786/#485 (user 12-08): all work together under 90 % of the RAM."""
+    G = 1024 ** 3
+
+    def room(self, need, used, jobs=(), holds=(), total=30):
+        return heavy._room_fraction(0.9, "default", f"{need}G", int(need * self.G), list(jobs), list(holds),
+                                    avail=int((total - used) * self.G), total=int(total * self.G))
+
+    def test_admits_when_job_plus_use_fits_under_90_percent(self):
+        # the 09:09 case: a 13G job, 13.7 GiB used, nothing reserved beyond: 26.7 <= 27 -> admitted
+        self.assertIsNone(self.room(13, 13.7))
+        self.assertIn("RAM rule", self.room(13, 14.5))
+
+    def test_reservations_count_when_above_use(self):
+        jobs = [{"unit": "heavy-x-1", "limit": int(12 * self.G), "used": int(2 * self.G)}]
+        holds = [{"reason": "big build", "peak": int(4 * self.G), "used": 0}]
+        self.assertIn("RAM rule", self.room(13, 8, jobs, holds))  # 13 + max(8, 16) = 29 > 27
+        self.assertIsNone(self.room(10, 8, jobs, holds))  # 10 + 16 = 26 <= 27
+        nolimit = [{"unit": "heavy-x-2", "limit": None, "used": int(5 * self.G)}]
+        self.assertIsNone(self.room(13, 10, nolimit))  # a job with no limit counts its use
+
+    def test_fraction_from_env_number_and_toml(self):
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": "0.8"}):
+            self.assertEqual(heavy.ram_max_fraction(), 0.8)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "c.toml"
+            f.write_text("[home]\nram_max_fraction = 0.90\n")
+            with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": f"{f}:home.ram_max_fraction"}):
+                self.assertEqual(heavy.ram_max_fraction(), 0.9)
+            with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": f"{f}:home.missing"}):
+                self.assertIsNone(heavy.ram_max_fraction())  # a broken setting: the margin rule
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": ""}):
+            self.assertIsNone(heavy.ram_max_fraction())
+
+    def test_room_uses_the_rule_when_set(self):
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": "0.9"}), \
+                mock.patch.object(heavy, "holders", return_value=[]), \
+                mock.patch.object(heavy, "mem_total", return_value=30 * self.G):
+            self.assertIsNone(heavy.room("default", "13G", held=[], avail=int(16.3 * self.G)))
+            self.assertIn("RAM rule", heavy.room("default", "13G", held=[], avail=int(15 * self.G)))
+            self.assertIsNone(heavy.room("default", "2G", held=[], avail=1))  # small jobs: not checked
 
 
 if __name__ == "__main__":
