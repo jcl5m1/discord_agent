@@ -156,6 +156,7 @@ def publish(src: Path, title: str | None, reg: dict, agents: list[str], replace:
         _check_doc(doc, src)
         if replace:
             _upload("PATCH", f"{UPLOAD}/files/{doc}?uploadType=multipart&fields=id", {"name": title}, page)
+            gdoc_sync.link_sections(_docs_api, doc, doc)
             print(f"replaced the whole body of Doc {doc} (--replace)", file=sys.stderr)
         else:
             edits = _update_in_place(doc, title, page, list_kinds(text))
@@ -169,6 +170,7 @@ def publish(src: Path, title: str | None, reg: dict, agents: list[str], replace:
         meta = {"name": title, "mimeType": DOC_MIME, "parents": [folder]}
         doc = _upload("POST", f"{UPLOAD}/files?uploadType=multipart&fields=id", meta, page)["id"]
         gdoc_sync.normalize_lists(_docs_api, doc, list_kinds(text))
+        gdoc_sync.link_sections(_docs_api, doc, doc)
         print(f"created new Doc {doc} for {src}", file=sys.stderr)
     if tabs and not replace:
         tab_ids = {t: _publish_tab(doc, t, p, reg, videos) for t, p in tabs.items()}
@@ -225,6 +227,7 @@ def _publish_tab(doc: str, title: str, tab_src: Path, reg: dict, videos: dict) -
     try:
         gdoc_sync.normalize_lists(_docs_api, temp, list_kinds(text))
         edits = gdoc_sync.sync(_docs_api, doc, temp, tab=tab)
+        edits += gdoc_sync.link_sections(_docs_api, doc, temp, tab=tab)
     finally:
         _request("DELETE", f"{API}/files/{temp}", None, "application/json")
     print(f"updated tab {title!r} ({tab}) of Doc {doc}: {edits} edits", file=sys.stderr)
@@ -282,13 +285,31 @@ def _to_html(text: str) -> str:
     html = html.replace("<pre><code", f'<pre style="{CODE_FONT}"><code')
     # The import makes "$x ... y=$" an equation, in code too: a styled span around each $ prevents it.
     html = re.sub(r">([^<]*)<", lambda m: ">" + m.group(1).replace("$", DOLLAR) + "<", html)
-    # A link to a section (#anchor) imports as a link to a bookmark that does not exist: keep only its text.
-    html = re.sub(r'<a href="#[^"]*">(.*?)</a>', r"\1", html, flags=re.S)
+    # A link to a section (#anchor) imports as a link to a bookmark that does not exist: it goes in as a marker link
+    # (gdoc_sync.SECTION_URL), which gdoc_sync.link_sections makes a link to the heading. An anchor that no heading of
+    # the report has keeps only its text (warned).
+    anchors = set(gdoc_sync.slugs(_headings(text)))
+
+    def section(m: re.Match) -> str:
+        anchor = urllib.parse.unquote(m.group(1)).lower()
+        if anchor in anchors:
+            return f'<a href="{gdoc_sync.SECTION_URL}{urllib.parse.quote(anchor)}">{m.group(2)}</a>'
+        print(f"warning: the link to #{anchor} has no heading with that anchor: it stays plain text", file=sys.stderr)
+        return m.group(2)
+    html = re.sub(r'<a href="#([^"]*)">(.*?)</a>', section, html, flags=re.S)
     # A <th> row imports as a repeated header row, not bold, with an extra blank line in exports: use bold cells.
     html = re.sub(r"<th( style=\"[^\"]*\")?>(.*?)</th>", r"<td\1><b>\2</b></td>", html, flags=re.S)
     html = re.sub(r"</?thead>\n?", "", html)
     return html.replace("<blockquote>", '<blockquote style="margin-left:24pt;border-left:3pt solid #c8c8c8;'
                                         'padding-left:9pt;color:#555555">')
+
+
+def _headings(text: str) -> list[str]:
+    """The text of each Markdown heading, in order, as GitHub makes its anchor (the rendered text, no markup)."""
+    toks = MARKDOWN.parse(text)
+    return ["".join(c.content if c.type in ("text", "code_inline") else " " if c.type == "softbreak" else ""
+                    for c in toks[k + 1].children or [])
+            for k, t in enumerate(toks) if t.type == "heading_open"]
 
 
 def list_kinds(text: str) -> list[tuple[int, int, bool]]:
@@ -548,6 +569,7 @@ def _update_in_place(doc: str, title: str, page: str, kinds: list | None = None)
         if kinds is not None:
             gdoc_sync.normalize_lists(_docs_api, temp, kinds)
         edits = gdoc_sync.sync(_docs_api, doc, temp)
+        edits += gdoc_sync.link_sections(_docs_api, doc, temp)
     finally:
         _request("DELETE", f"{API}/files/{temp}", None, "application/json")
     if _api("GET", f"{API}/files/{doc}?fields=name")["name"] != title:

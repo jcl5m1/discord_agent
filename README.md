@@ -1121,6 +1121,22 @@ PATH). The onboarding tells them the rules:
   in-place update makes a run of new tables in about three passes: the
   paragraphs first, then all the tables, then their text. A link that the
   Markdown does not have is a difference: the update clears it.
+- **Links to sections:** `[text](#anchor)` links to the heading of the same
+  report (or tab) with that GitHub anchor (lowercase, punctuation dropped, each
+  space a hyphen; a repeated heading gets `-1`, `-2`). The HTML import cannot
+  link to a heading, so the link goes in as a marker link
+  (`https://gdoc-section.invalid/<anchor>`). After the import or the in-place
+  update, `gdoc_sync.link_sections` gives each target heading a heading id
+  (headings from the import have none) and links the text to it (Docs API
+  `link.headingId`, or `link.heading` in a tab). The update does not compare
+  in-Doc links, so unchanged links stay and a re-publish of the same version
+  makes no edits. An anchor with no heading stays plain text, and publish
+  prints a warning. The live render test checks these links, also in a tab.
+- **Work items in reports:** a report for a reader who cannot see the worklog
+  dashboard explains each work item it names in its own section (problem,
+  cause, fix, state, open). Each work-item number in the text links to that
+  section (`[#N](#anchor)`). A dashboard link may be added for readers who
+  have access.
 - **Tabs:** the report (its Markdown file) is the Doc's first tab. A line
   `<!-- gdoc-tab: Archive = report_archive.md -->` in the report (a path
   relative to it; GitHub does not show the line) puts that second Markdown file

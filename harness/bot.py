@@ -528,8 +528,13 @@ Report Markdown is CommonMark, as on GitHub: a list may follow a paragraph line
 directly; nest an item by indenting it to its parent's text (2 spaces after
 "- ", 3 after "1. "). Bullet and numbered lists keep their levels and numbers,
 code renders in Courier New, quotes are indented, table header rows are bold.
-A link to a section of the same report (#anchor) becomes plain text. If you
-change harness/gdoc.py or gdoc_sync.py, run tests/gdoc_render_live.py.
+A link to a section of the same report ([text](#anchor), GitHub anchor of the
+heading) becomes a link to that heading in the Doc. An anchor with no heading
+stays plain text (publish warns). A report for a reader who cannot see the
+worklog dashboard explains each work item it names in its own section (problem,
+cause, fix, state, open). Each work-item number in the text links to that
+section: [#N](#anchor). A dashboard link may be added for readers with access.
+If you change harness/gdoc.py or gdoc_sync.py, run tests/gdoc_render_live.py.
 Sessions are managed by the harness: never launch the agent CLI yourself to
 resume or continue another session (e.g. `kimi --session`, `claude --resume`) --
 it can't attach to this channel and fails if that session is open elsewhere.

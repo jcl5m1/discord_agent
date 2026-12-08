@@ -477,3 +477,83 @@ class SyncManyTablesTests(unittest.TestCase):
                 mock.patch.object(gs, "SETTLE_S", 0):
             gs.sync(api, "T", "S")
         self.assertEqual(len(posts), 80)  # more than MAX_PASSES, fewer than MAX_PASSES + 50
+
+
+class SectionLinkTests(unittest.TestCase):
+    """Task #883: a link to a section of the report ([text](#anchor)) becomes a link to the Doc heading."""
+
+    def test_github_anchors(self):
+        from harness import gdoc_sync as gs
+        self.assertEqual(gs.slug("#470: GPU hang (fixed, 12-08)"), "470-gpu-hang-fixed-12-08")
+        self.assertEqual(gs.slug("Work items "), "work-items")
+        self.assertEqual(gs.slugs(["Notes", "Notes", "Notes"]), ["notes", "notes-1", "notes-2"])
+
+    def test_html_marks_known_anchors_and_drops_unknown(self):
+        from harness import gdoc_sync as gs
+        md = "# R\n\nSee [#470](#470-gpu-hang) and [x](#nowhere).\n\n## #470: GPU hang\n"
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            html = gdoc._to_html(md)
+        self.assertIn(f'<a href="{gs.SECTION_URL}470-gpu-hang">#470</a>', html)
+        self.assertIn(" and x.", html)
+        self.assertIn("#nowhere", err.getvalue())
+
+    def test_heading_text_without_markup(self):
+        self.assertEqual(gdoc._headings("# A `code` and **bold**\n\n## [link](x) end\n"),
+                         ["A code and bold", "link end"])
+
+    @staticmethod
+    def doc(*paras: dict) -> dict:
+        return {"body": {"content": list(paras)}}
+
+    @staticmethod
+    def heading(i: int, text: str, hid: str) -> dict:
+        p = runs_para(i, (text + "\n", {}))
+        p["paragraph"]["paragraphStyle"] = {"namedStyleType": "HEADING_2", "headingId": hid}
+        return p
+
+    def test_plan_links_marker_to_heading_and_clears_stale(self):
+        from harness import gdoc_sync as gs
+        mark = {"link": {"url": gs.SECTION_URL + "470-gpu-hang"}, "underline": True}
+        src = self.doc(runs_para(1, ("See ", {}), ("#470", mark), (" now\n", {})), self.heading(14, "#470: GPU hang", "s"))
+        # Target: the same text 10 indices later; an old link to a wrong heading on "now".
+        tgt = self.doc(runs_para(11, ("See ", {}), ("#470", {}), (" ", {}), ("now", {"link": {"headingId": "h.old"}}),
+                                 ("\n", {})), self.heading(24, "#470: GPU hang", "h.1"))
+        reqs, missing = gs.section_link_plan(tgt, src)
+        self.assertEqual(missing, [])
+        self.assertEqual(reqs, [
+            {"updateTextStyle": {"range": {"startIndex": 20, "endIndex": 23}, "textStyle": {}, "fields": "link"}},
+            {"updateTextStyle": {"range": {"startIndex": 15, "endIndex": 19},
+                                 "textStyle": {"link": {"headingId": "h.1"}, "underline": True},
+                                 "fields": "link,foregroundColor,underline"}}])
+        # Once linked, nothing more to do (a re-publish keeps the link and its comments).
+        done = self.doc(runs_para(11, ("See ", {}), ("#470", {"link": {"headingId": "h.1"}}), (" now\n", {})),
+                        self.heading(24, "#470: GPU hang", "h.1"))
+        self.assertEqual(gs.section_link_plan(done, src), ([], []))
+
+    def test_plan_in_tab_and_unknown_anchor(self):
+        from harness import gdoc_sync as gs
+        mark = {"link": {"url": gs.SECTION_URL + "gone"}}
+        doc = self.doc(runs_para(1, ("x ", {}), ("y", mark), ("\n", {})), self.heading(5, "Here", "h.2"))
+        reqs, missing = gs.section_link_plan(doc, doc, "t.1")
+        self.assertEqual(missing, ["gone"])  # the new Doc's marker is cleared: plain text
+        self.assertEqual(reqs, [{"updateTextStyle": {"range": {"startIndex": 3, "endIndex": 4}, "textStyle": {},
+                                                     "fields": "link"}}])
+        mark["link"]["url"] = gs.SECTION_URL + "here"
+        reqs, _ = gs.section_link_plan(self.doc(runs_para(1, ("x y\n", {})), self.heading(5, "Here", "h.2")), doc, "t.1")
+        self.assertEqual(reqs[0]["updateTextStyle"]["textStyle"]["link"], {"heading": {"id": "h.2", "tabId": "t.1"}})
+
+    def test_sync_ignores_section_links(self):
+        from harness import gdoc_sync as gs
+        a = self.doc(runs_para(1, ("See ", {}), ("#470", {"link": {"url": gs.SECTION_URL + "x"}}), ("\n", {})))
+        b = self.doc(runs_para(1, ("See ", {}), ("#470", {"link": {"headingId": "h.1"}}), ("\n", {})))
+        self.assertEqual(gs.plan(gs._blocks(b, {}), gs._blocks(a, {}), a, 100), [])
+
+    def test_heading_without_id_gets_one(self):
+        from harness import gdoc_sync as gs
+        h = self.heading(5, "Here", "")
+        del h["paragraph"]["paragraphStyle"]["headingId"]
+        doc = self.doc(runs_para(1, ("x y\n", {})), h, self.heading(10, "Other", ""))
+        reqs = gs.heading_id_plan(doc, {"here"})
+        self.assertEqual([r["updateParagraphStyle"]["paragraphStyle"]["namedStyleType"] for r in reqs],
+                         ["NORMAL_TEXT", "HEADING_2"])
+        self.assertEqual(reqs[0]["updateParagraphStyle"]["range"], {"startIndex": 5, "endIndex": 10})

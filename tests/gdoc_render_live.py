@@ -5,8 +5,8 @@ Publishes a sample report (every Markdown feature reports use) into a scratch Do
 Doc back with the Docs API and checks each block: headings, paragraphs, bullet and numbered lists with their nesting
 levels, code, quotes, tables and links. Then it updates the same Doc in place to a changed version (gdoc_sync, the
 path every re-publish takes) and checks again, and does the same in a second tab (gdoc-tab), then
-makes a third tab with 50 tables. Links are checked too: a changed cell keeps no piece of its old link, and file
-names (edge/check.py, deploy.sh) do not become links. The scratch Doc is deleted at the end. Needs the gdoc setup
+makes a third tab with 50 tables. Links are checked too: a changed cell keeps no piece of its old link, file
+names (edge/check.py, deploy.sh) do not become links, and links to sections go to their headings. The scratch Doc is deleted at the end. Needs the gdoc setup
 (`gdoc check`) and network access, so it is not part of the unit tests:
 
   .venv/bin/python tests/gdoc_render_live.py [--keep]     # exit 0 when every block renders as expected
@@ -52,7 +52,7 @@ code line 2 x=$A y=$B
 | Name | Value |
 |---|---|
 | alpha | 1 |
-| beta | 2 |
+| beta | 2, see [Code](#code-quote-and-table) |
 | gamma | see [gradual deployments](https://example.com/gradual-deployments) for it |
 
 - **Bold start:** text after a bold label, with a continuation
@@ -60,6 +60,8 @@ code line 2 x=$A y=$B
 - last item
 
 Prices: $0.20 and $0.40/h, as `x=$A y=$B` and x=$A y=$B.
+
+Jump to [the numbered list](#numbered) or [nowhere](#no-such-section).
 """
 
 # The two lines of the first paragraph are one paragraph (Markdown joins a paragraph's lines).
@@ -78,7 +80,9 @@ SAMPLE_B = SAMPLE_A.replace("- second bullet\n  - nested bullet (2 spaces)\n",
                    .replace("- third bullet\n", "- third bullet\n- a new fourth bullet\n") \
                    .replace("2. step two\n   - a bullet inside a numbered item\n", "2. step two\n") \
                    .replace("see [gradual deployments](https://example.com/gradual-deployments) for it",
-                            "run the edge check script edge/check.py and deploy.sh for it")
+                            "run the edge check script edge/check.py and deploy.sh for it") \
+                   .replace("Jump to [the numbered list](#numbered) or [nowhere](#no-such-section).",
+                            "Jump back to [the numbered list](#numbered) and [the title](#render-test).")
 EXPECT_B = [("h1", "Render test"), ("p", "A paragraph with"),
             ("ul0", "first bullet"), ("ul0", "second bullet, changed"), ("ul1", "nested bullet"),
             ("ul1", "a new nested bullet"), ("ul2", "nested twice"), ("ul0", "third bullet"),
@@ -90,8 +94,12 @@ EXPECT_B = [("h1", "Render test"), ("p", "A paragraph with"),
 
 # Linked texts (in paragraphs and table cells) in each version: a changed cell must not keep a piece of its old link,
 # and file names such as edge/check.py or deploy.sh must not become links (task #752).
-LINKS_A = ["link", "gradual deployments"]
-LINKS_B = ["link"]
+LINKS_A = ["link", "Code", "gradual deployments", "the numbered list"]
+LINKS_B = ["link", "Code", "the numbered list", "the title"]
+# Links to sections ([text](#anchor), task #883): (linked text, text of the heading it goes to). "nowhere" has no
+# heading: it stays plain text.
+SECTIONS_A = [("Code", "Code, quote and table"), ("the numbered list", "Numbered")]
+SECTIONS_B = [("Code", "Code, quote and table"), ("the numbered list", "Numbered"), ("the title", "Render test")]
 
 # Many new tables in a new tab (task #752: one pass per new table went over the pass limit).
 N_TABLES = 50
@@ -168,6 +176,33 @@ def links(doc: dict) -> list[str]:
     return [t.strip() for t, _ in out]
 
 
+def sections(doc: dict) -> list[tuple[str, str]]:
+    """(linked text, heading text) of each link to a heading of the Doc, in order."""
+    heads = {el["paragraph"]["paragraphStyle"]["headingId"]: gdoc.gdoc_sync._el_text(el).strip()
+             for el in doc["body"]["content"] if el.get("paragraph", {}).get("paragraphStyle", {}).get("headingId")}
+    out: list[tuple[str, str, int]] = []
+    for el in gdoc.gdoc_sync._all_paras(doc["body"]["content"]):
+        for r in el["paragraph"].get("elements", []):
+            link = r.get("textRun", {}).get("textStyle", {}).get("link") or {}
+            if not link or "url" in link:
+                continue
+            hid = gdoc.gdoc_sync._link_heading(link)
+            text = r["textRun"]["content"]
+            if out and out[-1][2] == r["startIndex"]:
+                out[-1] = (out[-1][0] + text, out[-1][1], r["endIndex"])
+            else:
+                out.append((text, heads.get(hid, f"(no heading {hid})"), r["endIndex"]))
+    return [(t.strip(), h) for t, h, _ in out]
+
+
+def compare_sections(doc: dict, want: list[tuple[str, str]], label: str) -> int:
+    got = sections(doc)
+    if got != want:
+        print(f"  [{label}] SECTION LINKS: Doc {got}, wanted {want}")
+        return 1
+    return 0
+
+
 def compare_links(doc: dict, want: list[str], label: str) -> int:
     got = links(doc)
     if got != want:
@@ -211,13 +246,21 @@ def main() -> int:
     meta = {"name": title, "mimeType": gdoc.DOC_MIME, "parents": [gdoc._folder_id()]}
     doc = gdoc._upload("POST", f"{gdoc.UPLOAD}/files?uploadType=multipart&fields=id", meta, page(SAMPLE_A, title))["id"]
     gdoc.gdoc_sync.normalize_lists(gdoc._docs_api, doc, gdoc.list_kinds(SAMPLE_A))  # as publish does
+    gdoc.gdoc_sync.link_sections(gdoc._docs_api, doc, doc)
     print(f"scratch Doc https://docs.google.com/document/d/{doc}/edit")
     try:
         get = lambda: gdoc._docs_api("GET", f"https://docs.googleapis.com/v1/documents/{doc}", None)  # noqa: E731
         n_a = compare(blocks(get()), EXPECT_A, "new Doc") + compare_links(get(), LINKS_A, "new Doc")
+        n_a += compare_sections(get(), SECTIONS_A, "new Doc")
         edits = gdoc._update_in_place(doc, title, page(SAMPLE_B, title), gdoc.list_kinds(SAMPLE_B))
         label = f"in-place update, {edits} edits"
         n_b = compare(blocks(get()), EXPECT_B, label) + compare_links(get(), LINKS_B, label)
+        n_b += compare_sections(get(), SECTIONS_B, label)
+        # The same version again changes nothing: unchanged text (and comments on it) is not touched.
+        again = gdoc._update_in_place(doc, title, page(SAMPLE_B, title), gdoc.list_kinds(SAMPLE_B))
+        if again:
+            print(f"  [re-publish of the same version] {again} edits, wanted 0")
+            n_b += 1
         # A second tab ("Archive", from its own Markdown file, as a gdoc-tab line makes it): made, then updated in
         # place; the first tab must not change.
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,10 +269,12 @@ def main() -> int:
             tab = gdoc._publish_tab(doc, "Archive", md, {}, {})
             tab_get = lambda: gdoc.gdoc_sync.tab_content(gdoc._docs_api, doc, tab)  # noqa: E731
             n_t = compare(blocks(tab_get()), EXPECT_A, "new tab") + compare_links(tab_get(), LINKS_A, "new tab")
+            n_t += compare_sections(tab_get(), SECTIONS_A, "new tab")
             md.write_text(SAMPLE_B)
             n_t += compare(blocks(tab_get()) if gdoc._publish_tab(doc, "Archive", md, {}, {}) == tab else [],
                            EXPECT_B, "tab updated in place")
             n_t += compare_links(tab_get(), LINKS_B, "tab updated in place")
+            n_t += compare_sections(tab_get(), SECTIONS_B, "tab updated in place")
             # A third tab with many tables, made in one publish.
             many = Path(tmp) / "tables.md"
             many.write_text(SAMPLE_T)

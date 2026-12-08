@@ -15,7 +15,10 @@ import difflib
 import hashlib
 import io
 import json
+import re
+import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -119,6 +122,158 @@ def sync(api: Api, target: str, source: str, tab: str | None = None) -> int:
 
 
 MAX_SHOWN = 20  # differences shown in the error of a sync that stops
+
+# ------------------------------------------------------------------------------------------------ section links
+# A Markdown link to a section of the same report ([text](#anchor)) goes into the HTML import as a link to
+# SECTION_URL + anchor (gdoc._to_html), as the import cannot link to a heading. After the import or the sync,
+# link_sections links that text to the Doc heading whose GitHub anchor is the anchor (Docs API heading link). The sync
+# does not compare in-Doc links or the markers (_style), so the heading links of unchanged text stay as they are.
+SECTION_URL = "https://gdoc-section.invalid/"
+LINK_LOOK = ("foregroundColor", "underline")  # set with a section link, as the source has them
+
+
+def slug(text: str) -> str:
+    """The GitHub anchor of a heading text: lowercase, punctuation dropped, each space a hyphen."""
+    return re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", "-")
+
+
+def slugs(texts: list[str]) -> list[str]:
+    """The GitHub anchors of headings in order: a repeated anchor gets -1, -2, ..."""
+    out, seen = [], {}
+    for t in texts:
+        base = a = slug(t)
+        while a in seen:
+            seen[base] += 1
+            a = f"{base}-{seen[base]}"
+        seen[a] = 0
+        out.append(a)
+    return out
+
+
+def _in_doc_link(link: dict | None) -> bool:
+    return link is not None and ("url" not in link or link["url"].startswith(SECTION_URL))
+
+
+def _link_heading(link: dict) -> str | None:
+    """The heading id of an in-Doc link (legacy headingId or heading.id); None for a bookmark or a marker."""
+    return link.get("headingId") or (link.get("heading") or {}).get("id")
+
+
+def _all_paras(content: list) -> list[dict]:
+    out = []
+    for el in content:
+        if "paragraph" in el:
+            out.append(el)
+        elif "table" in el:
+            for row in el["table"]["tableRows"]:
+                for cell in row["tableCells"]:
+                    out += _all_paras(cell["content"])
+    return out
+
+
+def _el_text(el: dict) -> str:
+    return "".join(e.get("textRun", {}).get("content", "") for e in el["paragraph"].get("elements", []))
+
+
+def _link_spans(el: dict, keep: Callable[[dict], bool]) -> list[tuple[int, int, dict, dict]]:
+    """(start, end, link, text style of its first run) of the paragraph's links that keep() accepts; a link split in
+    runs is one span."""
+    out: list[tuple[int, int, dict, dict]] = []
+    for e in el["paragraph"].get("elements", []):
+        style = e.get("textRun", {}).get("textStyle", {})
+        link = style.get("link")
+        if link is None or not keep(link):
+            continue
+        if out and out[-1][1] == e["startIndex"] and out[-1][2] == link:
+            out[-1] = (out[-1][0], e["endIndex"], link, out[-1][3])
+        else:
+            out.append((e["startIndex"], e["endIndex"], link, style))
+    return out
+
+
+def section_link_plan(tgt: dict, src: dict, tab: str | None = None) -> tuple[list[dict], list[str]]:
+    """Requests that give the target the section links of the source, and the anchors with no heading. The source
+    marks a section link with SECTION_URL + anchor; the target gets a link to its heading with that GitHub anchor.
+    Other in-Doc links of the target (old section links, markers) are cleared. Paragraphs pair by text, in order."""
+    content = tgt["body"]["content"]
+    ids = {a: el["paragraph"]["paragraphStyle"]["headingId"] for a, el in _headings(tgt).items()
+           if el["paragraph"]["paragraphStyle"].get("headingId")}
+    tp, sp = _all_paras(content), _all_paras(src["body"]["content"])
+    sm = difflib.SequenceMatcher(None, [_el_text(e) for e in tp], [_el_text(e) for e in sp], autojunk=False)
+    clears, sets, missing = [], [], []
+    for i, j, n in sm.get_matching_blocks():
+        for t, s in zip(tp[i:i + n], sp[j:j + n]):
+            shift = t["startIndex"] - s["startIndex"]
+            want = {}
+            want, look = {}, {}
+            for a, b, link, style in _link_spans(s, lambda x: x.get("url", "").startswith(SECTION_URL)):
+                anchor = urllib.parse.unquote(link["url"][len(SECTION_URL):]).lower()
+                if anchor in ids:
+                    want[(a + shift, b + shift)] = ids[anchor]
+                    look[(a + shift, b + shift)] = {k: style[k] for k in LINK_LOOK if k in style}
+                else:
+                    missing.append(anchor)
+            have = {(a, b): _link_heading(link) or "" for a, b, link, _ in _link_spans(t, _in_doc_link)}  # "": marker
+            for (a, b), h in have.items():
+                if want.get((a, b)) != h:
+                    clears.append({"updateTextStyle": {"range": {"startIndex": a, "endIndex": b}, "textStyle": {},
+                                                       "fields": "link"}})
+            for (a, b), h in want.items():
+                if have.get((a, b)) != h:
+                    # The Docs API gives a new link its own color: keep the source's, or the next sync sees a change.
+                    link = {"heading": {"id": h, "tabId": tab}} if tab else {"headingId": h}
+                    sets.append({"updateTextStyle": {"range": {"startIndex": a, "endIndex": b},
+                                                     "textStyle": {"link": link, **look[(a, b)]},
+                                                     "fields": ",".join(("link",) + LINK_LOOK)}})
+    return clears + sets, missing
+
+
+def _headings(doc: dict) -> dict[str, dict]:
+    """The Doc's heading paragraphs by GitHub anchor."""
+    heads = [el for el in doc["body"]["content"]
+             if el.get("paragraph", {}).get("paragraphStyle", {}).get("namedStyleType", "").startswith("HEADING_")]
+    return dict(zip(slugs([_el_text(el) for el in heads]), heads))
+
+
+def _anchors(doc: dict) -> set[str]:
+    """The anchors the Doc's section markers link to."""
+    return {urllib.parse.unquote(link["url"][len(SECTION_URL):]).lower() for el in _all_paras(doc["body"]["content"])
+            for _, _, link, _ in _link_spans(el, lambda x: x.get("url", "").startswith(SECTION_URL))}
+
+
+def heading_id_plan(tgt: dict, anchors: set[str]) -> list[dict]:
+    """Requests that give a heading id to each heading a link goes to. Headings of the Drive import have none; a
+    heading gets one when its named style is set again (normal text, then the heading style)."""
+    reqs = []
+    for a, el in _headings(tgt).items():
+        style = el["paragraph"]["paragraphStyle"]
+        if a in anchors and not style.get("headingId"):
+            rng = {"startIndex": el["startIndex"], "endIndex": el["endIndex"]}
+            reqs += [{"updateParagraphStyle": {"range": dict(rng), "paragraphStyle": {"namedStyleType": named},
+                                               "fields": "namedStyleType"}}
+                     for named in ("NORMAL_TEXT", style["namedStyleType"])]
+    return reqs
+
+
+def link_sections(api: Api, target: str, source: str, tab: str | None = None) -> int:
+    """Link the section links of the source Doc (SECTION_URL markers) to the target's headings; source may be the
+    target itself (a new Doc). Prints a warning for each anchor with no heading (its text stays plain). The number of
+    edits."""
+    tgt = tab_content(api, target, tab)
+    src = tgt if source == target and tab is None else api("GET", f"{DOCS}/{source}", None)
+    ids = heading_id_plan(tgt, _anchors(src))
+    if ids:
+        api("POST", f"{DOCS}/{target}:batchUpdate", {"requests": _in_tab(ids, tab) if tab else ids})
+        time.sleep(SETTLE_S)
+        tgt = tab_content(api, target, tab)
+        src = tgt if source == target and tab is None else src
+    reqs, missing = section_link_plan(tgt, src, tab)
+    for a in dict.fromkeys(missing):
+        print(f"warning: the link to #{a} has no heading with that anchor in the Doc: it stays plain text",
+              file=sys.stderr)
+    if reqs:
+        api("POST", f"{DOCS}/{target}:batchUpdate", {"requests": _in_tab(reqs, tab) if tab else reqs})
+    return len(ids) + len(reqs)
 
 # ------------------------------------------------------------------------------------------------ tabs
 # A Doc can have tabs. Without includeTabsContent the Docs API reads and edits the first tab only, so a Doc with one
@@ -662,8 +817,8 @@ def _style(style: dict, keys: tuple[str, ...]) -> str:
         out["weightedFontFamily"] = out["weightedFontFamily"] | {"fontFamily": font.title()}
     if out.get("weightedFontFamily") == {"fontFamily": "Arial", "weight": 400}:  # the default font, set or not
         del out["weightedFontFamily"]
-    if "url" not in out.get("link", {"url": ""}):  # a link within the Doc: its bookmark or heading id is the source
-        del out["link"]                              # Doc's own and invalid in the target, so it is not copied
+    if _in_doc_link(out.get("link")):  # a link within the Doc (or its marker from the import): link_sections sets
+        del out["link"]                 # it after the sync, as heading ids are the Doc's own
     return json.dumps(out, sort_keys=True)
 
 
