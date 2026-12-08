@@ -1011,13 +1011,17 @@ The link is a worklog event ("link"; `wl show N` lists it). It records the machi
 monitor of that machine polls the job each minute (`harness/linkjobs.py`; state in
 `data/idle/linkjobs.json`) while the work item is claimed:
 
-- unit: `systemctl --user show` (active state, sub-state, result) and the unit's newest journal line;
+- unit: `systemctl --user show` (active state, sub-state, result, and the unit's cgroup CPU time and IO
+  bytes) and the unit's newest journal line. CPU time (whole seconds) or IO bytes that grew are progress,
+  so a quiet unit that works (it logs to a file, not the journal) is not stalled; an active unit with no
+  new journal line, state, CPU time or IO for the stall limit is stalled (#858);
 - job: the map updater's state files under `IDLEMON_JOB_DIRS` (default `~/pf_mapper/jobs`):
   `job.json` state, the `work/.done-<stage>` files, and the size and last line of `log.txt`;
 - watch: the file's size and last line (a new mtime alone is not progress).
 
-A unit whose program writes its log to a file (not to the journal) shows no journal activity: link
-that file (`--watch`) or the map updater job (`--job`) too.
+A unit whose program writes its log to a file (not to the journal) shows no journal activity; its CPU
+time still shows that it works. To see its stage in the evidence, link that file (`--watch`) or the map
+updater job (`--job`) too.
 
 `--job` is checked when you link (on the bot of your machine, which polls the job): a job id with no
 job folder is refused, with the accepted forms. A reconstruction id (or its first 8+ characters) is

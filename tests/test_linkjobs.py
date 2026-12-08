@@ -149,6 +149,47 @@ class ProbeTests(unittest.TestCase):
                                    if argv[0] == "systemctl" else "")
         self.assertTrue(gone["ended"])
 
+    def test_unit_quiet_but_busy_is_progress(self):
+        """#858: a unit that logs to a file writes no journal lines; its CPU time or IO bytes that grow are
+        progress, the same counters are not; sub-second CPU growth and unset counters do not change it."""
+        def unit(cpu="[not set]", rd="[not set]", wr="[not set]", active="active", sub="running"):
+            props = (f"LoadState=loaded\nActiveState={active}\nSubState={sub}\nResult=success\n"
+                     f"CPUUsageNSec={cpu}\nIOReadBytes={rd}\nIOWriteBytes={wr}\n")
+            return lambda argv: props if argv[0] == "systemctl" else ""
+        a = linkjobs.probe_unit("u.service", T0, unit(cpu="5000000000"))
+        self.assertIn("unit u.service: active (running); CPU time 5 s; no journal lines", a["evidence"])
+        self.assertEqual(linkjobs.probe_unit("u.service", T0, unit(cpu="5400000000"))["fp"], a["fp"])
+        self.assertNotEqual(linkjobs.probe_unit("u.service", T0, unit(cpu="6000000000"))["fp"], a["fp"])
+        b = linkjobs.probe_unit("u.service", T0, unit(cpu="5000000000", rd="0", wr=str(3 * 2 ** 20)))
+        self.assertIn("CPU time 5 s, IO 3 MiB", b["evidence"])
+        self.assertNotEqual(linkjobs.probe_unit("u.service", T0, unit(cpu="5000000000", rd="1",
+                                                                       wr=str(3 * 2 ** 20)))["fp"], b["fp"])
+        unset = linkjobs.probe_unit("u.service", T0, unit(cpu=str(2 ** 64 - 1)))
+        self.assertNotIn("CPU time", unset["evidence"])
+        self.assertEqual(unset["fp"], linkjobs.probe_unit("u.service", T0, unit())["fp"])
+        end = linkjobs.probe_unit("u.service", T0, unit(cpu="7000000000", active="inactive", sub="dead"))
+        self.assertTrue(end["ended"])
+        self.assertNotIn("CPU time", end["evidence"])
+
+    def test_poller_quiet_unit_with_cpu_is_not_stalled(self):
+        """A linked unit with no journal output: growing CPU keeps it running; no growth for the limit stalls it."""
+        cpu = [1]
+        run = lambda argv: (f"LoadState=loaded\nActiveState=active\nSubState=running\n"
+                            f"CPUUsageNSec={cpu[0] * 10 ** 9}\n" if argv[0] == "systemctl" else "")
+        task = mock.Mock(num=1, status="claimed", owner=A, links=[{"kind": "unit", "target": "u.service"}])
+        st = mock.Mock(tasks={1: task})
+        poller = linkjobs.Poller(self.dir, run=run)
+        limit = linkjobs.stall_limit("unit")
+        t = T0
+        for _ in range(4):  # busy: CPU grows each poll
+            self.assertEqual(poller.tick(st, "", t), [])
+            cpu[0] += 30
+            t += limit / 2
+        self.assertEqual(poller.tick(st, "", t), [])
+        ev = poller.tick(st, "", t + limit)  # quiet and idle: the same CPU time for the limit
+        self.assertEqual([e["kind"] for e in ev], ["stalled"])
+        self.assertIn("CPU time", ev[0]["rec"]["evidence"])
+
 
 class MonitorTests(Base):
     def setUp(self):

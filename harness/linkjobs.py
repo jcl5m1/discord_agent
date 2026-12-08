@@ -4,8 +4,10 @@
 A subagent that waits on a long job (a map build, a rented run, an A/B unit) links the job to its work
 item instead of blocking it. Each minute the idle monitor polls the linked jobs of the claimed work items
 on this machine:
-- unit: `systemctl --user show` (ActiveState, SubState, Result) and the unit's newest journal line
-  (its cursor). A new journal line or a new state is a change.
+- unit: `systemctl --user show` (ActiveState, SubState, Result, and the cgroup counters CPUUsageNSec,
+  IOReadBytes, IOWriteBytes) and the unit's newest journal line (its cursor). A new journal line, a new
+  state, or CPU time (whole seconds) or IO bytes that grew is a change (#858: a unit that logs to a file,
+  not the journal, works quietly; its CPU time grows). Active with no growth for the stall limit: stalled.
 - job: the map updater's state files (<IDLEMON_JOB_DIRS>/<id>/job.json "state", work/.done-<stage>,
   the size and last line of log.txt). A new state, a new done stage or new log output is a change.
 - watch: the size and the last line of the file (a stage or progress line). A new last line or a new
@@ -78,10 +80,20 @@ def _run(argv: list[str]) -> str:
         return ""
 
 
+def _counter(v: str | None) -> int | None:
+    """A cgroup counter of `systemctl show`; None when not set ("[not set]", or 2^64-1 on older systemd)."""
+    try:
+        n = int(v or "")
+    except ValueError:
+        return None
+    return n if 0 <= n < 2 ** 63 else None
+
+
 def probe_unit(unit: str, now: float, run=_run) -> dict:
     props = {}
     for line in run(["systemctl", "--user", "show", unit, "--no-pager",
-                     "-p", "LoadState,ActiveState,SubState,Result"]).splitlines():
+                     "-p", "LoadState,ActiveState,SubState,Result,CPUUsageNSec,IOReadBytes,IOWriteBytes"]
+                    ).splitlines():
         k, _, v = line.partition("=")
         props[k.strip()] = v.strip()
     journal = {}
@@ -103,8 +115,19 @@ def probe_unit(unit: str, now: float, run=_run) -> dict:
         msg = bytes(x for x in msg if isinstance(x, int)).decode(errors="replace")
     at = float(journal.get("__REALTIME_TIMESTAMP") or 0) / 1e6
     last = f"; last journal line {_ago(at, now)}: {str(msg or '').strip()[:200]}" if journal else "; no journal lines"
-    return {"fp": f"{state}|{journal.get('__CURSOR', '')}", "ended": ended, "stage": state,
-            "evidence": f"unit {unit}: {state}{last}"}
+    # The cgroup counters: CPU time in whole seconds (a busy unit grows it each poll, an idle one does not)
+    # and IO bytes (only when IOAccounting is on). A quiet unit that works grows them (#858).
+    cpu = _counter(props.get("CPUUsageNSec"))
+    io = [_counter(props.get(k)) for k in ("IOReadBytes", "IOWriteBytes")]
+    io_total = None if all(x is None for x in io) else sum(x or 0 for x in io)
+    usage = ""
+    if not ended and cpu is not None:
+        usage += f"; CPU time {cpu // 10 ** 9} s"
+    if not ended and io_total is not None:
+        usage += f"{', ' if usage else '; '}IO {io_total // 2 ** 20} MiB"
+    counters = "" if ended else f"{'' if cpu is None else cpu // 10 ** 9}|{'' if io_total is None else io_total}"
+    return {"fp": f"{state}|{journal.get('__CURSOR', '')}|{counters}", "ended": ended, "stage": state,
+            "evidence": f"unit {unit}: {state}{usage}{last}"}
 
 
 def find_job(target: str) -> Path | None:
