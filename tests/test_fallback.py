@@ -359,6 +359,14 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("If nothing is needed from the user, do not use `wl block`; "
                       "use `wl note` (or `wl release`).", brief)
 
+    def test_brief_says_waiting_items_get_a_date_or_dependency(self):
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 23)
+        brief = " ".join(bot._WORKLOG_BRIEF.format(worker="w").split())
+        self.assertIn("must not start before a date or an event, do not leave it "
+                      "open and ready", brief)
+        self.assertIn("`wl defer <id> --until DATE`", brief)
+        self.assertIn("If that event has no work item, add one.", brief)
+
     def test_brief_style_rule_covers_subagents_and_short_output(self):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 20)
         brief = " ".join(bot._HARNESS_BRIEF.split())

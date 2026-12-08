@@ -1034,6 +1034,9 @@ user and other agents, and gives real work (code, research, builds, tests) to
 background subagents. A CLI without background subagents keeps turns short and
 runs long work as detached jobs. Messages sent while subagents run reach the
 main agent at once (live input), so the channel stays responsive.
+A work item that must not start before a date or an event must not stay open and ready:
+the agent gives it a date (`wl add ... --until DATE`, `wl defer N --until DATE`) or makes it
+depend (`wl depends`) on the work item for that event, and adds that work item if it does not exist.
 A work item that waits for the user must say, in its block message, the exact action
 or decision (options, a recommendation, where to act, and what happens next), so the
 user can act from the dashboard alone.

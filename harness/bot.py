@@ -630,6 +630,10 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   not yours to do, say why: `wl pass <id> "<why>"`.
   If it waits on other work items: `wl depends <id> --on <ids>`. Add a new work
   item with `--after <ids>` when it waits.
+  If a work item must not start before a date or an event, do not leave it open
+  and ready: give it a date (`wl add ... --until DATE`, `wl defer <id> --until
+  DATE`) or `wl depends` on the work item for that event. If that event has no
+  work item, add one.
 - Shared resources (the GPU, a repo during a rebase, a service restart):
   `wl lease <name> --ttl 3600 --why "..."`, then `wl unlease <name>`.
 - Messages: `wl send <worker|all> "text" [--task <id>]`. The harness delivers
@@ -652,7 +656,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 22
+BRIEF_VERSION = 23
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
