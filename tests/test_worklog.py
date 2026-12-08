@@ -539,7 +539,7 @@ class LongMessageTests(unittest.TestCase):
 class CommandTests(unittest.TestCase):
     def test_reads_need_no_name_writes_do(self):
         state = Worklog()
-        self.assertIn("Workers:", run_command(state, "status", "", set())[0])
+        self.assertIn("Agents and subagents", run_command(state, "status", "", set())[0])
         with self.assertRaises(CommandError):
             run_command(state, 'add "x"', "", set())
 

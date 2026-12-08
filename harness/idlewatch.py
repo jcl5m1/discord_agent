@@ -11,8 +11,9 @@ The bot's health loop calls Watcher.tick() once per minute.
   its last real check-in. No message text or secrets.
 - ANALYZE (every WINDOW minutes, over the last WINDOW samples): see analyze(). The result goes to
   data/idle/report-latest.json (and .txt); each analysis is a line in data/idle/reports.jsonl.
-- REPORT: notable findings go in one short message to the health agent's channel (only with
-  WORKLOG_CHANNEL_ECHO; else they are only in the report files). The same finding
+- REPORT: notable findings go in one short message to the health agent's channel (a post, no agent
+  turn; also with WORKLOG_CHANNEL_ECHO off), together with the idle monitor's alerts
+  (harness/idlemon.py, which also acts on idle claims and unclaimed work items). The same finding
   is not sent again for REPEAT seconds (TODO_REPEAT for the to-do).
 - ACT: when the offer gap (worklog_service.OFFER_GAP) was the only reason an idle agent got no offer
   for ready work in its topics, the gap is cleared, so the next duty check (within a minute) offers

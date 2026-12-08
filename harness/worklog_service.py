@@ -41,7 +41,7 @@ from typing import Awaitable, Callable
 import discord
 from aiohttp import web
 
-from . import config, coordinator, feed, tokenuse, worklog_dashboard
+from . import config, coordinator, feed, idlemon, tokenuse, worklog_dashboard
 from .worklog import (CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
                       Worklog, decode, encode, fmt_time, no_progress, run_command, split_event, topic_keys,
                       topic_matches)
@@ -828,6 +828,7 @@ class WorklogService:
         if not self._dashboard_authorized(request):
             return web.json_response({"error": "bad worklog token"}, status=403)
         data = worklog_dashboard.snapshot(self.state, self.machine)
+        data["agents_now"] = idlemon.view(self.state)
         if self.usage is not None:
             try:
                 data["usage"] = self.usage()
@@ -1134,6 +1135,8 @@ class WorklogService:
             if self.on_interrupt is None:
                 return False, "this bot runs no agents"
             return True, self.on_interrupt(ev["agent"], ev["by"])
+        if ev["op"] == "agents":  # this machine only: no event
+            return True, idlemon.text(idlemon.view(self.state), ev.get("n", 15))
         if ev["op"] == "usage":  # this machine only: no event
             rows = await asyncio.to_thread(tokenuse.collect, ev["hours"], self.session_names())
             return True, tokenuse.report(rows, ev["hours"])

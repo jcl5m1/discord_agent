@@ -1633,17 +1633,18 @@ and the harness). The monitor already cleaned safe caches{moved}. Work quickly:
 
 async def _health_loop() -> None:
     """Tell the health agent to act when system health is warn or critical (harness/health.py)."""
-    from . import diskcare, health, idlewatch, iomon, memmon
+    from . import diskcare, health, idlemon, idlewatch, iomon, memmon
     last_level, last_cause, last_sent = "ok", "memory", 0.0
     warn_snap, held = None, 0  # what the last WARN turn saw; repeat WARNs held back since then
     disk_level, disk_sent = "ok", 0.0
     watcher, idle_next = idlewatch.Watcher(), 0.0
+    monitor = idlemon.Monitor()
     while True:
         await asyncio.sleep(20)
         if time.time() >= idle_next:
             idle_next = time.time() + idlewatch.EVERY
             try:
-                await _idlewatch_tick(watcher)
+                await _idlewatch_tick(watcher, monitor)
             except Exception:
                 log.exception("idle check failed")
         try:
@@ -1738,8 +1739,19 @@ def _agent_statuses() -> list[coordinator.AgentStatus]:
 
 
 def _idlewatch_agents() -> list[dict]:
-    """The state of each agent this bot runs, for the idle checker (harness/idlewatch.py)."""
-    return [{"worker": a.worker, "state": a.state, "idle": a.idle} for a in _agent_statuses()]
+    """The state of each agent this bot runs, for the idle checker (harness/idlewatch.py) and the idle
+    monitor (harness/idlemon.py): also the last provider output of a foreground turn, the end of the
+    last turn, the session (its Claude task output files) and if its provider runs subagents."""
+    out = []
+    for inst in store.all():
+        if not _worker(inst):
+            continue
+        a = _agent_status(inst)
+        turn = _active_turns.get(inst.channel_id)
+        out.append({"worker": a.worker, "state": a.state, "idle": a.idle, "bg_ok": a.background_ok,
+                    "last_event": turn.get("last_event_at") if turn and not turn.get("waiting_background") else None,
+                    "turn_end": _turn_ended.get(inst.channel_id, 0.0), "session": inst.session_id or ""})
+    return out
 
 
 async def _coordinator_report(text: str) -> None:
@@ -1754,21 +1766,33 @@ async def _coordinator_report(text: str) -> None:
         asyncio.get_running_loop().create_task(on_message_simple(channel, text))
 
 
-async def _idlewatch_tick(watcher) -> None:
+async def _idlewatch_tick(watcher, monitor=None) -> None:
     """Sample the agents and the worklog; every 30 min post notable findings to the health agent's
-    channel (only with WORKLOG_CHANNEL_ECHO)."""
+    channel. Then the idle monitor (harness/idlemon.py) measures and acts; its alerts go to the same
+    channel. These are posts only (no agent turn reads them), so they are posted also with
+    WORKLOG_CHANNEL_ECHO off: an alert that nobody can see does not help."""
     if worklog is None or not worklog.ready.is_set():
         return
-    message = watcher.tick(worklog, _idlewatch_agents())  # it also writes the report and acts
-    if message and not config.WORKLOG_CHANNEL_ECHO:
-        # Only a post (no agent turn reads it): the dashboard and bin/idle-report show the findings.
-        log.info("idle check: findings not posted (WORKLOG_CHANNEL_ECHO is off)")
+    agents = _idlewatch_agents()
+    message = watcher.tick(worklog, agents)  # it also writes the report and acts
+    alerts: list[str] = []
+    if monitor is not None:
+        try:
+            alerts = await monitor.tick(worklog, agents, cancel_update=_cancel_queued_update,
+                                        update_rec=update_queue.active())
+        except Exception:
+            log.exception("idle monitor failed")
+    if alerts:
+        message = (message + "\n" if message else "") + "⏱️ **idle monitor**\n" + "\n".join(f"- {a}" for a in alerts)
+    if not message:
         return
-    inst = _health_agent() if message else None
+    inst = _health_agent()
     channel = client.get_channel(inst.channel_id) if inst else None
     if isinstance(channel, discord.TextChannel):
         await channel.send(message[:DISCORD_MSG_LIMIT])
         log.info("[%s] idle check: findings posted", inst.name)
+    else:
+        log.warning("idle check: findings, but no health agent channel (set HEALTH_AGENT): %s", message[:300])
 
 
 def _worklog_active(worker: str) -> bool:

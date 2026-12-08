@@ -589,6 +589,12 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .worker, .lease, .history-item { padding: 11px 0; border-top: 1px solid var(--line); }
 .worker:first-child, .lease:first-child, .history-item:first-child { border-top: 0; padding-top: 2px; }
 .worker-name, .lease-name { overflow-wrap: anywhere; }
+.agent-row { padding: 6px 0; border-top: 1px solid var(--line); }
+.agent-sub { padding-left: 16px; }
+.agent-state { display: inline-block; min-width: 5.5em; padding: 0 6px; border-radius: 5px; font-size: 11px; text-align: center; }
+.agent-working { background: #12392f; color: var(--accent-strong); }
+.agent-idle { background: #3a2f17; color: var(--amber); }
+.agent-stopped { background: #202c3f; color: var(--muted); }
 .worker-desc, .lease-why, .history-text { margin: 4px 0; color: #c6d2e1; overflow-wrap: anywhere; white-space: pre-wrap; }
 .item-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
@@ -706,6 +712,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     </details>
   </main>
   <aside class="aside">
+    <details id="side-agents" class="side-section">
+      <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Agents</h2><span id="agents-count" class="section-count"></span></summary>
+      <div id="agents"></div>
+    </details>
     <details id="side-usage" class="side-section">
       <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Models &amp; usage</h2><span id="usage-count" class="section-count"></span></summary>
       <div id="usage"></div>
@@ -1508,7 +1518,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
           const item = node('li', 'note');
           const meta = node('div', 'note-meta');
           meta.append(node('span', 'entry-kind log', 'Log · ' + kind),
-            document.createTextNode(' ' + (entry.note.by || 'Unknown worker') + ' · ' + formatTime(entry.note.at)));
+            document.createTextNode(' ' + (entry.note.by || 'Unknown agent') + ' · ' + formatTime(entry.note.at)));
           item.append(meta, richText(text, 'note-text', task.num));
           list.append(item);
         } else {
@@ -2148,6 +2158,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function initPanels() {
     remember(document.getElementById('todo'), 'todo', false, () => keepView(packTodo));
     remember(topicsPanel, 'topics');
+    remember(document.getElementById('side-agents'), 'side:agents', true);
     ['usage', 'leases', 'history'].forEach(name => remember(document.getElementById('side-' + name), 'side:' + name));
     const bulk = (id, fn) => document.getElementById(id).addEventListener('click', event => {
       event.preventDefault();  // a button in the summary: do not also toggle the list
@@ -2551,6 +2562,50 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     window.setInterval(() => { if (!document.hidden) void loadHistory(); }, 60000);
   }
 
+  // Agents (harness sessions) and their subagents on this machine: working or idle by real activity,
+  // idle time and the current work item (harness/idlemon.py; `wl agents` shows the same).
+  function idleText(seconds) {
+    if (typeof seconds !== 'number') return '—';
+    const s = Math.max(0, Math.round(seconds));
+    if (s < 120) return s + ' s';
+    if (s < 7200) return Math.floor(s / 60) + ' min';
+    return Math.floor(s / 3600) + ' h ' + String(Math.floor((s % 3600) / 60)).padStart(2, '0') + ' min';
+  }
+
+  function agentRow(row, sub) {
+    const item = node('div', sub ? 'agent-row agent-sub' : 'agent-row');
+    const head = node('div', 'worker-name');
+    head.append(node('span', 'agent-state agent-' + row.state, row.state), document.createTextNode(' ' + row.label));
+    item.append(head);
+    const meta = ['idle ' + idleText(row.idle_s)];
+    if (row.item) meta.push('on #' + row.item);
+    if (!sub && row.subagents) meta.push(row.subagents_working + ' of ' + row.subagents + ' subagents working');
+    if (sub && row.source === 'task file') meta.push('seen by its task file');
+    item.append(node('div', 'item-meta', meta.join(' · ')));
+    return item;
+  }
+
+  function renderAgents(snap) {
+    if (!changed('agents', snap)) return;
+    const container = document.getElementById('agents');
+    container.replaceChildren();
+    const t = snap && snap.totals;
+    const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+    document.getElementById('agents-count').textContent = t
+      ? plural(t.agents, 'agent') + ', ' + plural(t.subagents, 'subagent') + ': ' + t.working + ' working, ' + t.idle + ' idle'
+      : '';
+    if (!snap || !Array.isArray(snap.agents) || !snap.agents.length) {
+      container.append(empty('No agent data yet: the harness measures it each minute.'));
+      return;
+    }
+    const subs = Array.isArray(snap.subagents) ? snap.subagents : [];
+    snap.agents.forEach(agent => {
+      container.append(agentRow(Object.assign({label: agent.name}, agent), false));
+      subs.filter(s => s.parent === agent.name).forEach(s =>
+        container.append(agentRow(Object.assign({label: s.name.slice(agent.name.length)}, s), true)));
+    });
+  }
+
   function renderLeases(leases) {
     if (!changed('leases', leases)) return;
     const container = document.getElementById('leases');
@@ -2582,7 +2637,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     history.slice().reverse().forEach(entry => {
       const item = node('div', 'history-item');
       item.append(node('p', 'history-text', entry.text));
-      item.append(node('div', 'item-meta', (entry.by || 'Unknown worker') + ' · ' + formatTime(entry.at)));
+      item.append(node('div', 'item-meta', (entry.by || 'Unknown agent') + ' · ' + formatTime(entry.at)));
       container.append(item);
     });
   }
@@ -2598,6 +2653,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderTasks();
       renderPreview();
       renderUsage(data.usage || null);
+      renderAgents(data.agents_now || null);
       renderLeases(Array.isArray(data.leases) ? data.leases : []);
       renderHistory(Array.isArray(data.history) ? data.history : []);
       renderTopicList(data);

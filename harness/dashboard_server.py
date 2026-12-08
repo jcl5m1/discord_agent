@@ -35,7 +35,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import config, dashboard_history, feed as feed_mod
+from . import config, dashboard_history, feed as feed_mod, idlemon
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
 
@@ -80,7 +80,10 @@ def load_state() -> Worklog:
 
 
 def current_state() -> dict:
-    return snapshot(load_state(), MACHINE)
+    state = load_state()
+    data = snapshot(state, MACHINE)
+    data["agents_now"] = idlemon.view(state)
+    return data
 
 
 def last_event_id() -> int:

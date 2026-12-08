@@ -144,6 +144,7 @@ class Worker:
     session: str = ""
     seen: float = 0.0
     topics: list[str] = field(default_factory=list)  # extra topics it takes work in (`wl topics`)
+    active: float = 0.0  # its last real activity (is_activity): the idle monitor's idle seconds
 
 
 @dataclass
@@ -161,6 +162,7 @@ class Task:
     updated: float = 0.0
     checkin_at: float = 0.0  # last claim or check-in by the owner
     claimed_at: float = 0.0  # when the current owner claimed it
+    open_since: float = 0.0  # when it became open with no owner (created, released, reopened)
     progress: str = ""  # the owner's latest check-in line
     via: int = 0  # the bot that posted the latest claim or check-in (it releases a lapsed one)
     result: str = ""
@@ -230,6 +232,8 @@ class Worklog:
         if op in INLINE_FIELDS and ev.get("group"):
             ev = self._join_inline(by, op, ev)
         ok, text = getattr(self, f"_op_{op}")(by, t, ev)
+        if ok and is_activity(ev):
+            w.active = max(w.active, t)
         if ok and op != "part":
             self.history.append((t, by, text))
         return self._done(event_id, ok, text)
@@ -264,7 +268,7 @@ class Worklog:
             num, str(ev.get("title", "")).strip() or "(untitled)", desc=str(ev.get("desc", "")),
             topic=self._topic_from_path(str(ev.get("topic") or ev.get("area", ""))), files=str(ev.get("files", "")),
             prio=int(ev.get("prio", 2) or 2), created_by=by, created=t, updated=t,
-            after=_nums(ev.get("after")),
+            after=_nums(ev.get("after")), open_since=t,
         )
         if ev.get("owner"):
             task = self.tasks[num]
@@ -326,6 +330,8 @@ class Worklog:
         if task.owner and by not in allowed and not ev.get("force"):
             return False, f"#{task.num} is held by {task.owner}"
         text = str(ev.get("text", "")).strip()
+        if status == "open" and task.status != "open":
+            task.open_since = t
         task.status, task.updated = status, t
         task.owner = "" if status == "open" else (task.owner or by)
         if text:
@@ -353,6 +359,8 @@ class Worklog:
         task = self._task(ev)
         if task is None:
             return False, f"no work item #{ev.get('task')}"
+        if task.status != "open":
+            task.open_since = t
         task.status, task.owner, task.updated = "open", "", t
         task.passes.clear()  # a reopened item is new work again: earlier passes do not hold it back
         return True, f"#{task.num} reopened"
@@ -417,7 +425,7 @@ class Worklog:
         if not text:
             return False, "empty message"
         if to != "all" and to not in self.workers:
-            return False, f"no worker {to} (see `wl status`)"
+            return False, f"no agent {to} (see `wl status`)"
         task = ev.get("task")
         self.messages.append(Message(self._event_id, by, to, int(task) if task else None, t, text))
         focus = self.focus.get(to.split("/")[0])
@@ -798,6 +806,7 @@ def _parser() -> _Parser:
     sub("show", num)
     sub("status", lambda sp: sp.add_argument("--all", action="store_true"))
     sub("workers", lambda sp: sp.add_argument("--all", action="store_true"))
+    sub("agents", lambda sp: sp.add_argument("-n", type=int, default=15))
     sub("log", lambda sp: sp.add_argument("-n", type=int, default=30))
     sub("update", force, lambda sp: sp.add_argument("--cancel", action="store_true"),
         lambda sp: sp.add_argument("--status", action="store_true"))
@@ -813,8 +822,8 @@ def _parser() -> _Parser:
 
 
 HELP = f"""wl — the shared worklog for every agent on this Discord server (all machines).
-  wl status                         workers, open work items, leases, your unread messages
-  wl list [--all] | show N | log [-n 30] | workers [--all]
+  wl status                         agents, open work items, leases, your unread messages
+  wl list [--all] | show N | log [-n 30] | workers [--all] (the worklog names of agents and subagents)
   wl add "title" [--desc ..] [--topic ..] [--files a.py,b.py] [--prio 1-3] [--after 42,43]
   wl next                           the best open work item in your topics
   wl topics [a,b,c]                 show or set the extra topics you take work in (with their subtopics)
@@ -828,14 +837,18 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl note N "longer progress, commits, findings"
   wl done N "result" | block N "what you need" | release N | drop N | reopen N
   wl lease NAME --ttl 3600 --why ".."  |  wl unlease NAME
-  wl send WORKER|all "text" [--task N]  |  wl inbox [--peek]
+  wl send AGENT|all "text" [--task N]  |  wl inbox [--peek]
   wl update [--force]               update the harness on every machine (as `/update all:True`)
   wl update --status | --cancel     the last update's results per machine | drop this machine's queued update
   wl focus [AGENT N|off] [--minutes M]   a person: AGENT answers you first about #N (ends M min after your last message)
   wl interrupt AGENT                stop AGENT's running turn on this machine (session kept)
   wl usage [--hours 24]             Claude tokens per agent session on this machine (calls, context)
+  wl agents [-n 15]                 agents and subagents on this machine: working or idle, idle seconds, current
+                                    work item; claims with no progress; open work items unclaimed longest
   wl feed-key add NAME --topic T | list | revoke NAME   read-only key for GET /api/feed (topic T only)
-Add --as NAME to act as another worker (e.g. a subagent: --as <you>/sub-1)."""
+Terms: an agent is a harness session (e.g. placeframe@<machine>); a subagent is a background helper
+that an agent started (--as <agent>/sub-x). Working or idle follows real activity (not heartbeats).
+Add --as NAME to act as another agent (e.g. a subagent: --as <you>/sub-1)."""
 
 
 def _task_line(t: Task, now: float, path=None) -> str:
@@ -876,7 +889,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return HELP, None, []
     a = _parser().parse_args(argv)
     who = as_ or a.as_ or worker
-    if not who and a.cmd not in ("status", "list", "show", "log", "workers") \
+    if not who and a.cmd not in ("status", "list", "show", "log", "workers", "agents") \
             and not (a.cmd == "update" and a.status):
         raise CommandError("who are you? pass --as NAME (WORKLOG_WORKER isn't set)")
     cmd = {"ci": "checkin", "areas": "topics", "area": "topic", "area-set": "topic-set"}.get(a.cmd, a.cmd)
@@ -970,6 +983,8 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": "focus", "by": who, "agent": a.agent, "task": int(item), "minutes": a.minutes}, []
     if cmd == "interrupt":  # this machine only: the service runs it here and posts no event
         return "", {"op": "interrupt", "by": who, "agent": a.agent}, []
+    if cmd == "agents":  # this machine only: the service shows the idle monitor's data (harness/idlemon.py)
+        return "", {"op": "agents", "by": who, "n": max(1, min(a.n, 200))}, []
     if cmd == "usage":  # this machine only: the service reads its transcripts and posts no event
         return "", {"op": "usage", "by": who, "hours": max(0.1, min(a.hours, 24 * 14))}, []
     if cmd == "feed-key":  # this machine only: the service keeps the key hashes here, no event
@@ -1017,7 +1032,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         out += [f"  [{fmt_time(at)}] {who_}: {text}" for at, who_, text in t.notes]
         return "\n".join(out), None, []
     if cmd in ("status", "workers"):
-        out = ["Workers:"]
+        out = ["Agents and subagents (`wl agents`: working or idle on this machine):"]
         shown = [w for w in state.workers.values() if a.all or not state.is_gone(w.name, now, live, machine)]
         hidden = len(state.workers) - len(shown)
         for w in sorted(shown, key=lambda w: -w.seen):
