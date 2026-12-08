@@ -52,6 +52,14 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
    shows no change for IDLEMON_LINK_STALL_<KIND>_MIN: one flag with the job's own evidence (a note on
    the work item, a message to the agent, an alert). A linked job that ends: one message to the agent.
    A linked job that is not found (a `--job` id with no job folder, #850): one message to the agent at once.
+5. A stale block (#885): a block is for the user only. A blocked work item of this bot's agent (or its subagent,
+   also one that is gone) blocked for WORKLOG_BLOCK_STALE_HOURS, whose block text has no ask for the user
+   (worklog_dashboard.user_ask: the dashboard To-do's own rule): when the text says it waits (WAIT_RE, "revisit",
+   "until", work items it depends on, ...), the agent gets one message to use `wl depends` / `wl defer` /
+   `wl link`, and WORKLOG_BLOCK_GRACE_MIN later the harness moves it back to open with a note; with no wait in
+   the text it goes back to open at once. An unsure text (a To-do group that names a user action, but no clear
+   ask) stays blocked: the agent gets one message. A clear ask, a work item of a human owner, and a block by a
+   person are never touched. WORKLOG_BLOCK_DRY (the default for the first runs): only log what it would do.
 Each prompt respects the worklog's WAKE_LIMIT (it waits for the next minute when the limit is used).
 
 REVIEW: each final action (a release, an escalation, a dropped update) is an event of a cause pattern
@@ -78,6 +86,7 @@ from pathlib import Path
 from . import config, linkjobs
 from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, no_progress,  # noqa: F401
                       topic_keys, topic_matches)
+from .worklog_dashboard import _blocked_at, user_ask
 
 log = logging.getLogger("idlemon")
 
@@ -114,7 +123,12 @@ PATTERN_TEXT = {
                            "(the subagent ended, stopped, or waits without a note)",
     "update-stuck": "a harness update stayed pending past its time limit (the drain did not end it)",
     "held-mail": "agent mail stayed held for a pending harness update past the time limit",
+    "block-stale": "an agent blocked a work item on something that is not the user (no ask for the user) and the "
+                   "harness moved it back to open",
 }
+# A block text that waits for something other than the user (#885): besides WAIT_RE.
+BLOCK_WAIT_RE = re.compile(r"\b(until|revisit|tabled|parked|later|after #?\d+|depends on|blocked on|blocked by)\b",
+                           re.I)
 
 
 def fmt_s(seconds: float | None) -> str:
@@ -388,6 +402,38 @@ def _fresh_jobs(d: Path, now: float) -> dict:
     return s.get("jobs", {}) if now - s.get("t", 0) <= linkjobs.FRESH else {}
 
 
+def _human(name: str) -> bool:
+    """A person, not an agent: an agent's name is <agent>@<machine>[/sub]."""
+    return not name or bool(PERSON_RE.match(name)) or "@" not in name
+
+
+def stale_blocks(state: Worklog, now: float, limit: float) -> list[dict]:
+    """The blocked work items blocked for `limit` seconds or longer, each {"n", "owner", "agent" (the owner's main
+    agent), "since" (the block time), "age_s", "kind", "gone" (the blocking subagent is gone), "deps" (unfinished
+    work items it depends on), "reason"}. kind: "human" (a human owner, or a person blocked it), "ask" (the text
+    asks the user), "unsure", "wait" (no ask; it waits for something else) or "none" (no ask, no wait)."""
+    out = []
+    for t in sorted(state.tasks.values(), key=lambda t: t.num):
+        if t.status != "blocked":
+            continue
+        since = _blocked_at(t)
+        if now - since < limit:
+            continue
+        reason = (t.result or t.progress or "").strip()
+        blocker = next((by for _, by, text in reversed(t.notes) if text.startswith("[blocked]")), t.owner)
+        deps = [n for n in t.after if n in state.tasks and state.tasks[n].status not in ("done", "dropped")]
+        if t.for_person() or _human(t.owner) or PERSON_RE.match(blocker or ""):
+            kind = "human"
+        else:
+            ask = user_ask(reason)
+            kind = (ask if ask else
+                    "wait" if deps or WAIT_RE.search(reason) or BLOCK_WAIT_RE.search(reason) else "none")
+        out.append({"n": t.num, "owner": t.owner, "agent": t.owner.split("/")[0], "since": int(since),
+                    "age_s": now - since, "kind": kind, "deps": deps, "reason": reason,
+                    "gone": "/" in t.owner and state.is_gone(t.owner, now)})
+    return out
+
+
 # ------------------------------------------------------------------ act
 
 class Monitor:
@@ -405,6 +451,7 @@ class Monitor:
         self.updates: dict[str, float] = s.get("updates", {})  # "since" -> alert time
         self.reviews: dict[str, dict] = s.get("reviews", {})  # pattern -> {"num", "noted", "pending": []}
         self.held: float = float(s.get("held", 0.0))  # the last tick while a harness update was pending
+        self.blocks: dict[str, dict] = s.get("blocks", {})  # "num|blocked at" -> {"asked", "dry"} (#885)
         self.events: list[tuple[str, str]] = []  # this tick: (pattern, event text)
         self.poller = linkjobs.Poller(self.dir)
 
@@ -420,7 +467,7 @@ class Monitor:
         tmp.write_text(json.dumps({"prompted": self.prompted, "acted": self.acted, "escalated": self.escalated,
                                    "asked": self.asked, "reminded": self.reminded,
                                    "updates": self.updates, "reviews": self.reviews,
-                                   "held": self.held}))
+                                   "held": self.held, "blocks": self.blocks}))
         tmp.replace(self.dir / STATE)
 
     async def tick(self, service, agents: list[dict], now: float | None = None, cancel_update=None,
@@ -454,6 +501,7 @@ class Monitor:
         elif now - self.held >= HOLD_GRACE_S:  # after a hold, the dispatcher goes first
             await self._unclaimed(service, snap, now, alerts, escalations)
         await self._update(update_rec, now, alerts, cancel_update)
+        await self._blocked(service, now, alerts)
         if escalations and service.report is not None:
             await service.report("[Idle monitor: work items that stay unclaimed]\n"
                                  + "\n".join(f"- {x}" for x in escalations) + "\n"
@@ -749,6 +797,103 @@ class Monitor:
                 await cancel_update(f"the idle monitor ({fmt_s(limit)} limit)")
             except Exception:
                 log.exception("idle monitor: could not drop the pending update")
+
+    # 5. Stale blocks: blocked on something that is not the user (#885)
+    async def _blocked(self, service, now: float, alerts: list[str]) -> None:
+        limit = config.WORKLOG_BLOCK_STALE_HOURS * 3600
+        if limit <= 0:
+            self.blocks = {}
+            return
+        grace = config.WORKLOG_BLOCK_GRACE_MIN * 60
+        dry = config.WORKLOG_BLOCK_DRY
+        mine = service.my_workers()
+        asks: dict[str, list[tuple[str, dict]]] = {}
+        reopened: dict[str, list[str]] = {}
+        live = set()
+        for r in stale_blocks(service.state, now, limit):
+            if r["agent"] not in mine or r["kind"] in ("ask", "human"):
+                continue  # another bot's agent, a clear ask for the user, or a human owner: never touched
+            key = f"{r['n']}|{r['since']}"
+            live.add(key)
+            rec = self.blocks.setdefault(key, {})
+            if r["kind"] == "none" or (r["kind"] == "wait" and "asked" in rec and now - rec["asked"] >= grace):
+                action = "reopen"
+            elif "asked" not in rec:
+                action = "ask"
+            else:
+                continue  # asked; the grace time runs (or unsure: it stays blocked)
+            who = r["owner"] + (" (gone)" if r["gone"] else "")
+            if dry:
+                if rec.get("dry") != action:
+                    rec["dry"] = action
+                    log.warning("idle monitor: stale block (dry run): #%d blocked %s by %s, %s: would %s. Text: %s",
+                                r["n"], fmt_s(r["age_s"]), who, r["kind"] or "no ask",
+                                "move it back to open" if action == "reopen" else
+                                "ask its agent " + r["agent"] + (" (then reopen after the grace time)"
+                                                                 if r["kind"] == "wait" else " (it stays blocked)"),
+                                r["reason"][:200])
+                continue
+            if action == "ask":
+                asks.setdefault(r["agent"], []).append((key, r))
+                continue
+            why = ("its block text has no ask for the user" + (", and it waits for something else (use wl depends, "
+                   "wl defer or wl link for that)" if r["kind"] == "wait" else ", and no wait"))
+            gone = f"; the subagent {r['owner']} that blocked it is gone" if r["gone"] else ""
+            ok, _ = await service.post({"op": "release", "by": f"harness@{service.machine}", "task": r["n"],
+                                        "harness": True,
+                                        "text": f"[idle monitor] stale block: blocked {fmt_s(r['age_s'])} by "
+                                                f"{r['owner']}{gone}; {why}. A block is for the user only, so it "
+                                                "is open again."})
+            if not ok:
+                continue
+            log.warning("idle monitor: #%d moved back to open from a stale block (%s, %s)", r["n"], who, r["kind"])
+            alerts.append(f"#{r['n']} moved back to open: blocked {fmt_s(r['age_s'])} by {who} with no ask for "
+                          "the user.")
+            self.events.append(("block-stale", f"#{r['n']} blocked {fmt_s(r['age_s'])} by {who} with no ask for "
+                                               f"the user ({r['kind'] or 'no wait'}): {r['reason'][:120]}"))
+            reopened.setdefault(r["agent"], []).append(f"#{r['n']} (blocked by {who}): {r['reason'][:150]}")
+        for agent, items in sorted(asks.items()):
+            if not service._may_wake(agent):
+                continue  # WAKE_LIMIT: try again next minute
+            for key, _ in items:
+                self.blocks[key]["asked"] = now
+            waits = [r for _, r in items if r["kind"] == "wait"]
+            unsure = [r for _, r in items if r["kind"] == "unsure"]
+
+            def line(r):
+                return (f"- #{r['n']} blocked {fmt_s(r['age_s'])} by {r['owner']}" + (" (gone)" if r["gone"] else "")
+                        + (f", depends on {', '.join(f'#{n}' for n in r['deps'])}" if r["deps"] else "")
+                        + f": {r['reason'][:200]}")
+            parts = []
+            if waits:
+                parts.append(
+                    "These work items are blocked, but their block text asks nothing of the user: they wait for "
+                    "something else. A block is for the user only. For each one: wait for other work items with "
+                    "`wl depends N --on M`, for a time with `wl defer N --until YYYY-MM-DD`, for a running job "
+                    "with `wl link N --unit U | --job ID | --watch FILE`; then `wl release N`. If it does wait for "
+                    "the user, block it again with a clear ask (\"ACTION for you: ...\"). In "
+                    f"{grace / 60:.0f} min the harness moves each one that is still blocked back to open with a "
+                    "note.\n" + "\n".join(line(r) for r in waits))
+            if unsure:
+                parts.append(
+                    "These work items are blocked, but it is not clear that their block text asks the user for "
+                    "something. If it does, block it again with a clear ask (\"ACTION for you: ...\" or \"Needs "
+                    "user: ...\"). If it waits for other work, a time or a job, use `wl depends` / `wl defer` / "
+                    "`wl link` and `wl release N`. The harness leaves them blocked.\n"
+                    + "\n".join(line(r) for r in unsure))
+            log.warning("idle monitor: %s asked about stale blocks %s", agent,
+                        ", ".join(f"#{r['n']}" for _, r in items))
+            alerts.append(f"{agent}: asked about blocked work items with no ask for the user: "
+                          + ", ".join(f"#{r['n']}" for _, r in items) + ".")
+            await service.deliver(agent, "harness", "[Idle monitor: blocks with no ask for the user]\n"
+                                  + "\n\n".join(parts))
+        for agent, items in sorted(reopened.items()):
+            await service.deliver(agent, "harness", (
+                "[Idle monitor: blocks moved back to open] These work items were blocked with no ask for the user; "
+                "they are open again (a note on each says why):\n" + "\n".join(f"- {w}" for w in items)
+                + "\nA block is for the user only. When a work item waits for other work, a time or a job, use "
+                "`wl depends N --on M`, `wl defer N --until DATE` or `wl link N ...` instead."))
+        self.blocks = {k: v for k, v in self.blocks.items() if k in live}
 
     # Review work items, one per cause pattern
     def _review_item(self, state: Worklog, pattern: str):

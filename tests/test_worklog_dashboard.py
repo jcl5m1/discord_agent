@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from harness import focus, update_queue
 from harness.worklog import TEXT_MAX, Lease, Message, Task, Worker, Worklog
-from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo
+from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo, user_ask
 
 TASK_FIELDS = {
     "num", "title", "desc", "topic", "topic_path", "files", "prio", "status", "owner", "created_by",
@@ -681,6 +681,29 @@ class TopicDetailTests(unittest.TestCase):
         self.assertIn('<section id="new-item" class="new-item" aria-label="New work item" hidden>', html)
         self.assertIn("setOpen('new', open);", html)
         self.assertIn("if (isOpen('new') || newTitle.value || newDesc.value) showNewForm(true, false);", html)
+
+
+class UserAskTests(unittest.TestCase):
+    """#885: the one rule (dashboard To-do and idle monitor) for a block text that asks the user."""
+
+    def test_clear_asks(self):
+        for text in ["Needs user OK", "ACTION for you: reply 'ok'", "Decision for you", "Decisions for you: D1",
+                     "Reply A or B", "run: sudo reboot", "user must sign in", "Needs you at 28palomas",
+                     "5 decisions for the user, Doc ...", "Run on gx10: gcloud auth login"]:
+            self.assertEqual(user_ask(text), "ask", text)
+
+    def test_unsure_and_none(self):
+        self.assertEqual(user_ask("needs Apple developer credentials"), "unsure")
+        self.assertEqual(user_ask("waits for real user behaviour data (user: low priority, revisit then)"), "")
+        self.assertEqual(user_ask("waits for #80 tests"), "")
+        self.assertEqual(user_ask(""), "")
+
+    def test_todo_items_carry_it(self):
+        state = Worklog()
+        state.tasks[1] = Task(1, "One", status="blocked", owner="a@m", result="ACTION for you: reply 'ok'")
+        state.tasks[2] = Task(2, "Two", status="blocked", owner="a@m", result="waits for the GPU")
+        asks = {item["num"]: item["asks"] for group in todo(state) for item in group["items"]}
+        self.assertEqual(asks, {1: "ask", 2: ""})
 
 
 if __name__ == "__main__":

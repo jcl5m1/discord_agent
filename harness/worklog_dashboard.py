@@ -30,6 +30,35 @@ TODO_GROUPS: list[tuple[str, str, str]] = [
     ("later", "Parked: revisit later", r"revisit|waits for (a|real)|\bfuture\b|low priority"),
     ("other", "Check why it is blocked", r""),
 ]
+# A block reason that clearly asks the user for something (#885): the idle monitor never touches such a
+# block. ("Needs user", "Needs you", "ACTION for you", "Decision(s) for you", "Reply A", "reply 'ok'",
+# "run: <command>", "Run on host: <command>", "user must", ...)
+USER_ASK_RE = re.compile(
+    r"\bneeds? (the )?user\b|\bneeds? you\b|\b(the )?user must\b|\byou must\b|\bfor you\b|\bfor the user\b"
+    r"|\bwaits? for (the )?user\b(?!s)|\buser'?s? (ok|go-ahead|decision|answer|reply)\b|\bask(ing)? the user\b"
+    r"|\breply\s+(['\"‘“]|[a-z]\d?\b|with\b|like\b|ok\b|yes\b|no\b)"
+    r"|\brun\b[^.:;\n]{0,40}:\s*\S", re.I)
+# The To-do groups that name an action of the user. A block reason in one of them that USER_ASK_RE does not
+# match is unsure: the idle monitor leaves it blocked and asks its agent once. "later" and "other" do not
+# name an action of the user: the idle monitor moves a stale one back to open.
+USER_GROUPS = {"approve", "run", "device", "hardware", "accounts", "decide"}
+
+
+def todo_group(reason: str) -> str:
+    """The To-do group key of a block reason (the first group whose pattern matches)."""
+    return next(key for key, _, rx in _TODO_RES if not rx.pattern or rx.search(reason))
+
+
+def user_ask(reason: str) -> str:
+    """Does a block reason ask the user for something? "ask" (clearly: USER_ASK_RE), "unsure" (its To-do
+    group names an action of the user, USER_GROUPS) or "" (no: the To-do groups "later" and "other").
+    The dashboard To-do and the idle monitor's stale-block check (#885) use this one rule."""
+    reason = reason or ""
+    if USER_ASK_RE.search(reason):
+        return "ask"
+    return "unsure" if todo_group(reason) in USER_GROUPS else ""
+
+
 # Tasks the user has answered since they were blocked: shown last, without the one-tap buttons.
 ANSWERED_GROUP = ("answered", "You answered: waiting for the agent")
 _TODO_RES = [(key, title, re.compile(pattern, re.I)) for key, title, pattern in TODO_GROUPS]
@@ -113,7 +142,7 @@ def todo(state: Worklog) -> list[dict]:
         if waiting:
             continue
         reason = (task.result or task.progress or "").strip()
-        key = next(key for key, _, rx in _TODO_RES if not rx.pattern or rx.search(reason))
+        key = todo_group(reason)
         command = ""
         match = _COMMAND_RE.search(reason) if key == "run" else None
         if match:
@@ -133,6 +162,7 @@ def todo(state: Worklog) -> list[dict]:
             "command": command,
             "reason": reason,
             "answer": _answer(key, reason),
+            "asks": user_ask(reason),  # "ask", "unsure" or "": the idle monitor's rule too (#885)
             "answered": answered,
             "ack": ack,
         })

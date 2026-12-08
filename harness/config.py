@@ -354,3 +354,15 @@ IDLEMON_LINK_STALL_JOB_MIN: float = float(os.environ.get("IDLEMON_LINK_STALL_JOB
 IDLEMON_LINK_STALL_WATCH_MIN: float = float(os.environ.get("IDLEMON_LINK_STALL_WATCH_MIN", "30"))
 IDLEMON_JOB_DIRS: list[str] = [d.strip() for d in os.environ.get(
     "IDLEMON_JOB_DIRS", "~/pf_mapper/jobs").split(",") if d.strip()]
+# Stale blocked work items (#885; the idle monitor). A block is for the user only. A blocked work item whose block
+# text has no ask for the user (worklog_dashboard.user_ask, the dashboard To-do's rule) and that is blocked for
+# WORKLOG_BLOCK_STALE_HOURS (0: off): when the text says it waits (for work, a job, a time), its agent gets one
+# message to use `wl depends` / `wl defer` / `wl link`, and WORKLOG_BLOCK_GRACE_MIN later the harness moves it back
+# to open with a note; with no wait in the text it goes back to open at once. An unsure text (a To-do group that
+# names a user action, but no clear ask) stays blocked: its agent gets one message. A clear ask for the user, and
+# a work item of a human owner, are never touched. WORKLOG_BLOCK_DRY (on by default, for the first runs after a
+# deploy): only log what it would do; turn it off (WORKLOG_BLOCK_DRY=0) after a check of the log lines
+# "stale block (dry run)".
+WORKLOG_BLOCK_STALE_HOURS: float = float(os.environ.get("WORKLOG_BLOCK_STALE_HOURS", "2"))
+WORKLOG_BLOCK_GRACE_MIN: float = float(os.environ.get("WORKLOG_BLOCK_GRACE_MIN", "60"))
+WORKLOG_BLOCK_DRY: bool = os.environ.get("WORKLOG_BLOCK_DRY", "1").lower() not in ("0", "false", "no", "off")

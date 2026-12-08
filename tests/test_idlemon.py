@@ -493,5 +493,146 @@ class UpdateTests(Base):
         self.assertTrue(any(t.title.startswith("[idlemon:held-mail]") for t in self.svc.state.tasks.values()))
 
 
+HOUR = 60 * MIN
+
+
+class StaleBlockTests(Base):
+    """#885: a block is for the user only; a stale block with no ask for the user goes back to open."""
+
+    def setUp(self):
+        super().setUp()
+        for k, v in {"WORKLOG_BLOCK_STALE_HOURS": 2, "WORKLOG_BLOCK_GRACE_MIN": 60, "WORKLOG_BLOCK_DRY": False}.items():
+            p = mock.patch.object(config, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def block(self, text: str, by: str = f"{A}/sub-1", title: str = "Item", at: float = 0.0) -> int:
+        self.svc.at(at).apply({"op": "add", "by": B, "title": title, "topic": "app"})
+        n = max(self.svc.state.tasks)
+        self.svc.at(at).apply({"op": "claim", "by": by, "task": n, "text": "start"})
+        self.svc.at(at).apply({"op": "block", "by": by, "task": n, "text": text})
+        return n
+
+    async def test_a_clear_ask_for_the_user_stays_blocked(self):
+        texts = ["ACTION for you: reply 'ok'", "Needs user decision: A or B", "Decisions for you: D1-D5",
+                 "Decision for you in the Doc", "Reply A or B", "run: sudo systemctl restart x",
+                 "the user must sign in on the phone", "Needs you at the machine",
+                 "Run on gx10-645d: ~/bin/gcloud auth login, then I check the logs"]
+        nums = [self.block(t) for t in texts]
+        for t in (3 * HOUR, 5 * HOUR):
+            await self.tick(t)
+        self.assertEqual([self.svc.state.tasks[n].status for n in nums], ["blocked"] * len(nums))
+        self.assertEqual(self.svc.delivered, [])
+
+    async def test_a_wait_gets_one_message_then_goes_back_to_open(self):
+        n = self.block("waits for the GPU job to finish")
+        self.assertEqual(await self.tick(119 * MIN), [])
+        alerts = await self.tick(121 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)
+        worker, text = self.svc.delivered[0]
+        self.assertEqual(worker, A)  # the subagent's main agent
+        self.assertIn(f"#{n}", text)
+        self.assertIn("wl depends", text)
+        self.assertIn("wl defer", text)
+        self.assertIn("wl link", text)
+        self.assertTrue(any("asked about blocked work items" in a for a in alerts))
+        await self.tick(150 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)  # once
+        self.assertEqual(self.svc.state.tasks[n].status, "blocked")  # the grace time runs
+        alerts = await self.tick(182 * MIN)
+        task = self.svc.state.tasks[n]
+        self.assertEqual(task.status, "open")
+        self.assertEqual(task.owner, "")
+        self.assertIn("no ask for the user", task.notes[-1][2])
+        self.assertIn("is open again", task.notes[-1][2])
+        self.assertIn("moved back to open", self.svc.delivered[-1][1])
+        self.assertTrue(any(f"#{n} moved back to open" in a for a in alerts))
+        self.assertTrue(any(t.title.startswith("[idlemon:block-stale]") for t in self.svc.state.tasks.values()))
+        await self.tick(300 * MIN)
+        self.assertEqual(self.monitor.blocks, {})  # pruned: no longer blocked
+
+    async def test_the_agent_fixes_it_in_the_grace_time(self):
+        n = self.block("waits for #3 to be done")
+        await self.tick(121 * MIN)
+        self.svc.at(130 * MIN).apply({"op": "release", "by": f"{A}/sub-1", "task": n, "text": "use depends"})
+        await self.tick(182 * MIN)
+        self.assertEqual(self.svc.state.tasks[n].status, "open")
+        self.assertEqual(len(self.svc.delivered), 1)  # no "moved back" message
+
+    async def test_no_ask_and_no_wait_goes_back_to_open_at_once(self):
+        n = self.block("the build is broken", by=A)
+        await self.tick(121 * MIN)
+        self.assertEqual(self.svc.state.tasks[n].status, "open")
+        self.assertIn("moved back to open", self.svc.delivered[0][1])
+
+    async def test_unsure_stays_blocked_and_the_agent_hears_once(self):
+        n = self.block("tabled; needs Apple developer credentials")
+        await self.tick(121 * MIN)
+        await self.tick(10 * HOUR)
+        self.assertEqual(self.svc.state.tasks[n].status, "blocked")
+        self.assertEqual(len(self.svc.delivered), 1)
+        self.assertIn("not clear", self.svc.delivered[0][1])
+
+    async def test_a_new_block_starts_a_new_clock(self):
+        n = self.block("waits for the upstream fix")
+        await self.tick(121 * MIN)
+        self.svc.at(150 * MIN).apply({"op": "block", "by": f"{A}/sub-1", "task": n, "text": "waits for upstream"})
+        await self.tick(182 * MIN)
+        self.assertEqual(self.svc.state.tasks[n].status, "blocked")  # blocked again 32 min ago
+        await self.tick(271 * MIN)
+        self.assertEqual(len(self.svc.delivered), 2)  # one message for the new block
+
+    async def test_a_gone_subagent_routes_to_its_main_agent(self):
+        n = self.block("waits for a larger map")
+        rows = idlemon.stale_blocks(self.svc.state, T0 + 3 * HOUR, 2 * HOUR)
+        self.assertTrue(rows[0]["gone"])
+        await self.tick(3 * HOUR)
+        self.assertEqual(self.svc.delivered[0][0], A)
+        self.assertIn("(gone)", self.svc.delivered[0][1])
+        await self.tick(4 * HOUR + MIN)
+        self.assertIn("is gone", self.svc.state.tasks[n].notes[-1][2])
+
+    async def test_human_owner_and_person_blocks_are_never_touched(self):
+        a = self.block("waits for #80", title="Phone test (owner: johnny, human)")
+        b = self.block("parked", by="human:johnny")
+        c = self.block("waits for nothing", by="johnnychunglee")
+        await self.tick(10 * HOUR)
+        await self.tick(20 * HOUR)
+        self.assertEqual([self.svc.state.tasks[n].status for n in (a, b, c)], ["blocked"] * 3)
+        self.assertEqual(self.svc.delivered, [])
+
+    async def test_other_bots_agents_are_left_to_their_bot(self):
+        n = self.block("waits for the job", by="x@other")
+        await self.tick(10 * HOUR)
+        self.assertEqual(self.svc.state.tasks[n].status, "blocked")
+        self.assertEqual(self.svc.delivered, [])
+
+    async def test_dry_run_only_logs(self):
+        n = self.block("the build is broken")
+        with mock.patch.object(config, "WORKLOG_BLOCK_DRY", True), self.assertLogs("idlemon", "WARNING") as logs:
+            await self.tick(121 * MIN)
+            await self.tick(122 * MIN)
+        self.assertEqual(self.svc.state.tasks[n].status, "blocked")
+        self.assertEqual(self.svc.delivered, [])
+        dry = [line for line in logs.output if "stale block (dry run)" in line]
+        self.assertEqual(len(dry), 1)  # once per item, not each minute
+        self.assertIn("would move it back to open", dry[0])
+
+    async def test_off(self):
+        n = self.block("the build is broken")
+        with mock.patch.object(config, "WORKLOG_BLOCK_STALE_HOURS", 0):
+            await self.tick(10 * HOUR)
+        self.assertEqual(self.svc.state.tasks[n].status, "blocked")
+
+    async def test_state_survives_a_restart(self):
+        n = self.block("waits for the GPU job")
+        await self.tick(121 * MIN)
+        self.monitor = idlemon.Monitor(self.dir / "idle", self.root)  # a harness restart
+        await self.tick(150 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)  # not asked again
+        await self.tick(182 * MIN)
+        self.assertEqual(self.svc.state.tasks[n].status, "open")
+
+
 if __name__ == "__main__":
     unittest.main()
