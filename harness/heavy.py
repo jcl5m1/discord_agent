@@ -47,6 +47,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   do the work outside the limit and stay after the job). An explicit choice in the command or the
   environment is kept. See gradle_cmd().
 
+- RAM rule (HEAVY_RAM_MAX_FRACTION, placeframe #786/#485): when set (a number, or "<toml>:<key>" of a central
+  config), a big job starts when --mem + max(machine RAM used now, --mem of running big jobs + declared peaks of
+  holds) <= fraction x MemTotal; this replaces the margin rule above (holds without a declared peak still block).
 - Priority (--prio, or HEAVY_PRIO; placeframe #786): prod > normal (default) > low. A job does not start while a
   job of a higher priority waits for the same class. Yield: a running job that is not prod is stopped when a prod
   job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot of its class (only the newest non-prod job of the
@@ -195,6 +198,38 @@ def parse_mem(mem: str) -> int | None:
     return int(float(m.group(1)) * 1024 ** "_KMGT".index(m.group(2).upper() or "_"))
 
 
+def mem_total() -> int | None:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def ram_max_fraction() -> float | None:
+    """The part of the RAM that all work may use together (placeframe #786/#485: 0.90), or None (the margin rule).
+    HEAVY_RAM_MAX_FRACTION: a number, or "<toml file>:<dotted key>" read from a central config (e.g. placeframe's
+    config/placeframe.toml:home.ram_max_fraction), read at each check, so a change there applies at once."""
+    v = os.environ.get("HEAVY_RAM_MAX_FRACTION", "").strip()
+    if not v:
+        return None
+    try:
+        if ":" not in v:
+            f = float(v)
+        else:
+            import tomllib
+            path, _, key = v.rpartition(":")
+            node = tomllib.loads(Path(path).expanduser().read_text())
+            for k in key.split("."):
+                node = node[k]
+            f = float(node)
+    except (OSError, ValueError, KeyError, TypeError, ImportError):
+        return None
+    return f if 0 < f <= 1 else None
+
+
 def mem_available() -> int | None:
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -303,6 +338,9 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
         if need + sum(parse_mem(h["mem"]) for h in same) <= kept:
             declared = []  # the reserve: the holds' kept room does not count for this class
             in_reserve = bool(hs)  # the job itself must still fit in the free memory now (below)
+    frac = ram_max_fraction()
+    if frac is not None:  # the RAM rule: every big job, with or without running jobs and holds
+        return _room_fraction(frac, cls, mem, need, jobs, declared, avail)
     if not declared and not jobs and not in_reserve:
         return None
     avail = mem_available() if avail is None else avail
@@ -331,6 +369,27 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
             + (f" + {for_jobs / GIB:.1f} GiB kept for running jobs" if jobs else "")
             + (f" + {for_holds / GIB:.1f} GiB kept for holds" if declared else "")
             + f" + {margin_gib():g} GiB margin")
+
+
+def _room_fraction(frac: float, cls: str, mem: str, need: int | None, jobs: list[dict], hs: list[dict],
+                   avail: int | None, total: int | None = None) -> str | None:
+    """The RAM rule of HEAVY_RAM_MAX_FRACTION (placeframe user rule 12-08: all work together under 90 % of the RAM):
+    admit when need + max(used now, reserved) <= frac x MemTotal. "used now": MemTotal - MemAvailable (the whole
+    machine). "reserved": the --mem of the running big jobs (their use when they have no limit) plus the declared
+    peaks of the holds (in a class reserve, the holds do not count)."""
+    total = mem_total() if total is None else total
+    avail = mem_available() if avail is None else avail
+    if total is None or avail is None:
+        return None  # no /proc/meminfo: do not block
+    used = total - avail
+    reserved = sum(j["used"] if j["limit"] is None else j["limit"] for j in jobs)
+    reserved += sum(h["peak"] for h in hs if h["peak"] is not None)
+    need_b = need if need is not None else BIG_MEM
+    cap = frac * total
+    if need_b + max(used, reserved) <= cap:
+        return None
+    return (f"RAM rule: this job needs {mem} + max(used now {used / GIB:.1f}, reserved by running jobs and holds "
+            f"{reserved / GIB:.1f}) GiB > {frac:.0%} of {total / GIB:.1f} GiB ({cap / GIB:.1f} GiB)")
 
 
 # ------------------------------------------------------------- priority and GPU memory (placeframe #786)
