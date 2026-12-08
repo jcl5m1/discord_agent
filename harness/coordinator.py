@@ -176,7 +176,7 @@ REASONS = {
     "busy": "the agents of its topic are busy",
     "dormant": "the agents of its topic on this machine are dormant, stopped or limited",
 }
-PROTECTING = {"files", "backoff", "offered", "busy", "dormant", "agent-limit"}
+PROTECTING = {"files", "backoff", "offered", "busy", "dormant", "agent-limit", "wake-limit"}
 REPORT_REPEAT = 6 * 3600  # the same finding goes to the health agent at most this often
 
 
