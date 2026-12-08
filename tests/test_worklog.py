@@ -568,3 +568,57 @@ class BusyStatusTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentStallRuleTests(unittest.TestCase):
+    """Agent-stall fix (12-07): progress, not check-ins, keeps a claim; a subagent closes its parent's claim."""
+
+    def setUp(self):
+        self.log = Log()
+        self.log.wl(0, "main@m", 'add "Phone UI" --topic app')
+
+    def test_subagent_closes_its_parents_claim(self):
+        self.log.wl(1, "main@m", "claim 1")
+        ok, text = self.log.wl(2, "main@m/sub-ui", 'done 1 "shipped"')
+        self.assertTrue(ok, text)
+        self.assertEqual(self.log.state.tasks[1].status, "done")
+
+    def test_parent_closes_its_subagents_claim_and_sub_checks_in(self):
+        self.log.wl(1, "main@m/sub-ui", "claim 1")
+        ok, text = self.log.wl(2, "main@m", 'checkin 1 "builds the app"')
+        self.assertTrue(ok, text)
+        self.assertEqual(self.log.state.tasks[1].owner, "main@m/sub-ui")
+        ok, text = self.log.wl(3, "main@m", "release 1")
+        self.assertTrue(ok, text)
+        self.assertEqual(self.log.state.tasks[1].status, "open")
+
+    def test_another_agent_is_still_refused(self):
+        self.log.wl(1, "main@m", "claim 1")
+        ok, text = self.log.wl(2, "worker-3@m/sub-1", 'done 1 "x"')
+        self.assertFalse(ok)
+        self.assertIn("is held by main@m", text)
+
+    def test_an_old_event_without_family_replays_with_the_old_rule(self):
+        self.log.wl(1, "main@m", "claim 1")
+        ok, _ = self.log.post(2, {"op": "done", "by": "main@m/sub-ui", "task": 1, "text": "x"})
+        self.assertFalse(ok)
+        self.assertEqual(self.log.state.tasks[1].status, "claimed")
+
+    def test_no_progress_kinds(self):
+        from harness.worklog import HEARTBEAT_TEXT, no_progress
+        self.log.wl(100, "w@m", "claim 1")
+        t = self.log.state.tasks[1]
+        self.assertEqual(no_progress(t, T0 + 160), (60, ""))
+        self.log.post(200, {"op": "checkin", "by": "w@m", "task": 1, "text": HEARTBEAT_TEXT})
+        self.assertEqual(no_progress(t, T0 + 300), (200, "heartbeat"))
+        self.log.wl(400, "w@m", 'checkin 1 "waits for harness update to start"')
+        self.log.wl(500, "w@m", 'checkin 1 "starts after harness update"')
+        self.assertEqual(no_progress(t, T0 + 600), (500, "waits"))
+        self.log.wl(700, "w@m", 'checkin 1 "builds the capture screen"')
+        self.assertEqual(no_progress(t, T0 + 800), (100, ""))
+        self.log.wl(900, "w@m", 'checkin 1 "builds the capture screen"')  # the same text again
+        self.assertEqual(no_progress(t, T0 + 1000), (300, "waits"))
+        self.log.wl(1100, "w@m/sub-1", 'note 1 "commit abc123: progress bars"')
+        self.assertEqual(no_progress(t, T0 + 1200), (100, ""))
+        self.log.wl(1300, "other@m", 'note 1 "a note from another agent"')
+        self.assertEqual(no_progress(t, T0 + 1400), (300, ""))

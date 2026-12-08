@@ -42,8 +42,8 @@ import discord
 from aiohttp import web
 
 from . import config, coordinator, feed, tokenuse, worklog_dashboard
-from .worklog import (CHECKIN_EVERY, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
-                      encode, fmt_time, run_command, split_event, topic_keys, topic_matches)
+from .worklog import (CHECKIN_EVERY, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
+                      encode, fmt_time, no_progress, run_command, split_event, topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -137,6 +137,7 @@ class WorklogService:
         self._wakes: dict[str, deque] = {}
         self._reminded: set[tuple[int, float]] = set()
         self._active_overdue: set[tuple[int, float]] = set()
+        self._stall_prompted: dict[tuple[int, str, int], float] = {}  # (task, owner, progress since) -> prompt time
         self.token = self._load_token()
         self._version = 0  # counts state changes, for the dashboard's live updates
         self._changed = asyncio.Event()
@@ -695,7 +696,7 @@ class WorklogService:
                     if key not in self._active_overdue or age > CHECKIN_EVERY:
                         await self.post({
                             "op": "checkin", "by": worker, "task": task.num,
-                            "text": "provider process active; automatic heartbeat",
+                            "text": HEARTBEAT_TEXT,
                             "via": self.client.user.id if self.client.user else 0,
                         })
                     if key not in self._active_overdue:
@@ -720,6 +721,81 @@ class WorklogService:
                         f"Check in on #{task.num} within 5 minutes or the claim is released: "
                         f'wl checkin {task.num} "<up to 10 words of progress>"'
                     ))
+        await self._check_stalls(now)
+
+    async def _check_stalls(self, now: float) -> None:
+        """Claims with no real progress (worklog.no_progress) for WORKLOG_STALL_HOURS: the agent gets
+        one prompt, and the health agent and the work item's creator get a note. After
+        WORKLOG_STALL_GRACE_MIN more with no progress, the claim goes back to the pool.
+
+        Check-ins alone do not show that an agent works: the heartbeat renews a claim while the
+        agent's process runs, and an agent that waits checks in "waits for ..." for hours (on 12-07
+        an agent waited 5 h for a harness update that never came, with 4 claims)."""
+        limit = config.WORKLOG_STALL_HOURS * 3600
+        if limit <= 0:
+            return
+        grace = config.WORKLOG_STALL_GRACE_MIN * 60
+        mine = self.my_workers()
+        prompts: dict[str, list[str]] = {}
+        notes: list[str] = []
+        live: set[tuple[int, str, int]] = set()
+        for task in sorted(self.state.tasks.values(), key=lambda t: t.num):
+            if task.status != "claimed" or task.owner.split("/")[0] not in mine:
+                continue
+            owner = task.owner
+            agent = owner.split("/")[0]
+            if self.focus_of(agent, now):
+                continue  # it talks with the user now
+            age, kind = no_progress(task, now)
+            if not kind or age < limit:
+                continue
+            key = (task.num, owner, int(now - age))
+            live.add(key)
+            hours = f"{age / 3600:.1f} h"
+            what = ("only automatic heartbeats kept the claim" if kind == "heartbeat"
+                    else f'the check-ins only say it waits ("{task.progress[:80]}")')
+            prompted = self._stall_prompted.get(key)
+            if prompted is None:
+                self._stall_prompted[key] = now
+                prompts.setdefault(agent, []).append(f"#{task.num} ({owner}): no progress for {hours}; {what}")
+                notes.append(f"#{task.num} held by {owner}: no progress for {hours}; {what}. Agent prompted; "
+                             f"released in {grace / 60:.0f} min if nothing changes.")
+                await self._tell_creator(task, owner, f"#{task.num} '{task.title[:80]}' has no progress for {hours} "
+                                               f"({what}). {owner} was asked to continue it or release it.")
+            elif now - prompted >= grace:
+                ok, _ = await self.post({"op": "release", "by": f"harness@{self.machine}", "task": task.num,
+                                         "harness": True, "text": f"stalled: no progress for {hours}; {what}"})
+                if not ok:
+                    continue
+                self._stall_prompted.pop(key, None)
+                log.warning("worklog: #%d released from %s: stalled %s (%s)", task.num, owner, hours, kind)
+                notes.append(f"#{task.num} released from {owner}: no progress for {hours}; {what}.")
+                await self.deliver(agent, "harness", (
+                    f"#{task.num} was released: no progress for {hours} ({what}). Another agent can take it now. "
+                    f"Claim it again only when you work on it (wl claim {task.num})."))
+                await self._tell_creator(task, owner, f"#{task.num} '{task.title[:80]}' was released from {owner}: "
+                                               f"no progress for {hours} ({what}). It is open again.")
+        self._stall_prompted = {k: v for k, v in self._stall_prompted.items() if k in live}
+        for agent, lines in sorted(prompts.items()):
+            log.warning("worklog: %d stalled claim(s) of %s: agent prompted", len(lines), agent)
+            await self.deliver(agent, "harness", (
+                "[Worklog: stalled claims] These claims show no progress (no note, no new check-in; only "
+                "heartbeats, or check-ins that say they wait):\n" + "\n".join(f"- {x}" for x in lines) + "\n"
+                "For each one: do real work now and write a note (wl note N \"...\"), or release it (wl release N), "
+                "or block it on what it waits for (wl block N \"waits for ...\"; wl depends N --on M). "
+                f"Do not wait for a harness event while you hold a claim. In {grace / 60:.0f} min the harness "
+                "releases each claim that still shows no progress."))
+        if notes and self.report is not None:
+            await self.report("[Worklog: stalled claims]\n" + "\n".join(f"- {x}" for x in notes))
+
+    async def _tell_creator(self, task, owner: str, text: str) -> None:
+        """A note to the agent that created the work item (often the coordinator), when it is another agent."""
+        creator = task.created_by
+        if not creator or PERSON_RE.match(creator) or creator.startswith(("human:", "harness")) \
+                or creator.split("/")[0] == owner.split("/")[0]:
+            return
+        await self.post({"op": "send", "by": f"harness@{self.machine}", "to": creator, "task": task.num,
+                         "text": text}, settle=0)
 
     def env_for(self, worker: str) -> dict[str, str]:
         """Environment for an agent's CLI, so `wl` works and knows who it is."""

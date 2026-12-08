@@ -90,9 +90,33 @@ class QueueRecordTests(Base):
         update_queue.mark_restarting()
         self.assertIsNone(update_queue.draining())
         self.assertTrue(update_queue.holds("b@h"))  # still held until the new process runs
-        self.assertEqual(update_queue.take_held(), [("a@h", "b@h", "hi")])
+        self.assertEqual([h[:3] for h in update_queue.take_held()], [("a@h", "b@h", "hi")])
         self.assertIsNone(update_queue.load())
         self.assertFalse(update_queue.holds("b@h"))
+
+    async def test_held_messages_are_labelled_and_stale_assignments_dropped(self):
+        # Agent-stall fix (12-07): 82 messages came hours late as if new; "is yours" for done items.
+        now = 1_800_000_000.0
+        held = [
+            ("main@h", "compute@h", "(re #687) Work item #687 is yours: Web issue report.", now - 5 * 3600),
+            ("main@h", "compute@h", "(re #700) Work item #700 is yours: Web issue report.", now - 5 * 3600),
+            ("w3@h", "harness:dispatch", "(re #701) Work item #701 is yours.", now - 3600),
+            ("main@h", "compute@h", "URGENT prod down", now - 4 * 3600),
+            ("main@h", "harness", update_queue.DRAIN_PROMPT, now - 60),
+            ("main@h", "compute@h", "fresh", now - 60),
+            ("main@h", "compute@h", "old record without a time"),
+        ]
+        states = {687: ("done", "compute@h"), 700: ("claimed", "main@h/sub-1"), 701: ("claimed", "other@h")}
+        out = update_queue.prepare_held(held, states.get, now)
+        texts = [t for _, _, t in out]
+        self.assertEqual(len(out), 4)
+        self.assertTrue(texts[0].startswith("[Held by a harness update: sent "))
+        self.assertIn("5.0 h later", texts[0])
+        self.assertIn("(wl show 700)", texts[0])
+        self.assertIn("#700 is yours", texts[0])
+        self.assertIn("URGENT prod down", texts[1])
+        self.assertIn("4.0 h later", texts[1])
+        self.assertEqual(texts[2:], ["fresh", "old record without a time"])
 
     async def test_status_line(self):
         self.assertEqual(update_queue.status_line(None), "")
@@ -164,19 +188,56 @@ class DrainTests(Base):
         self.assertIsNone(update_queue.load())
         self.assertEqual(self.delivered, [("alpha@h", "beta@h", "mail")])
 
-    async def test_max_wait_posts_one_notice_and_does_not_force(self):
+    async def test_max_wait_drops_the_update_delivers_held_mail_and_wakes_the_drained(self):
+        # A drain without a limit stopped all work on the machine for 5.4 h (agent-stall fix, 12-07).
         update_queue.queue("human:me", channel_id=9, now=time.time() - 61 * 60)
+        update_queue.hold("beta@h", "gamma@h", "mail")
+        rec = update_queue.load()
+        rec["notified"] = ["beta"]
+        update_queue.save(rec)
+        bot._active_turns[1] = fake_turn("alpha", background=True)
+        wl = mock.MagicMock()
+        wl.ready.is_set.return_value = True
+        wl.worker_name = lambda name: f"{name}@h"
+        wl.report_update = mock.AsyncMock()
+        wl.post = mock.AsyncMock(return_value=(True, ""))
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 60), mock.patch.object(bot, "worklog", wl):
+            self.assertTrue(await bot._drain_tick())
+        self.assertIsNone(update_queue.load())
+        self.steps.assert_not_awaited()
+        self.assertEqual(self.restarts, [])
+        text = self.channel.send.await_args_list[0].args[0]
+        self.assertIn("dropped", text)
+        self.assertIn("alpha (subagents)", text)
+        self.assertEqual(self.delivered[0], ("beta@h", "gamma@h", "mail"))
+        wake = [d for d in self.delivered if d[1] == "harness"]
+        self.assertEqual(sorted(d[0] for d in wake), ["alpha@h", "beta@h"])
+        self.assertIn("[Harness update dropped]", wake[0][2])
+        wl.post.assert_not_awaited()  # a person asked: the channel notice is enough
+
+    async def test_max_wait_notice_without_a_channel_goes_to_the_health_agent_and_the_asker(self):
+        # `wl update` passes channel 0: the old notice went nowhere.
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 61 * 60)
+        bot._active_turns[1] = fake_turn("alpha")
+        wl = mock.MagicMock()
+        wl.ready.is_set.return_value = True
+        wl.worker_name = lambda name: f"{name}@h"
+        wl.report_update = mock.AsyncMock()
+        wl.post = mock.AsyncMock(return_value=(True, ""))
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 60), mock.patch.object(bot, "worklog", wl), \
+                mock.patch.object(bot, "_health_agent", lambda: NS(name="health", channel_id=7)):
+            self.assertTrue(await bot._drain_tick())
+        self.assertIn("dropped", self.channel.send.await_args_list[0].args[0])
+        sent = wl.post.await_args.args[0]
+        self.assertEqual((sent["op"], sent["to"]), ("send", "harness-2@h"))
+
+    async def test_before_the_limit_the_drain_waits(self):
+        update_queue.queue("human:me", channel_id=9, now=time.time() - 30 * 60)
         bot._active_turns[1] = fake_turn("alpha")
         with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 60):
             self.assertFalse(await bot._drain_tick())
-            self.assertFalse(await bot._drain_tick())
-        self.assertEqual(self.channel.send.await_count, 1)
-        text = self.channel.send.await_args.args[0]
-        self.assertIn("These still run: alpha", text)
-        self.assertIn("/update force:True", text)
-        self.assertIn("/update cancel:True", text)
-        self.steps.assert_not_awaited()
-        self.assertEqual(self.restarts, [])
+        self.assertIsNotNone(update_queue.draining())
+        self.assertEqual(self.channel.send.await_count, 0)
 
     async def test_drain_loop_runs_until_the_update(self):
         update_queue.queue("human:me", channel_id=9)
@@ -242,8 +303,24 @@ class StartupTests(Base):
             bot._update_queue_startup()  # a second start: nothing left to do, no loop
         drain.assert_not_called()
         held.assert_awaited_once()
-        self.assertEqual(held.await_args.args[0], [("alpha@h", "beta@h", "mail")])
+        self.assertEqual([h[:3] for h in held.await_args.args[0]], [("alpha@h", "beta@h", "mail")])
         self.assertIsNone(update_queue.load())
+
+    async def test_after_the_update_each_drained_agent_gets_a_wake_up(self):
+        update_queue.queue("human:me", channel_id=9)
+        rec = update_queue.load()
+        rec["notified"] = ["alpha", "beta"]
+        update_queue.save(rec)
+        update_queue.mark_restarting()
+        wl = mock.MagicMock()
+        wl.ready.is_set.return_value = True
+        wl.worker_name = lambda name: f"{name}@h"
+        with mock.patch.object(bot, "worklog", wl):
+            bot._update_queue_startup()
+            for _ in range(5):
+                await Base._real_sleep(0)
+        self.assertEqual(sorted(d[0] for d in self.delivered), ["alpha@h", "beta@h"])
+        self.assertTrue(all(d[1] == "harness" and "[Harness update done]" in d[2] for d in self.delivered))
 
     async def test_a_crash_during_the_drain_drains_again(self):
         update_queue.queue("human:me", channel_id=9)
@@ -277,7 +354,7 @@ class DeliveryTests(Base):
         update_queue.queue("human:me", channel_id=9)
         self.assertIsNone(bot._held_for_update("alpha@h", "human:me", "x"))
         self.assertEqual(bot._held_for_update("alpha@h", "beta@h", "x"), "held until the pending harness update")
-        self.assertEqual(update_queue.load()["held"], [["alpha@h", "beta@h", "x"]])
+        self.assertEqual([h[:3] for h in update_queue.load()["held"]], [["alpha@h", "beta@h", "x"]])
 
 
 if __name__ == "__main__":

@@ -173,6 +173,12 @@ WORKLOG_DISPATCH_MAX_PER_AGENT: int = int(os.environ.get("WORKLOG_DISPATCH_MAX_P
 WORKLOG_DISPATCH_MAX: int = int(os.environ.get("WORKLOG_DISPATCH_MAX", "0"))
 # A dispatch whose claim lapsed (the item is open again) is retried after
 # WORKLOG_DISPATCH_BACKOFF * 2**(attempts-1) seconds, at most WORKLOG_DISPATCH_RETRIES times.
+# Stalled claims (agent-stall fix, 12-07): a claim with no real progress (worklog.no_progress: only automatic
+# heartbeats, or check-ins that only say it waits) for WORKLOG_STALL_HOURS gets one prompt to its agent and a
+# note to the health agent and the work item's creator. After WORKLOG_STALL_GRACE_MIN more with no progress,
+# the harness releases the claim, so another agent can take the work item. 0 turns it off.
+WORKLOG_STALL_HOURS: float = float(os.environ.get("WORKLOG_STALL_HOURS", "3"))
+WORKLOG_STALL_GRACE_MIN: float = float(os.environ.get("WORKLOG_STALL_GRACE_MIN", "60"))
 WORKLOG_DISPATCH_RETRIES: int = int(os.environ.get("WORKLOG_DISPATCH_RETRIES", "3"))
 WORKLOG_DISPATCH_BACKOFF: float = float(os.environ.get("WORKLOG_DISPATCH_BACKOFF", "1800"))
 

@@ -4110,6 +4110,9 @@ def _update_queue_startup() -> None:
         log.info("queued update done; %d held worklog message(s) to deliver", len(held))
         if held:
             asyncio.get_running_loop().create_task(_deliver_held(held, delay=45))
+        if rec.get("notified"):
+            asyncio.get_running_loop().create_task(
+                _wake_drained(rec["notified"], update_queue.WAKE_DONE, delay=45))
     else:
         log.warning("harness update still pending (%s); draining", update_queue.status_line(rec))
         _start_drain()
@@ -4122,11 +4125,34 @@ async def _deliver_held(held: list, delay: float = 0) -> None:
             break
         await asyncio.sleep(2)
     await asyncio.sleep(delay)
+
+    def task_state(num: int):
+        task = worklog.state.tasks.get(num) if worklog is not None else None
+        return (task.status, task.owner) if task else None
+
+    held = update_queue.prepare_held(held, task_state)
     for worker, sender, text in held:
         try:
             await _worklog_deliver(worker, sender, text)
         except Exception:
             log.exception("could not deliver a held worklog message to %s", worker)
+
+
+async def _wake_drained(names: list[str], text: str, delay: float = 0) -> None:
+    """Tell each agent that got the drain prompt that the update is done or dropped, so it
+    continues its work and does not wait for an update that does not come."""
+    for _ in range(90):
+        if worklog is not None and worklog.ready.is_set():
+            break
+        await asyncio.sleep(2)
+    if worklog is None:
+        return
+    await asyncio.sleep(delay)
+    for name in names:
+        try:
+            await _worklog_deliver(worklog.worker_name(name), "harness", text)
+        except Exception:
+            log.exception("could not wake %s after the harness update", name)
 
 
 async def _drain_loop() -> None:
@@ -4169,11 +4195,10 @@ async def _drain_tick(now: float | None = None) -> bool:
         return True
     rec["notified"] = sorted(set(rec.get("notified", [])) | set(sent))
     rec["waiting"] = waiting
-    notice = bool(waiting) and update_queue.overdue(rec, now) and not rec.get("overdue_noticed")
-    rec["overdue_noticed"] = rec.get("overdue_noticed") or notice
     update_queue.save(rec)
-    if notice:
-        await _drain_overdue_notice(rec, waiting)
+    if waiting and update_queue.overdue(rec, now):
+        await _drain_give_up(rec, waiting)
+        return True
     if waiting:
         return False
     log.warning("queued update: no agent turn runs now; updating")
@@ -4218,19 +4243,41 @@ async def _finish_queued(rec: dict, outcome: str, lines: list[str], old: str, ne
     _restart_harness()
 
 
-async def _drain_overdue_notice(rec: dict, waiting: list[str]) -> None:
-    """After UPDATE_DRAIN_MAX_MIN: one notice for a person. The update does not force itself."""
+def _drain_channel(rec: dict):
+    """Where a notice about a queued update goes: the asker's channel, else the health agent's
+    (`wl update` passes no channel, and a notice to channel 0 was lost: agent-stall fix)."""
     channel_id = rec.get("channel_id") or next(
         (info.get("channel") for info in rec.get("reqs", {}).values() if info.get("channel")), None)
     channel = client.get_channel(channel_id or 0)
+    if channel is None and (inst := _health_agent()) is not None:
+        channel = client.get_channel(inst.channel_id)
+    return channel
+
+
+async def _drain_give_up(rec: dict, waiting: list[str]) -> None:
+    """After UPDATE_DRAIN_MAX_MIN: drop the update. A drain without a limit stops all work on the
+    machine (no dispatch, all agent mail held) while a coordinator always has background subagents.
+    The asker and the health agent hear of it; the drained agents get WAKE_DROPPED."""
     since = time.strftime("%H:%M", time.localtime(rec.get("since") or 0))
-    text = (f"⏳ The harness update on **{_machine()}** is pending since {since} "
-            f"({config.UPDATE_DRAIN_MAX_MIN:.0f} min). These still run: {', '.join(waiting)}. "
-            "It does not force the restart. Decide on this machine: `/update force:True` restarts now "
-            "and stops them; `/update cancel:True` drops the update. If they end first, it updates by itself.")
+    text = (f"⏹️ The harness update on **{_machine()}** queued by {rec.get('by') or '?'} at {since} is "
+            f"dropped: after {config.UPDATE_DRAIN_MAX_MIN:.0f} min these still run: {', '.join(waiting)}. "
+            "While an update waits, no work is dispatched and agent mail is held, so it may not wait longer. "
+            "Queue it again at a quiet time, or decide on this machine: `/update force:True` restarts now "
+            "and stops the running turns and subagents.")
     log.warning("queued update: %s", text)
+    channel = _drain_channel(rec)
     if channel is not None:
-        await channel.send(text[:DISCORD_MSG_LIMIT])
+        try:
+            await channel.send(text[:DISCORD_MSG_LIMIT])
+        except discord.HTTPException:
+            log.exception("could not post the drain time-limit notice")
+    await _cancel_queued_update(f"the drain time limit ({config.UPDATE_DRAIN_MAX_MIN:.0f} min)")
+    if worklog is not None and rec.get("by") and not str(rec["by"]).startswith("human:"):
+        try:
+            await worklog.post({"op": "send", "by": f"harness@{_machine()}", "to": rec["by"], "text": text[:1900]},
+                               settle=0)
+        except Exception:
+            log.exception("could not tell %s that the update was dropped", rec["by"])
 
 
 async def _report_forced(rec: dict | None, old: str, new: str) -> None:
@@ -4253,6 +4300,7 @@ async def _cancel_queued_update(who: str, answer: Callable[[str], Awaitable[obje
         return text
     held = update_queue.take_held()
     log.info("/update cancel by %s (%d held messages)", who, len(held))
+    notified = list(rec.get("notified") or [])
     text = (f"⏹️ The pending update on {_machine()} is dropped. Work dispatch starts again; "
             f"{len(held)} held worklog message(s) go to the agents now.")
     if answer is not None:
@@ -4261,6 +4309,8 @@ async def _cancel_queued_update(who: str, answer: Callable[[str], Awaitable[obje
         for req in rec.get("reqs", {}):
             await worklog.report_update(int(req), False, f"queued update cancelled by {who}")
     await _deliver_held(held)
+    if notified:
+        await _wake_drained(notified, update_queue.WAKE_DROPPED.format(why=f"cancelled by {who}"))
     return text
 
 
@@ -4316,8 +4366,8 @@ async def cmd_update(interaction: discord.Interaction, force: bool = False, all:
             f"⏸️ Update queued ({'the running code is older than the checkout' if ahead == 0 else f'{ahead} new commit(s)' if ahead is not None else 'unknown number of new commits'}). "
             f"Still running: {', '.join(working)}. Each agent gets a prompt to reach a safe point and end "
             "its turn; no new work items start. The update runs when no turn runs (checked every "
-            f"{update_queue.DRAIN_CHECK_S} s). After {config.UPDATE_DRAIN_MAX_MIN:.0f} min I post here and wait "
-            "for you. `/update force:True` restarts now; `/update cancel:True` drops it.")
+            f"{update_queue.DRAIN_CHECK_S} s). If turns still run after {config.UPDATE_DRAIN_MAX_MIN:.0f} min, "
+            "I drop the update and post here. `/update force:True` restarts now; `/update cancel:True` drops it.")
         return
     await interaction.response.defer()
     log.info("/update by %s (force=%s)", interaction.user, force)
