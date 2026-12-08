@@ -47,6 +47,41 @@ class LinkCommandTests(unittest.TestCase):
         self.assertEqual(self.state.tasks[1].links, [])
         self.assertFalse(self.apply(self.wl("link 1 --off")[1])[0])  # nothing to remove
 
+    def test_resolve_job_by_reconstruction_id(self):
+        """#850: a reconstruction id (or its 8+ character prefix) maps to the job folder that names it."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        jobs = Path(tmp.name) / "jobs"
+        run = jobs / "0cd733e254a4"
+        (run / "work").mkdir(parents=True)
+        (run / "job.json").write_text(json.dumps({"state": "running"}))
+        (run / "work" / "reconstruct.json").write_text(json.dumps(
+            {"reconstruction_id": "47683ac6-eb33-49d8-b8fa-178e2e2fe319"}))
+        done = jobs / "2911cf4d6524"
+        done.mkdir()
+        (done / "job.json").write_text(json.dumps({"state": "succeeded", "result": {
+            "reconstruction_id": "e3d69129-06f4-4b60-86b7-9ee800b1c821"}}))
+        with mock.patch.object(config, "IDLEMON_JOB_DIRS", [str(jobs)]):
+            self.assertEqual(linkjobs.resolve_job("0cd733e254a4"), (run, ""))
+            self.assertEqual(linkjobs.resolve_job(str(run)), (run, ""))
+            d, why = linkjobs.resolve_job("47683ac6")
+            self.assertEqual((d, why), (run, "reconstruction 47683ac6 is job 0cd733e254a4"))
+            self.assertEqual(linkjobs.resolve_job("47683AC6-eb33-49d8-b8fa-178e2e2fe319")[0], run)
+            self.assertEqual(linkjobs.resolve_job("e3d69129")[0], done)
+            self.assertEqual(linkjobs.probe_job("47683ac6", T0)["evidence"].split(":")[0], "job 0cd733e254a4")
+            for bad in ("4768", "deadbeef", "/x/y", "nope"):
+                d, why = linkjobs.resolve_job(bad)
+                self.assertIsNone(d)
+                self.assertIn("no job folder", why)
+            (done / "work").mkdir()
+            (done / "work" / "reconstruct.json").write_text(json.dumps({"reconstruction_id": "47683ac6-ffff"}))
+            d, why = linkjobs.resolve_job("47683ac6")
+            self.assertIsNone(d)
+            self.assertIn("matches 2 jobs", why)
+            p = linkjobs.probe_job("deadbeef", T0)
+            self.assertTrue(p["missing"])
+            self.assertEqual(p["stage"], "not found")
+
     def test_link_checks(self):
         for line in ("link 1 --watch rel/path.txt", "link 1 --unit 'a b'", "link 1 --job '../x'",
                      "link 1 --unit u --job j"):
@@ -176,6 +211,23 @@ class MonitorTests(Base):
         ended = [d for d in self.svc.delivered if "linked job ended" in d[1]]
         self.assertEqual(len(ended), 1)
         self.assertIn("unit pf-x.service: failed", ended[0][1])
+
+    async def test_job_not_found_is_flagged_at_once_and_is_no_progress(self):
+        """#850: a --job link with no job folder: one message at once; it does not keep the claim active."""
+        self.svc.at(0).apply({"op": "link", "by": f"{A}/sub-1", "task": 1, "kind": "watch", "off": True,
+                              "target": str(self.file)})
+        self.svc.at(0).apply({"op": "link", "by": f"{A}/sub-1", "task": 1, "kind": "job",
+                              "target": "47683ac6", "machine": "m"})
+        with mock.patch.object(config, "IDLEMON_JOB_DIRS", [str(self.dir / "jobs")]):
+            for m in range(1, 6):
+                await self.tick(m * MIN)
+        told = [d for d in self.svc.delivered if "linked job not found" in d[1]]
+        self.assertEqual(len(told), 1)
+        self.assertEqual(told[0][0], A)
+        self.assertIn("job 47683ac6", told[0][1])
+        self.assertEqual(self.claim(0)["jobs"][0]["state"], "not found")
+        self.assertEqual(linkjobs.claim_progress(self.monitor.poller.jobs, self.svc.now), {})
+        self.assertGreaterEqual(self.claim(0)["idle_s"], 5 * MIN)
 
     async def test_other_machine_does_not_poll(self):
         self.svc.machine = "other"

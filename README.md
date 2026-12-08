@@ -1019,6 +1019,12 @@ monitor of that machine polls the job each minute (`harness/linkjobs.py`; state 
 A unit whose program writes its log to a file (not to the journal) shows no journal activity: link
 that file (`--watch`) or the map updater job (`--job`) too.
 
+`--job` is checked when you link (on the bot of your machine, which polls the job): a job id with no
+job folder is refused, with the accepted forms. A reconstruction id (or its first 8+ characters) is
+linked as the job folder whose `work/reconstruct.json` or `job.json` result names it (only the
+newest 200 job folders are read). A linked job that is not found later (its folder is gone) is no
+progress, and the idle monitor tells the agent at once (one message), not after the stall limit.
+
 A change is progress. While a linked job runs and changed less than its stall limit ago, the claim
 is not idle (also for the worklog's `WORKLOG_STALL_HOURS` check). A running job with no change for
 its limit (`IDLEMON_LINK_STALL_UNIT_MIN` 30, `IDLEMON_LINK_STALL_JOB_MIN` 60,

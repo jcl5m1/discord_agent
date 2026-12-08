@@ -14,7 +14,8 @@ on this machine:
 A change is progress on the claim: while a linked job runs and changed less than its stall limit ago
 (IDLEMON_LINK_STALL_<KIND>_MIN), the claim is not idle (idlemon.measure and the worklog's stalled-claims
 check read progress()). A running job with no change for its limit is stalled: the idle monitor flags it
-ONCE (per last change) with the job's own evidence. A job that ends (unit inactive or failed, job state
+ONCE (per last change) with the job's own evidence. A `--job` link whose job folder is not found (#850) is
+no progress and is flagged at once (one message to the claim holder). A job that ends (unit inactive or failed, job state
 done or failed) is a change too; the agent gets one message, and the claim's idle clock starts then.
 Only the state files and the newest log/journal line are read.
 """
@@ -117,12 +118,70 @@ def find_job(target: str) -> Path | None:
     return None
 
 
-def probe_job(target: str, now: float) -> dict:
+RECON_MIN = 8  # characters: the shortest reconstruction id prefix that `--job` accepts
+RECON_SCAN = 200  # job folders read (newest first) when an id is not a job folder
+JOB_FORMS = ("a job id (the folder name in IDLEMON_JOB_DIRS, e.g. 0cd733e254a4)",
+             "the absolute path of a job folder (it has job.json)",
+             f"a reconstruction id or its first {RECON_MIN}+ characters (work/reconstruct.json or the job's "
+             "result names it)")
+
+
+def _recon_ids(d: Path) -> set[str]:
+    """The reconstruction ids a job folder names: work/reconstruct.json (a build that runs) and the result in
+    job.json (a build that ended). Only these two small files are read."""
+    out = set()
+    try:
+        rid = json.loads((d / "work" / "reconstruct.json").read_text()).get("reconstruction_id")
+        if rid:
+            out.add(str(rid).lower())
+    except (OSError, ValueError, AttributeError):
+        pass
+    try:
+        res = json.loads((d / "job.json").read_text()).get("result")
+        if isinstance(res, dict) and res.get("reconstruction_id"):
+            out.add(str(res["reconstruction_id"]).lower())
+    except (OSError, ValueError, AttributeError):
+        pass
+    return out
+
+
+def resolve_job(target: str) -> tuple[Path | None, str]:
+    """The job folder of a `--job` id: a job id or folder (find_job), else the job whose reconstruction id is
+    `target` or starts with it. (None, reason) when no job folder (or more than one) matches. Only the direct
+    child folders of IDLEMON_JOB_DIRS are read, the newest RECON_SCAN first; nothing is scanned deeper."""
     d = find_job(target)
+    if d is not None:
+        return d, ""
+    where = ", ".join(config.IDLEMON_JOB_DIRS) or "(IDLEMON_JOB_DIRS is empty)"
+    t = target.lower()
+    if target.startswith("/") or len(t) < RECON_MIN or not re.fullmatch(r"[0-9a-f-]+", t):
+        return None, f"no job folder {target} (no job.json) in {where}"
+    folders = []
+    for jd in config.IDLEMON_JOB_DIRS:
+        try:
+            folders += [p for p in Path(os.path.expanduser(jd)).iterdir() if p.is_dir()]
+        except OSError:
+            continue
+
+    def mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+    hits = [p for p in sorted(folders, key=mtime, reverse=True)[:RECON_SCAN]
+            if (p / "job.json").exists() and any(r == t or r.startswith(t) for r in _recon_ids(p))]
+    if len(hits) == 1:
+        return hits[0], f"reconstruction {target} is job {hits[0].name}"
+    if hits:
+        return None, f"reconstruction {target} matches {len(hits)} jobs ({', '.join(p.name for p in hits)}); give the job id"
+    return None, f"no job folder {target} in {where}, and no job there names reconstruction {target}"
+
+
+def probe_job(target: str, now: float) -> dict:
+    d, why = resolve_job(target)
     if d is None:
-        where = ", ".join(config.IDLEMON_JOB_DIRS) or "(IDLEMON_JOB_DIRS is empty)"
-        return {"fp": "missing", "ended": False, "stage": "not found",
-                "evidence": f"job {target}: no job.json in {where}"}
+        return {"fp": "missing", "ended": False, "missing": True, "stage": "not found",
+                "evidence": f"job {target}: {why}"}
     try:
         state = str(json.loads((d / "job.json").read_text()).get("state") or "?")
     except (OSError, ValueError):
@@ -185,7 +244,7 @@ class Poller:
 
     def tick(self, state, machine: str, now: float) -> list[dict]:
         """Poll the linked jobs of the claimed work items on this machine. Returns the events to act on:
-        {"kind": "stalled" | "ended", "task": N, "link": {...}, "rec": {...}} (each one only once)."""
+        {"kind": "stalled" | "ended" | "missing", "task": N, "link": {...}, "rec": {...}} (each one only once)."""
         events, live = [], set()
         for t in sorted(state.tasks.values(), key=lambda t: t.num):
             if t.status != "claimed":
@@ -206,9 +265,13 @@ class Poller:
                 elif rec["fp"] != p["fp"]:
                     rec["fp"], rec["changed"] = p["fp"], now
                 rec.update(seen=now, ended=p["ended"], stage=p["stage"], evidence=p["evidence"],
-                           owner=t.owner)
+                           owner=t.owner, missing=bool(p.get("missing")))
                 limit = stall_limit(link["kind"])
-                if p["ended"]:
+                if rec["missing"]:  # a link to nothing: no progress; flagged at once (once per change)
+                    rec["stalled"] = False
+                    if rec.get("flagged") != rec["changed"]:
+                        events.append({"kind": "missing", "task": t.num, "link": link, "rec": rec})
+                elif p["ended"]:
                     rec["stalled"] = False
                     if not rec.get("told_end"):
                         events.append({"kind": "ended", "task": t.num, "link": link, "rec": rec})
@@ -240,6 +303,8 @@ def claim_progress(jobs: dict[str, dict], now: float) -> dict[int, float]:
     its stall limit ago counts as progress now (it works); else its last change counts."""
     out: dict[int, float] = {}
     for rec in jobs.values():
+        if rec.get("missing"):
+            continue  # a link to nothing (no job folder) is no progress
         at = rec.get("changed", 0.0)
         if not rec.get("ended") and not rec.get("stalled") and stall_limit(rec.get("kind", "")):
             at = now

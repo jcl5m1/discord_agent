@@ -1152,10 +1152,23 @@ class WorklogService:
                 return False, "this bot runs no harness updates"
             log.warning("wl update --cancel by %s", ev["by"])
             return True, await self.on_update_cancel(ev["by"])
+        note = ""
+        if ev["op"] == "link" and ev.get("kind") == "job" and not ev.get("off"):
+            # This bot's idle monitor polls the job (the link's machine is this one): check it here (#850).
+            d, why = await asyncio.to_thread(linkjobs.resolve_job, ev["target"])
+            if d is None:
+                return False, (f"wl link: {why}. Nothing linked. --job accepts: " + "; ".join(linkjobs.JOB_FORMS)
+                               + ". For a job with no job folder (a manual run), link its unit (--unit) or "
+                               "its log file (--watch).")
+            if why:  # a reconstruction id: link its job folder
+                ev["target"] = d.name if linkjobs.find_job(d.name) == d else str(d)
+                note = f" ({why})"
         if ev["op"] == "update":
             # Like `/update all:True`: every bot (this one too: ingest runs it) updates.
             log.warning("wl update by %s (force=%s)", ev["by"], ev["force"])
         ok, outcome = await self.post(ev)
+        if ok and note:
+            outcome += note
         if ok and ev["op"] == "claim":
             outcome += self._overlaps(ev["task"])
         if ok and ev["op"] == "update":

@@ -123,6 +123,27 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(self.b.state.tasks[1].owner, winner)
         self.assertTrue(any(m.content.startswith("❌ refused") for m in self.channel.msgs))
 
+    async def test_link_job_is_checked_on_the_bot_that_polls_it(self):
+        """#850: `wl link N --job ID` with no job folder is refused; a reconstruction id links its job folder."""
+        jobs = Path(self.tmp.name) / "jobs"
+        (jobs / "0cd733e254a4" / "work").mkdir(parents=True)
+        (jobs / "0cd733e254a4" / "job.json").write_text('{"state": "running"}')
+        (jobs / "0cd733e254a4" / "work" / "reconstruct.json").write_text(
+            '{"reconstruction_id": "47683ac6-eb33-49d8-b8fa-178e2e2fe319"}')
+        await self.a.run(["add", "Build"], "alice@m1")
+        with mock.patch.object(config, "IDLEMON_JOB_DIRS", [str(jobs)]):
+            ok, text = await self.a.run(["link", "1", "--job", "deadbeef00"], "alice@m1")
+            self.assertFalse(ok)
+            self.assertIn("Nothing linked", text)
+            self.assertIn("reconstruction id", text)
+            self.assertEqual(self.a.state.tasks[1].links, [])
+            ok, text = await self.a.run(["link", "1", "--job", "47683ac6"], "alice@m1")
+            self.assertTrue(ok, text)
+            self.assertIn("reconstruction 47683ac6 is job 0cd733e254a4", text)
+            self.assertEqual([x["target"] for x in self.a.state.tasks[1].links], ["0cd733e254a4"])
+            ok, _ = await self.a.run(["link", "1", "--off", "--job", "nope"], "alice@m1")
+            self.assertFalse(ok)  # --off is not checked against the job folders: there is no such link
+
     async def test_feed_key_local_only_and_not_posted(self):
         keys = Path(self.tmp.name) / "feed_keys.json"
         with mock.patch.object(config, "FEED_KEYS_FILE", keys):

@@ -51,6 +51,7 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
 4. A linked job of a claim of this bot's agents (polled each minute on the machine that runs it) that
    shows no change for IDLEMON_LINK_STALL_<KIND>_MIN: one flag with the job's own evidence (a note on
    the work item, a message to the agent, an alert). A linked job that ends: one message to the agent.
+   A linked job that is not found (a `--job` id with no job folder, #850): one message to the agent at once.
 Each prompt respects the worklog's WAKE_LIMIT (it waits for the next minute when the limit is used).
 
 REVIEW: each final action (a release, an escalation, a dropped update) is an event of a cause pattern
@@ -190,7 +191,8 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
     for rec in jobs.values():
         job_rows.setdefault(rec["task"], []).append(
             {"kind": rec.get("kind"), "target": rec.get("target"), "changed": int(rec.get("changed", 0)),
-             "state": "ended" if rec.get("ended") else "stalled" if rec.get("stalled") else "running",
+             "state": ("not found" if rec.get("missing") else "ended" if rec.get("ended")
+                       else "stalled" if rec.get("stalled") else "running"),
              "stage": str(rec.get("stage", ""))[:120]})
     working_s = config.IDLEMON_WORKING_S
     owned: dict[str, list] = {}
@@ -543,6 +545,13 @@ class Monitor:
                         "Check the job now: fix or restart it and write a note (wl note N \"...\"), or remove the "
                         f"link (wl link {task.num} --off --{link['kind']} {link['target']}) and release or block the "
                         "work item. The claim's idle clock runs from the job's last change.")
+            elif e["kind"] == "missing":
+                head = f"linked job {what} is not found: the link gives no progress"
+                tell = (f"[Idle monitor: linked job not found] #{task.num} ({task.owner}): {head}.\n"
+                        f"Evidence: {rec['evidence']}\n"
+                        f"Link the job folder instead: wl link {task.num} --off --{link['kind']} {link['target']}, "
+                        f"then wl link {task.num} --job <job id> (the folder name in IDLEMON_JOB_DIRS) or "
+                        "--unit/--watch. Until then the claim's idle clock runs.")
             else:
                 head = f"linked job {what} ended"
                 tell = (f"[Idle monitor: linked job ended] #{task.num} ({task.owner}): {head}.\n"
