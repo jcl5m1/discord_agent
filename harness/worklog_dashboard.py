@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from . import config, focus as focus_mod, update_queue
-from .worklog import PERSON_RE, TEXT_MAX, Worklog
+from .worklog import PERSON_RE, TEXT_MAX, Worklog, fmt_utc
 
 HISTORY_LIMIT = 100
 
@@ -280,6 +280,10 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
             "progress": task.progress,
             "result": task.result,
             "after": sorted(task.after),
+            "until": task.until,
+            # "Not before" (`wl defer`), short, while it holds: "2026-12-10 UTC"; "" when none.
+            "deferred": fmt_utc(task.until) if task.deferred(generated_at)
+            and task.status not in ("done", "dropped") else "",
             "notes": [_entry(note) for note in task.notes],
             "thread": threads.get(task.num, []),
             "focus_agent": focus_agent(state, task),
@@ -504,6 +508,7 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .status.done { border-color: #426451; color: #9bc7a8; background: rgba(58, 105, 72, .12); }
 .status.dropped { color: #8895a8; }
 .priority { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.deferred { color: var(--amber); font-size: 12px; white-space: nowrap; }
 .latest { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .task-body { padding: 2px 16px 16px; border-top: 1px solid rgba(40, 52, 73, .65); }
 .task-body h3, .side-section h3 { margin: 16px 0 7px; color: var(--muted); font-size: 11px; letter-spacing: .09em; text-transform: uppercase; }
@@ -1488,6 +1493,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       node('span', 'status ' + knownStatus, task.status || 'unknown'),
       node('span', 'task-title', '#' + task.num + ' ' + (task.title || '(untitled)'))
     );
+    if (task.deferred) heading.append(node('span', 'deferred', 'deferred until ' + task.deferred));
     summary.append(heading, node('span', 'priority', 'Priority ' + task.prio));
     summary.append(node('p', 'latest', latestStatus(task)));
 
@@ -1544,6 +1550,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       field('Owner', task.owner || 'Unclaimed'),
       field('Created by', task.created_by),
       field('Depends on', (task.after || []).map(num => '#' + num).join(', ') || 'None'),
+      field('Not before', task.deferred || 'None'),
       field('Files', task.files, true),
       field('Created', formatTime(task.created)),
       field('Updated', formatTime(task.updated)),

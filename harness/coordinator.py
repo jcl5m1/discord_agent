@@ -244,7 +244,7 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
     assign: list[tuple[AgentStatus, object]] = []
     findings: list[Finding] = []
     blocks: dict[str, str] = {}
-    for t in state.ready():
+    for t in state.ready(now=now):  # a deferred work item (`wl defer`) is not ready
         if now - t.created < OFFER_NEW_AFTER:
             continue
         topical = [w for w in mine if topic_matches(t.topic, keys[w], state.topic_parents)]

@@ -17,6 +17,7 @@ from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo
 TASK_FIELDS = {
     "num", "title", "desc", "topic", "topic_path", "files", "prio", "status", "owner", "created_by",
     "created", "updated", "checkin_at", "progress", "result", "after", "notes", "thread", "focus_agent",
+    "until", "deferred",
 }
 
 
@@ -74,6 +75,16 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(release["after"], [1, 3])
         self.assertNotIn("via", release)
         self.assertNotIn("passes", release)
+
+    def test_snapshot_shows_a_deferred_item_short_until_its_time(self):
+        self.state.tasks[5].until = 1800057600.0  # 2027-01-16 00:00 UTC
+        self.state.tasks[9].until = 1800057600.0  # done: not shown
+        tasks = {t["num"]: t for t in snapshot(self.state, "a", now=1800057599.0)["tasks"]}
+        self.assertEqual((tasks[5]["deferred"], tasks[9]["deferred"], tasks[2]["deferred"]),
+                         ("2027-01-16 UTC", "", ""))
+        tasks = {t["num"]: t for t in snapshot(self.state, "a", now=1800057600.0)["tasks"]}
+        self.assertEqual(tasks[5]["deferred"], "")
+        self.assertIn("'deferred until ' + task.deferred", page())
 
     def test_snapshot_preserves_all_notes_as_json_objects(self):
         data = snapshot(self.state, "a", now=50.0)

@@ -512,7 +512,7 @@ class WorklogService:
         for w in idle:
             # Only tasks in this agent's own project topics: other projects' work would fill its context.
             keys = topic_keys(self.state.workers[w], config.WORKLOG_TOPIC_ALIASES) if w in self.state.workers else set()
-            choices = [t for t in self.state.ready(w) if t.num not in taken and topic_matches(t.topic, keys, self.state.topic_parents)
+            choices = [t for t in self.state.ready(w, now) if t.num not in taken and topic_matches(t.topic, keys, self.state.topic_parents)
                        and now - t.created >= OFFER_NEW_AFTER
                        and not (t.num in self._offers and self._offers[t.num][0] != w
                                 and now - self._offers[t.num][1] < OFFER_WAIT)]

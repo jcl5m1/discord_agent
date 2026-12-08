@@ -22,6 +22,7 @@ import re
 import secrets
 import shlex
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 
 CHECKIN_EVERY = 30 * 60  # seconds a claim stays valid without a check-in
@@ -33,7 +34,10 @@ STALE_AFTER = CHECKIN_EVERY  # a worker not seen for this long (or holding a lap
 DISCORD_EPOCH_MS = 1420070400000
 OPS = {"register", "add", "claim", "checkin", "note", "done", "block", "release",
        "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area",
-       "part", "long", "area_set", "topic_parent", "topic", "topic_set", "focus"}
+       "part", "long", "area_set", "topic_parent", "topic", "topic_set", "focus", "defer"}
+# A "not before" time of a work item (`wl defer N --until DATE`, `wl add --until DATE`): until then
+# the item is not ready (dispatch, offers, `wl next`, the idle monitor skip it). A bot with older code
+# refuses the "defer" event (unknown event) and ignores the "until" field of an "add" event.
 # Focus (`wl focus`, the dashboard "Talk to <agent> now", `/focus`): a person asks a top-level
 # agent to answer them first about one work item. It ends with "off", or FOCUS_IDLE_MIN (or the
 # given minutes) after the person's last message to that agent.
@@ -107,7 +111,7 @@ def no_progress(task: Task, now: float) -> tuple[float, str]:
 # The events that show real work by their sender (an agent or a subagent). Not: register, focus, the
 # parts of a long event, update events; and not a check-in that is an automatic heartbeat or only
 # says that the work waits (no_progress uses the same rule).
-ACTIVITY_OPS = frozenset({"add", "claim", "note", "done", "block", "release", "drop", "reopen", "depends",
+ACTIVITY_OPS = frozenset({"add", "claim", "note", "done", "block", "release", "drop", "reopen", "depends", "defer",
                           "pass", "send", "topic", "topic_set", "area", "area_set", "lease", "unlease", "long"})
 
 
@@ -169,6 +173,11 @@ class Task:
     notes: list[tuple[float, str, str]] = field(default_factory=list)
     after: list[int] = field(default_factory=list)  # tasks that must be done (or dropped) before this one
     passes: dict[str, str] = field(default_factory=dict)  # worker -> why it didn't take this task
+    until: float = 0.0  # "not before": the item is not ready before this time (0: none; `wl defer`)
+
+    def deferred(self, now: float) -> bool:
+        """The item has a "not before" time that is still in the future."""
+        return self.until > now
 
     def lapsed(self, now: float) -> bool:
         return self.status == "claimed" and now - self.checkin_at > CHECKIN_EVERY
@@ -268,7 +277,7 @@ class Worklog:
             num, str(ev.get("title", "")).strip() or "(untitled)", desc=str(ev.get("desc", "")),
             topic=self._topic_from_path(str(ev.get("topic") or ev.get("area", ""))), files=str(ev.get("files", "")),
             prio=int(ev.get("prio", 2) or 2), created_by=by, created=t, updated=t,
-            after=_nums(ev.get("after")), open_since=t,
+            after=_nums(ev.get("after")), open_since=t, until=_until(ev.get("until")),
         )
         if ev.get("owner"):
             task = self.tasks[num]
@@ -407,15 +416,28 @@ class Worklog:
         task.notes.append((t, by, f"[pass] {text}"))
         return True, f"passed on #{task.num}"
 
+    def _op_defer(self, by, t, ev):
+        task = self._task(ev)
+        if task is None:
+            return False, f"no work item #{ev.get('task')}"
+        task.until, task.updated = _until(ev.get("until")), t
+        if not task.until:
+            task.notes.append((t, by, "[deferred] no longer"))
+            return True, f"#{task.num} is no longer deferred"
+        task.notes.append((t, by, f"[deferred] until {fmt_utc(task.until)}"))
+        return True, f"#{task.num} deferred until {fmt_utc(task.until)}"
+
     def waiting_on(self, task: Task) -> list[int]:
         """The tasks this one waits for that aren't done or dropped yet."""
         return [n for n in task.after if n in self.tasks and self.tasks[n].status not in ("done", "dropped")]
 
-    def ready(self, worker: str = "") -> list[Task]:
-        """Open tasks nobody holds and nothing blocks, best first; without those `worker` passed on."""
+    def ready(self, worker: str = "", now: float | None = None) -> list[Task]:
+        """Open tasks nobody holds and nothing blocks or defers (at `now`), best first; without those `worker`
+        passed on."""
         base = worker.split("/")[0]
+        now = time.time() if now is None else now
         return sorted((t for t in self.tasks.values()
-                       if t.status == "open" and not self.waiting_on(t)
+                       if t.status == "open" and not self.waiting_on(t) and not t.deferred(now)
                        and not (worker and (worker in t.passes or base in t.passes))),
                       key=lambda t: (t.prio, t.num))
 
@@ -753,6 +775,31 @@ def _nums(value) -> list[int]:
     return out
 
 
+def _until(value) -> float:
+    """A "not before" time from an event field (Unix seconds); 0 for none or a bad value."""
+    try:
+        return max(0.0, float(value or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def parse_until(text: str) -> float:
+    """`--until YYYY-MM-DD[THH:MM]` (UTC) as Unix seconds."""
+    text = str(text or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2})?Z?", text):
+        raise CommandError(f"--until takes YYYY-MM-DD or YYYY-MM-DDTHH:MM (UTC), not {text!r}")
+    try:
+        return datetime.fromisoformat(text.rstrip("Z")).replace(tzinfo=timezone.utc).timestamp()
+    except ValueError as e:
+        raise CommandError(f"--until: {e}") from None
+
+
+def fmt_utc(t: float) -> str:
+    """A "not before" time, short: "2026-12-10 UTC", or "2026-12-10 08:30 UTC" when not at midnight."""
+    d = datetime.fromtimestamp(t, timezone.utc)
+    return d.strftime("%Y-%m-%d UTC" if (d.hour, d.minute) == (0, 0) else "%Y-%m-%d %H:%M UTC")
+
+
 def _parser() -> _Parser:
     p = _Parser(prog="wl", add_help=False)
     p.add_argument("--as", dest="as_")
@@ -773,7 +820,10 @@ def _parser() -> _Parser:
         lambda sp: sp.add_argument("--topic", "--area", dest="topic", default=""),
         lambda sp: sp.add_argument("--files", default=""),
         lambda sp: sp.add_argument("--prio", type=int, default=2),
-        lambda sp: sp.add_argument("--owner", default=""), lambda sp: sp.add_argument("--after", default=""))
+        lambda sp: sp.add_argument("--owner", default=""), lambda sp: sp.add_argument("--after", default=""),
+        lambda sp: sp.add_argument("--until", default=""))
+    sub("defer", num, lambda sp: sp.add_argument("--until", default=""),
+        lambda sp: sp.add_argument("--clear", action="store_true"))
     sub("depends", num, lambda sp: sp.add_argument("--on", default=""))
     sub("pass", num, lambda sp: sp.add_argument("text"))
     sub("next")
@@ -825,6 +875,8 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl status                         agents, open work items, leases, your unread messages
   wl list [--all] | show N | log [-n 30] | workers [--all] (the worklog names of agents and subagents)
   wl add "title" [--desc ..] [--topic ..] [--files a.py,b.py] [--prio 1-3] [--after 42,43]
+                                    [--until YYYY-MM-DD[THH:MM]]  (not ready before that time, UTC)
+  wl defer N --until YYYY-MM-DD[THH:MM] | --clear   N is not ready before that time (UTC)
   wl next                           the best open work item in your topics
   wl topics [a,b,c]                 show or set the extra topics you take work in (with their subtopics)
   wl topic NAME [--link URL --label L] [--unlink L] [--note ".."]   a topic's web links and notes
@@ -860,6 +912,8 @@ def _task_line(t: Task, now: float, path=None) -> str:
     progress = f" — {t.progress}" if t.progress and t.status == "claimed" else ""
     if t.after and t.status == "open":
         progress += " (after " + ", ".join(f"#{n}" for n in t.after) + ")"
+    if t.deferred(now) and t.status not in ("done", "dropped"):
+        progress += f" (deferred until {fmt_utc(t.until)})"
     topic = f"[{path(t.topic) if path else t.topic}] " if t.topic else ""
     return f"#{t.num:<3} p{t.prio} {t.status:<8} {owner:<34} {topic}{t.title}{progress}"
 
@@ -900,8 +954,15 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         if len(a.desc) > TEXT_MAX:
             raise CommandError(f"the description is at most {TEXT_MAX} characters (this one has {len(a.desc)})")
         # The wire events keep the old field names ("area", "areas"), so older bots apply them too.
-        return "", {"op": "add", "by": who, "title": a.title, "desc": a.desc, "area": a.topic,
-                    "files": a.files, "prio": a.prio, "owner": a.owner, "after": _nums(a.after)}, []
+        ev = {"op": "add", "by": who, "title": a.title, "desc": a.desc, "area": a.topic,
+              "files": a.files, "prio": a.prio, "owner": a.owner, "after": _nums(a.after)}
+        if a.until:
+            ev["until"] = parse_until(a.until)
+        return "", ev, []
+    if cmd == "defer":
+        if a.clear == bool(a.until):
+            raise CommandError("usage: wl defer N --until YYYY-MM-DD[THH:MM] (UTC) | wl defer N --clear")
+        return "", {"op": "defer", "by": who, "task": a.task, "until": 0 if a.clear else parse_until(a.until)}, []
     if cmd == "depends":
         return "", {"op": "depends", "by": who, "task": a.task, "after": _nums(a.on)}, []
     if cmd == "pass":
@@ -939,7 +1000,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         w = state.workers.get(who.split("/")[0]) or state.workers.get(who)
         from . import config  # lazy: this module is otherwise free of harness settings
         keys = topic_keys(w, config.WORKLOG_TOPIC_ALIASES) if w else set()
-        ready = [t for t in state.ready(who) if topic_matches(t.topic, keys, state.topic_parents)]
+        ready = [t for t in state.ready(who, now) if topic_matches(t.topic, keys, state.topic_parents)]
         if not ready:
             return "(no open work item you can take now)", None, []
         t = ready[0]
@@ -1025,7 +1086,8 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
                 ("topic", state.topic_path(t.topic)), ("files", t.files), ("created_by", t.created_by),
                 ("desc", t.desc), ("result", t.result),
                 ("after", ", ".join(f"#{n}" for n in t.after)),
-                ("waiting on", ", ".join(f"#{n}" for n in state.waiting_on(t)))]
+                ("waiting on", ", ".join(f"#{n}" for n in state.waiting_on(t))),
+                ("deferred", f"until {fmt_utc(t.until)}" if t.deferred(now) else "")]
         out = [f"{k:>10}: {v}" for k, v in rows if v not in ("", None)]
         out.append(f"{'created':>10}: {fmt_time(t.created)}   updated: {fmt_time(t.updated)}"
                    + (f"   last check-in: {fmt_time(t.checkin_at)}" if t.status == "claimed" else ""))
@@ -1062,7 +1124,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
                 if w is None:
                     continue
                 keys = topic_keys(w, config.WORKLOG_TOPIC_ALIASES)
-                tasks = [t for t in state.ready(name) if topic_matches(t.topic, keys, state.topic_parents)]
+                tasks = [t for t in state.ready(name, now) if topic_matches(t.topic, keys, state.topic_parents)]
                 if tasks:
                     held.append(f"  {name}: {activity}; ready: " + ", ".join(f"#{t.num}" for t in tasks))
         focus = [f"  {agent}: #{f['task']} for {f['by']} until {fmt_time(f['until'])}"

@@ -136,6 +136,66 @@ class ReadyTaskTests(unittest.TestCase):
         self.assertFalse(self.log.wl(4, "a", "depends 3 --on 99")[0])
 
 
+class DeferTests(unittest.TestCase):
+    """`wl defer N --until DATE`: a "not before" time; the item is not ready until then."""
+
+    def setUp(self):
+        self.log = Log()
+        self.log.wl(0, "c", "register")
+        self.log.wl(0, "a", 'add "first" --prio 1 --topic c')
+        self.log.wl(0, "a", 'add "second" --topic c')
+
+    def ready(self, at, worker=""):
+        return [t.num for t in self.log.state.ready(worker, T0 + at)]
+
+    def test_defer_parses_utc_and_clear(self):
+        from harness.worklog import fmt_utc, parse_until
+        self.assertEqual(parse_until("2027-01-16"), 1800057600.0)
+        self.assertEqual(parse_until("2027-01-16T08:30"), 1800057600.0 + 8.5 * 3600)
+        self.assertEqual(fmt_utc(1800057600.0), "2027-01-16 UTC")
+        self.assertEqual(fmt_utc(1800057600.0 + 8.5 * 3600), "2027-01-16 08:30 UTC")
+        for bad in ("16.01.2027", "2027-13-01", "tomorrow"):
+            with self.assertRaises(CommandError):
+                parse_until(bad)
+        for argv in ("defer 1", "defer 1 --until 2027-01-16 --clear"):
+            with self.assertRaises(CommandError):
+                run_command(self.log.state, argv, "a", set())
+        _, ev, _ = run_command(self.log.state, "defer 1 --until 2027-01-16T08:30", "a", set())
+        self.assertEqual(ev, {"op": "defer", "by": "a", "task": 1, "until": 1800057600.0 + 8.5 * 3600})
+        _, ev, _ = run_command(self.log.state, "defer 1 --clear", "a", set())
+        self.assertEqual(ev["until"], 0)
+
+    def test_deferred_item_is_not_ready_until_its_time(self):
+        until = T0 + 3600
+        self.assertTrue(self.log.post(1, {"op": "defer", "by": "a", "task": 1, "until": until})[0])
+        self.assertEqual(self.ready(2), [2])
+        self.assertIn("#2", run_command(self.log.state, "next", "c", set(), now=T0 + 2)[0])
+        self.assertEqual(self.ready(3600), [1, 2])  # ready by itself at the time
+        self.assertTrue(self.log.wl(5, "a", "defer 1 --clear")[0])
+        self.assertEqual((self.log.state.tasks[1].until, self.ready(6)), (0, [1, 2]))
+        self.assertFalse(self.log.post(7, {"op": "defer", "by": "a", "task": 99, "until": until})[0])
+
+    def test_show_list_and_add_until(self):
+        self.assertTrue(self.log.wl(1, "a", 'add "later" --until 2027-01-16')[0])
+        self.assertEqual(self.log.state.tasks[3].until, 1800057600.0)
+        self.assertEqual(self.ready(2), [1, 2])
+        show = run_command(self.log.state, "show 3", "a", set(), now=T0 + 2)[0]
+        self.assertIn("deferred: until 2027-01-16 UTC", show)
+        listed = run_command(self.log.state, "list", "a", set(), now=T0 + 2)[0]
+        self.assertIn("(deferred until 2027-01-16 UTC)", listed)
+        self.assertNotIn("deferred", run_command(self.log.state, "list", "a", set(), now=1800057600.0)[0])
+
+    def test_old_bot_refuses_defer_and_ignores_add_until(self):
+        old = Worklog()
+        old_ops = OPS - {"defer"}  # the ops an old bot knows
+        with unittest.mock.patch("harness.worklog.OPS", old_ops):
+            self.assertTrue(old.apply(sid(T0, 1), {"op": "add", "by": "a", "title": "x", "until": T0 + 99})[0])
+            ok, text = old.apply(sid(T0, 2), {"op": "defer", "by": "a", "task": 1, "until": T0 + 99})
+        self.assertFalse(ok)
+        self.assertIn("unknown event", text)
+        self.assertEqual((old.tasks[1].status, len(old.tasks)), ("open", 1))
+
+
 class TopicMatchTests(unittest.TestCase):
     def test_keys_and_matching(self):
         from harness.worklog import Worker, topic_keys, topic_matches

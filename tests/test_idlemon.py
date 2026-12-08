@@ -350,6 +350,20 @@ class UnclaimedTests(Base):
         await self.tick(31 * MIN, update_rec={"phase": "drain", "since": T0 + 30 * MIN, "held": []})
         self.assertEqual(self.svc.delivered, [])
 
+    async def test_a_deferred_item_has_no_clock_until_its_time(self):
+        n = self.add(1)
+        self.svc.at(1 * MIN).apply({"op": "defer", "by": B, "task": n, "until": T0 + 60 * MIN})
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        await self.tick(59 * MIN)
+        self.assertEqual(self.svc.delivered, [])  # deferred: not ready
+        (o,) = idlemon.measure(self.svc.state, [], T0 + 59 * MIN, self.root)["open"]
+        self.assertFalse(o["ready"])
+        self.assertNotIn(f"#{n}", idlemon.text(idlemon.measure(self.svc.state, [], T0 + 59 * MIN, self.root)))
+        await self.tick(80 * MIN)
+        self.assertEqual(self.svc.delivered, [])  # ready since 60 min: unclaimed 20 min, under the p1 limit
+        await self.tick(91 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)
+
     async def test_a_claim_stops_the_clock(self):
         n = self.add(1)
         self.svc.findings = [coordinator.Finding(n, "busy", [])]

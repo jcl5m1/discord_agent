@@ -904,6 +904,24 @@ class DispatchTests(TwoBotBase):
         self.assertIn("wl release 1", text)
         self.assertEqual(self.a._dispatch_plan(later + 2 * svc.OFFER_GAP), [])  # it holds the claim now
 
+    async def test_deferred_item_is_not_dispatched_or_offered_until_its_time(self):
+        later = time.time() + svc.OFFER_NEW_AFTER + 1
+        until = later + 3600
+        await self.add("Later", until=time.strftime("%Y-%m-%dT%H:%M", time.gmtime(until + 60)))
+        await self.add("Now")
+        await self.a.run(["defer", "2", "--until", time.strftime("%Y-%m-%dT%H:%M", time.gmtime(until + 60))],
+                         "alice@m1")
+        await asyncio.sleep(0.3)
+        for bot in (self.a, self.b):  # every machine has the same "not before" time
+            self.assertTrue(bot.state.tasks[1].until > until and bot.state.tasks[2].until > until)
+        self.assertEqual(self.a._dispatch_plan(later), [])
+        self.a.idle_for = lambda worker: svc.OFFER_AFTER
+        self.assertEqual(self.a._offer_plan(later), [])
+        self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(until + 120)], [("alice@m1", 1)])
+        await self.a.run(["defer", "2", "--clear"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.assertEqual([t.num for t in self.b.state.ready(now=later)], [2])
+
     async def test_dispatch_respects_topic_matching(self):
         await self.add("Other project", topic="y")  # not alice's topic
         await self.a.run(["add", "No topic"], "alice@m1")  # no topic: dispatched to nobody

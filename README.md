@@ -646,9 +646,18 @@ provides it, so sessions don't each build their own.
   last check-in (or by any bot an hour later, if that one is down), and the session gets
   a message saying so. `wl status` shows an agent as stale after 30 minutes without activity,
   or while it holds a lapsed claim.
+- **"Not before" time (`wl defer`).** `wl defer N --until YYYY-MM-DD[THH:MM]` (UTC) sets a
+  time before which work item N is not ready; `wl defer N --clear` removes it, and
+  `wl add ... --until DATE` sets it when the item is made. Until that time, dispatch, offers,
+  `wl next`, the assignment-rule reports and the idle monitor skip the item; after that time it
+  is ready by itself (the idle monitor's unclaimed clock starts then). `wl show`, `wl list` and
+  the dashboard show "deferred until <date>". It is a worklog event ("defer"), so all machines
+  see it. A bot with older code refuses that event (unknown event) and ignores the "until" field
+  of `wl add`: it sees the item as ready until it updates.
 - **Open work is pulled, not left waiting.** A work item is *ready* when it is open
   and every work item it waits on (`--after`, `wl depends N --on 42,43`) is done or
-  dropped. `wl next` shows the best ready work item. Each minute, the harness looks for
+  dropped, and it has no "not before" time in the future (see below). `wl next` shows the best
+  ready work item. Each minute, the harness looks for
   its agents that are idle for 10 minutes, hold no claim, and had a user message
   in the last 2 days (`WORKLOG_OFFER_ACTIVE_DAYS`). It offers each one the best
   ready work item, preferring one whose topic matches the agent's name or folder: at

@@ -109,13 +109,13 @@ def sample(service, agents: list[dict], now: float | None = None) -> dict:
                 if rec.bot and "/" not in w and not state.is_gone(w, now, live, service.machine)]
     keys = {w: topic_keys(state.workers[w], aliases) for w in existing}
     tasks = list(state.tasks.values())
-    ready_all = state.ready()
+    ready_all = state.ready(now=now)
 
     rows = []
     for a in agents:
         w, st = a["worker"], a["state"]
         rec = state.workers.get(w)
-        mine = [t for t in state.ready(w) if rec and topic_matches(t.topic, keys.get(w) or topic_keys(rec, aliases),
+        mine = [t for t in state.ready(w, now) if rec and topic_matches(t.topic, keys.get(w) or topic_keys(rec, aliases),
                                                                    parents)]
         claims = [t.num for t in state.owned_by(w)]
         gap = max(0, int(OFFER_GAP - (now - service._offered.get(w, 0))))

@@ -16,7 +16,8 @@ MEASURE (each minute, from the bot's health loop; the result is data/idle/idlemo
   named subagents work, the extra ones count first as the named subagents with the newest worklog
   activity ("task file"), then as "(unnamed)" subagents.
 - unclaimed_s of an open work item: seconds since it was created, released or reopened, or since
-  the last work item it waits for was done (Task.open_since). A claim stops the clock.
+  the last work item it waits for was done (Task.open_since), or since its "not before" time
+  (`wl defer`; a deferred item is not ready). A claim stops the clock.
 - idle_s of a claim (claimed but idle): seconds since the last real progress on that work item
   (worklog.no_progress: a note, a new check-in that does not say it waits). When the holder holds
   only this one claim, the holder's own activity counts as progress too.
@@ -226,8 +227,11 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
         since = t.open_since or t.created
         if not waits and t.after:
             since = max([since] + [state.tasks[n].updated for n in t.after if n in state.tasks])
+        deferred = t.deferred(now)  # `wl defer`: not ready before t.until; the clock starts then
+        if t.until:
+            since = max(since, t.until)
         open_items.append({"n": t.num, "prio": t.prio, "topic": state.topic_path(t.topic) if t.topic else "",
-                           "title": t.title[:80], "ready": not waits, "since": int(since),
+                           "title": t.title[:80], "ready": not waits and not deferred, "since": int(since),
                            "unclaimed_s": now - since, "limit_s": unclaimed_limit(t.prio)})
     open_items.sort(key=lambda o: (not o["ready"], -o["unclaimed_s"]))
     working = sum(r["state"] == "working" for r in rows) + sum(s["state"] == "working" for s in subs)

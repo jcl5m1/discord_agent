@@ -188,6 +188,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(p.assign, [])
         self.assertEqual([(f.reason, f.violation) for f in p.findings], [("files", False)])
 
+    def test_deferred_item_is_not_planned_or_reported_until_its_time(self):
+        num = self.add("later")
+        self.svc.event({"op": "defer", "by": "user", "task": num, "until": self.now + 3600}, self.now - 300)
+        p = self.plan(agent("cl@m"))
+        self.assertEqual((p.assign, p.findings), ([], []))
+        self.now += 3600
+        p = self.plan(agent("cl@m"))
+        self.assertEqual([(a.worker, t.num) for a, t in p.assign], [("cl@m", num)])
+
     def test_reporter_repeats_a_finding_only_after_the_repeat_time(self):
         r = coordinator.Reporter()
         f = coordinator.Finding(5, "retries", ["cl@m"])
