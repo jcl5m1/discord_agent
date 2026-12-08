@@ -639,7 +639,9 @@ provides it, so sessions don't each build their own.
   heartbeats, check-ins that say "waits/queued/pending/starts after ...", and the same check-in
   text again are not progress. After `WORKLOG_STALL_GRACE_MIN` (default 60) more with no
   progress, the harness releases the claim. An agent that must wait blocks the work item
-  (`wl block N "waits for ..."`, `wl depends`) or releases it.
+  (`wl block N "waits for ..."`, `wl depends`) or releases it. An agent that waits on a long job
+  (a build, a rented run, an A/B unit) links the job instead (`wl link`, see the idle monitor):
+  while the job progresses, the claim is not stalled.
   An agent and its subagents are one agent: `wl done|block|release|drop|checkin N --as agent/sub-x`
   works on the parent's claim, and the parent works on its subagent's claim.
   A terminal session's lapsed claim is released too, by the bot that posted its claim or
@@ -993,7 +995,40 @@ Each minute the health loop runs the idle monitor (`harness/idlemon.py`). It wri
   the last work item it waits for was done).
 - **Idle time of a claim (claimed but idle):** since the last real progress on that work item
   (a note, a new check-in that does not say it waits). When the holder has only this one claim, its
-  own activity counts too.
+  own activity counts too. Progress of a linked job counts too (see below).
+
+**Linked jobs (`wl link`).** A subagent that waits on a long job links the job to its work item
+instead of blocking the item:
+
+```
+wl link N --unit pf-683-richmond.service    # a systemd user unit
+wl link N --job 0cd733e254a4                # a map updater job (or the absolute path of a job folder)
+wl link N --watch /abs/path/progress.txt    # a file with a stage or progress line
+wl link N                                   # list the linked jobs; wl link N --off [--unit U] removes
+```
+
+The link is a worklog event ("link"; `wl show N` lists it). It records the machine: the idle
+monitor of that machine polls the job each minute (`harness/linkjobs.py`; state in
+`data/idle/linkjobs.json`) while the work item is claimed:
+
+- unit: `systemctl --user show` (active state, sub-state, result) and the unit's newest journal line;
+- job: the map updater's state files under `IDLEMON_JOB_DIRS` (default `~/pf_mapper/jobs`):
+  `job.json` state, the `work/.done-<stage>` files, and the size and last line of `log.txt`;
+- watch: the file's size and last line (a new mtime alone is not progress).
+
+A unit whose program writes its log to a file (not to the journal) shows no journal activity: link
+that file (`--watch`) or the map updater job (`--job`) too.
+
+A change is progress. While a linked job runs and changed less than its stall limit ago, the claim
+is not idle (also for the worklog's `WORKLOG_STALL_HOURS` check). A running job with no change for
+its limit (`IDLEMON_LINK_STALL_UNIT_MIN` 30, `IDLEMON_LINK_STALL_JOB_MIN` 60,
+`IDLEMON_LINK_STALL_WATCH_MIN` 30) is stalled: the idle monitor flags it once (per last change)
+with the job's own evidence: a note on the work item, a message to the agent, and an alert. The
+claim's idle clock then runs from the job's last change, so the normal prompt and release follow.
+A job that ends (unit inactive, failed or gone; job state not running or queued, and its log quiet
+for 10 min) gets one message
+to the agent, and the claim's idle clock starts then. `wl agents` lists the linked jobs. A bot with
+older code refuses the "link" event.
 
 Limits and actions (environment values; 0 turns one off):
 
@@ -1006,6 +1041,7 @@ Limits and actions (environment values; 0 turns one off):
 | `IDLEMON_ESCALATE_MIN` | 60 | Still unclaimed after that message: the health agent gets it. It gets it at once when no agent can take it (dispatch retries used up, every agent passed, its agents are dormant, the machine limit). For a capacity cause (its agents are busy or have their dispatches in flight) see the next row. |
 | `IDLEMON_CAPACITY_REMIND_X` / `IDLEMON_CAPACITY_ESCALATE_X` | 4 / 8 | A capacity wait is back-pressure, not a failure (#834). While the agents of its topic show progress (an agent or subagent works, or a claim was made or finished in `IDLEMON_ESCALATE_MIN`), nothing more is sent until the item is unclaimed 4x its limit. Then (or at once when they show no progress) the owning agent gets one reminder. Only at 8x its limit does the health agent get it, with a review item. 0 turns that step off. |
 | `IDLEMON_UPDATE_MAX_MIN` | 75 | A pending harness update, or a message held for it, is older: an alert, and the update is dropped (as `/update cancel`), so the held mail goes out. The drain's own limit is `UPDATE_DRAIN_MAX_MIN` (60); this is the backstop. |
+| `IDLEMON_LINK_STALL_UNIT_MIN` / `JOB` / `WATCH` | 30 / 60 / 30 | A linked job (`wl link`) of a claim runs with no change: one flag with its evidence (see above). |
 | `IDLEMON_REVIEW_TOPIC` / `IDLEMON_REVIEW_NOTE_MIN` | harness / 60 | See below. |
 
 No message goes out for the states that end by themselves (offered to another agent, file

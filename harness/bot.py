@@ -555,8 +555,10 @@ at all times to answer the user, other agents and worklog messages:
   plan, run one quick command, check and merge a subagent's result.
 - Give each subagent a full brief: the goal, the files, what is known, how to
   test, its worklog name (`--as <you>/sub-N`) and the writing-style rule below.
-  The subagent writes its report in that style. Start independent work in
-  parallel; two subagents never edit the same files at the same time.
+  The subagent writes its report in that style. Tell it to link each long job
+  it waits on (`wl link <id> --unit|--job|--watch`) instead of blocking the
+  item. Start independent work in parallel; two subagents never edit the same
+  files at the same time.
 - After you start subagents, end the turn with one short line on what runs.
   When one finishes, check its result, then report or start the next step.
 - If your CLI cannot run subagents in the background, keep each turn short:
@@ -634,6 +636,9 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   and ready: give it a date (`wl add ... --until DATE`, `wl defer <id> --until
   DATE`) or `wl depends` on the work item for that event. If that event has no
   work item, add one.
+  If a work item waits on a long job (a build, a rented run, an A/B unit), link
+  the job instead of blocking the item: `wl link <id> --unit UNIT`, `--job ID`
+  or `--watch /abs/file`. Its progress then keeps your claim active.
 - Shared resources (the GPU, a repo during a rebase, a service restart):
   `wl lease <name> --ttl 3600 --why "..."`, then `wl unlease <name>`.
 - Messages: `wl send <worker|all> "text" [--task <id>]`. The harness delivers
@@ -656,7 +661,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 23
+BRIEF_VERSION = 24
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

@@ -367,6 +367,14 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("`wl defer <id> --until DATE`", brief)
         self.assertIn("If that event has no work item, add one.", brief)
 
+    def test_brief_says_link_long_jobs_instead_of_blocking(self):
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 24)
+        brief = " ".join(bot._HARNESS_BRIEF.split())
+        self.assertIn("Tell it to link each long job it waits on (`wl link <id> --unit|--job|--watch`) "
+                      "instead of blocking the item.", brief)
+        wl = " ".join(bot._WORKLOG_BRIEF.format(worker="w").split())
+        self.assertIn("link the job instead of blocking the item: `wl link <id> --unit UNIT`", wl)
+
     def test_brief_style_rule_covers_subagents_and_short_output(self):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 20)
         brief = " ".join(bot._HARNESS_BRIEF.split())

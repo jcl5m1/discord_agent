@@ -1,0 +1,271 @@
+"""Linked jobs: a long job (a systemd user unit, a map updater job, a watched file) linked to a work item
+(`wl link N --unit U | --job ID | --watch FILE`, worklog Task.links). Placeframe #828.
+
+A subagent that waits on a long job (a map build, a rented run, an A/B unit) links the job to its work
+item instead of blocking it. Each minute the idle monitor polls the linked jobs of the claimed work items
+on this machine:
+- unit: `systemctl --user show` (ActiveState, SubState, Result) and the unit's newest journal line
+  (its cursor). A new journal line or a new state is a change.
+- job: the map updater's state files (<IDLEMON_JOB_DIRS>/<id>/job.json "state", work/.done-<stage>,
+  the size and last line of log.txt). A new state, a new done stage or new log output is a change.
+- watch: the size and the last line of the file (a stage or progress line). A new last line or a new
+  size is a change; only a new mtime is not (a "touch" is not progress).
+
+A change is progress on the claim: while a linked job runs and changed less than its stall limit ago
+(IDLEMON_LINK_STALL_<KIND>_MIN), the claim is not idle (idlemon.measure and the worklog's stalled-claims
+check read progress()). A running job with no change for its limit is stalled: the idle monitor flags it
+ONCE (per last change) with the job's own evidence. A job that ends (unit inactive or failed, job state
+done or failed) is a change too; the agent gets one message, and the claim's idle clock starts then.
+Only the state files and the newest log/journal line are read.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+from . import config
+
+DIR: Path = config.DATA_DIR / "idle"
+STATE = "linkjobs.json"
+FRESH = 10 * 60  # progress() uses the poll state while it is this new
+TAIL = 4096  # bytes read at the end of a log or watched file
+KINDS = ("unit", "job", "watch")
+RUNNING_JOB = {"running", "queued"}  # other map updater job states have ended
+LOG_QUIET = 10 * 60  # seconds: a job not running or queued whose log.txt changed this recently still runs
+UNIT_RE = re.compile(r"^[\w@.:\\-]+$")
+JOB_RE = re.compile(r"^[\w.-]+$")
+
+
+def stall_limit(kind: str) -> float:
+    """Seconds a running linked job of this kind may show no change before it is stalled (0: never)."""
+    minutes = {"unit": config.IDLEMON_LINK_STALL_UNIT_MIN, "job": config.IDLEMON_LINK_STALL_JOB_MIN,
+               "watch": config.IDLEMON_LINK_STALL_WATCH_MIN}.get(kind, 0)
+    return max(0.0, float(minutes) * 60)
+
+
+def key(num: int, link: dict) -> str:
+    return f"{num}|{link.get('kind')}|{link.get('target')}"
+
+
+def _last_line(path: Path) -> tuple[int, str]:
+    """(size, last non-empty line) of a file; (-1, "") when it cannot be read."""
+    try:
+        with path.open("rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - TAIL))
+            tail = f.read().decode(errors="replace")
+    except OSError:
+        return -1, ""
+    lines = [x.strip() for x in tail.replace("\r", "\n").splitlines() if x.strip()]
+    return size, (lines[-1][:300] if lines else "")
+
+
+def _ago(t: float, now: float) -> str:
+    from .idlemon import fmt_s  # local import: idlemon imports this module
+    return f"{fmt_s(now - t)} ago"
+
+
+def _run(argv: list[str]) -> str:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def probe_unit(unit: str, now: float, run=_run) -> dict:
+    props = {}
+    for line in run(["systemctl", "--user", "show", unit, "--no-pager",
+                     "-p", "LoadState,ActiveState,SubState,Result"]).splitlines():
+        k, _, v = line.partition("=")
+        props[k.strip()] = v.strip()
+    journal = {}
+    out = run(["journalctl", "--user", "-u", unit, "-n", "1", "-o", "json", "--no-pager", "-q"]).strip()
+    if out:
+        try:
+            journal = json.loads(out.splitlines()[-1])
+        except ValueError:
+            journal = {}
+    load, active, sub = props.get("LoadState", ""), props.get("ActiveState", ""), props.get("SubState", "")
+    state = f"{active or '?'} ({sub or '?'})"
+    if load == "not-found" or not props:
+        state = "gone (the unit is not loaded: it ended)"
+    ended = not props or load == "not-found" or active in ("inactive", "failed")
+    if ended and props.get("Result") and props["Result"] != "success":
+        state += f", result {props['Result']}"
+    msg = journal.get("MESSAGE")
+    if isinstance(msg, list):  # journald gives binary messages as a list of bytes
+        msg = bytes(x for x in msg if isinstance(x, int)).decode(errors="replace")
+    at = float(journal.get("__REALTIME_TIMESTAMP") or 0) / 1e6
+    last = f"; last journal line {_ago(at, now)}: {str(msg or '').strip()[:200]}" if journal else "; no journal lines"
+    return {"fp": f"{state}|{journal.get('__CURSOR', '')}", "ended": ended, "stage": state,
+            "evidence": f"unit {unit}: {state}{last}"}
+
+
+def find_job(target: str) -> Path | None:
+    if target.startswith("/"):
+        p = Path(target)
+        return p if (p / "job.json").exists() else None
+    for d in config.IDLEMON_JOB_DIRS:
+        p = Path(os.path.expanduser(d)) / target
+        if (p / "job.json").exists():
+            return p
+    return None
+
+
+def probe_job(target: str, now: float) -> dict:
+    d = find_job(target)
+    if d is None:
+        where = ", ".join(config.IDLEMON_JOB_DIRS) or "(IDLEMON_JOB_DIRS is empty)"
+        return {"fp": "missing", "ended": False, "stage": "not found",
+                "evidence": f"job {target}: no job.json in {where}"}
+    try:
+        state = str(json.loads((d / "job.json").read_text()).get("state") or "?")
+    except (OSError, ValueError):
+        state = "?"
+    done = sorted(p.name[len(".done-"):] for p in (d / "work").glob(".done-*")) if (d / "work").is_dir() else []
+    size, line = _last_line(d / "log.txt")
+    try:
+        log_at = (d / "log.txt").stat().st_mtime
+    except OSError:
+        log_at = 0.0
+    done_at = {}
+    for s in done:
+        try:
+            done_at[s] = (d / "work" / f".done-{s}").stat().st_mtime
+        except OSError:
+            done_at[s] = 0.0
+    last_stage = max(done, key=lambda s: done_at[s]) if done else ""
+    stage = f"{state}, {len(done)} stage(s) done" + (f" (last: {last_stage})" if last_stage else "")
+    log = f"; log {_ago(log_at, now)}: {line[:200]}" if log_at else "; no log.txt"
+    # A manual run in the job folder (a rerun of a failed job) writes log.txt while job.json still says "failed":
+    # the job has ended only when its log is quiet too.
+    ended = state not in RUNNING_JOB and state != "?" and now - log_at >= LOG_QUIET
+    return {"fp": f"{state}|{','.join(done)}|{size}", "ended": ended,
+            "stage": stage, "evidence": f"job {d.name}: {stage}{log}"}
+
+
+def probe_watch(target: str, now: float) -> dict:
+    p = Path(os.path.expanduser(target))
+    size, line = _last_line(p)
+    if size < 0:
+        return {"fp": "missing", "ended": False, "stage": "missing", "evidence": f"file {target}: missing"}
+    try:
+        at = p.stat().st_mtime
+    except OSError:
+        at = 0.0
+    return {"fp": f"{size}|{line}", "ended": False, "stage": line[:120],
+            "evidence": f"file {target}: changed {_ago(at, now)}, {size} bytes; last line: {line[:200]}"}
+
+
+def probe(link: dict, now: float, run=_run) -> dict:
+    kind, target = link.get("kind"), str(link.get("target", ""))
+    if kind == "unit":
+        return probe_unit(target, now, run)
+    if kind == "job":
+        return probe_job(target, now)
+    return probe_watch(target, now)
+
+
+class Poller:
+    """The poll state of the linked jobs (data/idle/linkjobs.json). tick() is the idle monitor's."""
+
+    def __init__(self, d: Path | None = None, run=_run):
+        self.dir = d or DIR
+        self.run = run
+        try:
+            s = json.loads((self.dir / STATE).read_text())
+        except (OSError, ValueError):
+            s = {}
+        self.jobs: dict[str, dict] = s.get("jobs", {})
+
+    def tick(self, state, machine: str, now: float) -> list[dict]:
+        """Poll the linked jobs of the claimed work items on this machine. Returns the events to act on:
+        {"kind": "stalled" | "ended", "task": N, "link": {...}, "rec": {...}} (each one only once)."""
+        events, live = [], set()
+        for t in sorted(state.tasks.values(), key=lambda t: t.num):
+            if t.status != "claimed":
+                continue
+            for link in t.links:
+                if link.get("machine") and machine and link["machine"] != machine:
+                    continue  # the machine that runs the job polls it
+                k = key(t.num, link)
+                live.add(k)
+                try:
+                    p = probe(link, now, self.run)
+                except Exception as e:  # noqa: BLE001  a probe must not stop the idle monitor
+                    p = {"fp": "error", "ended": False, "stage": "error", "evidence": f"probe failed: {e}"}
+                rec = self.jobs.get(k)
+                if rec is None:  # first seen: the link itself is the start
+                    rec = self.jobs[k] = {"task": t.num, "kind": link["kind"], "target": link["target"],
+                                          "fp": p["fp"], "changed": now, "flagged": 0.0, "told_end": False}
+                elif rec["fp"] != p["fp"]:
+                    rec["fp"], rec["changed"] = p["fp"], now
+                rec.update(seen=now, ended=p["ended"], stage=p["stage"], evidence=p["evidence"],
+                           owner=t.owner)
+                limit = stall_limit(link["kind"])
+                if p["ended"]:
+                    rec["stalled"] = False
+                    if not rec.get("told_end"):
+                        events.append({"kind": "ended", "task": t.num, "link": link, "rec": rec})
+                else:
+                    rec["told_end"] = False
+                    rec["stalled"] = bool(limit) and now - rec["changed"] >= limit
+                    if rec["stalled"] and rec.get("flagged") != rec["changed"]:
+                        events.append({"kind": "stalled", "task": t.num, "link": link, "rec": rec})
+        self.jobs = {k: v for k, v in self.jobs.items() if k in live}
+        return events
+
+    def mark(self, event: dict) -> None:
+        """The event was sent: do not send it again."""
+        rec = event["rec"]
+        if event["kind"] == "ended":
+            rec["told_end"] = True
+        else:
+            rec["flagged"] = rec["changed"]
+
+    def save(self, now: float) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.dir / (STATE + ".tmp")
+        tmp.write_text(json.dumps({"t": now, "jobs": self.jobs}))
+        tmp.replace(self.dir / STATE)
+
+
+def claim_progress(jobs: dict[str, dict], now: float) -> dict[int, float]:
+    """Per work item: the time of the last progress of its linked jobs. A running job that changed less than
+    its stall limit ago counts as progress now (it works); else its last change counts."""
+    out: dict[int, float] = {}
+    for rec in jobs.values():
+        at = rec.get("changed", 0.0)
+        if not rec.get("ended") and not rec.get("stalled") and stall_limit(rec.get("kind", "")):
+            at = now
+        out[rec["task"]] = max(out.get(rec["task"], 0.0), at)
+    return out
+
+
+def progress(now: float | None = None, d: Path | None = None) -> dict[int, float]:
+    """claim_progress() from the last poll (data/idle/linkjobs.json) while it is fresh; else {}."""
+    now = time.time() if now is None else now
+    try:
+        s = json.loads(((d or DIR) / STATE).read_text())
+    except (OSError, ValueError):
+        return {}
+    if now - s.get("t", 0) > FRESH:
+        return {}
+    return claim_progress(s.get("jobs", {}), now)
+
+
+def by_task(d: Path | None = None) -> dict[int, list[dict]]:
+    """The linked jobs of the last poll, per work item (for `wl agents`)."""
+    try:
+        jobs = json.loads(((d or DIR) / STATE).read_text()).get("jobs", {})
+    except (OSError, ValueError):
+        return {}
+    out: dict[int, list[dict]] = {}
+    for rec in jobs.values():
+        out.setdefault(rec["task"], []).append(rec)
+    return out

@@ -41,7 +41,7 @@ from typing import Awaitable, Callable
 import discord
 from aiohttp import web
 
-from . import config, coordinator, feed, idlemon, tokenuse, worklog_dashboard
+from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
 from .worklog import (CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
                       Worklog, decode, encode, fmt_time, no_progress, run_command, split_event, topic_keys,
                       topic_matches)
@@ -737,6 +737,7 @@ class WorklogService:
             return
         grace = config.WORKLOG_STALL_GRACE_MIN * 60
         mine = self.my_workers()
+        jobs = linkjobs.progress(now)
         prompts: dict[str, list[str]] = {}
         notes: list[str] = []
         live: set[tuple[int, str, int]] = set()
@@ -750,6 +751,8 @@ class WorklogService:
             age, kind = no_progress(task, now)
             if not kind or age < limit:
                 continue
+            if now - jobs.get(task.num, 0) < limit:
+                continue  # a linked job (`wl link`) progressed: the claim is not stalled
             key = (task.num, owner, int(now - age))
             live.add(key)
             hours = f"{age / 3600:.1f} h"

@@ -1,0 +1,187 @@
+"""harness/linkjobs.py and `wl link`: a long job linked to a work item; its progress is progress on the claim,
+a stalled job is flagged once with its evidence (placeframe #828)."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness import config, idlemon, linkjobs
+from harness.worklog import CommandError, Worklog, run_command
+from tests.test_idlemon import MIN, T0, A, Base, agent_row
+
+
+class LinkCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.state = Worklog()
+        self.seq = 0
+        self.apply({"op": "add", "by": A, "title": "Build"})
+
+    def apply(self, ev):
+        self.seq += 1
+        return self.state.apply(((int(T0 * 1000) - 1420070400000) << 22) | self.seq, ev)
+
+    def wl(self, line):
+        return run_command(self.state, line, A, set(), machine="m")
+
+    def test_link_unit_job_watch_list_and_off(self):
+        _, ev, _ = self.wl("link 1 --unit pf-683-richmond.service")
+        self.assertEqual(ev, {"op": "link", "by": A, "task": 1, "kind": "unit", "target": "pf-683-richmond.service",
+                              "machine": "m"})
+        self.assertEqual(self.apply(ev), (True, "#1: linked unit pf-683-richmond.service"))
+        self.apply(self.wl("link 1 --job 0cd733e254a4")[1])
+        self.apply(self.wl("link 1 --watch /tmp/x/progress.txt")[1])
+        self.apply(self.wl("link 1 --job 0cd733e254a4")[1])  # the same link again: no copy
+        self.assertEqual([x["kind"] for x in self.state.tasks[1].links], ["unit", "watch", "job"])
+        text = self.wl("link 1")[0]
+        self.assertIn("#1 unit pf-683-richmond.service on m", text)
+        self.assertIn("linked: unit pf-683-richmond.service on m; ", self.wl("show 1")[0])
+        ok, out = self.apply(self.wl("link 1 --off --watch /tmp/x/progress.txt")[1])
+        self.assertTrue(ok, out)
+        self.assertEqual(len(self.state.tasks[1].links), 2)
+        self.assertTrue(self.apply(self.wl("link 1 --off")[1])[0])
+        self.assertEqual(self.state.tasks[1].links, [])
+        self.assertFalse(self.apply(self.wl("link 1 --off")[1])[0])  # nothing to remove
+
+    def test_link_checks(self):
+        for line in ("link 1 --watch rel/path.txt", "link 1 --unit 'a b'", "link 1 --job '../x'",
+                     "link 1 --unit u --job j"):
+            with self.assertRaises(CommandError, msg=line):
+                self.wl(line)
+        self.assertFalse(self.apply({"op": "link", "by": A, "task": 1, "kind": "cron", "target": "x"})[0])
+        self.assertFalse(self.apply({"op": "link", "by": A, "task": 9, "kind": "unit", "target": "x"})[0])
+        self.assertIn("wl link N", run_command(self.state, "help", A, set())[0])
+
+    def test_link_is_not_progress_by_itself(self):
+        from harness.worklog import no_progress
+        self.apply({"op": "claim", "by": A, "task": 1})
+        self.apply(self.wl("link 1 --unit u")[1])
+        self.assertEqual(no_progress(self.state.tasks[1], T0 + 30 * MIN)[0], 30 * MIN)
+
+
+class ProbeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def test_job_state_files(self):
+        job = self.dir / "jobs" / "abc123"
+        (job / "work").mkdir(parents=True)
+        (job / "job.json").write_text(json.dumps({"state": "running"}))
+        (job / "log.txt").write_text("stitch\n  server: extracting_features 10/90\n")
+        (job / "work" / ".done-stitch").touch()
+        with mock.patch.object(config, "IDLEMON_JOB_DIRS", [str(self.dir / "jobs")]):
+            p = linkjobs.probe_job("abc123", T0)
+            self.assertFalse(p["ended"])
+            self.assertIn("running, 1 stage(s) done (last: stitch)", p["evidence"])
+            self.assertIn("extracting_features 10/90", p["evidence"])
+            (job / "work" / ".done-views").touch()
+            self.assertNotEqual(linkjobs.probe_job("abc123", T0)["fp"], p["fp"])
+            (job / "job.json").write_text(json.dumps({"state": "failed"}))
+            os.utime(job / "log.txt", (T0 - 60, T0 - 60))
+            self.assertFalse(linkjobs.probe_job("abc123", T0)["ended"])  # a manual rerun writes its log
+            os.utime(job / "log.txt", (T0 - 3600, T0 - 3600))
+            self.assertTrue(linkjobs.probe_job(str(job), T0)["ended"])  # an absolute job folder works too
+            self.assertEqual(linkjobs.probe_job("nope", T0)["fp"], "missing")
+
+    def test_watch_touch_is_not_progress(self):
+        f = self.dir / "progress.txt"
+        f.write_text("stage 1/3\n")
+        a = linkjobs.probe_watch(str(f), T0)
+        os.utime(f, (T0 + 60, T0 + 60))
+        self.assertEqual(linkjobs.probe_watch(str(f), T0)["fp"], a["fp"])
+        f.write_text("stage 1/3\nstage 2/3\n")
+        b = linkjobs.probe_watch(str(f), T0)
+        self.assertNotEqual(b["fp"], a["fp"])
+        self.assertIn("last line: stage 2/3", b["evidence"])
+
+    def test_unit(self):
+        def run(argv):
+            if argv[0] == "systemctl":
+                return "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n"
+            return json.dumps({"__CURSOR": "c1", "__REALTIME_TIMESTAMP": str(int((T0 - 120) * 1e6)),
+                               "MESSAGE": "reconstructing 40%"})
+        p = linkjobs.probe_unit("pf-x.service", T0, run)
+        self.assertFalse(p["ended"])
+        self.assertIn("unit pf-x.service: active (running); last journal line 2m ago: reconstructing 40%",
+                      p["evidence"])
+        gone = linkjobs.probe_unit("pf-x.service", T0, lambda argv: "LoadState=not-found\nActiveState=inactive\n"
+                                   if argv[0] == "systemctl" else "")
+        self.assertTrue(gone["ended"])
+
+
+class MonitorTests(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(config, "IDLEMON_LINK_STALL_WATCH_MIN", 30)
+        p.start()
+        self.addCleanup(p.stop)
+        self.file = self.dir / "progress.txt"
+        self.file.write_text("stage 1\n")
+        self.svc.at(0).apply({"op": "add", "by": A, "title": "Long build", "topic": "app"})
+        self.svc.at(0).apply({"op": "claim", "by": f"{A}/sub-1", "task": 1, "text": "start"})
+        self.svc.at(0).apply({"op": "link", "by": f"{A}/sub-1", "task": 1, "kind": "watch",
+                              "target": str(self.file), "machine": "m"})
+
+    def claim(self, t):
+        snap = json.loads((self.dir / "idle" / idlemon.SNAPSHOT).read_text())
+        return next(c for c in snap["claims"] if c["n"] == 1)
+
+    async def test_progress_keeps_the_claim_active_and_a_stall_is_flagged_once(self):
+        agents = [agent_row(A, "idle", 0)]
+        for k in range(1, 9):  # 80 min: the file gets a new line each 10 min
+            self.file.write_text("".join(f"stage {i}\n" for i in range(k + 1)))
+            await self.tick(k * 10 * MIN, agents)
+            self.assertEqual(self.claim(k)["idle_s"], 0)
+        self.assertEqual([d for d in self.svc.delivered if "#1" in d[1]], [])  # no idle-claim prompt
+        self.assertEqual(linkjobs.progress(self.svc.now, self.dir / "idle"), {1: self.svc.now})
+        self.assertIn("Linked jobs", idlemon.text(json.loads((self.dir / "idle" / idlemon.SNAPSHOT).read_text())))
+        # No change for 30 min: stalled; flagged once with the file's evidence.
+        alerts = []
+        for m in range(81, 115):
+            alerts += await self.tick(m * MIN, agents)
+        flags = [d for d in self.svc.delivered if "linked job stalled" in d[1]]
+        self.assertEqual(len(flags), 1)
+        self.assertEqual(flags[0][0], A)
+        self.assertIn("last line: stage 8", flags[0][1])
+        self.assertEqual(sum("is stalled" in a for a in alerts), 1)
+        notes = [n for n in self.svc.state.tasks[1].notes if "is stalled" in n[2]]
+        self.assertEqual(len(notes), 1)
+        self.assertIn("last line: stage 8", notes[0][2])
+        # The claim's idle clock runs from the last change (80 min).
+        self.assertEqual(round(self.claim(0)["idle_s"] / MIN), 114 - 80)
+        # New progress, then a second stall: a second flag.
+        self.file.write_text("stage 9\n")
+        await self.tick(115 * MIN, agents)
+        self.assertEqual(self.claim(0)["idle_s"], 0)
+        for m in range(116, 150):
+            await self.tick(m * MIN, agents)
+        self.assertEqual(len([d for d in self.svc.delivered if "linked job stalled" in d[1]]), 2)
+
+    async def test_ended_job_is_told_once(self):
+        self.svc.at(0).apply({"op": "link", "by": A, "task": 1, "kind": "unit", "target": "pf-x.service",
+                              "machine": "m"})
+        state = {"s": "active"}
+        self.monitor.poller.run = lambda argv: (f"LoadState=loaded\nActiveState={state['s']}\nSubState=x\n"
+                                                if argv[0] == "systemctl" else "")
+        await self.tick(1 * MIN)
+        state["s"] = "failed"
+        for m in range(2, 6):
+            await self.tick(m * MIN)
+        ended = [d for d in self.svc.delivered if "linked job ended" in d[1]]
+        self.assertEqual(len(ended), 1)
+        self.assertIn("unit pf-x.service: failed", ended[0][1])
+
+    async def test_other_machine_does_not_poll(self):
+        self.svc.machine = "other"
+        await self.tick(1 * MIN)
+        self.assertEqual(self.monitor.poller.jobs, {})
+
+
+if __name__ == "__main__":
+    unittest.main()

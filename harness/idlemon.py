@@ -20,7 +20,9 @@ MEASURE (each minute, from the bot's health loop; the result is data/idle/idlemo
   (`wl defer`; a deferred item is not ready). A claim stops the clock.
 - idle_s of a claim (claimed but idle): seconds since the last real progress on that work item
   (worklog.no_progress: a note, a new check-in that does not say it waits). When the holder holds
-  only this one claim, the holder's own activity counts as progress too.
+  only this one claim, the holder's own activity counts as progress too. A linked job of the work item
+  (`wl link N --unit U | --job ID | --watch FILE`, harness/linkjobs.py) that runs and changed less than
+  its stall limit ago is progress now; a linked job that ended or stalled counts from its last change.
 
 ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
 1. A claim of this bot's agent (or its subagent) idle for IDLEMON_CLAIM_IDLE_MIN: one prompt to the
@@ -46,6 +48,9 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
 3. A pending harness update, or a held message, older than IDLEMON_UPDATE_MAX_MIN (the drain's own
    time limit has failed): an alert, and the update is dropped (as /update cancel), so the held
    messages go out and work starts again.
+4. A linked job of a claim of this bot's agents (polled each minute on the machine that runs it) that
+   shows no change for IDLEMON_LINK_STALL_<KIND>_MIN: one flag with the job's own evidence (a note on
+   the work item, a message to the agent, an alert). A linked job that ends: one message to the agent.
 Each prompt respects the worklog's WAKE_LIMIT (it waits for the next minute when the limit is used).
 
 REVIEW: each final action (a release, an escalation, a dropped update) is an event of a cause pattern
@@ -61,6 +66,7 @@ the health agent as a prompt (one per cause, through the worklog report).
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -68,7 +74,7 @@ import re
 import time
 from pathlib import Path
 
-from . import config
+from . import config, linkjobs
 from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, no_progress,  # noqa: F401
                       topic_keys, topic_matches)
 
@@ -173,10 +179,19 @@ def _current(claims: list) -> int | None:
     return max(claims, key=lambda t: (t.claimed_at, t.num)).num if claims else None
 
 
-def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_ROOT) -> dict:
+def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_ROOT,
+            jobs: dict[str, dict] | None = None) -> dict:
     """The snapshot. agents: this bot's agents, each {"worker", "state" (coordinator state), "idle"
     (coordinator idle seconds or None), "last_event" (provider output of a foreground turn),
-    "turn_end", "session", "bg_ok"}."""
+    "turn_end", "session", "bg_ok"}. jobs: the linked jobs' poll state (linkjobs.Poller.jobs)."""
+    jobs = jobs or {}
+    job_progress = linkjobs.claim_progress(jobs, now)
+    job_rows: dict[int, list[dict]] = {}
+    for rec in jobs.values():
+        job_rows.setdefault(rec["task"], []).append(
+            {"kind": rec.get("kind"), "target": rec.get("target"), "changed": int(rec.get("changed", 0)),
+             "state": "ended" if rec.get("ended") else "stalled" if rec.get("stalled") else "running",
+             "stage": str(rec.get("stage", ""))[:120]})
     working_s = config.IDLEMON_WORKING_S
     owned: dict[str, list] = {}
     for t in state.tasks.values():
@@ -238,6 +253,8 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
     for t in sorted((t for t in state.tasks.values() if t.status == "claimed"), key=lambda t: t.num):
         age, kind = no_progress(t, now)
         since = now - age
+        if job_progress.get(t.num, 0) > since:  # a linked job progressed
+            since, kind = job_progress[t.num], ""
         holder = t.owner
         base = holder.split("/")[0]
         if len(owned.get(holder, [])) == 1:  # the holder's own activity is progress on its only claim
@@ -250,7 +267,8 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
                 if row and row["idle_s"] is not None and row["raw"] == "busy":
                     since = max(since, now - row["idle_s"])
         claims.append({"n": t.num, "owner": holder, "agent": base, "mine": base in mine, "prio": t.prio,
-                       "idle_s": now - since, "since": int(since), "kind": kind, "title": t.title[:80]})
+                       "idle_s": now - since, "since": int(since), "kind": kind, "title": t.title[:80],
+                       "jobs": job_rows.get(t.num, [])})
 
     open_items = []
     for t in state.tasks.values():
@@ -309,6 +327,13 @@ def text(snap: dict, items: int = 15) -> str:
         for c in sorted(idle_claims, key=lambda c: -c["idle_s"])[:items]:
             lines.append(f"  #{c['n']:<4} p{c['prio']} {c['owner']:<44} idle {fmt_s(c['idle_s']):>6}"
                          + (f" ({c['kind']} only)" if c["kind"] else ""))
+    linked = [c for c in snap["claims"] if c.get("jobs")]
+    if linked:
+        lines.append("Linked jobs (`wl link`):")
+        for c in linked:
+            for j in c["jobs"]:
+                lines.append(f"  #{c['n']:<4} {j['kind']} {j['target']}: {j['state']}, changed "
+                             f"{fmt_s(snap['t'] - j['changed'])} ago; {j['stage']}")
     ready = [o for o in snap["open"] if o["ready"]]
     if ready:
         lines.append("Open work items, unclaimed longest first:")
@@ -349,7 +374,16 @@ def view(state: Worklog, now: float | None = None, d: Path | None = None, root: 
         rec = state.workers.get(a.get("w", ""))
         agents.append({"worker": a.get("w", ""), "state": a.get("s", "idle"), "idle": a.get("idle"),
                        "session": rec.session if rec else "", "bg_ok": True})
-    return measure(state, [a for a in agents if a["worker"]], now, root)
+    return measure(state, [a for a in agents if a["worker"]], now, root, _fresh_jobs(d, now))
+
+
+def _fresh_jobs(d: Path, now: float) -> dict:
+    """The linked jobs' last poll state while it is fresh (linkjobs.FRESH)."""
+    try:
+        s = json.loads((d / linkjobs.STATE).read_text())
+    except (OSError, ValueError):
+        return {}
+    return s.get("jobs", {}) if now - s.get("t", 0) <= linkjobs.FRESH else {}
 
 
 # ------------------------------------------------------------------ act
@@ -370,6 +404,7 @@ class Monitor:
         self.reviews: dict[str, dict] = s.get("reviews", {})  # pattern -> {"num", "noted", "pending": []}
         self.held: float = float(s.get("held", 0.0))  # the last tick while a harness update was pending
         self.events: list[tuple[str, str]] = []  # this tick: (pattern, event text)
+        self.poller = linkjobs.Poller(self.dir)
 
     def _load(self) -> dict:
         try:
@@ -392,16 +427,24 @@ class Monitor:
         cancel_update(why): drops the pending update (bot._cancel_queued_update). update_rec: the pending
         update record (update_queue.active())."""
         now = time.time() if now is None else now
-        snap = measure(service.state, agents, now, self.root)
+        try:
+            job_events = await asyncio.to_thread(self.poller.tick, service.state, service.machine, now)
+        except Exception:
+            log.exception("idle monitor: linked jobs poll failed")
+            job_events = []
+        snap = measure(service.state, agents, now, self.root, self.poller.jobs)
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / (SNAPSHOT + ".tmp")
         tmp.write_text(json.dumps(snap))
         tmp.replace(self.dir / SNAPSHOT)
         if not config.IDLEMON:
+            self.poller.save(now)
             return []
         self.events = []
         alerts: list[str] = []
         escalations: list[str] = []
+        await self._linked(service, job_events, now, alerts)
+        self.poller.save(now)
         await self._claims(service, snap, now, alerts)
         holding = update_rec is not None
         if holding:
@@ -478,6 +521,44 @@ class Monitor:
                 "again:\n" + "\n".join(f"- {w}" for w in items)
                 + "\nClaim one again only when you (or a subagent) work on it now."))
         self.prompted = {k: v for k, v in self.prompted.items() if k in live}
+
+    # 4. Linked jobs that stall or end
+    async def _linked(self, service, events: list[dict], now: float, alerts: list[str]) -> None:
+        mine = service.my_workers()
+        for e in events:
+            task = service.state.tasks.get(e["task"])
+            if task is None or task.status != "claimed":
+                continue
+            rec, link = e["rec"], e["link"]
+            agent = task.owner.split("/")[0]
+            if agent not in mine and not link.get("machine"):
+                self.poller.mark(e)  # a link with no machine: the bot of the claim's agent acts
+                continue
+            what = f"{link['kind']} {link['target']}"
+            if e["kind"] == "stalled":
+                head = (f"linked job {what} is stalled: no change for {fmt_s(now - rec['changed'])} "
+                        f"(limit {fmt_s(linkjobs.stall_limit(link['kind']))})")
+                tell = (f"[Idle monitor: linked job stalled] #{task.num} ({task.owner}): {head}.\n"
+                        f"Evidence: {rec['evidence']}\n"
+                        "Check the job now: fix or restart it and write a note (wl note N \"...\"), or remove the "
+                        f"link (wl link {task.num} --off --{link['kind']} {link['target']}) and release or block the "
+                        "work item. The claim's idle clock runs from the job's last change.")
+            else:
+                head = f"linked job {what} ended"
+                tell = (f"[Idle monitor: linked job ended] #{task.num} ({task.owner}): {head}.\n"
+                        f"Evidence: {rec['evidence']}\n"
+                        "Continue the work item now (check the result, write a note), or release it. The claim's "
+                        "idle clock runs from now.")
+            if agent in mine:
+                if not service._may_wake(agent):
+                    continue  # WAKE_LIMIT: try again next minute
+                await service.deliver(agent, "harness", tell)
+            if e["kind"] == "stalled":
+                await service.post({"op": "note", "by": f"harness@{service.machine}", "task": task.num,
+                                    "harness": True, "text": f"[idle monitor] {head}. Evidence: {rec['evidence']}"})
+                alerts.append(f"#{task.num} ({task.owner}): {head}. {rec['evidence'][:300]}")
+                log.warning("idle monitor: #%d %s", task.num, head)
+            self.poller.mark(e)
 
     # 2. Open work items that stay unclaimed
     def _targets(self, service, snap: dict, task, now: float) -> list[dict]:

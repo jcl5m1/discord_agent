@@ -344,3 +344,13 @@ IDLEMON_SUBAGENT_CAP: int = int(os.environ.get("IDLEMON_SUBAGENT_CAP", "20"))
 IDLEMON_UPDATE_MAX_MIN: float = float(os.environ.get("IDLEMON_UPDATE_MAX_MIN", "75"))
 IDLEMON_REVIEW_TOPIC: str = os.environ.get("IDLEMON_REVIEW_TOPIC", "harness")
 IDLEMON_REVIEW_NOTE_MIN: float = float(os.environ.get("IDLEMON_REVIEW_NOTE_MIN", "60"))
+# Linked jobs (`wl link N --unit U | --job ID | --watch FILE`, harness/linkjobs.py): while a linked job of a
+# claimed work item runs and changes (new journal line, unit state, job stage or log output, new last line of the
+# file), the claim is not idle. A running linked job with no change for its limit (minutes, per kind; 0: never) is
+# stalled: the idle monitor flags it once with the job's evidence. IDLEMON_JOB_DIRS: where `--job ID` finds the map
+# updater's job folders (<dir>/<ID>/job.json; comma-separated).
+IDLEMON_LINK_STALL_UNIT_MIN: float = float(os.environ.get("IDLEMON_LINK_STALL_UNIT_MIN", "30"))
+IDLEMON_LINK_STALL_JOB_MIN: float = float(os.environ.get("IDLEMON_LINK_STALL_JOB_MIN", "60"))
+IDLEMON_LINK_STALL_WATCH_MIN: float = float(os.environ.get("IDLEMON_LINK_STALL_WATCH_MIN", "30"))
+IDLEMON_JOB_DIRS: list[str] = [d.strip() for d in os.environ.get(
+    "IDLEMON_JOB_DIRS", "~/pf_mapper/jobs").split(",") if d.strip()]

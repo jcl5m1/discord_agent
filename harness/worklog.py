@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import secrets
 import shlex
@@ -34,7 +35,12 @@ STALE_AFTER = CHECKIN_EVERY  # a worker not seen for this long (or holding a lap
 DISCORD_EPOCH_MS = 1420070400000
 OPS = {"register", "add", "claim", "checkin", "note", "done", "block", "release",
        "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area",
-       "part", "long", "area_set", "topic_parent", "topic", "topic_set", "focus", "defer"}
+       "part", "long", "area_set", "topic_parent", "topic", "topic_set", "focus", "defer", "link"}
+# Linked jobs (`wl link N --unit U | --job ID | --watch FILE`; Task.links; harness/linkjobs.py): the idle
+# monitor of the machine that runs the job counts its progress as progress on the claim. A bot with older
+# code refuses the "link" event (unknown event).
+LINK_KINDS = ("unit", "job", "watch")
+LINK_MAX = 10  # linked jobs per work item
 # A "not before" time of a work item (`wl defer N --until DATE`, `wl add --until DATE`): until then
 # the item is not ready (dispatch, offers, `wl next`, the idle monitor skip it). A bot with older code
 # refuses the "defer" event (unknown event) and ignores the "until" field of an "add" event.
@@ -116,7 +122,8 @@ def no_progress(task: Task, now: float) -> tuple[float, str]:
 # parts of a long event, update events; and not a check-in that is an automatic heartbeat or only
 # says that the work waits (no_progress uses the same rule).
 ACTIVITY_OPS = frozenset({"add", "claim", "note", "done", "block", "release", "drop", "reopen", "depends", "defer",
-                          "pass", "send", "topic", "topic_set", "area", "area_set", "lease", "unlease", "long"})
+                          "pass", "send", "topic", "topic_set", "area", "area_set", "lease", "unlease", "long",
+                          "link"})
 
 
 def is_activity(ev: dict) -> bool:
@@ -178,6 +185,7 @@ class Task:
     after: list[int] = field(default_factory=list)  # tasks that must be done (or dropped) before this one
     passes: dict[str, str] = field(default_factory=dict)  # worker -> why it didn't take this task
     until: float = 0.0  # "not before": the item is not ready before this time (0: none; `wl defer`)
+    links: list[dict] = field(default_factory=list)  # linked jobs: {"kind", "target", "machine", "by", "at"}
 
     def deferred(self, now: float) -> bool:
         """The item has a "not before" time that is still in the future."""
@@ -434,6 +442,30 @@ class Worklog:
             return True, f"#{task.num} is no longer deferred"
         task.notes.append((t, by, f"[deferred] until {fmt_utc(task.until)}"))
         return True, f"#{task.num} deferred until {fmt_utc(task.until)}"
+
+    def _op_link(self, by, t, ev):
+        task = self._task(ev)
+        if task is None:
+            return False, f"no work item #{ev.get('task')}"
+        kind, target = str(ev.get("kind", "")), str(ev.get("target", "")).strip()
+        if ev.get("off"):
+            keep = [x for x in task.links if target and not (x["target"] == target and kind in ("", x["kind"]))]
+            gone = len(task.links) - len(keep)
+            if not gone:
+                return False, f"#{task.num} has no linked job {target}".rstrip()
+            task.links, task.updated = keep, t
+            task.notes.append((t, by, f"[unlinked] {f'{kind} {target}' if target else 'all linked jobs'}"))
+            return True, f"#{task.num}: {gone} linked job(s) removed"
+        if kind not in LINK_KINDS or not target:
+            return False, "link needs --unit UNIT, --job ID or --watch FILE"
+        links = [x for x in task.links if not (x["kind"] == kind and x["target"] == target)]
+        if len(links) >= LINK_MAX:
+            return False, f"#{task.num} has {LINK_MAX} linked jobs; remove one first (wl link {task.num} --off ...)"
+        machine = str(ev.get("machine", ""))
+        task.links = links + [{"kind": kind, "target": target, "machine": machine, "by": by, "at": t}]
+        task.updated = t
+        task.notes.append((t, by, f"[linked] {kind} {target}" + (f" on {machine}" if machine else "")))
+        return True, f"#{task.num}: linked {kind} {target}"
 
     def waiting_on(self, task: Task) -> list[int]:
         """The tasks this one waits for that aren't done or dropped yet."""
@@ -834,6 +866,8 @@ def _parser() -> _Parser:
         lambda sp: sp.add_argument("--clear", action="store_true"))
     sub("depends", num, lambda sp: sp.add_argument("--on", default=""))
     sub("pass", num, lambda sp: sp.add_argument("text"))
+    sub("link", num, lambda sp: sp.add_argument("--unit", default=""), lambda sp: sp.add_argument("--job", default=""),
+        lambda sp: sp.add_argument("--watch", default=""), lambda sp: sp.add_argument("--off", action="store_true"))
     sub("next")
     # The "area" names are the old names of the "topic" commands; they keep working.
     for name in ("topics", "areas"):
@@ -892,6 +926,9 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl topic-parent TOPIC PARENT|-    put TOPIC below PARENT ("-": make it a top topic)
                                     A topic path "placeframe/app" means topic app, below placeframe.
   wl pass N "why you don't take it"  |  wl depends N --on 42,43  (N waits until they are done)
+  wl link N --unit U | --job ID | --watch /abs/file   link a long job to N: its progress (unit state and
+                                    journal, map updater job stage and log, the file's last line) is progress
+                                    on your claim; a stalled job is flagged. `wl link N` lists; --off [..] removes
   wl claim N ["what you're starting, ≤{CHECKIN_WORDS} words"]
   wl checkin N "progress, ≤{CHECKIN_WORDS} words"     at least every {CHECKIN_EVERY // 60} min while you hold N
   wl note N "longer progress, commits, findings"
@@ -975,6 +1012,31 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": "depends", "by": who, "task": a.task, "after": _nums(a.on)}, []
     if cmd == "pass":
         return "", {"op": "pass", "by": who, "task": a.task, "text": a.text}, []
+    if cmd == "link":
+        given = [(k, v) for k, v in (("unit", a.unit), ("job", a.job), ("watch", a.watch)) if v.strip()]
+        if not given and not a.off:
+            t = state.tasks.get(a.task)
+            if t is None:
+                raise CommandError(f"no work item #{a.task}")
+            return ("\n".join(f"#{t.num} {x['kind']} {x['target']}" + (f" on {x['machine']}" if x.get("machine") else "")
+                              + f" (by {x['by']} {fmt_time(x['at'])})" for x in t.links)
+                    or f"#{t.num} has no linked jobs"), None, []
+        if len(given) > 1:
+            raise CommandError("usage: wl link N --unit UNIT | --job ID | --watch /abs/file  [--off]")
+        kind, target = given[0] if given else ("", "")
+        target = target.strip()
+        if kind == "watch":
+            target = os.path.expanduser(target)
+            if not target.startswith("/"):
+                raise CommandError("--watch needs an absolute file path (the harness reads it, not your shell)")
+        elif kind == "unit" and not re.fullmatch(r"[\w@.:\\-]+", target):
+            raise CommandError(f"not a systemd unit name: {target!r}")
+        elif kind == "job" and not (target.startswith("/") or re.fullmatch(r"[\w.-]+", target)):
+            raise CommandError(f"--job needs a job id or the absolute path of a job folder (got {target!r})")
+        ev = {"op": "link", "by": who, "task": a.task, "kind": kind, "target": target, "machine": machine}
+        if a.off:
+            ev["off"] = True
+        return "", ev, []
     if cmd == "topics":
         if a.list is None:
             w = state.workers.get(who)
@@ -1095,7 +1157,9 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
                 ("desc", t.desc), ("result", t.result),
                 ("after", ", ".join(f"#{n}" for n in t.after)),
                 ("waiting on", ", ".join(f"#{n}" for n in state.waiting_on(t))),
-                ("deferred", f"until {fmt_utc(t.until)}" if t.deferred(now) else "")]
+                ("deferred", f"until {fmt_utc(t.until)}" if t.deferred(now) else ""),
+                ("linked", "; ".join(f"{x['kind']} {x['target']}" + (f" on {x['machine']}" if x.get("machine") else "")
+                                     for x in t.links))]
         out = [f"{k:>10}: {v}" for k, v in rows if v not in ("", None)]
         out.append(f"{'created':>10}: {fmt_time(t.created)}   updated: {fmt_time(t.updated)}"
                    + (f"   last check-in: {fmt_time(t.checkin_at)}" if t.status == "claimed" else ""))
@@ -1288,6 +1352,8 @@ def summary(ev: dict) -> str:
         "reopen": f"♻️ {by} reopened #{num}",
         "depends": f"🔗 #{num} waits on " + (", ".join(f"#{n}" for n in _nums(ev.get("after"))) or "nothing"),
         "pass": f"↪️ {by} passes on #{num}: {text[:300]}",
+        "link": (f"🔗 {by} unlinks " + (f"{ev.get('kind') or 'job'} {ev.get('target')}" if ev.get("target") else "all jobs")
+                 + f" from #{num}" if ev.get("off") else f"🔗 {by} links {ev.get('kind')} {ev.get('target')} to #{num}"),
         "lease": f"🔑 {by} leases {ev.get('res')} ({ev.get('ttl')}s): {ev.get('why', '')}",
         "unlease": f"🔓 {by} released lease {ev.get('res')}",
         "area": f"🗂️ {by} on topic {topic}: " + "; ".join(x for x in (
