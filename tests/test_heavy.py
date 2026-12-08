@@ -400,5 +400,144 @@ class RunTests(unittest.TestCase):
         self.assertNotEqual(state.strip(), "active")
 
 
+class PriorityTests(unittest.TestCase):
+    """placeframe #786: prod jobs first; other jobs do not start while a prod job waits, and yield to it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(heavy, "LOG", self.data / "heavy" / "jobs.jsonl"),
+                  mock.patch.object(config, "DATA_DIR", self.data),
+                  mock.patch.object(config, "HEAVY_SLOTS", "gpu=1,default=2"),
+                  mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]),
+                  mock.patch.object(heavy, "gpu_free_gib", return_value=20.0),
+                  mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.other = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(self.other.wait)
+        self.addCleanup(self.other.kill)
+
+    def prod_waits(self, blocked="slot", age=10.0):
+        # another live pid (a sleep child) so waiting() keeps the file and ahead() does not skip it as our own
+        heavy._say_wait({"pid": self.other.pid, "who": "worker", "name": "phone build", "prio": "prod",
+                         "blocked": blocked, "waits_since": time.time() - age if blocked == "slot" else None,
+                         "since": time.time() - age}, "gpu", "all 1 gpu slots are in use")
+
+    def prod_done(self):
+        heavy._say_wait({"pid": self.other.pid}, "gpu", None)
+
+    def test_prio_from_env_and_default(self):
+        self.assertEqual(heavy.prio_name(None), "normal")
+        with mock.patch.dict(os.environ, {"HEAVY_PRIO": "prod"}):
+            self.assertEqual(heavy.prio_name(None), "prod")
+        self.assertEqual(heavy.prio_name("bogus"), "normal")
+
+    def test_lower_prio_waits_behind_a_waiting_prod_job(self):
+        self.prod_waits()
+        self.assertIn("prod job waits", heavy.ahead("gpu", "normal", pid=os.getpid()))
+        self.assertIn("prod job waits", heavy.ahead("gpu", "low", pid=os.getpid()))
+        self.assertIsNone(heavy.ahead("gpu", "prod", pid=os.getpid()))
+        self.assertIsNone(heavy.ahead("default", "low", pid=os.getpid()))  # another class
+
+    def test_only_the_newest_non_prod_holder_yields(self):
+        with mock.patch.object(config, "HEAVY_SLOTS", "gpu=2"):
+            old = heavy.take_slot("gpu", {"pid": 11, "prio": "normal", "since": time.time() - 100})
+            new = heavy.take_slot("gpu", {"pid": 12, "prio": "normal", "since": time.time() - 10})
+            self.addCleanup(old.release)
+            self.addCleanup(new.release)
+            self.prod_waits(age=10.0)
+            self.assertIsNone(heavy.yield_to("gpu", "normal", pid=11))
+            self.assertIsNotNone(heavy.yield_to("gpu", "normal", pid=12))
+
+    def test_yield_only_to_prod_waiting_long_enough_for_a_slot(self):
+        self.prod_waits(age=0.0)
+        self.assertIsNone(heavy.yield_to("gpu", "normal"))  # not long enough yet
+        self.prod_waits(age=10.0)
+        self.assertEqual(heavy.yield_to("gpu", "normal")["name"], "phone build")
+        self.assertIsNone(heavy.yield_to("gpu", "prod"))  # prod never yields
+        self.prod_waits(blocked=None, age=10.0)  # waits for the health gate, not for this job's slot
+        self.assertIsNone(heavy.yield_to("gpu", "low"))
+        self.prod_waits(blocked="gpu-mem", age=10.0)  # GPU memory: stopping this job may not help; no yield
+        self.assertIsNone(heavy.yield_to("gpu", "low"))
+        with mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0"}):
+            self.prod_waits(age=10.0)
+            self.assertIsNone(heavy.yield_to("gpu", "low"))
+
+    def test_gpu_room(self):
+        with mock.patch.object(heavy, "gpu_free_gib", return_value=5.0):
+            self.assertIsNone(heavy.gpu_room("gpu", 3.0))  # 3 + 1 margin <= 5
+            self.assertIn("GPU memory: 5.0 GiB free", heavy.gpu_room("gpu", 4.5))
+            self.assertIsNone(heavy.gpu_room("default", 40.0))  # not a GPU class
+        with mock.patch.object(heavy, "gpu_free_gib", return_value=None):
+            self.assertIsNone(heavy.gpu_room("gpu", 40.0))  # no nvidia-smi: not blocked
+
+    def test_running_job_yields_and_runs_again(self):
+        started, polls = [], [0]
+
+        class Proc:
+            pid = 1
+
+            def __init__(self):
+                self.rc = None
+
+            def wait(self, timeout=None):
+                if self.rc is not None:
+                    return self.rc
+                if len(started) == 1:  # the first run: a prod job comes and waits
+                    polls[0] += 1
+                    if polls[0] == 2:
+                        self_test.prod_waits(age=10.0)
+                    raise subprocess.TimeoutExpired("x", timeout)
+                self.rc = 0  # the second run ends
+                return 0
+
+            def poll(self):
+                return self.rc
+
+            @property
+            def returncode(self):
+                return self.rc
+
+        self_test = self
+
+        def popen(args, **kw):
+            started.append(args)
+            proc = Proc()
+            procs.append(proc)
+            return proc
+
+        procs = []
+        stops = []
+
+        def stop_unit(unit):
+            stops.append(unit)
+            if len(started) == 1:  # the yield stops the job
+                procs[0].rc = -15
+
+        sleeps = [0]
+        real_sleep = time.sleep
+
+        def sleep(sec):  # the low job waits again behind the prod job; the prod job ends after a few polls
+            sleeps[0] += 1
+            if len(started) == 1 and sleeps[0] >= 3:
+                self.prod_done()
+            real_sleep(min(sec, 0.01))
+
+        with mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit", stop_unit), \
+                mock.patch.object(heavy.time, "sleep", sleep), mock.patch.object(heavy, "_unit_gone"), \
+                mock.patch.object(heavy, "_usage", return_value={}), mock.patch.object(heavy, "_ctr_usage"), \
+                mock.patch("sys.stderr") as err:
+            rc = heavy.run("gpu", ["true"], "1G", "0", None, max_wait=30, force=False, prio="low")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(started), 2)  # ran again after the yield
+        self.assertGreaterEqual(sleeps[0], 3)  # ... only after the prod job stopped waiting
+        rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((rec["yielded"], rec["prio"]), (1, "low"))
+        self.assertIn("yielding the gpu slot", "".join(c.args[0] for c in err.write.call_args_list))
+
+
 if __name__ == "__main__":
     unittest.main()

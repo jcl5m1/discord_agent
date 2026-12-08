@@ -47,6 +47,15 @@ Every agent on the machine shares it, so jobs stop colliding:
   do the work outside the limit and stay after the job). An explicit choice in the command or the
   environment is kept. See gradle_cmd().
 
+- Priority (--prio, or HEAVY_PRIO; placeframe #786): prod > normal (default) > low. A job does not start while a
+  job of a higher priority waits for the same class. Yield: a running job that is not prod is stopped when a prod
+  job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot of its class (only the newest non-prod job of the
+  class yields); it waits again (max_wait again) and then runs its command again from the start (the log line has
+  "yielded": n). A signal while it waits again stops heavy, as usual. A build hold that waits for its gpu slots
+  (placeframe reconstruct_ram.HeavyHold) writes a prod wait file too.
+- GPU memory (class gpu): a job starts only if the GPU has --gpu-mem (GiB, default HEAVY_GPU_MEM_GIB 4.5) plus
+  HEAVY_GPU_MARGIN_GIB (default 1) free now (nvidia-smi). So the gpu class can have more than 1 slot on a big card.
+
 Exit code: the job's; 75 if it waited longer than --max-wait; 2 for a usage error.
 """
 
@@ -322,6 +331,68 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
             + (f" + {for_jobs / GIB:.1f} GiB kept for running jobs" if jobs else "")
             + (f" + {for_holds / GIB:.1f} GiB kept for holds" if declared else "")
             + f" + {margin_gib():g} GiB margin")
+
+
+# ------------------------------------------------------------- priority and GPU memory (placeframe #786)
+PRIOS = {"low": 0, "normal": 1, "prod": 2}
+GPU_CLASSES = ("gpu",)
+
+
+def prio_name(p: str | None) -> str:
+    p = (p or os.environ.get("HEAVY_PRIO") or "normal").strip().lower()
+    return p if p in PRIOS else "normal"
+
+
+def _rank(w: dict) -> int:
+    return PRIOS.get(str(w.get("prio") or "normal"), 1)
+
+
+def ahead(cls: str, prio: str, pid: int | None = None) -> str | None:
+    """Why a job of prio must not start: a job of a higher priority waits for the same class (None: none)."""
+    for w in waiting():
+        if w.get("class") == cls and w.get("pid") != pid and _rank(w) > PRIOS[prio]:
+            return f"a {w.get('prio')} job waits for the {cls} class first: {w.get('who')} ({w.get('name') or w.get('cmd', '')[:60]})"
+    return None
+
+
+def yield_to(cls: str, prio: str, pid: int | None = None) -> dict | None:
+    """The prod job that a running job of prio must yield to: it has waited for a slot of cls (not for memory or
+    the gate) for HEAVY_YIELD_S or longer (None: no yield). prod jobs never yield. Only the newest running non-prod
+    job of the class yields (one slot for one waiter; the next one yields at a later check if still needed)."""
+    after = float(os.environ.get("HEAVY_YIELD_S", "60") or 0)
+    if prio == "prod" or after <= 0:
+        return None
+    now = time.time()
+    for w in waiting():
+        if (w.get("class") == cls and w.get("prio") == "prod" and w.get("blocked") == "slot"
+                and now - float(w.get("waits_since") or now) >= after):
+            others = [h for h in holders(cls) if h.get("prio") in ("low", "normal")]
+            newest = max(others, key=lambda h: (PRIOS[h["prio"]] * -1, h.get("since") or 0), default=None)
+            if pid is None or newest is None or newest.get("pid") == pid:
+                return w
+    return None
+
+
+def gpu_free_gib() -> float | None:
+    """Free memory of the first GPU now (GiB); None without nvidia-smi."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout.split()
+        return float(out[0]) / 1024 if out else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def gpu_room(cls: str, gpu_mem: float | None) -> str | None:
+    """Why a job of a GPU class cannot start for GPU memory (None: it fits, or not a GPU class, or no GPU info)."""
+    if cls not in GPU_CLASSES:
+        return None
+    need = (gpu_mem if gpu_mem is not None else float(os.environ.get("HEAVY_GPU_MEM_GIB", "4.5")))
+    need += float(os.environ.get("HEAVY_GPU_MARGIN_GIB", "1"))
+    free = gpu_free_gib()
+    if free is None or free >= need:
+        return None
+    return f"GPU memory: {free:.1f} GiB free, this job needs {need:.1f} GiB (--gpu-mem + margin)"
 
 
 # ------------------------------------------------------------- waiting jobs (for heavy status)
@@ -602,43 +673,68 @@ def gradle_cmd(cmd: list[str], env: dict) -> list[str]:
     return cmd
 
 
-def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_wait: float,
-        force: bool, name: str = "", given_inputs: list[str] | None = None) -> int:
-    cls = _cls(cls)
-    who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
-    unit = f"heavy-{cls}-{os.getpid()}"
-    info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
-            "mem": mem, "since": time.time()}
-    sweep()
-    started_wait, said = time.time(), ""
-    slot = None
+def _unit_gone(unit: str, timeout: float = 30.0) -> None:
+    """Wait until systemd has unloaded a scope (a re-run after a yield uses the same unit name)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            state = subprocess.run(["systemctl", "--user", "show", "-p", "LoadState", "--value", f"{unit}.scope"],
+                                   capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        if state in ("", "not-found"):
+            return
+        time.sleep(0.5)
+
+
+def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, prio: str,
+               gpu_mem: float | None) -> "Slot | None":
+    """Wait for the gate, the room, a higher-priority waiter, GPU memory and a slot; None after max_wait."""
+    started_wait, said, slot_since = time.time(), "", None
     while True:
+        blocked = None
         why = None if force else gate()
         if why is None:
             why = room(cls, mem)  # checked before the slot, so a waiting job does not keep a slot
         if why is None:
-            slot = take_slot(cls, info)
-            if slot is None:
-                busy = ", ".join(f"{h.get('who')} ({h.get('name') or h.get('cmd', '')[:60]})"
-                                 for h in holders(cls)) or "?"
-                why = f"all {slots().get(cls, slots()['default'])} {cls} slots are in use: {busy}"
+            why = ahead(cls, prio, info["pid"])
         if why is None:
-            break
+            why = gpu_room(cls, gpu_mem)
+            blocked = "gpu-mem" if why else None
+        if why is None:
+            slot = take_slot(cls, info)
+            if slot is not None:
+                _say_wait(info, cls, None)
+                return slot
+            busy = ", ".join(f"{h.get('who')} ({h.get('name') or h.get('cmd', '')[:60]})"
+                             for h in holders(cls)) or "?"
+            why = f"all {slots().get(cls, slots()['default'])} {cls} slots are in use: {busy}"
+            blocked = "slot"
         if why.split(";")[0] != said.split(";")[0]:  # not again for each change of the free memory
             print(f"heavy: waiting: {why}", file=sys.stderr, flush=True)
         said = why
-        _say_wait(info, cls, why)
+        slot_since = (slot_since or time.time()) if blocked == "slot" else None  # yield_to counts only slot waits
+        _say_wait({**info, "blocked": blocked, "waits_since": slot_since}, cls, why)
         if time.time() - started_wait > max_wait:
             _say_wait(info, cls, None)
-            print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
-            return 75
+            return None
         try:
             time.sleep(POLL)
         except KeyboardInterrupt:
             _say_wait(info, cls, None)
             raise
-    _say_wait(info, cls, None)
-    waited = time.time() - started_wait
+
+
+def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_wait: float,
+        force: bool, name: str = "", given_inputs: list[str] | None = None, prio: str | None = None,
+        gpu_mem: float | None = None) -> int:
+    cls = _cls(cls)
+    prio = prio_name(prio)
+    who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
+    unit = f"heavy-{cls}-{os.getpid()}"
+    info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
+            "mem": mem, "prio": prio, "since": time.time()}
+    sweep()
     props = ["-p", f"MemoryMax={mem}", "-p", f"MemorySwapMax={swap}"]
     if cpus:
         props += ["-p", f"CPUQuota={int(cpus * 100)}%"]
@@ -651,46 +747,71 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         except OSError:
             pass
 
-    rc, use, ctrs = 1, {}, {}
-    ins = inputs(cmd, given_inputs or [])
-    cmd = gradle_cmd(cmd, env)
-    proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit,
-                             *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
-
     def stop(signum, frame):
         _stop_unit(unit)
 
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, stop)
-    try:
-        t0 = time.monotonic()
-        while True:
-            try:
-                # Every second in the first 10 s (most decodes are that short), then every POLL seconds.
-                rc = proc.wait(timeout=1.0 if time.monotonic() - t0 < 10 else POLL)
-                break
-            except subprocess.TimeoutExpired:
-                now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
-                use = {k: max(v, use.get(k, 0)) for k, v in now.items()} or use
-                _ctr_usage(unit, ctrs)
-    finally:
-        if proc.poll() is None:
-            _stop_unit(unit)
-            proc.wait()
-            rc = proc.returncode
-        else:
-            _stop_unit(unit)  # what the job left running in its scope or in labelled containers
-        slot.release()
-        _log({**info, "class": cls, "end": time.time(), "wall_s": round(time.time() - info["since"] - waited),
-              "waited_s": round(waited), "rc": rc, "mem": mem, "peak_mib": use.get("peak", 0) // 1048576,
-              "anon_peak_mib": use.get("anon", 0) // 1048576,
-              "cpu_s": use.get("cpu_s"), "read_mib": use.get("read", 0) // 1048576,
-              "written_mib": use.get("written", 0) // 1048576, "inputs": ins,
-              **({"ctr_cpu_s": round(sum(c.get("cpu_s", 0) for c in ctrs.values()), 1),
-                  "ctr_peak_mib": max(c.get("peak", 0) for c in ctrs.values()) // 1048576,
-                  "ctr_read_mib": sum(c.get("read", 0) for c in ctrs.values()) // 1048576,
-                  "ctr_written_mib": sum(c.get("written", 0) for c in ctrs.values()) // 1048576,
-                  "containers": len(ctrs)} if ctrs else {})})
+    rc, use, ctrs = 1, {}, {}
+    ins = inputs(cmd, given_inputs or [])
+    cmd = gradle_cmd(cmd, env)
+    t_start, waited, yields = time.time(), 0.0, 0
+    while True:
+        w0 = time.time()
+        slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem)  # each wait (also after a yield): max_wait
+        waited += time.time() - w0
+        if slot is None:
+            print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
+            return 75
+        if yields:
+            _unit_gone(unit)  # the scope of the run before must be unloaded, else systemd-run refuses the name
+        proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit,
+                                 *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
+        old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        yielded = None
+        try:
+            t0 = time.monotonic()
+            while True:
+                try:
+                    # Every second in the first 10 s (most decodes are that short), then every POLL seconds.
+                    rc = proc.wait(timeout=1.0 if time.monotonic() - t0 < 10 else POLL)
+                    break
+                except subprocess.TimeoutExpired:
+                    now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
+                    use = {k: max(v, use.get(k, 0)) for k, v in now.items()} or use
+                    _ctr_usage(unit, ctrs)
+                    yielded = yield_to(cls, prio, info["pid"])
+                    if yielded and proc.poll() is not None:  # it ended meanwhile: keep its exit code, no re-run
+                        rc, yielded = proc.poll(), None
+                        break
+                    if yielded:
+                        print(f"heavy: yielding the {cls} slot to the prod job {yielded.get('who')} "
+                              f"({yielded.get('name') or yielded.get('cmd', '')[:60]}); this job runs again later",
+                              file=sys.stderr, flush=True)
+                        break
+        finally:
+            if proc.poll() is None:
+                _stop_unit(unit)
+                proc.wait()
+                rc = proc.returncode
+            else:
+                rc = proc.poll()
+                _stop_unit(unit)  # what the job left running in its scope or in labelled containers
+            slot.release()
+            for sig, h in old_handlers.items():  # a signal while it waits again stops heavy, as before the run
+                signal.signal(sig, h)
+        if not yielded:
+            break
+        yields += 1
+    _log({**info, "class": cls, "end": time.time(), "wall_s": round(time.time() - t_start - waited),
+          "waited_s": round(waited), "rc": rc, "mem": mem, "peak_mib": use.get("peak", 0) // 1048576,
+          "anon_peak_mib": use.get("anon", 0) // 1048576,
+          "cpu_s": use.get("cpu_s"), "read_mib": use.get("read", 0) // 1048576,
+          "written_mib": use.get("written", 0) // 1048576, "inputs": ins,
+          **({"yielded": yields} if yields else {}),
+          **({"ctr_cpu_s": round(sum(c.get("cpu_s", 0) for c in ctrs.values()), 1),
+              "ctr_peak_mib": max(c.get("peak", 0) for c in ctrs.values()) // 1048576,
+              "ctr_read_mib": sum(c.get("read", 0) for c in ctrs.values()) // 1048576,
+              "ctr_written_mib": sum(c.get("written", 0) for c in ctrs.values()) // 1048576,
+              "containers": len(ctrs)} if ctrs else {})})
     return rc
 
 
@@ -701,7 +822,9 @@ def status() -> str:
         lines.append(f"{cls}: {len(held)}/{n} slots in use")
         for h in held:
             age = int((time.time() - h.get("since", time.time())) / 60)
-            lines.append(f"  {h.get('who')} for {age} min, {h.get('unit')}: {h.get('name') or h.get('cmd', '')[:100]}")
+            lines.append(f"  {h.get('who')} for {age} min, {h.get('unit')}"
+                         + (f" [{h['prio']}]" if h.get("prio") not in (None, "normal") else "")
+                         + f": {h.get('name') or h.get('cmd', '')[:100]}")
     why = gate()
     lines.append(f"gate: {'closed: ' + why if why else 'open'}")
     for h in holds():
@@ -709,7 +832,7 @@ def status() -> str:
         lines.append(f"hold: {h['reason']}: {peak}; jobs start only if they fit next to it")
     for w in waiting():
         age = int((time.time() - w.get("since", time.time())) / 60)
-        lines.append(f"waiting: {w.get('who')} ({w.get('class')}, {w.get('mem', '?')}, {age} min) "
+        lines.append(f"waiting: {w.get('who')} ({w.get('class')}, {w.get('prio') or 'normal'}, {w.get('mem', '?')}, {age} min) "
                      f"{w.get('name') or w.get('cmd', '')[:60]}: waits: {w.get('why')}")
     return "\n".join(lines)
 
@@ -736,11 +859,15 @@ def main(argv: list[str] | None = None) -> int:
                     help="an input file or folder, for the log (repeatable; existing-file arguments are added)")
     ap.add_argument("--max-wait", type=float, default=4 * 3600, help="seconds to wait for a slot and room")
     ap.add_argument("--force", action="store_true", help="start even if system health is warn")
+    ap.add_argument("--prio", choices=sorted(PRIOS), help="prod, normal or low (default: $HEAVY_PRIO, else normal)")
+    ap.add_argument("--gpu-mem", type=float, help="GPU memory bound of the job in GiB (class gpu; default "
+                    "$HEAVY_GPU_MEM_GIB, else 4.5)")
     a = ap.parse_args(argv[:i])
     if not argv[i + 1:]:
         print("heavy: no command after --", file=sys.stderr)
         return 2
-    return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input)
+    return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input, a.prio,
+               a.gpu_mem)
 
 
 if __name__ == "__main__":
