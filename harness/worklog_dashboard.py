@@ -383,8 +383,9 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .machine { margin-bottom: 6px; color: var(--text); overflow-wrap: anywhere; }
 .usage-line { margin-top: 6px; }
 .controls {
+  margin: 18px 0;
   display: grid;
-  grid-template-columns: minmax(220px, 1fr) auto auto auto;
+  grid-template-columns: minmax(220px, 1fr) auto;
   align-items: end;
   gap: 12px;
   padding: 16px;
@@ -394,9 +395,8 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
   box-shadow: 0 14px 40px rgba(0, 0, 0, .16);
 }
 .control-label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; }
-.refresh { min-height: 41px; padding: 9px 17px; border-color: #3d7f73; background: #193b37; cursor: pointer; }
-.refresh:hover { background: #225049; }
-.refresh:disabled { cursor: wait; opacity: .6; }
+.new-toggle { margin-bottom: 10px; min-height: 41px; padding: 9px 17px; border-color: #3d7f73; background: #193b37; cursor: pointer; }
+.new-toggle:hover { background: #225049; }
 .auto { display: flex; align-items: center; gap: 8px; min-height: 41px; color: var(--muted); white-space: nowrap; cursor: pointer; font-size: 12px; }
 .auto input { width: 16px; height: 16px; accent-color: var(--accent); }
 .notice { margin: 14px 0 0; padding: 12px 15px; border: 1px solid #70454d; border-radius: 10px; background: rgba(93, 39, 47, .28); color: var(--red); }
@@ -557,7 +557,6 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .side-section .empty { padding: 14px 8px; border: 0; }
 footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; }
 @media (max-width: 1050px) {
-  .controls { grid-template-columns: minmax(200px, 1fr) auto; }
   .auto { grid-column: 1 / -1; min-height: auto; }
   .content { grid-template-columns: minmax(0, 1fr) 280px; }
   .stats { grid-template-columns: repeat(3, 1fr); }
@@ -571,9 +570,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   .side-section:last-child { grid-column: 1 / -1; }
 }
 @media (max-width: 560px) {
-  .controls { grid-template-columns: 1fr 1fr; padding: 13px; }
-  .controls .search-control { grid-column: 1 / -1; }
-  .refresh { width: 100%; }
+  .controls { grid-template-columns: 1fr; padding: 13px; }
   .auto { grid-column: 1 / -1; }
   .stats { grid-template-columns: repeat(2, 1fr); }
   .aside { grid-template-columns: 1fr; }
@@ -593,19 +590,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <p class="subtitle">Work items, owners, leases and recent activity across projects.</p>
   </div>
   <div class="live-meta">
+    <button id="new-item-toggle" class="new-toggle" type="button" aria-expanded="false" aria-controls="new-item">New work item</button>
     <div class="machine"><span class="live-dot"></span><span id="machine">Machine: —</span></div>
     <div id="generated">Waiting for state</div>
     <div id="usage-line" class="usage-line"></div>
   </div>
 </header>
-<section class="controls" aria-label="Dashboard controls">
-  <label class="control-label search-control">Search work items
-    <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
-  </label>
-  <button id="new-item-toggle" class="refresh" type="button" aria-expanded="false" aria-controls="new-item">New work item</button>
-  <button id="refresh" class="refresh" type="button">Refresh</button>
-  <span id="live-status" class="auto live-status off" title="The page updates in place when the worklog changes">Connecting…</span>
-</section>
 <section id="new-item" class="new-item" aria-label="New work item" hidden>
   <form id="new-item-form" class="reply-form" novalidate>
     <div class="section-head"><h2>New work item</h2><span class="section-count">Give it a topic. An idle agent of that topic takes it.</span></div>
@@ -648,6 +638,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <div id="preview-body"></div>
   </section>
 </details>
+<section class="controls" aria-label="Dashboard controls">
+  <label class="control-label search-control">Search work items
+    <input id="search" type="search" placeholder="Title, description, file, owner, note…" autocomplete="off">
+  </label>
+  <span id="live-status" class="auto live-status off" title="The page updates in place when the worklog changes">Connecting…</span>
+</section>
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
 <section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
@@ -688,7 +684,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const STATUSES = ['open', 'claimed', 'blocked', 'done', 'dropped'];
   const DEFAULT_STATUSES = ['open', 'blocked'];
   const shownStatuses = new Set(DEFAULT_STATUSES);
-  const refreshButton = document.getElementById('refresh');
   const liveStatus = document.getElementById('live-status');
   const errorBox = document.getElementById('error');
   const loading = document.getElementById('loading');
@@ -2412,7 +2407,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   async function refresh() {
     if (inFlight) { again = true; return; }
     inFlight = true;
-    refreshButton.disabled = true;
     try {
       const response = await fetch('state' + window.location.search, {headers: {'Accept': 'application/json'}});
       if (!response.ok) throw new Error('State request returned HTTP ' + response.status);
@@ -2424,7 +2418,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       errorBox.hidden = false;
     } finally {
       loading.hidden = true;
-      refreshButton.disabled = false;
       inFlight = false;
       if (again) { again = false; void refresh(); }
     }
@@ -2436,7 +2429,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   function connectLive() {
     if (!window.EventSource) {
-      liveStatus.textContent = 'No live updates in this browser: use Refresh';
+      liveStatus.textContent = 'No live updates in this browser: reload the page';
       return;
     }
     live = new EventSource('events' + window.location.search);
@@ -2460,7 +2453,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   search.addEventListener('input', () => keepView(renderTasks));
   window.addEventListener('hashchange', () => { const num = hashTask(); if (num !== null) showTask(num); });
   initPreview();
-  refreshButton.addEventListener('click', () => { void refresh(); });
   // Only while the live stream is down: get the state each minute.
   window.setInterval(() => { if (!live || live.readyState !== 1) void refresh(); }, 60000);
   connectLive();

@@ -163,12 +163,16 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("<img", self.html)
         self.assertNotRegex(self.html, r"<script[^>]+src=")
 
-    def test_page_has_filters_counts_refresh_and_auto_refresh(self):
+    def test_page_has_filters_counts_and_live_updates(self):
         for element_id in (
-            "search", "stats", "refresh", "live-status", "topic-list", "workers",
+            "search", "stats", "live-status", "topic-list", "workers",
             "leases", "history", "error", "no-matches",
         ):
             self.assertIn(f'id="{element_id}"', self.html)
+        # No Refresh button: the page updates live, and the user can reload it.
+        self.assertNotIn('id="refresh"', self.html)
+        self.assertNotIn(">Refresh<", self.html)
+        self.assertNotIn("refreshButton", self.html)
         self.assertIn('type="search"', self.html)
         # Status chips, not a status select: the only select is the new work item's priority.
         self.assertEqual(self.html.count("<select"), 1)
@@ -616,20 +620,26 @@ class TopicDetailTests(unittest.TestCase):
         self.assertLess(form, html.index('id="todo-groups"'))
         self.assertLess(form, html.index('<div id="topic-list">'))
 
-    def test_page_puts_search_and_new_item_at_the_top(self):
+    def test_page_puts_new_item_top_right_and_search_below_work_items(self):
         html = page()
-        # Header first, then search and the New item toggle and form, then "Work items for you".
+        # Header (with the New item toggle at the right), then the form, then "Work items for you",
+        # then search, then the counts and the topic list.
         header = html.index('<header class="topbar">')
-        search = html.index('<input id="search" type="search"')
+        header_end = html.index('</header>')
         toggle = html.index('id="new-item-toggle"')
         form = html.index('<section id="new-item"')
         todo = html.index('<details id="todo"')
-        self.assertLess(header, html.index('</header>'))
-        self.assertLess(html.index('</header>'), search)
-        self.assertLess(search, toggle)
-        self.assertLess(toggle, form)
+        todo_end = html.index('</details>', todo)
+        search = html.index('<input id="search" type="search"')
+        self.assertLess(html.index('<div class="live-meta">'), toggle)
+        self.assertLess(header, toggle)
+        self.assertLess(toggle, header_end)
+        self.assertLess(header_end, form)
         self.assertLess(form, todo)
         self.assertLess(todo, html.index('<section id="preview"'))
+        self.assertLess(todo_end, search)
+        self.assertLess(search, html.index('<section id="stats"'))
+        self.assertLess(search, html.index('<div id="topic-list">'))
         # The form stays collapsed by default; its open state is remembered.
         self.assertIn('<section id="new-item" class="new-item" aria-label="New work item" hidden>', html)
         self.assertIn("setOpen('new', open);", html)

@@ -555,12 +555,13 @@ provides it, so sessions don't each build their own.
   **Done**. Each topic has **Topic details**: web links (shown as chips in the topic's
   title row) and notes, shared through the worklog. Agents set links with
   `wl topic <name> --link URL --label NAME`; the user adds notes and links in the page.
-  **New work item** (next to Refresh) opens a form: title, optional description, topic
+  **New work item** (top right of the page header) opens a form: title, optional description, topic
   (pick an existing topic or type a new one, also as a path `placeframe/app`) and priority.
   It posts to `add` and makes an open work item created by the user; the harness then
   offers it to an idle agent of that topic.
   The status chips filter the list (default: open and blocked; tap to toggle,
-  tap Total for all). Search and worker/lease summaries are included. A **Models & usage**
+  tap Total for all). The search box (below "Work items for you") filters the list as you type.
+  There is no Refresh button: the page updates live; reload the page if necessary. Worker/lease summaries are included. A **Models & usage**
   panel lists each instance's active provider and model — with a 🔀 and the secondary
   model while a Claude usage limit has switched the instance to it — and each provider's
   quota windows: percent used, when the window resets, and an estimate of when it reaches
