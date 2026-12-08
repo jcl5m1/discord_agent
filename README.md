@@ -1148,6 +1148,15 @@ PATH). The onboarding tells them the rules:
   cause, fix, state, open). Each work-item number in the text links to that
   section (`[#N](#anchor)`). A dashboard link may be added for readers who
   have access.
+- **Diagrams and screenshots (user 12-08):** draw a diagram as an image, never as
+  ASCII art (it breaks in a Doc's proportional font): keep the SVG source next to
+  the report and embed a PNG rendered from it (`![caption](diagram.png)`; Docs
+  does not take SVG). Give every image a caption that says what it shows. A
+  screenshot of a phone app comes from the real app (phone or emulator), not from
+  the web tool at phone width; label web and app screenshots as such.
+- **Abbreviations:** spell out an abbreviation with two meanings in the
+  reader's field at first use, for example "cloud server (virtual private
+  server, VPS)", not "VPS", which also means visual positioning system.
 - **Tabs:** the report (its Markdown file) is the Doc's first tab. A line
   `<!-- gdoc-tab: Archive = report_archive.md -->` in the report (a path
   relative to it; GitHub does not show the line) puts that second Markdown file
