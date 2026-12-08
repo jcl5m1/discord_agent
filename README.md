@@ -362,8 +362,13 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
 
   Every 15 s the harness checks for running turns. When none runs, it pulls, syncs the units,
   restarts and posts the result in the channel that asked. The new process clears the queue
-  record and delivers the held messages. After `UPDATE_DRAIN_MAX_MIN` (default 60) the harness
-  posts one notice with the turns that still run and keeps waiting. It never forces the restart by itself.
+  record and delivers the held messages. After `UPDATE_DRAIN_MAX_MIN` (default 60) with turns
+  still running, the harness drops the update: it posts a notice with the turns that still run (in the
+  channel that asked, else the health agent's channel), tells the asking agent through the worklog, and
+  delivers the held messages. It never forces the restart by itself. (A coordinator agent with background
+  subagents can keep a turn open for hours; a drain without a limit stopped all work on the machine for
+  5.4 h on 12-07.) Each agent that got the drain prompt gets a message when the update is done or dropped,
+  so it does not wait for an update that does not come.
   `/update force:True` restarts at once and stops the running turns (as before).
   `/update cancel:True` drops the pending update; dispatch starts again and the held messages go
   out. The worklog dashboard header shows `update pending since HH:MM, waiting for: <agents>`.
@@ -623,6 +628,16 @@ provides it, so sessions don't each build their own.
   If the provider process is still active, the harness renews the claim with an automatic
   heartbeat check-in (no message to the agent), so the claim stays assigned until turn cleanup
   and no duplicate work starts.
+  Check-ins alone do not keep a claim for ever (agent-stall fix, 12-07). A claim with no real
+  progress for `WORKLOG_STALL_HOURS` (default 3) gets one prompt to its agent, and a note to the
+  health agent and to the agent that created the work item. Real progress is the claim, a
+  `wl note` with content, or a check-in that is new text and does not say it waits. Automatic
+  heartbeats, check-ins that say "waits/queued/pending/starts after ...", and the same check-in
+  text again are not progress. After `WORKLOG_STALL_GRACE_MIN` (default 60) more with no
+  progress, the harness releases the claim. An agent that must wait blocks the work item
+  (`wl block N "waits for ..."`, `wl depends`) or releases it.
+  An agent and its subagents are one agent: `wl done|block|release|drop|checkin N --as agent/sub-x`
+  works on the parent's claim, and the parent works on its subagent's claim.
   A terminal session's lapsed claim is released too, by the bot that posted its claim or
   last check-in (or by any bot an hour later, if that one is down), and the session gets
   a message saying so. `wl status` shows a worker as stale after 30 minutes without activity,

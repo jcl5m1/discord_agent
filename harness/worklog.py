@@ -72,6 +72,43 @@ def fmt_time(t: float | None) -> str:
     return time.strftime("%m-%d %H:%M", time.localtime(t)) if t else "-"
 
 
+HEARTBEAT_TEXT = "provider process active; automatic heartbeat"
+# A check-in that says the work waits (for an update, memory, production, ...) is not progress.
+WAIT_RE = re.compile(r"\b(wait|waits|waiting|queued|pending|starts after|resumes after|start after)\b", re.I)
+
+
+def no_progress(task: Task, now: float) -> tuple[float, str]:
+    """(seconds since the owner's last real progress on its claim, the kind of the check-ins since then).
+
+    Real progress: the claim, a note by the owner (or its agent or subagent) with content, or a
+    check-in that is not an automatic heartbeat, does not say it waits, and is not the same text as
+    the check-in before it. Kind: "heartbeat" (only automatic heartbeats keep the claim), "waits"
+    (the check-ins only say it waits), or "" (the last event was real progress)."""
+    since, kind, prev = task.claimed_at or task.checkin_at, "", None
+    for at, by, text in task.notes:
+        if at < since or not same_agent(task.owner, by):
+            continue
+        if not text.startswith("[check-in] "):
+            if not text.startswith("["):  # a note with content ([done]/[blocked]/... are not notes)
+                since, kind = at, ""
+            continue
+        line = text[len("[check-in] "):]
+        if line == HEARTBEAT_TEXT:
+            kind = kind or "heartbeat"
+        elif WAIT_RE.search(line) or line == prev:
+            kind = "waits"
+        else:
+            since, kind = at, ""
+        prev = line
+    return max(0.0, now - since), kind
+
+
+def same_agent(a: str, b: str) -> bool:
+    """a and b are one agent: the same worker, or an agent and its subagent (agent/sub-x), or two
+    subagents of one agent."""
+    return bool(a) and bool(b) and a.split("/")[0] == b.split("/")[0]
+
+
 def words(text: str) -> int:
     return len(text.split())
 
@@ -102,6 +139,7 @@ class Task:
     created: float = 0.0
     updated: float = 0.0
     checkin_at: float = 0.0  # last claim or check-in by the owner
+    claimed_at: float = 0.0  # when the current owner claimed it
     progress: str = ""  # the owner's latest check-in line
     via: int = 0  # the bot that posted the latest claim or check-in (it releases a lapsed one)
     result: str = ""
@@ -209,7 +247,7 @@ class Worklog:
         )
         if ev.get("owner"):
             task = self.tasks[num]
-            task.owner, task.status, task.checkin_at = str(ev["owner"]), "claimed", t
+            task.owner, task.status, task.checkin_at, task.claimed_at = str(ev["owner"]), "claimed", t, t
         return True, f"added #{num} {self.tasks[num].title}"
 
     def _op_claim(self, by, t, ev):
@@ -225,6 +263,8 @@ class Worklog:
         if took:
             self.messages.append(Message(-len(self.messages) - 1, by, task.owner, task.num, t,
                                          f"I took over #{task.num} '{task.title}': your claim had lapsed."))
+        if task.owner != by or task.status != "claimed":
+            task.claimed_at = t
         task.owner, task.status, task.checkin_at, task.updated = by, "claimed", t, t
         task.progress = str(ev.get("text", "")).strip()
         task.via = int(ev.get("via") or 0)
@@ -235,7 +275,7 @@ class Worklog:
         text = str(ev.get("text", "")).strip()
         if task is None:
             return False, f"no work item #{ev.get('task')}"
-        if task.owner != by or task.status != "claimed":
+        if task.status != "claimed" or not (task.owner == by or (ev.get("family") and same_agent(task.owner, by))):
             return False, f"#{task.num} isn't claimed by {by}"
         if not text or words(text) > CHECKIN_WORDS:
             return False, f"a check-in needs 1-{CHECKIN_WORDS} words of progress"
@@ -257,6 +297,11 @@ class Worklog:
         if task is None:
             return False, f"no work item #{ev.get('task')}"
         allowed = {task.owner, task.created_by, ""} | ({by} if ev.get("harness") else set())
+        # An agent and its subagents (agent/sub-x) are one agent: a subagent closes its parent's claim, and
+        # the parent closes its subagent's. Only events that carry "family" (new wl): the old events replay
+        # with the old rule, so the history does not change.
+        if ev.get("family") and task.owner and same_agent(task.owner, by):
+            allowed.add(by)
         if task.owner and by not in allowed and not ev.get("force"):
             return False, f"#{task.num} is held by {task.owner}"
         text = str(ev.get("text", "")).strip()
@@ -875,14 +920,14 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         if not a.text.strip() or words(a.text) > CHECKIN_WORDS:
             raise CommandError(f"a check-in is 1-{CHECKIN_WORDS} words of progress "
                                f"(got {words(a.text)}); use `wl note` for detail")
-        return "", {"op": "checkin", "by": who, "task": a.task, "text": a.text}, []
+        return "", {"op": "checkin", "by": who, "task": a.task, "text": a.text, "family": True}, []
     long_text = getattr(a, "text", None)
     if isinstance(long_text, str) and len(long_text) > TEXT_MAX:
         raise CommandError(f"the text of `{cmd}` is at most {TEXT_MAX} characters (this one has {len(long_text)})")
     if cmd == "note":
         return "", {"op": "note", "by": who, "task": a.task, "text": a.text}, []
     if cmd in ("done", "block", "release", "drop"):
-        return "", {"op": cmd, "by": who, "task": a.task, "text": a.text, "force": a.force}, []
+        return "", {"op": cmd, "by": who, "task": a.task, "text": a.text, "force": a.force, "family": True}, []
     if cmd == "reopen":
         return "", {"op": "reopen", "by": who, "task": a.task}, []
     if cmd == "lease":

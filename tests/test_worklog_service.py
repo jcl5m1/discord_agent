@@ -669,6 +669,76 @@ class TwoBotTests(TwoBotBase):
         self.a.idle_for = lambda worker: svc.OFFER_AFTER - 1
         self.assertEqual(self.a._offer_plan(later), [])
 
+    async def test_heartbeat_only_claim_prompts_then_goes_back_to_the_pool(self):
+        # Agent-stall fix (12-07): a running process is not progress.
+        await self.a.run(["add", "Heartbeat only", "--topic", "x"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.a.active = lambda worker: True
+        reports = []
+
+        async def report(text):
+            reports.append(text)
+        self.a.report = report
+        t0 = self.a.state.tasks[1].claimed_at
+        with mock.patch.object(svc.time, "time", return_value=t0 + 2 * 3600):
+            await self.a._check_claims()
+        self.assertEqual([d for d in self.delivered if d[:3] == (1, "alice@m1", "harness")], [])
+        with mock.patch.object(svc.time, "time", return_value=t0 + 3 * 3600 + 60):
+            await self.a._check_claims()
+            await self.a._check_claims()  # one prompt only
+        prompts = [d for d in self.delivered if d[:3] == (1, "alice@m1", "harness")]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("[Worklog: stalled claims]", prompts[0][3])
+        self.assertIn("only automatic heartbeats", prompts[0][3])
+        self.assertEqual(self.a.state.tasks[1].status, "claimed")
+        self.assertEqual(len(reports), 1)
+        with mock.patch.object(svc.time, "time", return_value=t0 + 4 * 3600 + 120):
+            await self.a._check_claims()
+        task = self.a.state.tasks[1]
+        self.assertEqual((task.status, task.owner), ("open", ""))
+        self.assertIn("released", self.delivered[-1][3])
+        self.assertIn("released from alice@m1", reports[-1])
+
+    async def test_waits_check_ins_prompt_and_release_but_real_progress_keeps_the_claim(self):
+        await self.a.run(["add", "Waits for an update", "--topic", "x"], "alice@m1")
+        await self.a.run(["add", "Real work", "--topic", "x"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await self.a.run(["claim", "2"], "alice@m1")
+        await asyncio.sleep(0.3)
+        t0 = self.a.state.tasks[1].claimed_at
+        for h in (1, 2, 3):
+            with mock.patch.object(svc.time, "time", return_value=t0 + h * 3600):
+                await self.a.run(["checkin", "1", "waits for harness update to start"], "alice@m1")
+                await self.a.run(["checkin", "2", f"step {h} of the build done"], "alice@m1")
+        with mock.patch.object(svc.time, "time", return_value=t0 + 3 * 3600 + 60):
+            await self.a._check_claims()
+        prompts = [d for d in self.delivered if d[:3] == (1, "alice@m1", "harness")]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("#1 (alice@m1)", prompts[0][3])
+        self.assertNotIn("#2", prompts[0][3])
+        self.assertIn("waits for harness update", prompts[0][3])
+        with mock.patch.object(svc.time, "time", return_value=t0 + 4 * 3600 + 120):
+            await self.a.run(["checkin", "1", "waits for harness update to start"], "alice@m1")
+            await self.a.run(["checkin", "2", "step 4 of the build done"], "alice@m1")
+            await self.a._check_claims()
+        self.assertEqual(self.a.state.tasks[1].status, "open")
+        self.assertEqual((self.a.state.tasks[2].status, self.a.state.tasks[2].owner), ("claimed", "alice@m1"))
+
+    async def test_stall_note_goes_to_the_work_items_creator(self):
+        await self.a.register("main@m1", 103, "s3", "claude in /z")
+        await self.a.run(["add", "Made by main", "--topic", "x"], "main@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.a.active = lambda worker: True
+        t0 = self.a.state.tasks[1].claimed_at
+        with mock.patch.object(svc.time, "time", return_value=t0 + 3 * 3600 + 60):
+            await self.a._check_claims()
+            await asyncio.sleep(0.3)
+        to_main = [d for d in self.delivered if d[:2] == (1, "main@m1")]
+        self.assertEqual(len(to_main), 1)
+        self.assertIn("no progress", to_main[0][3])
+
     async def test_released_claim_is_not_posted_in_the_channel_by_default(self):
         await self.a.run(["add", "Lapse quietly", "--topic", "x"], "alice@m1")
         await self.a.run(["claim", "1"], "alice@m1")

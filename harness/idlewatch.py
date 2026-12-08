@@ -30,7 +30,8 @@ from collections import Counter
 from pathlib import Path
 
 from . import config
-from .worklog import (CHECKIN_EVERY, Worklog, norm_topic, topic_keys, topic_leaf, topic_matches)
+from .worklog import (CHECKIN_EVERY, HEARTBEAT_TEXT, Worklog, norm_topic, topic_keys, topic_leaf,  # noqa: F401
+                      topic_matches)
 
 log = logging.getLogger("idlewatch")
 
@@ -46,7 +47,6 @@ SUB_ORPHAN_MIN = 10  # minutes a subagent holds a claim while its agent has no t
 TODO_OLD = 24 * 3600  # a work item blocked on the user this long is a finding
 REPEAT = 2 * 3600  # do not send the same finding again within this time
 TODO_REPEAT = 24 * 3600  # ... for the to-do finding
-HEARTBEAT_TEXT = "provider process active; automatic heartbeat"
 NO_TOPIC = "(no topic)"
 SHOW = 5  # work item numbers kept per list in a sample
 MESSAGE_FINDINGS = 6  # findings shown in one Discord message (all are in the report)

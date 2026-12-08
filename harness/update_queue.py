@@ -12,13 +12,21 @@ so it survives a crash). While the update is pending:
 
 When no turn runs and no background turn waits (bot._drain_loop checks every
 DRAIN_CHECK_S), the harness pulls, restarts, and the new process delivers the held
-messages. The record phase is "restarting" from just before the restart; the new
+messages.
+
+The drain has a time limit (UPDATE_DRAIN_MAX_MIN). A coordinator agent that always has
+background subagents never reaches "no turn runs", and a drain without a limit held all
+work and mail on the machine for 5.4 h (agent-stall fix, 12-07). After the limit the
+harness drops the update by itself (bot._drain_give_up) and tells the asker and the
+health agent. After the update or its cancel, each agent that got DRAIN_PROMPT gets
+WAKE_DONE or WAKE_DROPPED, so no agent waits for an update that does not come. The record phase is "restarting" from just before the restart; the new
 process clears it at start-up, so it never queues the same update again.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
@@ -33,8 +41,15 @@ DRAIN_PROMPT = (
     "write a progress note on your work item, do not start new subagents, background jobs or "
     "work items, and end your turn. Long jobs that must keep running: run them outside the "
     "harness (systemd-run --user / heavy); they survive the restart. Your session resumes "
-    "after the update."
+    "after the update. You get a message when the update is done or dropped; if none comes "
+    f"within {int(config.UPDATE_DRAIN_MAX_MIN)} min, do not wait for it: continue your work."
 )
+WAKE_DONE = ("[Harness update done] The harness update is done. Continue your work items now "
+             "(start the subagents and jobs you held back).")
+WAKE_DROPPED = ("[Harness update dropped] The pending harness update is dropped ({why}). Ignore the "
+                "earlier [Harness update pending] prompt if you read it after this. It does not "
+                "come now: do not wait for it. Continue your work items now (start the subagents and "
+                "jobs you held back). Do not keep a claim only to wait for an update: release it instead.")
 
 
 def load() -> dict | None:
@@ -94,9 +109,8 @@ def hold(worker: str, sender: str, text: str) -> None:
     rec = load()
     if rec is None:
         return
-    item = [worker, sender, text]
-    if item not in rec["held"]:
-        rec["held"].append(item)
+    if not any(h[:3] == [worker, sender, text] for h in rec["held"]):
+        rec["held"].append([worker, sender, text, time.time()])  # the time: see prepare_held
         save(rec)
 
 
@@ -108,11 +122,51 @@ def mark_restarting() -> None:
         save(rec)
 
 
-def take_held() -> list[tuple[str, str, str]]:
-    """Drop the pending update; return the deliveries it held (to deliver now)."""
+def take_held() -> list[tuple]:
+    """Drop the pending update; return the deliveries it held (worker, sender, text[, held at]);
+    prepare_held() makes them ready to deliver."""
     rec = load()
     clear()
     return [tuple(h) for h in (rec or {}).get("held", [])]
+
+
+HELD_LABEL_AFTER = 600  # seconds: a message held longer than this is delivered with its original time
+_TASK_RE = re.compile(r"^\(re #(\d+)\)|#(\d+)")
+_ASSIGN_RE = re.compile(r"\bis yours\b|\bwas dispatched\b|\bplease take #\d+", re.I)
+
+
+def prepare_held(held: list, task_state=None, now: float | None = None) -> list[tuple[str, str, str]]:
+    """The held messages to deliver after an update or its cancel (agent-stall fix, 12-07):
+
+    - a drain prompt is dropped (the update is over);
+    - an assignment ("Work item #N is yours", a dispatch or offer) is dropped when its work item is
+      now done or dropped, or another agent holds it (task_state(N) -> (status, owner) or None);
+    - each message held longer than HELD_LABEL_AFTER gets its original time and how long it was held,
+      so the agent checks the current state before it acts on an old alert or request."""
+    from .worklog import same_agent
+
+    now = time.time() if now is None else now
+    out = []
+    for h in held:
+        worker, sender, text = h[0], h[1], h[2]
+        at = h[3] if len(h) > 3 else None
+        if str(text).startswith(DRAIN_TAG):
+            continue
+        m = _TASK_RE.search(str(text))
+        num = int(m.group(1) or m.group(2)) if m else None
+        st = task_state(num) if (num is not None and task_state is not None) else None
+        if st and (str(sender).startswith(("harness:dispatch", "harness:offer")) or _ASSIGN_RE.search(str(text))):
+            status, owner = st
+            if status in ("done", "dropped") or (owner and not same_agent(owner, worker)):
+                continue
+        if at is not None and now - at >= HELD_LABEL_AFTER:
+            when = time.strftime("%H:%M UTC", time.gmtime(at))
+            age = now - at
+            took = f"{age / 3600:.1f} h" if age >= 3600 else f"{age / 60:.0f} min"
+            text = (f"[Held by a harness update: sent {when}, delivered {took} later. It can be out of date: "
+                    f"check the current state before you act" + (f" (wl show {num})" if num else "") + f".]\n{text}")
+        out.append((worker, sender, text))
+    return out
 
 
 def overdue(rec: dict, now: float | None = None) -> bool:
