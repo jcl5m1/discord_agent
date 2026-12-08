@@ -311,3 +311,29 @@ if PUBLIC_BASE_URL:
 # the agents to reach a safe point. Then it posts one notice and waits for a person's decision
 # (`/update force:True` or `/update cancel:True`); it never forces on its own.
 UPDATE_DRAIN_MAX_MIN: float = float(os.environ.get("UPDATE_DRAIN_MAX_MIN", "60"))
+
+# Idle monitor (harness/idlemon.py; `wl agents`, the dashboard). It measures the idle seconds of each agent
+# and subagent (since its last real activity), the unclaimed time of each open work item, and the time
+# with no progress of each claim. It acts when a limit is passed (each value 0 turns that action off):
+# - a claim with no progress for IDLEMON_CLAIM_IDLE_MIN: one prompt to its agent; after
+#   IDLEMON_CLAIM_GRACE_MIN more with no progress, the harness releases it;
+# - a ready work item unclaimed longer than the limit of its priority (P1/P2/P3) that no dispatch gives
+#   out: an agent of its topic with a free subagent slot (fewer than IDLEMON_SUBAGENT_CAP working) gets
+#   "start a subagent for #N"; IDLEMON_ESCALATE_MIN later (or at once, when no agent can take it)
+#   the health agent gets it;
+# - a pending harness update or a held message older than IDLEMON_UPDATE_MAX_MIN: an alert, and the
+#   update is dropped (the drain's own limit is UPDATE_DRAIN_MAX_MIN; this is the backstop).
+# Each final action adds to ONE review work item per cause (topic IDLEMON_REVIEW_TOPIC), at most one
+# note per IDLEMON_REVIEW_NOTE_MIN. Working = real activity in the last IDLEMON_WORKING_S seconds.
+IDLEMON: bool = os.environ.get("IDLEMON", "1").lower() not in ("0", "false", "no", "off")
+IDLEMON_WORKING_S: int = int(os.environ.get("IDLEMON_WORKING_S", "600"))
+IDLEMON_CLAIM_IDLE_MIN: float = float(os.environ.get("IDLEMON_CLAIM_IDLE_MIN", "20"))
+IDLEMON_CLAIM_GRACE_MIN: float = float(os.environ.get("IDLEMON_CLAIM_GRACE_MIN", "10"))
+IDLEMON_P1_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P1_UNCLAIMED_MIN", "5"))
+IDLEMON_P2_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P2_UNCLAIMED_MIN", "15"))
+IDLEMON_P3_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P3_UNCLAIMED_MIN", "60"))
+IDLEMON_ESCALATE_MIN: float = float(os.environ.get("IDLEMON_ESCALATE_MIN", "15"))
+IDLEMON_SUBAGENT_CAP: int = int(os.environ.get("IDLEMON_SUBAGENT_CAP", "20"))
+IDLEMON_UPDATE_MAX_MIN: float = float(os.environ.get("IDLEMON_UPDATE_MAX_MIN", "75"))
+IDLEMON_REVIEW_TOPIC: str = os.environ.get("IDLEMON_REVIEW_TOPIC", "harness")
+IDLEMON_REVIEW_NOTE_MIN: float = float(os.environ.get("IDLEMON_REVIEW_NOTE_MIN", "60"))

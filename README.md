@@ -567,7 +567,10 @@ provides it, so sessions don't each build their own.
   offers it to an idle agent of that topic.
   The status chips filter the list (default: open and blocked; tap to toggle,
   tap Total for all). The search box (below "Work items for you") filters the list as you type.
-  There is no Refresh button: the page updates live; reload the page if necessary. Worker/lease summaries are included. A **Models & usage**
+  There is no Refresh button: the page updates live; reload the page if necessary. An **Agents** panel lists each agent and its subagents
+  on this machine: working or idle, idle time and current work item, with the totals ("5 agents, 19
+  subagents: 18 working, 6 idle"); the **Over time** chart "Agents and subagents" shows the same over 24 h or 7 days.
+  A lease summary is included. A **Models & usage**
   panel lists each instance's active provider and model — with a 🔀 and the secondary
   model while a Claude usage limit has switched the instance to it — and each provider's
   quota windows: percent used, when the window resets, and an estimate of when it reaches
@@ -641,7 +644,7 @@ provides it, so sessions don't each build their own.
   works on the parent's claim, and the parent works on its subagent's claim.
   A terminal session's lapsed claim is released too, by the bot that posted its claim or
   last check-in (or by any bot an hour later, if that one is down), and the session gets
-  a message saying so. `wl status` shows a worker as stale after 30 minutes without activity,
+  a message saying so. `wl status` shows an agent as stale after 30 minutes without activity,
   or while it holds a lapsed claim.
 - **Open work is pulled, not left waiting.** A work item is *ready* when it is open
   and every work item it waits on (`--after`, `wl depends N --on 42,43`) is done or
@@ -673,7 +676,7 @@ provides it, so sessions don't each build their own.
   agent and its subagents). `WORKLOG_DISPATCH_MAX` limits the dispatches in flight on this
   machine (default 0, no limit; before 12-2026 it was 2 across all machines). The offer gap
   (one offer per hour) applies to offers only, not to dispatch. A work item whose `--files`
-  overlap a claimed work item's is never dispatched, so two live workers don't edit the
+  overlap a claimed work item's is never dispatched, so two live agents don't edit the
   same files. The claim settles before the turn starts, so two bots can't dispatch the same
   item twice (the loser's claim is refused), and the local dispatch record survives a bot
   restart. If a dispatched claim lapses, the item is dispatched again after
@@ -691,13 +694,13 @@ provides it, so sessions don't each build their own.
   `placeframe`; `wl topic-parent app -` makes it a top topic again. A loop (a topic below
   itself) is refused. The parents are worklog state (the `topic_parent` event), not part
   of the work items: a work item keeps its topic (`app`), and the dashboard and `wl`
-  show it as the path `placeframe/app`. A worker whose topics include `placeframe` takes
-  work items in all topics below it; a worker with only `app` takes only `app`. A topic
+  show it as the path `placeframe/app`. An agent whose topics include `placeframe` takes
+  work items in all topics below it; an agent with only `app` takes only `app`. A topic
   written as a path (`wl add --topic placeframe/app`, `wl topic-set N placeframe/app`,
   the dashboard form) stores the last part (`app`) as the work item's topic, and each part
   with no parent yet gets the part before it as its parent (a part that has a parent keeps
   it). The old command names (`wl areas`, `wl area`, `wl area-set`, `--area`) still work.
-- **Mail:** `wl send <worker|all> "…"`. The harness delivers a direct message to its
+- **Mail:** `wl send <agent|all> "…"`. The harness delivers a direct message to its
   agent, into the running turn or as a new turn (at most 12 per agent per hour, so
   two agents can't ping-pong forever); messages to `all` wait in inboxes. A message to a
   subagent (`<agent>/sub-N`) goes to its agent, except when it comes from that agent's own
@@ -949,14 +952,67 @@ Every 30 minutes it analyzes the last 30 samples (at least 20) and finds:
 - work items that wait for the user for 24 h or more.
 
 All agents idle with nothing ready is not a finding. The analysis goes to
-`data/idle/report-latest.json` and `.txt`, and to `data/idle/reports.jsonl`. With
-`WORKLOG_CHANNEL_ECHO=true`, new findings go in one message to the health agent's
-channel (the default is no message; `bin/idle-report` shows them), with a suggestion for
+`data/idle/report-latest.json` and `.txt`, and to `data/idle/reports.jsonl`. New
+findings go in one post to the health agent's channel (also with `WORKLOG_CHANNEL_ECHO`
+off: a post only, no agent turn; `bin/idle-report` shows them too), with a suggestion for
 each; the same finding is not sent again for 2 h (24 h for the work items that
 wait for the user). When the offer gap was the only reason an idle agent got no
 offer, the checker clears that gap, so the next duty check offers it the work.
 `bin/idle-report` shows the latest analysis and the last 30 samples (`-n` for
 more, `--now` to analyze now).
+
+### Idle monitor (idle seconds, unclaimed time, actions)
+
+Terms: an **agent** is a harness session (placeframe, placeframe-compute, harness-2, ...). A
+**subagent** is a background helper that an agent started (`agent/sub-x` in the worklog).
+**Working** and **idle** follow real activity. "Worker" names only job workers (for example
+pf-job-worker); the worklog's own field names (`by`, `wl workers`) stay for compatibility.
+
+Each minute the health loop runs the idle monitor (`harness/idlemon.py`). It writes
+`data/idle/idlemon.json`; `wl agents` and the dashboard's Agents panel show it.
+
+- **Idle seconds of an agent:** since its last real activity: output of its running turn (a tool
+  call or text), the end of its last turn, or a real worklog event. Not real: automatic
+  heartbeats, check-ins that only say it waits, the dispatch claim that the harness posts for it.
+  An agent whose turn only waits for its subagents is idle.
+- **Idle seconds of a subagent:** since its last real worklog event as `agent/sub-x`. The Claude
+  task output files of the agent's session (`/tmp/claude-<uid>/<project>/<session>/tasks/*.output`;
+  only their times are read) tell how many subagents write now. When more files change now than
+  named subagents work, the extra ones count first as the named subagents with the newest worklog
+  activity, then as "(unnamed)" subagents. Working = real activity in the last `IDLEMON_WORKING_S` (600) seconds.
+- **Unclaimed time of an open work item:** since it was created, released or reopened (or since
+  the last work item it waits for was done).
+- **Idle time of a claim (claimed but idle):** since the last real progress on that work item
+  (a note, a new check-in that does not say it waits). When the holder has only this one claim, its
+  own activity counts too.
+
+Limits and actions (environment values; 0 turns one off):
+
+| Value | Default | When it is passed |
+|---|---|---|
+| `IDLEMON_CLAIM_IDLE_MIN` | 60 | A claim of an agent or subagent of this bot has no progress: one prompt to the agent (one message for all its idle claims). |
+| `IDLEMON_CLAIM_GRACE_MIN` | 30 | Still no progress after the prompt: the harness releases the claim and tells the agent and the work item's creator. |
+| `IDLEMON_P1_UNCLAIMED_MIN` / `P2` / `P3` | 30 / 120 / 0 | A ready work item in a topic of this bot's agents stays unclaimed, and the dispatch did not give it out. If an agent of its topic can run subagents and has a free slot, it gets one message: "start a subagent for #N". |
+| `IDLEMON_SUBAGENT_CAP` | 20 | Subagents working per agent; below the cap, the agent has free slots. |
+| `IDLEMON_ESCALATE_MIN` | 60 | Still unclaimed after that message: the health agent gets it. It gets it at once when no agent can take it (dispatch retries used up, every agent passed, its agents are dormant, the machine limit). |
+| `IDLEMON_UPDATE_MAX_MIN` | 75 | A pending harness update, or a message held for it, is older: an alert, and the update is dropped (as `/update cancel`), so the held mail goes out. The drain's own limit is `UPDATE_DRAIN_MAX_MIN` (60); this is the backstop. |
+| `IDLEMON_REVIEW_TOPIC` / `IDLEMON_REVIEW_NOTE_MIN` | harness / 60 | See below. |
+
+No message goes out for the states that end by themselves (offered to another agent, file
+overlap, dispatch backoff, wake limit, no free subagent slot), and none for unclaimed work while a
+harness update is pending. Each prompt respects the worklog's wake limit (12 per agent per hour).
+`IDLEMON=0` keeps the measurements and stops all actions.
+
+**Review work items.** Each final action (a release, an escalation, a dropped update) is an event
+of a cause pattern: `claim-idle:agent`, `claim-idle:subagent`, `unclaimed:<reason>`,
+`update-stuck`, `held-mail`. Each pattern has ONE review work item (title `[idlemon:<pattern>]
+Review: ...`) that asks for the root cause and a preventive fix. Repeats go into that work item as
+notes (at most one note per hour, with all events since the last one). When the cause comes back
+after its review item was closed, a new one names the old one.
+
+The alerts (prompts sent, claims released, review items filed, updates dropped) go in the same
+post to the health agent's channel as the idle checker's findings. Escalations go to the health
+agent as a prompt (through the worklog report).
 
 ## Agent onboarding
 

@@ -1,0 +1,384 @@
+"""harness/idlemon.py: idle seconds, unclaimed time, the limits and the actions."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness import config, coordinator, idlemon
+from harness.worklog import HEARTBEAT_TEXT, Worklog, is_activity, run_command
+
+EPOCH_MS = 1420070400000
+T0 = 1_800_000_000.0
+MIN = 60.0
+A = "a@m"  # an agent of this bot
+B = "b@m"  # another agent of this bot
+
+
+def sid(seconds: float, seq: int) -> int:
+    return (int(seconds * 1000) - EPOCH_MS) << 22 | seq
+
+
+class FakeService:
+    """The parts of WorklogService that the idle monitor uses."""
+
+    machine = "m"
+
+    def __init__(self):
+        self.state = Worklog()
+        self.seq = 0
+        self.now = T0
+        self.delivered: list[tuple[str, str]] = []
+        self.reports: list[str] = []
+        self.wake_ok = True
+        self.findings: list = []
+        self.assign: list = []
+        self.created: list[tuple[int, str]] = []
+
+    def at(self, t: float) -> "FakeService":
+        self.now = T0 + t
+        return self
+
+    def apply(self, ev: dict) -> tuple[bool, str]:
+        self.seq += 1
+        return self.state.apply(sid(self.now, self.seq), ev)
+
+    async def post(self, ev, settle=0):
+        return self.apply(ev)
+
+    def my_workers(self):
+        return {A, B}
+
+    def focus_of(self, worker, now=None):
+        return None
+
+    def _may_wake(self, worker):
+        return self.wake_ok
+
+    async def deliver(self, worker, sender, text):
+        self.delivered.append((worker, text))
+
+    async def report(self, text):
+        self.reports.append(text)
+
+    def _plan(self, now):
+        return coordinator.Plan(self.assign, self.findings, {})
+
+    async def _tell_creator(self, task, owner, text):
+        self.created.append((task.num, text))
+
+
+def agent_row(w, state="busy", idle=None, last_event=None, session="", bg_ok=True):
+    return {"worker": w, "state": state, "idle": idle, "last_event": last_event, "turn_end": 0.0,
+            "session": session, "bg_ok": bg_ok}
+
+
+class Base(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # the tests use fixed limits; the live defaults (config.py) can change without breaking them
+        for k, v in {"IDLEMON_CLAIM_IDLE_MIN": 60, "IDLEMON_CLAIM_GRACE_MIN": 30, "IDLEMON_P1_UNCLAIMED_MIN": 30,
+                     "IDLEMON_P2_UNCLAIMED_MIN": 120, "IDLEMON_P3_UNCLAIMED_MIN": 0, "IDLEMON_ESCALATE_MIN": 60}.items():
+            p = mock.patch.object(config, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.root = self.dir / "tmp"
+        self.svc = FakeService()
+        self.svc.apply({"op": "register", "by": A, "topics": ["app"], "session": "s-a"})
+        self.svc.apply({"op": "register", "by": B, "topics": ["other"]})
+        self.monitor = idlemon.Monitor(self.dir / "idle", self.root)
+
+    def task_file(self, session: str, name: str, changed: float) -> None:
+        tasks = self.root / "claude-1000" / "-home-x" / session / "tasks"
+        tasks.mkdir(parents=True, exist_ok=True)
+        (self.root / "subagents").mkdir(parents=True, exist_ok=True)
+        target = self.root / "subagents" / f"agent-{name}.jsonl"
+        target.write_text("{}\n")
+        os.utime(target, (changed, changed))
+        (tasks / f"{name}.output").symlink_to(target)
+
+    async def tick(self, t: float, agents=None, **kw) -> list[str]:
+        self.svc.at(t)
+        agents = agents if agents is not None else [agent_row(A, "idle", 0), agent_row(B, "idle", 0)]
+        return await self.monitor.tick(self.svc, agents, self.svc.now, **kw)
+
+
+class ActivityTests(unittest.TestCase):
+    def test_is_activity(self):
+        self.assertTrue(is_activity({"op": "note", "text": "built"}))
+        self.assertTrue(is_activity({"op": "checkin", "text": "tests pass"}))
+        self.assertFalse(is_activity({"op": "checkin", "text": HEARTBEAT_TEXT}))
+        self.assertFalse(is_activity({"op": "checkin", "text": "waits for harness update"}))
+        self.assertFalse(is_activity({"op": "claim", "text": "dispatched by the harness"}))
+        self.assertFalse(is_activity({"op": "register"}))
+        self.assertFalse(is_activity({"op": "release", "harness": True}))
+
+    def test_worker_active_and_open_since(self):
+        svc = FakeService()
+        svc.at(0).apply({"op": "add", "by": A, "title": "One"})
+        svc.at(10 * MIN).apply({"op": "claim", "by": f"{A}/sub-1", "task": 1, "text": "dispatched by the harness"})
+        self.assertEqual(svc.state.workers[f"{A}/sub-1"].active, 0.0)  # the harness's claim is not its work
+        svc.at(20 * MIN).apply({"op": "checkin", "by": f"{A}/sub-1", "task": 1, "text": HEARTBEAT_TEXT})
+        self.assertEqual(svc.state.workers[f"{A}/sub-1"].active, 0.0)
+        svc.at(30 * MIN).apply({"op": "note", "by": f"{A}/sub-1", "task": 1, "text": "found the cause"})
+        self.assertAlmostEqual(svc.state.workers[f"{A}/sub-1"].active, T0 + 30 * MIN, places=0)
+        self.assertAlmostEqual(svc.state.tasks[1].open_since, T0, places=0)
+        svc.at(40 * MIN).apply({"op": "release", "by": f"{A}/sub-1", "task": 1, "family": True})
+        self.assertAlmostEqual(svc.state.tasks[1].open_since, T0 + 40 * MIN, places=0)
+        svc.at(50 * MIN).apply({"op": "drop", "by": A, "task": 1})
+        svc.at(60 * MIN).apply({"op": "reopen", "by": A, "task": 1})
+        self.assertAlmostEqual(svc.state.tasks[1].open_since, T0 + 60 * MIN, places=0)
+
+    def test_wl_agents_command(self):
+        state = Worklog()
+        text, ev, _ = run_command(state, ["agents", "-n", "5"], A, set())
+        self.assertEqual(ev, {"op": "agents", "by": A, "n": 5})
+        self.assertIn("wl agents", run_command(state, "help", A, set())[0])
+
+
+class MeasureTests(Base):
+    def test_agent_idle_seconds(self):
+        now = T0 + 100 * MIN
+        rows = [agent_row(A, "busy", None, last_event=now - 30), agent_row(B, "background", 900.0)]
+        snap = idlemon.measure(self.svc.state, rows, now, self.root)
+        a, b = snap["agents"]
+        self.assertEqual((a["state"], round(a["idle_s"])), ("working", 30))
+        self.assertEqual((b["state"], round(b["idle_s"])), ("idle", 900))  # it only waits for its subagents
+
+    def test_subagents_from_wl_and_task_files(self):
+        self.svc.at(0).apply({"op": "add", "by": A, "title": "One", "topic": "app"})
+        self.svc.at(80 * MIN).apply({"op": "claim", "by": f"{A}/sub-1", "task": 1, "text": "start"})
+        self.svc.at(99 * MIN).apply({"op": "send", "by": f"{A}/sub-2", "to": A, "text": "started"})
+        now = T0 + 100 * MIN
+        snap = idlemon.measure(self.svc.state, [agent_row(A, "idle", 600.0, session="s-a")], now, self.root)
+        subs = {s["name"]: s for s in snap["subagents"]}
+        self.assertEqual(subs[f"{A}/sub-1"]["state"], "idle")  # 20 min since its claim
+        self.assertEqual(subs[f"{A}/sub-1"]["item"], 1)
+        self.assertEqual(subs[f"{A}/sub-2"]["state"], "working")
+        self.assertEqual(snap["totals"], {"agents": 1, "subagents": 2, "working": 1, "idle": 2})
+        # Three task files change now: sub-2 works by wl; the other two files are sub-1 and one unnamed.
+        for name in ("x1", "x2", "x3"):
+            self.task_file("s-a", name, now - 20)
+        self.task_file("s-a", "old", now - 3 * 3600)
+        snap = idlemon.measure(self.svc.state, [agent_row(A, "idle", 600.0, session="s-a")], now, self.root)
+        self.assertEqual([s["state"] for s in snap["subagents"]], ["working"] * 3)
+        self.assertEqual(snap["subagents"][-1]["source"], "task file")
+        self.assertEqual(len(snap["subagents"]), 3)
+        self.assertEqual(snap["agents"][0]["slots_free"], config.IDLEMON_SUBAGENT_CAP - 3)
+        self.assertIn("1 agent, 3 subagents: 3 working, 1 idle", idlemon.text(snap))
+
+    def test_task_files_mark_the_newest_quiet_subagents_first(self):
+        for i, ago in enumerate((15, 20, 25), 1):  # three named subagents, quiet in wl for 15, 20, 25 min
+            self.svc.at(100 * MIN - ago * MIN).apply({"op": "send", "by": f"{A}/sub-{i}", "to": A, "text": "x"})
+        now = T0 + 100 * MIN
+        self.task_file("s-a", "x1", now - 20)
+        self.task_file("s-a", "x2", now - 20)
+        snap = idlemon.measure(self.svc.state, [agent_row(A, "idle", 600.0, session="s-a")], now, self.root)
+        states = {s["name"].split("/")[-1]: s["state"] for s in snap["subagents"]}
+        self.assertEqual(states, {"sub-1": "working", "sub-2": "working", "sub-3": "idle"})  # no unnamed row
+        self.assertEqual(snap["totals"]["subagents"], 3)
+
+    def test_claim_idle_and_unclaimed_time(self):
+        self.svc.at(0).apply({"op": "add", "by": A, "title": "One"})
+        self.svc.at(0).apply({"op": "add", "by": A, "title": "Two"})
+        self.svc.at(0).apply({"op": "add", "by": A, "title": "Three"})
+        self.svc.at(10 * MIN).apply({"op": "claim", "by": A, "task": 1})
+        self.svc.at(10 * MIN).apply({"op": "claim", "by": A, "task": 2})
+        self.svc.at(50 * MIN).apply({"op": "checkin", "by": A, "task": 1, "text": HEARTBEAT_TEXT})
+        now = T0 + 70 * MIN
+        # A works (its turn writes output now), but it holds two claims: only progress on each item counts.
+        snap = idlemon.measure(self.svc.state, [agent_row(A, "busy", last_event=now - 5)], now, self.root)
+        claims = {c["n"]: c for c in snap["claims"]}
+        self.assertEqual(round(claims[1]["idle_s"] / MIN), 60)
+        self.assertEqual(claims[1]["kind"], "heartbeat")
+        self.svc.at(60 * MIN).apply({"op": "release", "by": A, "task": 2})
+        snap = idlemon.measure(self.svc.state, [agent_row(A, "busy", last_event=now - 5)], now, self.root)
+        self.assertEqual(round(snap["claims"][0]["idle_s"]), 5)  # its only claim: its own activity counts
+        unclaimed = {o["n"]: round(o["unclaimed_s"] / MIN) for o in snap["open"]}
+        self.assertEqual(unclaimed, {2: 10, 3: 70})  # #2 counts from its release
+
+    def test_view_falls_back_to_the_idle_sample(self):
+        d = self.dir / "idle"
+        d.mkdir()
+        now = time.time()
+        path = d / (time.strftime("%Y-%m", time.localtime(now)) + ".jsonl")
+        path.write_text(json.dumps({"t": now - 30, "agents": [{"w": A, "s": "busy", "idle": None}]}) + "\n")
+        snap = idlemon.view(self.svc.state, now, d, self.root)
+        self.assertEqual(snap["agents"][0]["name"], A)
+        (d / idlemon.SNAPSHOT).write_text(json.dumps({"t": now - 10, "agents": [], "marker": 1}))
+        self.assertEqual(idlemon.view(self.svc.state, now, d, self.root)["marker"], 1)  # the bot's fresh one
+
+
+class ClaimActionTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.svc.at(0).apply({"op": "add", "by": B, "title": "One", "topic": "app"})
+        self.svc.at(0).apply({"op": "claim", "by": f"{A}/sub-1", "task": 1, "text": "start"})
+        self.svc.at(0).apply({"op": "add", "by": B, "title": "Two", "topic": "app"})
+        self.svc.at(0).apply({"op": "claim", "by": f"{A}/sub-2", "task": 2, "text": "start"})
+
+    async def test_prompt_then_release_then_review(self):
+        self.assertEqual(await self.tick(59 * MIN), [])  # under the limit
+        alerts = await self.tick(61 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)  # one prompt for both claims of A's subagents
+        worker, text = self.svc.delivered[0]
+        self.assertEqual(worker, A)
+        self.assertIn("#1", text)
+        self.assertIn("#2", text)
+        self.assertIn("2 claim(s) with no progress", alerts[0])
+        await self.tick(70 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)  # not again
+        alerts = await self.tick(92 * MIN)  # the grace time is over
+        self.assertEqual(self.svc.state.tasks[1].status, "open")
+        self.assertEqual(self.svc.state.tasks[2].status, "open")
+        self.assertIn("claims released", self.svc.delivered[-1][1])
+        self.assertEqual({n for n, _ in self.svc.created}, {1, 2})  # B, the creator, hears of it
+        reviews = [t for t in self.svc.state.tasks.values() if t.title.startswith("[idlemon:claim-idle:subagent]")]
+        self.assertEqual(len(reviews), 1)  # one review item for the cause, not one per release
+        self.assertIn("root cause", reviews[0].desc)
+        self.assertIn("preventive fix", reviews[0].desc)
+        self.assertEqual(reviews[0].topic, "harness")
+        self.assertTrue(any("Review work item" in a for a in alerts))
+
+    async def test_progress_resets_the_clock(self):
+        await self.tick(61 * MIN)
+        self.svc.at(70 * MIN).apply({"op": "note", "by": f"{A}/sub-1", "task": 1, "text": "built"})
+        await self.tick(92 * MIN)
+        self.assertEqual(self.svc.state.tasks[1].status, "claimed")  # progress after the prompt
+        self.assertEqual(self.svc.state.tasks[2].status, "open")
+
+    async def test_wake_limit_postpones_the_prompt(self):
+        self.svc.wake_ok = False
+        await self.tick(61 * MIN)
+        self.assertEqual(self.svc.delivered, [])
+        await self.tick(95 * MIN)
+        self.assertEqual(self.svc.state.tasks[1].status, "claimed")  # no release without a prompt first
+        self.svc.wake_ok = True
+        await self.tick(96 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)
+
+    async def test_repeat_of_a_cause_goes_into_its_review_item(self):
+        await self.tick(61 * MIN)
+        await self.tick(92 * MIN)
+        n = len(self.svc.state.tasks)
+        # Another subagent claim stalls later: the same cause.
+        self.svc.at(93 * MIN).apply({"op": "claim", "by": f"{A}/sub-3", "task": 1, "text": "again"})
+        await self.tick(154 * MIN)
+        await self.tick(185 * MIN)
+        self.assertEqual(len(self.svc.state.tasks), n)  # no new review item
+        review = next(t for t in self.svc.state.tasks.values() if t.title.startswith("[idlemon:"))
+        self.assertTrue(any("more event(s) of this cause" in text for _, _, text in review.notes))
+        # Closed review item and the cause comes back: a new one names the old one.
+        self.svc.at(186 * MIN).apply({"op": "done", "by": "harness@m", "task": review.num, "text": "fixed"})
+        self.svc.at(187 * MIN).apply({"op": "claim", "by": f"{A}/sub-4", "task": 2, "text": "again"})
+        await self.tick(248 * MIN)
+        await self.tick(279 * MIN)
+        new = [t for t in self.svc.state.tasks.values() if t.title.startswith("[idlemon:") and t.status == "open"]
+        self.assertEqual(len(new), 1)
+        self.assertIn(f"#{review.num}", new[0].desc)
+
+    async def test_off(self):
+        with mock.patch.object(config, "IDLEMON", False):
+            self.assertEqual(await self.tick(200 * MIN), [])
+        self.assertEqual(self.svc.delivered, [])
+        self.assertTrue((self.dir / "idle" / idlemon.SNAPSHOT).exists())  # it still measures
+
+
+class UnclaimedTests(Base):
+    def add(self, prio: int, t: float = 0) -> int:
+        self.svc.at(t).apply({"op": "add", "by": B, "title": f"p{prio} work", "topic": "app", "prio": prio})
+        return len(self.svc.state.tasks)
+
+    async def test_p1_over_limit_asks_an_agent_with_free_slots_then_escalates(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        busy = [agent_row(A, "busy", last_event=None), agent_row(B, "idle", 0)]
+        await self.tick(29 * MIN, busy)
+        self.assertEqual(self.svc.delivered, [])  # under the p1 limit
+        alerts = await self.tick(31 * MIN, busy)
+        self.assertEqual(len(self.svc.delivered), 1)
+        worker, text = self.svc.delivered[0]
+        self.assertEqual(worker, A)  # the agent of the topic "app", busy but with free subagent slots
+        self.assertIn("start a subagent", text)
+        self.assertIn(f"#{n}", text)
+        self.assertIn("asked to start a subagent", alerts[0])
+        await self.tick(60 * MIN, busy)
+        self.assertEqual((len(self.svc.delivered), self.svc.reports), (1, []))  # one message per cause
+        await self.tick(92 * MIN, busy)  # IDLEMON_ESCALATE_MIN after the message
+        self.assertEqual(len(self.svc.reports), 1)
+        self.assertIn(f"#{n}", self.svc.reports[0])
+        self.assertTrue(any(t.title.startswith("[idlemon:unclaimed:busy]") for t in self.svc.state.tasks.values()))
+        await self.tick(200 * MIN, busy)
+        self.assertEqual(len(self.svc.reports), 1)  # escalated once
+
+    async def test_p2_limit_is_longer(self):
+        n = self.add(2)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        await self.tick(100 * MIN)
+        self.assertEqual(self.svc.delivered, [])
+        await self.tick(121 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)
+
+    async def test_no_free_slot_or_self_ending_reason_sends_nothing(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        with mock.patch.object(config, "IDLEMON_SUBAGENT_CAP", 0):
+            await self.tick(40 * MIN)
+        for reason in ("offered", "files", "backoff", "wake-limit"):
+            self.svc.findings = [coordinator.Finding(n, reason, [A])]
+            await self.tick(41 * MIN)
+        self.assertEqual((self.svc.delivered, self.svc.reports), ([], []))
+
+    async def test_no_agent_can_take_it_escalates_at_once(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "retries", [A])]
+        await self.tick(31 * MIN)
+        self.assertEqual(self.svc.delivered, [])
+        self.assertEqual(len(self.svc.reports), 1)
+        self.assertIn("retries are used up", self.svc.reports[0])
+
+    async def test_nothing_while_an_update_is_pending(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        await self.tick(31 * MIN, update_rec={"phase": "drain", "since": T0 + 30 * MIN, "held": []})
+        self.assertEqual(self.svc.delivered, [])
+
+    async def test_a_claim_stops_the_clock(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        self.svc.at(20 * MIN).apply({"op": "claim", "by": B, "task": n})
+        self.svc.at(25 * MIN).apply({"op": "release", "by": B, "task": n})
+        await self.tick(40 * MIN)
+        self.assertEqual(self.svc.delivered, [])  # open again only 15 min
+
+
+class UpdateTests(Base):
+    async def test_stuck_update_is_dropped_once(self):
+        cancel = mock.AsyncMock(return_value="dropped")
+        rec = {"phase": "drain", "since": T0, "by": "x@m", "waiting": [A], "held": []}
+        await self.tick(74 * MIN, cancel_update=cancel, update_rec=rec)
+        cancel.assert_not_awaited()
+        alerts = await self.tick(76 * MIN, cancel_update=cancel, update_rec=rec)
+        cancel.assert_awaited_once()
+        self.assertIn("is dropped now", alerts[0])
+        await self.tick(77 * MIN, cancel_update=cancel, update_rec=rec)
+        cancel.assert_awaited_once()
+        self.assertTrue(any(t.title.startswith("[idlemon:update-stuck]") for t in self.svc.state.tasks.values()))
+
+    async def test_old_held_mail(self):
+        cancel = mock.AsyncMock()
+        rec = {"phase": "restarting", "since": T0 + 70 * MIN, "held": [[A, B, "hi", T0]]}
+        await self.tick(80 * MIN, cancel_update=cancel, update_rec=rec)
+        cancel.assert_awaited_once()
+        self.assertTrue(any(t.title.startswith("[idlemon:held-mail]") for t in self.svc.state.tasks.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()
