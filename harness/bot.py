@@ -650,8 +650,13 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   If a work item waits on a long job (a build, a rented run, an A/B unit), link
   the job instead of blocking the item: `wl link <id> --unit UNIT`, `--job ID`
   or `--watch /abs/file`. Its progress then keeps your claim active.
-- Shared resources (the GPU, a repo during a rebase, a service restart):
-  `wl lease <name> --ttl 3600 --why "..."`, then `wl unlease <name>`.
+- Shared resources (the GPU, the phone, a repo during a rebase, a service restart):
+  `wl lease <name> --ttl 3600 --why "..."`, then `wl unlease <name>`. Priority:
+  `--prio research` (measurements; at most 20 min, renew while nobody waits) < normal <
+  `--prio user-test` (an install or test the user waits for). A higher priority asks the
+  holder to yield; its lease ends 2 min later at the latest. If you hold a lease for a long
+  job, run `wl lease-check <name> --as <you>` between steps: exit 3 = yield now (restore
+  what you changed, e.g. the phone's Wi-Fi, then `wl unlease <name>`); exit 4 = you lost it.
 - Messages: `wl send <worker|all> "text" [--task <id>]`. The harness delivers
   messages sent to you as they arrive; never block waiting for one. Do not send
   acknowledgement-only messages ("OK", "thanks"): each wakes the other agent's full

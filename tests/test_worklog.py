@@ -7,8 +7,8 @@ import unittest
 import unittest.mock
 
 from harness.worklog import (
-    CHECKIN_EVERY, OPS, TEXT_MAX, CommandError, Worklog, decode, encode, event_time, run_command,
-    split_event, summary,
+    CHECKIN_EVERY, LEASE_CHECK_LOST, LEASE_CHECK_YIELD, LEASE_RESEARCH_MAX, LEASE_RESERVE, LEASE_YIELD_GRACE, OPS,
+    TEXT_MAX, CommandError, Worklog, decode, encode, event_time, run_command, split_event, summary,
 )
 
 EPOCH_MS = 1420070400000
@@ -415,6 +415,102 @@ class LeaseAndMessageTests(unittest.TestCase):
         self.assertTrue(log.wl(0, "a", 'lease gpu --ttl 600 --why "benchmark"')[0])
         self.assertFalse(log.wl(10, "b", "lease gpu")[0])
         self.assertTrue(log.wl(700, "b", "lease gpu")[0])
+
+    def test_old_lease_event_is_normal_and_normal_does_not_preempt_normal(self):
+        log = Log()
+        self.assertTrue(log.post(0, {"op": "lease", "by": "a", "res": "phone", "ttl": 3600, "why": "old wl"})[0])
+        self.assertEqual(log.state.leases["phone"].prio, 2)
+        ok, text = log.wl(10, "b", "lease phone --preempt")
+        self.assertFalse(ok)
+        self.assertIn("--preempt needs a priority above the holder's (normal)", text)
+        self.assertEqual(log.state.leases["phone"].expires, T0 + 3600)  # no yield: the lease is unchanged
+        self.assertEqual(log.state.inbox("a", set()), [])
+
+    def test_higher_priority_asks_the_holder_to_yield(self):
+        log = Log()
+        log.wl(0, "lat", 'lease phone --prio research --ttl 1200 --why "#959 latency"')
+        ok, text = log.wl(60, "main", 'lease phone --prio user-test --why "#954 install"')
+        self.assertFalse(ok)  # not leased yet: a script that runs `wl lease && install` must not go on
+        self.assertIn("Yield requested", text)
+        self.assertEqual(log.state.leases["phone"].expires, T0 + 60 + LEASE_YIELD_GRACE)
+        mail = log.state.inbox("lat", set())
+        self.assertEqual(len(mail), 1)
+        self.assertIn("YIELD phone", mail[0].text)
+        self.assertIn("restore the app network (Wi-Fi)", mail[0].text)
+        code, out = self._check(log, 70, "phone")
+        self.assertEqual(code, LEASE_CHECK_YIELD, out)
+        self.assertEqual(self._check(log, 70, "phone", "lat")[0], LEASE_CHECK_YIELD)
+        self.assertIn("YIELD requested by main", run_command(log.state, "status", "x", set(), now=T0 + 70)[0])
+        # the holder may not renew while the request waits; a second request does not message it again
+        ok, text = log.wl(80, "lat", "lease phone --prio research")
+        self.assertFalse(ok)
+        self.assertIn("no renewal", text)
+        self.assertFalse(log.wl(90, "main", "lease phone --prio user-test")[0])
+        self.assertEqual(len(log.state.inbox("lat", set())), 1)
+        # the holder yields: the requester is told and takes it; nobody else can meanwhile
+        self.assertTrue(log.wl(100, "lat", "unlease phone")[0])
+        self.assertIn("phone is free", log.state.inbox("main", set())[-1].text)
+        self.assertEqual(self._check(log, 101, "phone")[0], 0)
+        ok, text = log.wl(110, "other", "lease phone")
+        self.assertFalse(ok)
+        self.assertIn("kept for main", text)
+        self.assertTrue(log.wl(120, "main", 'lease phone --prio user-test --why "#954 install"')[0])
+        self.assertEqual(log.state.lease_waits, {})
+        self.assertEqual(self._check(log, 130, "phone", "lat")[0], LEASE_CHECK_LOST)
+        self.assertEqual(self._check(log, 130, "phone", "main")[0], 0)
+
+    def test_yield_request_ends_the_lease_after_the_grace(self):
+        log = Log()
+        log.wl(0, "lat", "lease phone --prio research")
+        ok, _ = log.wl(10, "main", 'yield phone --why "user test"')  # = lease --prio user-test --preempt
+        self.assertFalse(ok)
+        end = 10 + LEASE_YIELD_GRACE
+        self.assertFalse(log.wl(end - 1, "main", "lease phone --prio user-test")[0])
+        self.assertEqual(self._check(log, end + 1, "phone", "lat")[0], LEASE_CHECK_LOST)
+        self.assertFalse(log.wl(end + 5, "lat", "lease phone --prio research")[0])  # kept for main
+        self.assertFalse(log.wl(end + 5, "other", "lease phone --prio user-test")[0])  # equal: no jump
+        self.assertTrue(log.wl(end + 10, "main", "lease phone --prio user-test")[0])
+
+    def test_reservation_runs_out(self):
+        log = Log()
+        log.wl(0, "lat", "lease phone --prio research")
+        log.wl(10, "main", "lease phone --prio user-test")
+        self.assertTrue(log.wl(10 + LEASE_YIELD_GRACE + LEASE_RESERVE + 1, "other", "lease phone")[0])
+
+    def test_research_lease_is_short_and_renewal_keeps_its_priority(self):
+        log = Log()
+        ok, text = log.wl(0, "lat", "lease phone --prio research --ttl 7200")
+        self.assertTrue(ok)
+        self.assertIn("at most 20 min", text)
+        self.assertEqual(log.state.leases["phone"].expires, T0 + LEASE_RESEARCH_MAX)
+        self.assertTrue(log.wl(600, "lat", "lease phone --ttl 7200")[0])  # a renewal with no --prio
+        self.assertEqual(log.state.leases["phone"].prio, 1)
+        self.assertEqual(log.state.leases["phone"].expires, T0 + 600 + LEASE_RESEARCH_MAX)
+        self.assertFalse(log.wl(700, "x", "lease phone --prio research")[0])  # equal priority waits
+
+    def test_bad_priority_and_summary(self):
+        with self.assertRaises(CommandError):
+            run_command(Worklog(), "lease phone --prio urgent", "a", set())
+        _, ev, _ = run_command(Worklog(), "lease phone --prio measurement", "a", set())
+        self.assertEqual(ev["prio"], "research")
+        _, ev, _ = run_command(Worklog(), "lease gpu", "a", set())
+        self.assertNotIn("prio", ev)  # the old event shape
+        _, ev, _ = run_command(Worklog(), 'yield phone --why "x"', "a", set())
+        self.assertEqual((ev["prio"], ev["preempt"]), ("user-test", True))
+        self.assertIn("asks to preempt phone", summary(ev))
+        self.assertFalse(Log().post(0, {"op": "lease", "by": "a", "res": "phone", "prio": "urgent"})[0])
+
+    def test_lease_check_without_a_lease(self):
+        log = Log()
+        self.assertEqual(self._check(log, 0, "phone"), (0, "phone is free"))
+        self.assertEqual(self._check(log, 0, "phone", "a")[0], LEASE_CHECK_LOST)
+
+    @staticmethod
+    def _check(log, at, res, who=None):
+        argv = f"lease-check {res}" + (f" --as {who}" if who else "")
+        text, ev, _ = run_command(log.state, argv, "", set(), now=T0 + at)
+        assert ev is None
+        return text.code, str(text)
 
     def test_messages_and_inbox(self):
         log = Log()

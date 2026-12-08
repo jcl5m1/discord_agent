@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import json
 import os
 import socket
 import subprocess
@@ -19,7 +20,7 @@ from aiohttp import ClientSession
 
 from harness import config
 from harness import worklog_service as svc
-from harness.worklog import TEXT_MAX, encode, split_event, summary
+from harness.worklog import LEASE_YIELD_GRACE, TEXT_MAX, encode, split_event, summary
 
 EPOCH_MS = 1420070400000
 ROOT = Path(__file__).resolve().parent.parent
@@ -84,6 +85,9 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         p = mock.patch.object(svc, "SETTLE", 0.4)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.object(config, "WORKLOG_LEASE_FLAG_DIR", Path(self.tmp.name) / "lease_yield")
         p.start()
         self.addCleanup(p.stop)
         self.channel = Channel()
@@ -925,6 +929,41 @@ class TwoBotTests(TwoBotBase):
         for m in (add, early, late):  # `late` has the earlier id but arrives last
             await self.a.ingest(m)
         self.assertEqual(self.a.state.tasks[1].owner, "bob@m2")
+
+    async def test_lease_yield_flag_file_exit_code_and_waiter_notice(self):
+        """#993: a user-test request on a research lease: the flag file, `wl lease-check` exit 3, and the
+        requester's notice when the holder does not yield in time."""
+        env = {**os.environ, **self.a.env_for("alice@m1")}
+        env["WORKLOG_URL"] = self.a.url
+
+        def wl(*args):
+            return subprocess.run([sys.executable, str(ROOT / "bin" / "wl"), *args],
+                                  env=env, capture_output=True, text=True, timeout=30)
+
+        flag = config.WORKLOG_LEASE_FLAG_DIR / "phone"
+        r = await asyncio.to_thread(wl, "lease", "phone", "--prio", "research", "--as", "bob@m2/sub-lat")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual((await asyncio.to_thread(wl, "lease-check", "phone")).returncode, 0)
+        r = await asyncio.to_thread(wl, "yield", "phone", "--why", "#954 install")
+        self.assertEqual(r.returncode, 1, r.stdout)  # not leased yet
+        self.assertIn("Yield requested", r.stdout)
+        await asyncio.sleep(0.3)
+        r = await asyncio.to_thread(wl, "lease-check", "phone", "--as", "bob@m2/sub-lat")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("restore the app network", r.stdout)
+        self.assertTrue(flag.is_file())
+        self.assertEqual(json.loads(flag.read_text())["by"], "alice@m1")
+        # bob's bot delivers the YIELD message to bob (the parent of the subagent)
+        self.assertTrue(any(d[0] == 2 and d[1] == "bob@m2" and "YIELD phone" in d[3] for d in self.delivered))
+        # the grace ends with no release: the flag goes, and alice's bot tells alice once
+        later = time.time() + LEASE_YIELD_GRACE + 5
+        self.a.sync_lease_flags(later)
+        self.assertFalse(flag.exists())
+        await self.a._tell_lease_waiters(later)
+        await self.a._tell_lease_waiters(later)
+        await self.b._tell_lease_waiters(later)
+        told = [d for d in self.delivered if "did not yield in time" in d[3]]
+        self.assertEqual([(d[0], d[1]) for d in told], [(1, "alice@m1")])
 
     async def test_wl_command_end_to_end(self):
         env = {**os.environ, **self.a.env_for("alice@m1")}
