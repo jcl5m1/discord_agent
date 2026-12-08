@@ -74,7 +74,8 @@ EXPECT_A = [("h1", "Render test"), ("p", "A paragraph with"),
             ("quote", "a quoted line"), ("table", "Name"), ("ul0", "Bold start:"), ("ul0", "last item"),
             ("p", "Prices: $0.20 and $0.40/h, as x=$A y=$B and x=$A y=$B.")]
 
-# Version B: items added, removed and re-nested, as a report changes between publishes.
+# Version B: items added, removed and re-nested, as a report changes between publishes; a list item
+# becomes a quote (its bullet must go).
 SAMPLE_B = SAMPLE_A.replace("- second bullet\n  - nested bullet (2 spaces)\n",
                             "- second bullet, changed\n  - nested bullet (2 spaces)\n  - a new nested bullet\n") \
                    .replace("- third bullet\n", "- third bullet\n- a new fourth bullet\n") \
@@ -82,13 +83,14 @@ SAMPLE_B = SAMPLE_A.replace("- second bullet\n  - nested bullet (2 spaces)\n",
                    .replace("see [gradual deployments](https://example.com/gradual-deployments) for it",
                             "run the edge check script edge/check.py and deploy.sh for it") \
                    .replace("Jump to [the numbered list](#numbered) or [nowhere](#no-such-section).",
-                            "Jump back to [the numbered list](#numbered) and [the title](#render-test).")
+                            "Jump back to [the numbered list](#numbered) and [the title](#render-test).") \
+                   .replace("- last item\n", "\n> last item\n")  # a list item becomes a quote (task #912)
 EXPECT_B = [("h1", "Render test"), ("p", "A paragraph with"),
             ("ul0", "first bullet"), ("ul0", "second bullet, changed"), ("ul1", "nested bullet"),
             ("ul1", "a new nested bullet"), ("ul2", "nested twice"), ("ul0", "third bullet"),
             ("ul0", "a new fourth bullet"), ("h2", "Numbered"), ("ol0", "step one"), ("ol0", "step two"),
             ("ol0", "step three"), ("h3", "Code, quote and table"), ("code", "code line 1"), ("quote", "a quoted line"),
-            ("table", "Name"), ("ul0", "Bold start:"), ("ul0", "last item"),
+            ("table", "Name"), ("ul0", "Bold start:"), ("quote", "last item"),
             ("p", "Prices: $0.20 and $0.40/h, as x=$A y=$B and x=$A y=$B.")]
 
 

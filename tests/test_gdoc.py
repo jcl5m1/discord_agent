@@ -557,3 +557,101 @@ class SectionLinkTests(unittest.TestCase):
         self.assertEqual([r["updateParagraphStyle"]["paragraphStyle"]["namedStyleType"] for r in reqs],
                          ["NORMAL_TEXT", "HEADING_2"])
         self.assertEqual(reqs[0]["updateParagraphStyle"]["range"], {"startIndex": 5, "endIndex": 10})
+
+
+def pt(x: float) -> dict:
+    return {"magnitude": x, "unit": "PT"}
+
+
+def list_doc(*paras: tuple) -> dict:
+    """A Doc of paragraphs (text, bullet (list id, level) or None, indentStart, indentFirstLine); list "b" is a bullet
+    list, "n" a numbered one."""
+    content, i = [], 1
+    for text, bullet, start, first in paras:
+        text += "\n"
+        p = {"elements": [{"startIndex": i, "endIndex": i + len(text), "textRun": {"content": text}}],
+             "paragraphStyle": {k: pt(v) for k, v in (("indentStart", start), ("indentFirstLine", first)) if v}}
+        if bullet:
+            p["bullet"] = {"listId": bullet[0], "nestingLevel": bullet[1]}
+        content.append({"startIndex": i, "endIndex": i + len(text), "paragraph": p})
+        i += len(text)
+    lists = {"b": {"listProperties": {"nestingLevels": [{"glyphType": "GLYPH_TYPE_UNSPECIFIED", "glyphSymbol": "*"}] * 3}},
+             "n": {"listProperties": {"nestingLevels": [{"glyphType": "DECIMAL"}] * 3}}}
+    return {"body": {"content": content}, "lists": lists}
+
+
+class SyncBulletTests(unittest.TestCase):
+    """Task #912: a Doc paragraph with a bullet that the Markdown lacks, and the indents of list items. Seen on
+    paid_features.md: a list item of an old version became a quote (indent 33 pt); the sync set the quote's indent on
+    the list item on every pass (a list item's indents are not compared) and stopped with 'still differs'."""
+
+    def setUp(self):
+        from harness import gdoc_sync as gs
+        self.gs = gs
+
+    def plan(self, tgt: dict, src: dict) -> list[dict]:
+        return self.gs.plan(self.gs._blocks(tgt, {}), self.gs._blocks(src, {}), src, self.gs._body_end(tgt))
+
+    def test_list_item_paired_with_a_quote_loses_its_bullet(self):
+        tgt = list_doc(("old item text", ("b", 0), 36, 18), ("end", None, 0, 0))
+        src = list_doc(("a quote now", None, 33, 33), ("end", None, 0, 0))
+        reqs = self.plan(tgt, src)
+        self.assertEqual(reqs[0], {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 15}}})
+        style = next(r["updateParagraphStyle"] for r in reqs if "updateParagraphStyle" in r)
+        self.assertIn("indentStart", style["fields"].split(","))
+        self.assertEqual(style["paragraphStyle"]["indentStart"], pt(33))
+        # After the update (no bullet, the quote's text and indents) nothing is left to do.
+        done = list_doc(("a quote now", None, 33, 33), ("end", None, 0, 0))
+        self.assertEqual(self.plan(done, src), [])
+        self.assertEqual(self.gs.list_plan(done, src), [])
+        self.assertEqual(self.gs.differences(done, src), [])
+
+    def test_same_text_bullet_removed_by_the_list_pass_with_the_indents(self):
+        tgt = list_doc(("same text", ("b", 0), 36, 18), ("end", None, 0, 0))
+        src = list_doc(("same text", None, 0, 0), ("end", None, 0, 0))
+        self.assertEqual(self.plan(tgt, src), [])  # text and style match: the list pass runs
+        reqs = self.gs.list_plan(tgt, src)
+        self.assertEqual(reqs[0], {"deleteParagraphBullets": {"range": {"startIndex": 1, "endIndex": 11}}})
+        self.assertEqual(reqs[1]["updateParagraphStyle"]["paragraphStyle"],
+                         {"indentFirstLine": pt(0), "indentStart": pt(0)})
+        self.assertTrue(any("no list item" in d for d in self.gs.differences(tgt, src)))
+
+    def test_indented_paragraph_that_becomes_a_list_item_loses_its_indent(self):
+        tgt = list_doc(("a quote then", None, 33, 33), ("end", None, 0, 0))
+        src = list_doc(("an item now", ("b", 0), 36, 18), ("end", None, 0, 0))
+        style = next(r["updateParagraphStyle"] for r in self.plan(tgt, src) if "updateParagraphStyle" in r)
+        self.assertIn("indentStart", style["fields"].split(","))
+        self.assertEqual(style["paragraphStyle"].get("indentStart"), pt(0))
+        # Then the paragraphs match and the list pass makes the bullet.
+        done = list_doc(("an item now", None, 0, 0), ("end", None, 0, 0))
+        self.assertEqual(self.plan(done, src), [])
+        self.assertTrue(any("createParagraphBullets" in r for r in self.gs.list_plan(done, src)))
+
+    def test_changed_list_item_keeps_its_list_indents(self):
+        tgt = list_doc(("item one", ("b", 0), 36, 18), ("end", None, 0, 0))
+        src = list_doc(("item two", ("b", 0), 36, 18), ("end", None, 0, 0))
+        reqs = self.plan(tgt, src)
+        self.assertFalse(any("deleteParagraphBullets" in r for r in reqs))
+        style = next(r["updateParagraphStyle"] for r in reqs if "updateParagraphStyle" in r)
+        self.assertNotIn("indentStart", style["fields"].split(","))
+
+    def test_nesting_level_differs(self):
+        tgt = list_doc(("a", ("b", 0), 36, 18), ("b", ("b", 0), 36, 18))
+        src = list_doc(("a", ("b", 0), 36, 18), ("b", ("b", 1), 72, 54))
+        reqs = self.gs.list_plan(tgt, src)
+        self.assertIn({"insertText": {"location": {"index": 3}, "text": "\t"}}, reqs)
+        self.assertTrue(any("createParagraphBullets" in r for r in reqs))
+        self.assertTrue(any("level 1" in d for d in self.gs.differences(tgt, src)))
+
+    def test_list_item_indent_differs(self):
+        tgt = list_doc(("a", ("b", 0), 36, 18), ("b", ("b", 0), 0, 0))
+        src = list_doc(("a", ("b", 0), 36, 18), ("b", ("b", 0), 36, 18))
+        reqs = self.gs.list_plan(tgt, src)
+        self.assertEqual(reqs, [{"updateParagraphStyle": {"range": {"startIndex": 3, "endIndex": 5},
+                                                          "paragraphStyle": {"indentFirstLine": pt(18),
+                                                                             "indentStart": pt(36)},
+                                                          "fields": "indentFirstLine,indentStart"}}])
+        self.assertEqual(len(self.gs.differences(tgt, src)), 1)
+        self.assertIn("indent at 3", self.gs.differences(tgt, src)[0])
+        self.assertEqual(self.gs.list_plan(src, src), [])
+        self.assertEqual(self.gs.differences(src, src), [])

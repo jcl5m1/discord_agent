@@ -353,7 +353,16 @@ def differences(tgt: dict, src: dict, images: dict[str, str] | None = None) -> l
                 el = tp[i][0]
                 out.append(f"list item at {el['startIndex']}: Doc {_list_desc(have.get(i))}, wanted "
                            f"{_list_desc(want.get(i))}; text {_clip(_para_text(tp[i][1]))}")
+        if len(tp) == len(sp):
+            for i, style in _indent_diffs(tp, sp, want):
+                el = tp[i][0]
+                out.append(f"indent at {el['startIndex']}: Doc {_indent_desc(_indents(tp[i][1]))}, wanted "
+                           f"{_indent_desc(style)}; text {_clip(_para_text(tp[i][1]))}")
     return out
+
+
+def _indent_desc(style: dict) -> str:
+    return ", ".join(f"{k} {style[k]['magnitude']:g} pt" for k in LIST_INDENTS)
 
 
 def _list_desc(item: tuple | None) -> str:
@@ -451,7 +460,7 @@ def plan(old: list, new: list, src_doc: dict, seg_end: int) -> list[dict]:
         if dels:
             reqs += _delete_blocks(old, dels, seg_end)
         for o, n in reversed(pairs):
-            reqs += _edit_para(o, n, src_doc) if isinstance(o, Para) else _edit_table(o, n, src_doc)
+            reqs += _edit_para(o, n, src_doc, seg_end) if isinstance(o, Para) else _edit_table(o, n, src_doc)
     return reqs
 
 
@@ -468,13 +477,19 @@ def _pair(old: list, new: list) -> tuple[list, list, list]:
     return pairs, old[k:], new[k:]
 
 
-def _edit_para(o: Para, n: Para, src_doc: dict) -> list[dict]:
+def _edit_para(o: Para, n: Para, src_doc: dict, seg_end: int) -> list[dict]:
     # The links of the Doc's paragraph are cleared first, each on its own range, while the old indices are still
     # valid: _style_para then sets the links of the new version. A link must be cleared on a range that starts in the
     # link: an updateTextStyle that clears "link" on a range that starts in text without a link does nothing (task
     # #752: a cell kept a fragment of an old link on every pass, as the clear over the whole paragraph started before
     # it). Inserted text does not take a link from the old text next to it either.
     clear = _clear_links(o) if (o.text != n.text or o.runs != n.runs) else []
+    # A list item in the Doc that is not one in the new version loses its bullet here, then gets the paragraph style
+    # (with its indents) of the new version. Without this, a list item paired with an indented paragraph (a quote)
+    # never matched: the indents of a list item are not compared, so setting them changed nothing, the paragraphs
+    # always differed and the list pass (which removes the bullet) never ran (task #912).
+    if o.bullet and not n.bullet:
+        clear = [{"deleteParagraphBullets": {"range": {"startIndex": o.start, "endIndex": _para_end(o, seg_end)}}}] + clear
     if [x[1] for x in o.images] != [x[1] for x in n.images] or (o.atomic and o.text != n.text):
         # An image changed (or the paragraph holds an equation, from older imports of "$"): replace the paragraph's content and keep its newline. Deleting the whole paragraph
         # fails when a table follows it (the newline before a table cannot be deleted).
@@ -483,7 +498,7 @@ def _edit_para(o: Para, n: Para, src_doc: dict) -> list[dict]:
         if text:
             reqs.append({"insertText": {"location": {"index": o.start}, "text": text}})
         reqs += [_image(o.start + off, props) for off, _, props in n.images]
-        return clear + reqs + _style_para(o.start, n)
+        return clear + reqs + _style_para(o.start, n, list_indents=bool(o.bullet))
     reqs = []
     a, b = o.text[:-1], n.text[:-1]
     for tag, i1, i2, j1, j2 in reversed(difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()):
@@ -492,9 +507,15 @@ def _edit_para(o: Para, n: Para, src_doc: dict) -> list[dict]:
             reqs.append({"insertText": {"location": {"index": x2}, "text": b[j1:j2]}})
         if tag in ("replace", "delete") and x2 > x1:
             reqs.append({"deleteContentRange": {"range": {"startIndex": x1, "endIndex": x2}}})
-    if reqs or o.runs != n.runs or o.style != n.style:
-        reqs += _style_para(o.start, n)
+    if reqs or o.runs != n.runs or o.style != n.style or (o.bullet and not n.bullet):
+        reqs += _style_para(o.start, n, list_indents=bool(o.bullet))
     return clear + reqs
+
+
+def _para_end(o: Para, seg_end: int) -> int:
+    # The segment's last newline is not in a bullet range (as in _rebuild).
+    end = min(o.end, seg_end - 1)
+    return end if end > o.start else o.end
 
 
 def _clear_links(o: Para) -> list[dict]:
@@ -576,12 +597,14 @@ def _image(index: int, props: dict) -> dict:
     return {"insertInlineImage": req}
 
 
-def _style_para(start: int, n: Para) -> list[dict]:
+def _style_para(start: int, n: Para, list_indents: bool = True) -> list[dict]:
     end = start + _u16(n.text)
     reqs: list[dict] = []
     # An indent left out of the request is not cleared: set no indent as 0. A list item's indents belong to its
     # list (the list pass sets them per nesting level): they are not set here, or the two passes undo each other.
-    keys = [k for k in PARA_KEYS if not (n.bullet and k in ("indentFirstLine", "indentStart"))]
+    # list_indents=False: the Doc's paragraph is not a list item yet; its indents are cleared (the list pass makes
+    # it one), or an old indent would differ from the new list item on every pass.
+    keys = [k for k in PARA_KEYS if not (n.bullet and list_indents and k in ("indentFirstLine", "indentStart"))]
     style = {k: {"magnitude": 0, "unit": "PT"} for k in INDENTS if k in keys} | json.loads(n.style)
     reqs.append({"updateParagraphStyle": {"range": {"startIndex": start, "endIndex": end},
                                           "paragraphStyle": style, "fields": ",".join(keys)}})
@@ -609,15 +632,41 @@ PRESET = {True: "NUMBERED_DECIMAL_ALPHA_ROMAN", False: "BULLET_DISC_CIRCLE_SQUAR
 
 
 def list_plan(tgt: dict, src: dict) -> list[dict]:
-    """Requests that make the target's lists match the source's; the paragraphs match already (same order)."""
+    """Requests that make the target's lists match the source's; the paragraphs match already (same order). Which
+    paragraphs are list items, in which list and at which nesting level, then the indents of the list items and of
+    the paragraphs that lose their bullet."""
     tp, sp = _body_paras(tgt), _body_paras(src)
     if len(tp) != len(sp):
         return []
     want = _list_items(src, sp)
     have = _list_items(tgt, tp)
-    if want == have:
-        return []
-    return _rebuild(tp, want, _body_end(tgt))
+    reqs = _rebuild(tp, want, _body_end(tgt)) if want != have else []
+    # The rebuild inserts tabs and createParagraphBullets removes them: the indices are the same after it.
+    for i, style in _indent_diffs(tp, sp, want, rebuilt=want != have):
+        el = tp[i][0]
+        reqs.append({"updateParagraphStyle": {"range": {"startIndex": el["startIndex"], "endIndex": el["endIndex"]},
+                                              "paragraphStyle": style, "fields": ",".join(LIST_INDENTS)}})
+    return reqs
+
+
+LIST_INDENTS = ("indentFirstLine", "indentStart")
+
+
+def _indents(p: dict) -> dict:
+    style = p.get("paragraphStyle", {})
+    return {k: {"magnitude": style.get(k, {}).get("magnitude", 0) or 0, "unit": "PT"} for k in LIST_INDENTS}
+
+
+def _indent_diffs(tp: list, sp: list, want: dict, rebuilt: bool = False) -> list[tuple[int, dict]]:
+    """(paragraph number, the source's indents) of the target's list items (in want) whose indents differ from the
+    source's, and of the target's list items that are not list items in the source (they lose their bullet and keep
+    the list's indent). rebuilt: the lists are rebuilt in the same update, so every list item is set."""
+    out = []
+    for i, ((_, t), (_, s)) in enumerate(zip(tp, sp)):
+        if i in want or "bullet" in t:
+            if rebuilt or _indents(t) != _indents(s):
+                out.append((i, _indents(s)))
+    return out
 
 
 def normalize_lists(api: Api, doc: str, kinds: list[tuple[int, int, bool]]) -> int:
