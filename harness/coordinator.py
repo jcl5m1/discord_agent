@@ -174,9 +174,10 @@ REASONS = {
     "wake-limit": "its agent had WAKE_LIMIT deliveries this hour",
     "passed": "every agent of its topic passed on it",
     "busy": "the agents of its topic are busy",
+    "settling": "its idle agents ended a turn less than WORKLOG_DISPATCH_AFTER ago or talk with the user (focus)",
     "dormant": "the agents of its topic on this machine are dormant, stopped or limited",
 }
-PROTECTING = {"files", "backoff", "offered", "busy", "dormant", "agent-limit", "wake-limit"}
+PROTECTING = {"files", "backoff", "offered", "busy", "settling", "dormant", "agent-limit", "wake-limit"}
 REPORT_REPEAT = 6 * 3600  # the same finding goes to the health agent at most this often
 
 
@@ -280,6 +281,10 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
                 reason = "agent-limit"
             elif any(mine[w].state in ("busy", "background") for w in open_to):
                 reason = "busy"
+            elif any(mine[w].state == "idle" for w in open_to):
+                # Idle, but not a candidate yet: its turn ended less than WORKLOG_DISPATCH_AFTER ago, or it
+                # is in focus. It gets the work in a later loop: it is not dormant (idlemon #806).
+                reason = "settling"
             else:
                 reason = "dormant"
         findings.append(Finding(t.num, reason, [w for w in idle if w not in used]))

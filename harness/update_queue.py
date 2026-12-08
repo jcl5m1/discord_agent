@@ -49,7 +49,9 @@ WAKE_DONE = ("[Harness update done] The harness update is done. Continue your wo
 WAKE_DROPPED = ("[Harness update dropped] The pending harness update is dropped ({why}). Ignore the "
                 "earlier [Harness update pending] prompt if you read it after this. It does not "
                 "come now: do not wait for it. Continue your work items now (start the subagents and "
-                "jobs you held back). Do not keep a claim only to wait for an update: release it instead.")
+                "jobs you held back). Do not keep a claim only to wait for an update: release it with what it "
+                "waits for (wl release N \"waits for the harness update\"); the idle monitor leaves it alone "
+                "for a while.")
 
 
 def load() -> dict | None:

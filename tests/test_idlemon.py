@@ -373,6 +373,51 @@ class UnclaimedTests(Base):
         self.assertEqual(self.svc.delivered, [])  # open again only 15 min
 
 
+    async def test_after_an_update_hold_the_dispatcher_goes_first(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        await self.tick(60 * MIN, update_rec={"phase": "drain", "since": T0 + 30 * MIN, "held": []})
+        await self.tick(61 * MIN)  # the update was dropped a minute ago (#806)
+        self.assertEqual((self.svc.delivered, self.svc.reports), ([], []))
+        await self.tick(60 * MIN + idlemon.HOLD_GRACE_S)
+        self.assertEqual(len(self.svc.delivered), 1)
+
+    async def test_an_agent_that_ended_a_turn_just_now_is_not_dormant(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "settling", [])]
+        await self.tick(40 * MIN)
+        self.assertEqual((self.svc.delivered, self.svc.reports), ([], []))
+
+    async def test_a_work_item_for_a_human_owner_has_no_clock(self):
+        self.svc.apply({"op": "add", "by": B, "title": "Review cloud migration (owner: arnab, human)",
+                        "topic": "app", "prio": 1})
+        n = len(self.svc.state.tasks)
+        self.svc.findings = [coordinator.Finding(n, "dormant", [])]
+        await self.tick(7 * 24 * 60 * MIN)
+        self.assertEqual((self.svc.delivered, self.svc.reports), ([], []))
+        (o,) = idlemon.measure(self.svc.state, [], self.svc.now, self.root)["open"]
+        self.assertFalse(o["ready"])
+
+    async def test_released_to_wait_for_an_update_is_left_alone_for_a_while(self):
+        n = self.add(1)
+        self.svc.at(1 * MIN).apply({"op": "claim", "by": A, "task": n})
+        self.svc.at(10 * MIN).apply({"op": "note", "by": A, "task": n, "text": "Release: waits for the harness update"})
+        self.svc.at(10 * MIN).apply({"op": "release", "by": A, "task": n})
+        self.svc.findings = [coordinator.Finding(n, "dormant", [])]
+        await self.tick(50 * MIN)  # 40 min unclaimed, over the p1 limit (#797)
+        self.assertEqual(self.svc.reports, [])
+        await self.tick(10 * MIN + config.IDLEMON_UPDATE_MAX_MIN * MIN)
+        self.assertEqual(len(self.svc.reports), 1)  # it may wait only so long
+
+    async def test_a_release_with_a_plain_note_keeps_the_clock(self):
+        n = self.add(1)
+        self.svc.at(1 * MIN).apply({"op": "claim", "by": A, "task": n})
+        self.svc.at(10 * MIN).apply({"op": "release", "by": A, "task": n, "text": "not mine"})
+        self.svc.findings = [coordinator.Finding(n, "dormant", [])]
+        await self.tick(50 * MIN)
+        self.assertEqual(len(self.svc.reports), 1)
+
+
 class UpdateTests(Base):
     async def test_stuck_update_is_dropped_once(self):
         cancel = mock.AsyncMock(return_value="dropped")

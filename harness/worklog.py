@@ -53,6 +53,10 @@ TOPIC_DEPTH = 8  # at most this many parents above a topic
 # A person, not an agent: a dashboard name (human:...) or a login with a domain
 # (the Tailscale login, e.g. jo@example.com). Agent names end in a machine name, with no dot.
 PERSON_RE = re.compile(r"^(human:.+|[^@/\s]+@[^@/\s]+\.[^@/\s]+)$")
+# A work item for a person, not for an agent: its title names a human owner, e.g.
+# "Review cloud migration (owner: arnab, human)". It is not ready work for agents (no dispatch,
+# no offer, no idle-monitor clock).
+HUMAN_OWNER_RE = re.compile(r"\bowner:\s*[^)\]\n]*\bhuman\b", re.I)
 # Characters in one message or note (`wl send`, `wl note`, a dashboard reply) and in a
 # work item description (`wl add --desc`, the dashboard New work item form).
 TEXT_MAX = 20_000
@@ -178,6 +182,10 @@ class Task:
     def deferred(self, now: float) -> bool:
         """The item has a "not before" time that is still in the future."""
         return self.until > now
+
+    def for_person(self) -> bool:
+        """The work item is for a human owner (HUMAN_OWNER_RE in its title): agents do not take it."""
+        return bool(HUMAN_OWNER_RE.search(self.title))
 
     def lapsed(self, now: float) -> bool:
         return self.status == "claimed" and now - self.checkin_at > CHECKIN_EVERY
@@ -433,11 +441,11 @@ class Worklog:
 
     def ready(self, worker: str = "", now: float | None = None) -> list[Task]:
         """Open tasks nobody holds and nothing blocks or defers (at `now`), best first; without those `worker`
-        passed on."""
+        passed on, and without work items for a human owner (Task.for_person)."""
         base = worker.split("/")[0]
         now = time.time() if now is None else now
         return sorted((t for t in self.tasks.values()
-                       if t.status == "open" and not self.waiting_on(t) and not t.deferred(now)
+                       if t.status == "open" and not self.waiting_on(t) and not t.deferred(now) and not t.for_person()
                        and not (worker and (worker in t.passes or base in t.passes))),
                       key=lambda t: (t.prio, t.num))
 

@@ -180,6 +180,18 @@ class PlanTests(unittest.TestCase):
         f = next(f for f in p.findings if f.task == other)
         self.assertEqual((f.reason, f.violation), ("busy", False))
 
+    def test_an_agent_that_ended_a_turn_just_now_is_settling_not_dormant(self):
+        num = self.add("work")
+        (f,) = self.plan(agent("cl@m", idle=20)).findings  # idle under WORKLOG_DISPATCH_AFTER (#806)
+        self.assertEqual((f.task, f.reason, f.violation), (num, "settling", False))
+        (f,) = self.plan(agent("cl@m", state="dormant", idle=None)).findings
+        self.assertEqual(f.reason, "dormant")
+
+    def test_a_work_item_for_a_human_owner_is_not_planned(self):
+        self.add("Review cloud migration (owner: arnab, human)")
+        p = self.plan(agent("cl@m"))
+        self.assertEqual((p.assign, p.findings), ([], []))
+
     def test_file_overlap_protects_claimed_work(self):
         busy = self.add("a", files="x.py")
         self.svc.event({"op": "claim", "by": "ki@m", "task": busy}, self.now - 60)

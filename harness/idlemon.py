@@ -33,7 +33,10 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
    item is still unclaimed IDLEMON_ESCALATE_MIN later, or no agent can take it (dispatch retries
    used up, every agent passed, its agents are dormant), the health agent gets one escalation.
    Nothing is sent for the states that end by themselves (offered, file overlap, backoff, wake
-   limit, no free slot), and nothing while a harness update is pending (no new work then).
+   limit, no free slot, an idle agent that ended a turn just now), nothing while a harness update is
+   pending (no new work then) or in the HOLD_GRACE_S after it (the dispatcher goes first), and nothing
+   for a work item released with a note that says it waits, for IDLEMON_UPDATE_MAX_MIN after the
+   release. A work item for a human owner (worklog Task.for_person) is not ready: it has no clock.
 3. A pending harness update, or a held message, older than IDLEMON_UPDATE_MAX_MIN (the drain's own
    time limit has failed): an alert, and the update is dropped (as /update cancel), so the held
    messages go out and work starts again.
@@ -60,8 +63,8 @@ import time
 from pathlib import Path
 
 from . import config
-from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, Worklog, no_progress, topic_keys,  # noqa: F401
-                      topic_matches)
+from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, no_progress,  # noqa: F401
+                      topic_keys, topic_matches)
 
 log = logging.getLogger("idlemon")
 
@@ -73,7 +76,12 @@ SUB_KNOWN = 30 * 60  # a subagent with real activity in this time (or a claim) i
 TAG = "[idlemon:{}]"
 
 # Reasons of coordinator.plan that end by themselves: no message for them.
-SELF_ENDING = {"offered", "files", "backoff", "wake-limit"}
+SELF_ENDING = {"offered", "files", "backoff", "wake-limit", "settling"}
+# After a harness update hold ends (done or dropped), the dispatcher gets this long to give out the work
+# that piled up while nothing was dispatched, before the unclaimed limits act again (#806).
+HOLD_GRACE_S = 5 * 60
+# Context of a release: a note by the releasing agent this long before the release says why.
+RELEASE_NOTE_S = 10 * 60
 # Reasons that ask the topic's agent to start a subagent (when it has a free slot).
 SLOT_REASONS = {"busy", "agent-limit"}
 # Reasons that no agent message fixes: the health agent gets an escalation at once.
@@ -84,6 +92,7 @@ REASON_TEXT = {
     "retries": "its dispatch retries are used up",
     "passed": "every agent of its topic passed on it",
     "dormant": "the agents of its topic on this machine are dormant, stopped or limited",
+    "settling": "its idle agents ended a turn just now or talk with the user",
     "machine-limit": "this machine's dispatches in flight reached WORKLOG_DISPATCH_MAX",
 }
 PATTERN_TEXT = {
@@ -113,6 +122,24 @@ def unclaimed_limit(prio: int) -> float:
     minutes = {1: config.IDLEMON_P1_UNCLAIMED_MIN, 2: config.IDLEMON_P2_UNCLAIMED_MIN}.get(
         prio, config.IDLEMON_P3_UNCLAIMED_MIN)
     return max(0.0, minutes * 60)
+
+
+def released_to_wait(task, now: float) -> bool:
+    """The work item was released less than IDLEMON_UPDATE_MAX_MIN ago with a note that says it waits
+    (for example "waits for the harness update": the harness's "update dropped" prompt asks an agent to
+    release a claim that only waits for an update). Its unclaimed limit does not act in that time (#797)."""
+    since = task.open_since
+    if not since or now - since >= config.IDLEMON_UPDATE_MAX_MIN * 60:
+        return False
+    for at, _, text in reversed(task.notes):
+        if at > since:
+            continue
+        if since - at > RELEASE_NOTE_S:
+            return False
+        if text.startswith("[") and not text.startswith("[released] "):
+            continue  # a check-in, a pass, ... is not the reason of the release
+        return bool(WAIT_RE.search(text))
+    return False
 
 
 # ------------------------------------------------------------------ measure
@@ -230,8 +257,10 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
         deferred = t.deferred(now)  # `wl defer`: not ready before t.until; the clock starts then
         if t.until:
             since = max(since, t.until)
+        # A work item for a human owner (Task.for_person) is not agent work: it is not ready.
         open_items.append({"n": t.num, "prio": t.prio, "topic": state.topic_path(t.topic) if t.topic else "",
-                           "title": t.title[:80], "ready": not waits and not deferred, "since": int(since),
+                           "title": t.title[:80], "ready": not waits and not deferred and not t.for_person(),
+                           "since": int(since),
                            "unclaimed_s": now - since, "limit_s": unclaimed_limit(t.prio)})
     open_items.sort(key=lambda o: (not o["ready"], -o["unclaimed_s"]))
     working = sum(r["state"] == "working" for r in rows) + sum(s["state"] == "working" for s in subs)
@@ -331,6 +360,7 @@ class Monitor:
         self.escalated: dict[str, float] = s.get("escalated", {})  # "num|since" -> escalation time
         self.updates: dict[str, float] = s.get("updates", {})  # "since" -> alert time
         self.reviews: dict[str, dict] = s.get("reviews", {})  # pattern -> {"num", "noted", "pending": []}
+        self.held: float = float(s.get("held", 0.0))  # the last tick while a harness update was pending
         self.events: list[tuple[str, str]] = []  # this tick: (pattern, event text)
 
     def _load(self) -> dict:
@@ -343,7 +373,8 @@ class Monitor:
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / (STATE + ".tmp")
         tmp.write_text(json.dumps({"prompted": self.prompted, "acted": self.acted, "escalated": self.escalated,
-                                   "updates": self.updates, "reviews": self.reviews}))
+                                   "updates": self.updates, "reviews": self.reviews,
+                                   "held": self.held}))
         tmp.replace(self.dir / STATE)
 
     async def tick(self, service, agents: list[dict], now: float | None = None, cancel_update=None,
@@ -364,7 +395,9 @@ class Monitor:
         escalations: list[str] = []
         await self._claims(service, snap, now, alerts)
         holding = update_rec is not None
-        if not holding:
+        if holding:
+            self.held = now
+        elif now - self.held >= HOLD_GRACE_S:  # after a hold, the dispatcher goes first
             await self._unclaimed(service, snap, now, alerts, escalations)
         await self._update(update_rec, now, alerts, cancel_update)
         if escalations and service.report is not None:
@@ -474,6 +507,8 @@ class Monitor:
             if key in self.escalated:
                 continue
             task = service.state.tasks[o["n"]]
+            if released_to_wait(task, now):
+                continue  # released on purpose: it waits (for an update, ...); not unclaimed work
             line = (f"#{o['n']} p{o['prio']} unclaimed for {fmt_s(o['unclaimed_s'])} (limit "
                     f"{fmt_s(o['limit_s'])}): {REASON_TEXT.get(reason, reason)}")
             if reason in SLOT_REASONS:
