@@ -15,6 +15,11 @@ Doc for a report: it stops with an error if the Doc can't be read. `--doc` binds
 an existing Doc to a report; `--replace` rewrites the whole body (only when the
 user asks: comments lose their anchors).
 
+Extra tabs: a line `<!-- gdoc-tab: Archive = report_archive.md -->` in the report
+puts that Markdown file into the Doc's tab "Archive" (made on the first publish,
+updated in place like the first tab, which holds the report). A link to the tab's
+file goes to the tab. `diff` and `--replace` cover the first tab only.
+
 Each Doc gets a header with the authors (git), the agents, and the created and
 last-updated times. Images are embedded, scaled to the page width; a <video>
 becomes a link to a copy on Drive. Links to other reports' .md files, and report
@@ -66,6 +71,7 @@ DOC_ID = re.compile(r"^[\w-]{25,}$")
 ANCHOR = re.compile(r'(<a\b[^>]*\bhref=")([^"]+)("[^>]*>)(.*?)(</a>)', re.DOTALL)
 SEGMENT = re.compile(r'(<a\b.*?</a>|<[^>]+>)', re.DOTALL)  # anchors and tags; the text between is split off
 MD_NAME = re.compile(r"[\w./-]*\b[\w-]+\.md\b")
+TAB_LINE = re.compile(r"^<!--\s*gdoc-tab:\s*(.+?)\s*=\s*(\S+\.md)\s*-->\s*$", re.MULTILINE)
 # Optional: self-hosted report pages (/<anything>/reports/<id>/) and their registry of sources, so links to
 # them become links to the Docs (GDOC_WEB_REGISTRY: a JSON object {id: {"source": path}}).
 WEB_REPORT = re.compile(r"/reports/([\w-]{20,64})/?")
@@ -136,6 +142,12 @@ def publish(src: Path, title: str | None, reg: dict, agents: list[str], replace:
     videos = dict(prev.get("videos", {}))
     # Worker names without the machine: "placeframe-worker-3@host/sub-2" -> "placeframe-worker-3/sub-2".
     agents = list(dict.fromkeys([*prev.get("agents", []), *(re.sub(r"@[^/]+", "", x) for x in agents)]))
+    tabs = _tab_sources(src, text)
+    tab_ids = {t: (prev.get("tabs", {}).get(t) or {}).get("id") for t in tabs}
+    if prev.get("id") and tabs and not replace:  # the tabs exist before the page is made, so links reach them
+        _check_doc(prev["id"], src)
+        tab_ids = {t: gdoc_sync.ensure_tab(_docs_api, prev["id"], t) for t in tabs}
+        reg[str(src)] = {**prev, "tabs": {t: {"id": tab_ids[t], "source": str(p)} for t, p in tabs.items()}}
     page, changed = _page(src, text, title, reg, agents, videos)
     # A source with a Doc always updates that Doc: its link, sharing and comments must persist. A Doc is created only
     # on a first publish, and never when one with the same title already exists in the reports folder.
@@ -158,12 +170,16 @@ def publish(src: Path, title: str | None, reg: dict, agents: list[str], replace:
         doc = _upload("POST", f"{UPLOAD}/files?uploadType=multipart&fields=id", meta, page)["id"]
         gdoc_sync.normalize_lists(_docs_api, doc, list_kinds(text))
         print(f"created new Doc {doc} for {src}", file=sys.stderr)
+    if tabs and not replace:
+        tab_ids = {t: _publish_tab(doc, t, p, reg, videos) for t, p in tabs.items()}
     _share(doc)
     now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     reg[str(src)] = {"id": doc, "url": f"https://docs.google.com/document/d/{doc}/edit", "title": title,
                      "created": prev.get("created", now),
                      "updated": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(changed)),
-                     "published": now, "agents": agents, "videos": videos}
+                     "published": now, "agents": agents, "videos": videos,
+                     **({"tabs": {t: {"id": tab_ids[t], "source": str(p)} for t, p in tabs.items() if tab_ids.get(t)}}
+                        if tabs else {})}
     REGISTRY.parent.mkdir(parents=True, exist_ok=True)
     tmp = REGISTRY.with_suffix(".tmp")
     tmp.write_text(json.dumps(reg, indent=1))
@@ -182,6 +198,46 @@ def _page(src: Path, text: str, title: str, reg: dict, agents: list[str], videos
     header = _header(_git_authors(src), agents, created, changed)
     html = html.replace("</h1>", "</h1>" + header, 1) if "</h1>" in html else header + html
     return f"<html><head><meta charset='utf-8'><title>{title}</title></head><body>{html}</body></html>", changed
+
+
+def _tab_sources(src: Path, text: str) -> dict[str, Path]:
+    """The report's extra tabs: {title: Markdown file}, from its gdoc-tab lines."""
+    tabs = {}
+    for m in TAB_LINE.finditer(text):
+        path = Path(os.path.normpath(src.parent / m.group(2)))
+        if not path.is_file():
+            raise SystemExit(f"{src}: the tab {m.group(1)!r} names {m.group(2)}, which does not exist")
+        tabs[m.group(1)] = path
+    return tabs
+
+
+def _publish_tab(doc: str, title: str, tab_src: Path, reg: dict, videos: dict) -> str:
+    """Update (or make) the Doc's tab from its Markdown file, in place like the first tab; its id."""
+    text = tab_src.read_text()
+    html = _to_html(text)
+    html = VIDEO.sub(lambda m: _video_link(m, tab_src, videos), html)
+    html = IMAGE.sub(lambda m: _fit_image(tab_src, m.group(0)), html)
+    html = _link_reports(tab_src, html, reg)
+    page = f"<html><head><meta charset='utf-8'><title>{title}</title></head><body>{html}</body></html>"
+    tab = gdoc_sync.ensure_tab(_docs_api, doc, title)
+    temp = _upload("POST", f"{UPLOAD}/files?uploadType=multipart&fields=id",
+                   {"name": f"(temporary) {title}", "mimeType": DOC_MIME}, page)["id"]
+    try:
+        gdoc_sync.normalize_lists(_docs_api, temp, list_kinds(text))
+        edits = gdoc_sync.sync(_docs_api, doc, temp, tab=tab)
+    finally:
+        _request("DELETE", f"{API}/files/{temp}", None, "application/json")
+    print(f"updated tab {title!r} ({tab}) of Doc {doc}: {edits} edits", file=sys.stderr)
+    return tab
+
+
+def _tab_link(target: str, reg: dict) -> str | None:
+    """The link to the Doc tab whose source is this file, if one is published."""
+    for d in reg.values():
+        for t in (d.get("tabs") or {}).values():
+            if t.get("source") == target and t.get("id"):
+                return f"{d['url']}?tab={t['id']}"
+    return None
 
 
 def diff(src: Path, reg: dict) -> list[str]:
@@ -358,6 +414,9 @@ def _link_reports(src: Path, html: str, reg: dict) -> str:
 
     def mention(m: re.Match) -> str:
         target = _report_for(src, m.group(0), reg)
+        tab = _tab_link(str(Path(os.path.normpath(src.parent / m.group(0)))), reg) if target is None else None
+        if tab:
+            return f'<a href="{tab}">{m.group(0)}</a>'
         if target is None:
             if (src.parent / m.group(0)).is_file():
                 print(f"note: {m.group(0)} is named in the text but has no Google Doc yet: run publish on it first")
@@ -402,6 +461,8 @@ def _doc_link(src: Path, href: str, reg: dict) -> str:
         return href
     if target in reg:
         return reg[target]["url"]
+    if tab := _tab_link(target, reg):
+        return tab
     if Path(target) != src:
         print(f"note: {href} links to a report with no Google Doc yet: run publish {target}")
     return href

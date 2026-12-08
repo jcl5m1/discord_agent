@@ -4,7 +4,7 @@
 Publishes a sample report (every Markdown feature reports use) into a scratch Doc in the reports folder, reads the
 Doc back with the Docs API and checks each block: headings, paragraphs, bullet and numbered lists with their nesting
 levels, code, quotes, tables and links. Then it updates the same Doc in place to a changed version (gdoc_sync, the
-path every re-publish takes) and checks again. The scratch Doc is deleted at the end. Needs the gdoc setup
+path every re-publish takes) and checks again, and does the same in a second tab (gdoc-tab). The scratch Doc is deleted at the end. Needs the gdoc setup
 (`gdoc check`) and network access, so it is not part of the unit tests:
 
   .venv/bin/python tests/gdoc_render_live.py [--keep]     # exit 0 when every block renders as expected
@@ -12,6 +12,7 @@ path every re-publish takes) and checks again. The scratch Doc is deleted at the
 from __future__ import annotations
 
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -166,8 +167,20 @@ def main() -> int:
         n_a = compare(blocks(get()), EXPECT_A, "new Doc")
         edits = gdoc._update_in_place(doc, title, page(SAMPLE_B, title), gdoc.list_kinds(SAMPLE_B))
         n_b = compare(blocks(get()), EXPECT_B, f"in-place update, {edits} edits")
-        print(f"new Doc: {n_a} problems; in-place update: {n_b} problems")
-        return 1 if n_a or n_b else 0
+        # A second tab ("Archive", from its own Markdown file, as a gdoc-tab line makes it): made, then updated in
+        # place; the first tab must not change.
+        with tempfile.TemporaryDirectory() as tmp:
+            md = Path(tmp) / "archive.md"
+            md.write_text(SAMPLE_A)
+            tab = gdoc._publish_tab(doc, "Archive", md, {}, {})
+            tab_get = lambda: gdoc.gdoc_sync.tab_content(gdoc._docs_api, doc, tab)  # noqa: E731
+            n_t = compare(blocks(tab_get()), EXPECT_A, "new tab")
+            md.write_text(SAMPLE_B)
+            n_t += compare(blocks(tab_get()) if gdoc._publish_tab(doc, "Archive", md, {}, {}) == tab else [],
+                           EXPECT_B, "tab updated in place")
+        n_t += compare(blocks(get()), EXPECT_B, "first tab after the tab updates")
+        print(f"new Doc: {n_a} problems; in-place update: {n_b} problems; second tab: {n_t} problems")
+        return 1 if n_a or n_b or n_t else 0
     finally:
         if not keep:
             gdoc._api("DELETE", f"{gdoc.API}/files/{doc}")

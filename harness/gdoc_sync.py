@@ -72,18 +72,22 @@ class Table:
         return len(self.rows[0]) if self.rows else 0
 
 
-def sync(api: Api, target: str, source: str) -> int:
+def sync(api: Api, target: str, source: str, tab: str | None = None) -> int:
+    """Edit the target Doc until its body equals the source Doc's. tab: the id of the target's tab to edit (the
+    source is always its first tab); None edits the target's first tab, as for a Doc without tabs."""
     images: dict[str, str] = {}
     total = 0
     best, stalled = None, 0
     for n in range(MAX_PASSES):
         if n:
             time.sleep(SETTLE_S)
-        tgt, src = api("GET", f"{DOCS}/{target}", None), api("GET", f"{DOCS}/{source}", None)
+        tgt, src = tab_content(api, target, tab), api("GET", f"{DOCS}/{source}", None)
         old, new = _blocks(tgt, images), _blocks(src, images)
         reqs = plan(old, new, src, _body_end(tgt))
         if not reqs:  # text and styles match: now the lists (which paragraphs are list items, at which level)
             reqs = list_plan(tgt, src)
+        if tab is not None:
+            reqs = _in_tab(reqs, tab)
         if not reqs:
             return total
         # A large update needs many passes; keep going while the differences shrink. The number of requests alone is
@@ -111,6 +115,54 @@ def sync(api: Api, target: str, source: str) -> int:
 
 
 MAX_SHOWN = 20  # differences shown in the error of a sync that stops
+
+# ------------------------------------------------------------------------------------------------ tabs
+# A Doc can have tabs. Without includeTabsContent the Docs API reads and edits the first tab only, so a Doc with one
+# tab (every Doc before tabs) works as before. Another tab is read from "tabs" and edited with its tabId in each
+# location and range of the same requests.
+LOCATION_KEYS = ("location", "range", "tableStartLocation", "endOfSegmentLocation")
+
+
+def tab_content(api: Api, doc: str, tab: str | None) -> dict:
+    """The Doc's content (body, lists, inline objects, named styles) of one tab; tab None: the first tab."""
+    if tab is None:
+        return api("GET", f"{DOCS}/{doc}", None)
+    found = next((t for t in _tabs(api("GET", f"{DOCS}/{doc}?includeTabsContent=true", None))
+                  if t["tabProperties"]["tabId"] == tab), None)
+    if found is None:
+        raise SystemExit(f"the Doc {doc} has no tab {tab}")
+    return found["documentTab"]
+
+
+def ensure_tab(api: Api, doc: str, title: str) -> str:
+    """The id of the Doc's tab with this title; a new last tab when there is none."""
+    for t in _tabs(api("GET", f"{DOCS}/{doc}?includeTabsContent=true", None)):
+        if t["tabProperties"].get("title") == title:
+            return t["tabProperties"]["tabId"]
+    reply = api("POST", f"{DOCS}/{doc}:batchUpdate",
+                {"requests": [{"addDocumentTab": {"tabProperties": {"title": title}}}]})
+    return reply["replies"][0]["addDocumentTab"]["tabProperties"]["tabId"]
+
+
+def _tabs(doc: dict) -> list[dict]:
+    out, todo = [], list(doc.get("tabs", []))
+    while todo:
+        t = todo.pop(0)
+        out.append(t)
+        todo += t.get("childTabs", [])
+    return out
+
+
+def _in_tab(x, tab: str):
+    if isinstance(x, dict):
+        for k, v in x.items():
+            if k in LOCATION_KEYS and isinstance(v, dict):
+                v["tabId"] = tab
+            _in_tab(v, tab)
+    elif isinstance(x, list):
+        for v in x:
+            _in_tab(v, tab)
+    return x
 
 
 def _distance(old: list, new: list, reqs: list[dict]) -> tuple[int, int, int]:

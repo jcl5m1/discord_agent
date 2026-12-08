@@ -984,6 +984,16 @@ PATH). The onboarding tells them the rules:
   every feature to a scratch Doc, checks each block through the Docs API, both
   for a new Doc and for an in-place update, and deletes the Doc (needs the
   setup below and network; not part of the unit tests).
+- **Tabs:** the report (its Markdown file) is the Doc's first tab. A line
+  `<!-- gdoc-tab: Archive = report_archive.md -->` in the report (a path
+  relative to it; GitHub does not show the line) puts that second Markdown file
+  into a Doc tab with that title, for example an archive of superseded sections.
+  The first publish with the line makes the tab; each later publish updates it
+  in place, like the first tab (Docs API `addDocumentTab`, then the same edits
+  with the tab's id). A link to the tab's file, or its file name in the text,
+  goes to the tab (`...edit?tab=<id>`); the tab file's own links to reports work
+  as usual. `diff` and `--replace` cover the first tab only. The live render
+  test also checks a tab.
 - **Decisions for you:** a design doc or report that waits for the user's
   decisions starts its top summary with a "Decisions for you" block: one line
   per decision with the options, the recommendation and the short reply (e.g.
