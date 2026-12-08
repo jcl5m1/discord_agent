@@ -43,8 +43,8 @@ from aiohttp import web
 
 from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
 from .worklog import (CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
-                      Worklog, decode, encode, fmt_time, no_progress, run_command, split_event, topic_keys,
-                      topic_matches)
+                      Worklog, decode, encode, fmt_time, no_progress, prio_name, run_command, split_event,
+                      topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -142,6 +142,7 @@ class WorklogService:
         self._reminded: set[tuple[int, float]] = set()
         self._active_overdue: set[tuple[int, float]] = set()
         self._stall_prompted: dict[tuple[int, str, int], float] = {}  # (task, owner, progress since) -> prompt time
+        self._lease_told: set[tuple[str, float]] = set()  # (resource, yield request time): requester told at the grace end
         self.token = self._load_token()
         self._version = 0  # counts state changes, for the dashboard's live updates
         self._changed = asyncio.Event()
@@ -181,6 +182,32 @@ class WorklogService:
         self._version += 1
         changed, self._changed = self._changed, asyncio.Event()
         changed.set()
+        self.sync_lease_flags()
+
+    def sync_lease_flags(self, now: float | None = None) -> None:
+        """Keep a flag file <WORKLOG_LEASE_FLAG_DIR>/<resource> while that lease's holder is asked to yield."""
+        now = time.time() if now is None else now
+        d = config.WORKLOG_LEASE_FLAG_DIR
+        try:
+            names = set(self.state.leases) | ({f.name for f in d.iterdir()} if d.is_dir() else set())
+            for res in names:
+                if not res or "/" in res or res.startswith("."):
+                    continue
+                f = d / res
+                wait = self.state.yield_requested(res, now)
+                if wait is None:
+                    f.unlink(missing_ok=True)
+                    continue
+                held = self.state.leases[res]
+                body = json.dumps({"resource": res, "holder": held.owner, "by": wait.by, "prio": prio_name(wait.prio),
+                                   "why": wait.why, "requested": wait.at, "lease_ends": held.expires}) + "\n"
+                if not f.is_file() or f.read_text() != body:
+                    d.mkdir(parents=True, exist_ok=True)
+                    tmp = d / f".{res}.tmp"
+                    tmp.write_text(body)
+                    tmp.replace(f)
+        except OSError as e:
+            log.warning("worklog: lease flag files in %s: %s", d, e)
 
     def reads(self, worker: str) -> set[int]:
         return {r[0] for r in self._db.execute("select msg from reads where worker=?", (worker,))}
@@ -298,6 +325,9 @@ class WorklogService:
         self._mark_changed()
         if ok and ev.get("op") == "reopen" and type(ev.get("task")) is int:
             self._forget_dispatch(ev["task"])
+        if not ok and msg.id > self.live_from and len(self.state.messages) > before:
+            # A refused event can still send mail: a lease request that asks the holder to yield.
+            await self._side_effects(ev, self.state.messages[before:])
         if ok and msg.id > self.live_from:
             await self._side_effects(ev, self.state.messages[before:])
             if ev.get("op") == "update":
@@ -509,12 +539,33 @@ class WorklogService:
 
     async def _duty_once(self) -> None:
         await self._check_claims()
+        self.sync_lease_flags()
+        await self._tell_lease_waiters()
         if self.hold_work is not None and self.hold_work():
             return  # a harness update is pending: start no new work
         if config.WORKLOG_DISPATCH:
             await self._dispatch_work()
         if config.WORKLOG_OFFERS:
             await self._offer_work()
+
+    async def _tell_lease_waiters(self, now: float | None = None) -> None:
+        """A yield request whose holder did not release the lease: tell the requester (an agent of this bot) once,
+        when the grace ends, that the resource is free for it."""
+        now = time.time() if now is None else now
+        mine = self.my_workers()
+        for res, wait in list(self.state.lease_waits.items()):
+            held = self.state.leases.get(res)
+            if not (wait.deadline <= now < wait.until and held and held.expires <= now and held.owner != wait.by):
+                continue  # still held, released (that sent a message), or taken
+            to = wait.by if wait.by in mine else wait.by.split("/")[0]
+            if to not in mine or (res, wait.at) in self._lease_told:
+                continue
+            self._lease_told.add((res, wait.at))
+            await self.deliver(to, f"harness@{self.machine}",
+                               (f"(to {wait.by}) " if to != wait.by else "")
+                               + f"{res}: the lease of {held.owner} ended (it did not yield in time). Run "
+                               f"`wl lease {res} --prio {prio_name(wait.prio)}` now; it is kept for you until "
+                               f"{fmt_time(wait.until)}.")
 
     def _offer_plan(self, now: float) -> list[tuple[str, object]]:
         """(worker, task) offers to make now: each idle agent of this bot with no claim gets the best open,
@@ -1132,7 +1183,10 @@ class WorklogService:
             return web.json_response({"ok": False, "text": "the worklog is still starting; retry"})
         body = await request.json()
         ok, text = await self.run(body.get("argv") or [], str(body.get("worker") or ""), private=True)
-        return web.json_response({"ok": ok, "text": text})
+        out = {"ok": ok, "text": text}
+        if hasattr(text, "code"):  # a command with its own exit code (`wl lease-check`)
+            out["exit"] = text.code
+        return web.json_response(out)
 
     async def run(self, argv: list[str], worker: str, private: bool = False) -> tuple[bool, str]:
         """Run a `wl` command as `worker` (also used by /worklog).

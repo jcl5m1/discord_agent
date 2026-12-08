@@ -31,4 +31,5 @@ except urllib.error.HTTPError as e:
 except OSError as e:
     sys.exit(f"wl: can't reach the harness at {url} ({e})")
 print(out.get("text", ""))
-sys.exit(0 if out.get("ok") else 1)
+code = out.get("exit")  # a command with its own exit code (`wl lease-check`: 3 = yield)
+sys.exit(code if isinstance(code, int) else 0 if out.get("ok") else 1)

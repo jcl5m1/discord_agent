@@ -11,7 +11,8 @@ Rules worth knowing:
 - a claim held by another worker is refused unless it has lapsed: no check-in
   for CHECKIN_EVERY seconds (the owning harness also releases it then);
 - check-ins carry a progress line of at most CHECKIN_WORDS words;
-- a lease held by someone else is refused until it expires.
+- a lease held by someone else is refused until it expires, unless the request has a
+  higher lease priority: then the holder is asked to yield (see LEASE_PRIOS).
 """
 
 from __future__ import annotations
@@ -75,6 +76,20 @@ LONG_FIELDS = {"send": "text", "note": "text", "area": "note", "topic": "note"}
 INLINE_FIELDS = {"add": "desc", "done": "text", "block": "text", "release": "text",
                  "drop": "text", "pass": "text"}
 PREVIEW = 500  # wire characters of the field that an inline long event keeps
+# Lease priorities (`wl lease NAME --prio P`, #993). A lease event with no "prio" is "normal" (old `wl`,
+# old events). A request with a higher priority than the live lease's is a yield request: the holder gets a
+# message and the flag (`wl lease-check NAME` exits LEASE_CHECK_YIELD; the bot writes LEASE_FLAG_DIR/<NAME>),
+# and the lease ends LEASE_YIELD_GRACE after the request even if the holder does not release it. After that
+# the resource is kept for the requester for LEASE_RESERVE seconds. A bot with older code ignores "prio" and
+# refuses the request (the lease is held), so the holder's lease runs to its own end there.
+LEASE_PRIOS = {"research": 1, "normal": 2, "user-test": 3}
+LEASE_PRIO_ALIASES = {"low": "research", "measure": "research", "measurement": "research",
+                      "default": "normal", "user": "user-test", "high": "user-test"}
+LEASE_RESEARCH_MAX = 20 * 60  # longest research lease (and renewal); a higher-priority request stops renewals
+LEASE_YIELD_GRACE = 2 * 60  # a yield request ends the lease this long after it at the latest
+LEASE_RESERVE = 10 * 60  # after the grace, only the requester (or a higher priority) can take the resource
+LEASE_CHECK_YIELD = 3  # `wl lease-check` exit code: a yield is requested; stop at the next safe point
+LEASE_CHECK_LOST = 4  # `wl lease-check --as W` exit code: W does not hold the lease (ended or taken)
 
 
 def event_time(event_id: int) -> float:
@@ -145,6 +160,20 @@ def same_agent(a: str, b: str) -> bool:
     return bool(a) and bool(b) and a.split("/")[0] == b.split("/")[0]
 
 
+def lease_prio(value) -> int | None:
+    """The lease priority of an event's "prio" (a name, an alias or a number); None: not one."""
+    if value in (None, ""):
+        return LEASE_PRIOS["normal"]
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value in LEASE_PRIOS.values() else None
+    name = str(value).strip().lower()
+    return LEASE_PRIOS.get(LEASE_PRIO_ALIASES.get(name, name))
+
+
+def prio_name(prio: int) -> str:
+    return next((k for k, v in LEASE_PRIOS.items() if v == prio), str(prio))
+
+
 def words(text: str) -> int:
     return len(text.split())
 
@@ -206,6 +235,28 @@ class Lease:
     why: str
     since: float
     expires: float
+    prio: int = LEASE_PRIOS["normal"]
+
+
+@dataclass
+class LeaseWait:
+    """A higher-priority request for a held lease (a yield request), kept until the requester takes it."""
+    by: str
+    prio: int
+    why: str
+    at: float
+    deadline: float  # the holder's lease ends at this time at the latest
+    until: float  # the resource is kept for the requester until this time
+
+
+class CodedText(str):
+    """Command output with its own exit code for `wl` (`wl lease-check`)."""
+    code: int = 0
+
+    def __new__(cls, text: str, code: int) -> CodedText:
+        obj = super().__new__(cls, text)
+        obj.code = code
+        return obj
 
 
 @dataclass
@@ -225,6 +276,7 @@ class Worklog:
         self.workers: dict[str, Worker] = {}
         self.tasks: dict[int, Task] = {}
         self.leases: dict[str, Lease] = {}
+        self.lease_waits: dict[str, LeaseWait] = {}  # resource -> its yield request (LEASE_PRIOS)
         self.messages: list[Message] = []
         self.history: list[tuple[float, str, str]] = []  # (time, who, what)
         self.results: dict[int, tuple[bool, str]] = {}  # event id -> outcome
@@ -392,14 +444,62 @@ class Worklog:
 
     def _op_lease(self, by, t, ev):
         res = str(ev.get("res", "")).strip()
-        held = self.leases.get(res)
         if not res:
             return False, "lease needs a resource name"
-        if held and held.owner != by and held.expires > t:
-            return False, f"{res} is leased by {held.owner} until {fmt_time(held.expires)} ({held.why})"
+        prio = lease_prio(ev.get("prio"))
+        if prio is None:
+            return False, f"unknown lease priority {ev.get('prio')!r} (one of: {', '.join(LEASE_PRIOS)})"
+        why = str(ev.get("why", ""))
+        held = self.live_lease(res, t)
+        wait = self.lease_wait(res, t)
+        if held and held.owner == by and not ev.get("prio"):
+            prio = held.prio  # a renewal with no --prio keeps the lease's priority (and its research limit)
         ttl = max(60, int(ev.get("ttl", 3600) or 3600))
-        self.leases[res] = Lease(res, by, str(ev.get("why", "")), t, t + ttl)
-        return True, f"leased {res} until {fmt_time(t + ttl)}"
+        capped = prio == LEASE_PRIOS["research"] and ttl > LEASE_RESEARCH_MAX
+        if capped:
+            ttl = LEASE_RESEARCH_MAX
+        if held and held.owner != by:
+            if prio <= held.prio:
+                return False, (f"{res} is leased by {held.owner} until {fmt_time(held.expires)} ({held.why})"
+                               + (f"; --preempt needs a priority above the holder's ({prio_name(held.prio)})"
+                                  if ev.get("preempt") else ""))
+            if wait and wait.by != by and wait.prio >= prio:
+                return False, (f"{res} is leased by {held.owner}; {wait.by} asked it to yield first "
+                               f"({prio_name(wait.prio)}) and has it until {fmt_time(wait.until)}")
+            return False, self._yield_request(res, held, wait, by, prio, why, t)
+        if held and wait and wait.by != by and wait.prio > held.prio:
+            return False, (f"{wait.by} waits for {res} ({prio_name(wait.prio)}: {wait.why}): no renewal. Stop at "
+                           f"a safe point, restore the app network (Wi-Fi), then `wl unlease {res}`. Your lease ends "
+                           f"at {fmt_time(held.expires)} in any case.")
+        if not held and wait and wait.by != by and prio <= wait.prio:
+            return False, (f"{res} is kept for {wait.by} ({prio_name(wait.prio)}, a yield request) "
+                           f"until {fmt_time(wait.until)}")
+        if wait and (wait.by == by or prio > wait.prio):
+            self.lease_waits.pop(res, None)
+        self.leases[res] = Lease(res, by, why, t, t + ttl, prio)
+        return True, (f"leased {res} until {fmt_time(t + ttl)}"
+                      + (f" (prio {prio_name(prio)})" if prio != LEASE_PRIOS["normal"] else "")
+                      + (f" (a research lease is at most {LEASE_RESEARCH_MAX // 60} min; renew it with "
+                         f"`wl lease {res} --prio research` while nobody waits)" if capped else ""))
+
+    def _yield_request(self, res: str, held: Lease, wait: LeaseWait | None, by: str, prio: int, why: str,
+                       t: float) -> str:
+        """Ask the holder of `res` to yield it to `by`; returns the requester's answer."""
+        again = wait is not None and wait.by == by
+        deadline = wait.deadline if again else t + LEASE_YIELD_GRACE
+        held.expires = min(held.expires, deadline)
+        self.lease_waits[res] = LeaseWait(by, prio, why, wait.at if again else t, deadline,
+                                          deadline + LEASE_RESERVE)
+        if not again:
+            self.messages.append(Message(
+                -len(self.messages) - 1, by, held.owner, None, t,
+                f"YIELD {res}: {by} needs it ({prio_name(prio)}: {why or 'no reason given'}). Stop at the next "
+                f"safe point, restore the app network (Wi-Fi) first, then `wl unlease {res}`. Your lease ends at "
+                f"{fmt_time(deadline)} in any case. `wl lease-check {res}` exits {LEASE_CHECK_YIELD} now."))
+        return (f"{res} is leased by {held.owner} ({prio_name(held.prio)}: {held.why}). Yield requested: the lease "
+                f"ends by {fmt_time(deadline)} at the latest. You get a message when it is released; then run "
+                f"`wl lease {res} --prio {prio_name(prio)}` again. {res} is kept for you until "
+                f"{fmt_time(deadline + LEASE_RESERVE)}.")
 
     def _op_unlease(self, by, t, ev):
         res = str(ev.get("res", "")).strip()
@@ -407,7 +507,27 @@ class Worklog:
         if held and held.owner != by and not ev.get("force"):
             return False, f"{res} is leased by {held.owner}"
         self.leases.pop(res, None)
+        wait = self.lease_wait(res, t)
+        if wait and wait.by != by:
+            self.messages.append(Message(
+                -len(self.messages) - 1, by, wait.by, None, t,
+                f"{res} is free ({by} released it): run `wl lease {res} --prio {prio_name(wait.prio)}` now. "
+                f"It is kept for you until {fmt_time(wait.until)}."))
         return True, f"released {res}"
+
+    def live_lease(self, res: str, now: float) -> Lease | None:
+        held = self.leases.get(res)
+        return held if held and held.expires > now else None
+
+    def lease_wait(self, res: str, now: float) -> LeaseWait | None:
+        """The live yield request for `res` (None when there is none or it ran out)."""
+        wait = self.lease_waits.get(res)
+        return wait if wait and wait.until > now else None
+
+    def yield_requested(self, res: str, now: float) -> LeaseWait | None:
+        """The yield request that the live holder of `res` must honour now, or None."""
+        held, wait = self.live_lease(res, now), self.lease_wait(res, now)
+        return wait if held and wait and wait.by != held.owner and wait.prio > held.prio else None
 
     def _op_depends(self, by, t, ev):
         task = self._task(ev)
@@ -887,7 +1007,11 @@ def _parser() -> _Parser:
         sub(name, num, text, force)
     sub("reopen", num)
     sub("lease", lambda sp: sp.add_argument("res"), lambda sp: sp.add_argument("--ttl", type=int, default=3600),
-        lambda sp: sp.add_argument("--why", default=""))
+        lambda sp: sp.add_argument("--why", default=""), lambda sp: sp.add_argument("--prio", default=""),
+        lambda sp: sp.add_argument("--preempt", action="store_true"))
+    sub("yield", lambda sp: sp.add_argument("res"), lambda sp: sp.add_argument("--why", default=""),
+        lambda sp: sp.add_argument("--prio", default="user-test"), lambda sp: sp.add_argument("--ttl", type=int, default=3600))
+    sub("lease-check", lambda sp: sp.add_argument("res"))
     sub("unlease", lambda sp: sp.add_argument("res"), force)
     sub("send", lambda sp: sp.add_argument("to"), lambda sp: sp.add_argument("text"),
         lambda sp: sp.add_argument("--task", type=int))
@@ -933,7 +1057,13 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl checkin N "progress, ≤{CHECKIN_WORDS} words"     at least every {CHECKIN_EVERY // 60} min while you hold N
   wl note N "longer progress, commits, findings"
   wl done N "result" | block N "what you need" | release N | drop N | reopen N
-  wl lease NAME --ttl 3600 --why ".."  |  wl unlease NAME
+  wl lease NAME --ttl 3600 --why ".." [--prio research|normal|user-test] [--preempt]  |  wl unlease NAME
+                                    A higher --prio than the holder's asks the holder to yield: its lease ends
+                                    {LEASE_YIELD_GRACE // 60} min later at the latest; then NAME is kept for you
+                                    {LEASE_RESERVE // 60} min. research: at most {LEASE_RESEARCH_MAX // 60} min, renewable while nobody waits
+  wl yield NAME --why ".." [--prio user-test]   the same as `wl lease NAME --prio user-test --preempt`
+  wl lease-check NAME               for a long job between steps: exit {LEASE_CHECK_YIELD} = a yield is requested (restore the
+                                    app network, then `wl unlease NAME`); with --as, exit {LEASE_CHECK_LOST} = you do not hold it
   wl send AGENT|all "text" [--task N]  |  wl inbox [--peek]
   wl update [--force]               update the harness on every machine (as `/update all:True`)
   wl update --status | --cancel     the last update's results per machine | drop this machine's queued update
@@ -988,7 +1118,7 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return HELP, None, []
     a = _parser().parse_args(argv)
     who = as_ or a.as_ or worker
-    if not who and a.cmd not in ("status", "list", "show", "log", "workers", "agents") \
+    if not who and a.cmd not in ("status", "list", "show", "log", "workers", "agents", "lease-check") \
             and not (a.cmd == "update" and a.status):
         raise CommandError("who are you? pass --as NAME (WORKLOG_WORKER isn't set)")
     cmd = {"ci": "checkin", "areas": "topics", "area": "topic", "area-set": "topic-set"}.get(a.cmd, a.cmd)
@@ -1095,8 +1225,16 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": cmd, "by": who, "task": a.task, "text": a.text, "force": a.force, "family": True}, []
     if cmd == "reopen":
         return "", {"op": "reopen", "by": who, "task": a.task}, []
-    if cmd == "lease":
-        return "", {"op": "lease", "by": who, "res": a.res, "ttl": a.ttl, "why": a.why}, []
+    if cmd in ("lease", "yield"):
+        prio = a.prio.strip()
+        if lease_prio(prio) is None:
+            raise CommandError(f"unknown lease priority {prio!r} (one of: {', '.join(LEASE_PRIOS)})")
+        ev = {"op": "lease", "by": who, "res": a.res, "ttl": a.ttl, "why": a.why}
+        if prio:  # no "prio" field: an old-style event, prio normal
+            ev["prio"] = prio_name(lease_prio(prio))
+        if cmd == "yield" or a.preempt:
+            ev["preempt"] = True
+        return "", ev, []
     if cmd == "unlease":
         return "", {"op": "unlease", "by": who, "res": a.res, "force": a.force}, []
     if cmd == "send":
@@ -1135,6 +1273,9 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "", {"op": "update", "by": who, "force": a.force, "machine": machine}, []
 
     # read-only commands
+    if cmd == "lease-check":
+        code, text = lease_check(state, a.res, as_ or a.as_ or "", now)
+        return CodedText(text, code), None, []
     if cmd in ("inbox", "wait"):
         msgs = state.inbox(who, read)
         lines = [f"[{fmt_time(m.at)}] {m.sender}{f' re #{m.task}' if m.task else ''}: {m.text}"
@@ -1182,7 +1323,12 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
             return "\n".join(out), None, []
         out.append("Leases:")
         live = [l for l in state.leases.values() if l.expires > now]
-        out += [f"  {l.resource:<14} {l.owner} until {fmt_time(l.expires)}  {l.why}" for l in live] or ["  (none)"]
+        out += [f"  {l.resource:<14} {l.owner} until {fmt_time(l.expires)}"
+                + (f" [{prio_name(l.prio)}]" if l.prio != LEASE_PRIOS["normal"] else "") + f"  {l.why}"
+                + (f"  YIELD requested by {y.by} ({prio_name(y.prio)})" if (y := state.yield_requested(l.resource, now))
+                   else "") for l in live] or ["  (none)"]
+        out += [f"  {res:<14} kept for {w.by} until {fmt_time(w.until)} (yield request, {prio_name(w.prio)})"
+                for res, w in sorted(state.lease_waits.items()) if w.until > now and not state.live_lease(res, now)]
         out.append("Open work items:")
         open_ = [t for t in sorted(state.tasks.values(), key=lambda t: (t.prio, t.num))
                  if t.status not in ("done", "dropped")]
@@ -1214,6 +1360,23 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         return "\n".join(f"[{fmt_time(at)}] {who_}: {what}" for at, who_, what in state.history[-a.n:]) \
             or "(empty)", None, []
     return HELP, None, []
+
+
+def lease_check(state: Worklog, res: str, who: str, now: float) -> tuple[int, str]:
+    """(exit code, text) of `wl lease-check RES`: LEASE_CHECK_YIELD when a yield is requested from the holder,
+    LEASE_CHECK_LOST when `who` is given and does not hold the lease, else 0."""
+    held, wait = state.live_lease(res, now), state.yield_requested(res, now)
+    if wait and held:
+        return LEASE_CHECK_YIELD, (
+            f"YIELD {res}: {wait.by} needs it ({prio_name(wait.prio)}: {wait.why}). Stop at this safe point, "
+            f"restore the app network (Wi-Fi), then `wl unlease {res}`. The lease of {held.owner} ends at "
+            f"{fmt_time(held.expires)} in any case.")
+    if who and (held is None or held.owner != who):
+        return LEASE_CHECK_LOST, (f"{who} does not hold {res}" + (f": {held.owner} does" if held else
+                                                                    " (it ended or was never taken)"))
+    if held is None:
+        return 0, f"{res} is free"
+    return 0, f"{res}: {held.owner} until {fmt_time(held.expires)} [{prio_name(held.prio)}], no yield request"
 
 
 def may_force_update(state: Worklog, who: str) -> bool:
@@ -1354,7 +1517,8 @@ def summary(ev: dict) -> str:
         "pass": f"↪️ {by} passes on #{num}: {text[:300]}",
         "link": (f"🔗 {by} unlinks " + (f"{ev.get('kind') or 'job'} {ev.get('target')}" if ev.get("target") else "all jobs")
                  + f" from #{num}" if ev.get("off") else f"🔗 {by} links {ev.get('kind')} {ev.get('target')} to #{num}"),
-        "lease": f"🔑 {by} leases {ev.get('res')} ({ev.get('ttl')}s): {ev.get('why', '')}",
+        "lease": f"🔑 {by} " + ("asks to preempt " if ev.get("preempt") else "leases ") + f"{ev.get('res')} ({ev.get('ttl')}s"
+                 + (f", {ev['prio']}" if ev.get("prio") else "") + f"): {ev.get('why', '')}",
         "unlease": f"🔓 {by} released lease {ev.get('res')}",
         "area": f"🗂️ {by} on topic {topic}: " + "; ".join(x for x in (
             f"{ev.get('label') or 'Dashboard'} {ev['link']}" if ev.get("link") else "",

@@ -142,6 +142,10 @@ WORKLOG_ENABLED: bool = os.environ.get("WORKLOG_ENABLED", "true").lower() not in
 WORKLOG_CHANNEL: str = os.environ.get("WORKLOG_CHANNEL", "worklog")
 # Local port for agents' `wl` command (outside the 8100-8999 agent server range).
 WORKLOG_PORT: int = int(os.environ.get("WORKLOG_PORT", "8091"))
+# A file per resource whose lease holder is asked to yield (`wl lease NAME --prio ..`): a long job on this
+# machine can test for <dir>/<NAME> between steps instead of running `wl lease-check NAME`.
+WORKLOG_LEASE_FLAG_DIR: Path = Path(os.path.expanduser(
+    os.environ.get("WORKLOG_LEASE_FLAG_DIR", "") or str(DATA_DIR / "lease_yield")))
 # Show worklog traffic in the agents' Discord channels: mail, offers, dispatches, check-in
 # reminders, released claims and the coordinator's findings. Off by default: the agents get
 # all of it as turn input, and the user reads the worklog dashboard. Posts that need the user
