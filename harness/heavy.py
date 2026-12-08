@@ -60,6 +60,17 @@ Every agent on the machine shares it, so jobs stop colliding:
   (placeframe reconstruct_ram.HeavyHold) writes a prod wait file too.
 - GPU memory (class gpu): a job starts only if the GPU has --gpu-mem (GiB, default HEAVY_GPU_MEM_GIB 4.5) plus
   HEAVY_GPU_MARGIN_GIB (default 1) free now (nvidia-smi). So the gpu class can have more than 1 slot on a big card.
+- GPU memory for production builds (placeframe #897): HEAVY_GPU_BUILD_RESERVE_GIB (a number, or "<toml>:<key>"; default
+  0: off) is GPU memory kept for the production builds at all times, also when no build runs (a build can start at
+  any moment and does not wait for heavy). A hold in a GPU stage (it holds or waits for gpu slots) can declare more
+  ("gpu_gib" in its slot info). The builds' processes are those of the containers in HEAVY_GPU_PROD_CONTAINERS (comma
+  list of names) and of the holds' "cgroup"; what they use now is subtracted: kept = max(0, need - used now).
+  A gpu job that is not prod starts only if --gpu-mem + margin + kept is free. A running gpu job that is not prod
+  yields when the free GPU memory is below what is kept (plus the need of prod gpu jobs that waited HEAVY_YIELD_S for
+  GPU memory): the job with the lowest priority, newest first, that uses GPU memory now, is stopped and runs again from
+  the start when there is room (as a yield for a slot; the log line has "yielded"). Not paused: a paused (SIGSTOP)
+  CUDA process keeps its GPU memory. So a low job must be safe to run again from the start (research and test jobs).
+  heavy status lists the GPU memory of every process (heavy jobs, containers, others).
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 2 for a usage error.
 """
@@ -214,22 +225,27 @@ def ram_max_fraction() -> float | None:
     """The part of the RAM that all work may use together (placeframe #786/#485: 0.90), or None (the margin rule).
     HEAVY_RAM_MAX_FRACTION: a number, or "<toml file>:<dotted key>" read from a central config (e.g. placeframe's
     config/placeframe.toml:home.ram_max_fraction), read at each check, so a change there applies at once."""
-    v = os.environ.get("HEAVY_RAM_MAX_FRACTION", "").strip()
+    f = setting("HEAVY_RAM_MAX_FRACTION")
+    return f if f is not None and 0 < f <= 1 else None
+
+
+def setting(name: str) -> float | None:
+    """A number setting of the environment: a number, or "<toml file>:<dotted key>" read from a central config (read at
+    each call, so a change there applies at once). None: not set or broken."""
+    v = os.environ.get(name, "").strip()
     if not v:
         return None
     try:
         if ":" not in v:
-            f = float(v)
-        else:
-            import tomllib
-            path, _, key = v.rpartition(":")
-            node = tomllib.loads(Path(path).expanduser().read_text())
-            for k in key.split("."):
-                node = node[k]
-            f = float(node)
+            return float(v)
+        import tomllib
+        path, _, key = v.rpartition(":")
+        node = tomllib.loads(Path(path).expanduser().read_text())
+        for k in key.split("."):
+            node = node[k]
+        return float(node)
     except (OSError, ValueError, KeyError, TypeError, ImportError):
         return None
-    return f if 0 < f <= 1 else None
 
 
 def mem_available() -> int | None:
@@ -493,16 +509,195 @@ def gpu_free_gib() -> float | None:
         return None
 
 
-def gpu_room(cls: str, gpu_mem: float | None) -> str | None:
-    """Why a job of a GPU class cannot start for GPU memory (None: it fits, or not a GPU class, or no GPU info)."""
+def _gpu_need(gpu_mem: float | None) -> float:
+    """--gpu-mem (or HEAVY_GPU_MEM_GIB) + HEAVY_GPU_MARGIN_GIB."""
+    need = gpu_mem if gpu_mem is not None else float(os.environ.get("HEAVY_GPU_MEM_GIB", "4.5"))
+    return need + float(os.environ.get("HEAVY_GPU_MARGIN_GIB", "1"))
+
+
+def gpu_room(cls: str, gpu_mem: float | None, prio: str = "normal") -> str | None:
+    """Why a job of a GPU class cannot start for GPU memory (None: it fits, or not a GPU class, or no GPU info).
+    A job that is not prod also leaves the GPU memory kept for production builds free (#897)."""
     if cls not in GPU_CLASSES:
         return None
-    need = (gpu_mem if gpu_mem is not None else float(os.environ.get("HEAVY_GPU_MEM_GIB", "4.5")))
-    need += float(os.environ.get("HEAVY_GPU_MARGIN_GIB", "1"))
+    need = _gpu_need(gpu_mem)
+    kept, kept_why = (0.0, "") if prio == "prod" else build_gpu_kept()
     free = gpu_free_gib()
-    if free is None or free >= need:
+    if free is None or free >= need + kept:
         return None
-    return f"GPU memory: {free:.1f} GiB free, this job needs {need:.1f} GiB (--gpu-mem + margin)"
+    return (f"GPU memory: {free:.1f} GiB free, this job needs {need:.1f} GiB (--gpu-mem + margin)"
+            + (f" + {kept:.1f} GiB kept for production builds ({kept_why})" if kept else ""))
+
+
+# ------------------------------------------------------------- GPU memory of each process (#897)
+def gpu_procs() -> list[dict] | None:
+    """The processes that use GPU memory now: {pid, gib, cgroup, unit (heavy job), container (name), name}.
+    None without nvidia-smi. A process of a container labelled heavy.unit counts for that heavy job."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    procs = []
+    for line in out.stdout.splitlines():
+        pid, _, mib = (x.strip() for x in line.partition(","))
+        if not pid.isdigit():
+            continue
+        try:
+            gib = float(mib) / 1024
+        except ValueError:
+            gib = 0.0
+        cg = ""
+        try:
+            for ln in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+                if ln.startswith("0::"):
+                    cg = ln[3:]
+        except OSError:
+            pass
+        try:
+            name = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            name = "?"
+        m = re.search(r"/(heavy-[a-z0-9-]+-\d+)\.scope", cg)
+        procs.append({"pid": int(pid), "gib": gib, "cgroup": cg, "unit": m.group(1) if m else None,
+                      "container": None, "name": name})
+    ids = {m.group(1): p for p in procs if (m := re.search(r"docker-([0-9a-f]{12,64})\.scope", p["cgroup"]))}
+    if ids and shutil.which("docker"):
+        try:
+            ps = subprocess.run(["docker", "ps", "--no-trunc", "--format", '{{.ID}} {{.Names}} {{.Label "heavy.unit"}}'],
+                                capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            ps = ""
+        names = {}
+        for line in ps.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                names[parts[0]] = (parts[1], parts[2] if len(parts) > 2 else None)
+        for p in procs:
+            m = re.search(r"docker-([0-9a-f]{12,64})\.scope", p["cgroup"])
+            if m and m.group(1) in names:
+                p["container"], label = names[m.group(1)]
+                p["unit"] = p["unit"] or label
+    return procs
+
+
+def gpu_build_reserve_gib() -> float:
+    """HEAVY_GPU_BUILD_RESERVE_GIB (#897): GPU memory kept for production builds at all times (0: off)."""
+    v = setting("HEAVY_GPU_BUILD_RESERVE_GIB")
+    return max(0.0, v) if v is not None else 0.0
+
+
+def prod_containers() -> list[str]:
+    return [c.strip() for c in os.environ.get("HEAVY_GPU_PROD_CONTAINERS", "").split(",") if c.strip()]
+
+
+def gpu_holds(held: list[dict] | None = None) -> list[dict]:
+    """The holds in a GPU stage: they hold or wait for slots of a GPU class (one per pid)."""
+    out: dict = {}
+    for h in (holders() if held is None else held):
+        if (h.get("name") or "").startswith("hold:") and str(h.get("slot", "")).split(".")[0] in GPU_CLASSES:
+            out.setdefault(h.get("pid"), h)
+    for w in waiting():
+        if (w.get("name") or "").startswith("hold:") and w.get("class") in GPU_CLASSES:
+            out.setdefault(w.get("pid"), w)
+    return list(out.values())
+
+
+def build_gpu_kept(procs: list[dict] | None = None, held: list[dict] | None = None) -> tuple[float, str]:
+    """(GiB of GPU memory kept free for production builds now, why). need = max(the reserve, "gpu_gib" of the holds
+    in a GPU stage); kept = max(0, need - what the builds' processes use now)."""
+    reserve = gpu_build_reserve_gib()
+    hs = gpu_holds(held)
+    declared = [float(h["gpu_gib"]) for h in hs if isinstance(h.get("gpu_gib"), (int, float))]
+    need = max([reserve, *declared])
+    if need <= 0:
+        return 0.0, ""
+    procs = gpu_procs() if procs is None else procs
+    ctrs = set(prod_containers())
+    cgs = [str(h["cgroup"]).rstrip("/") for h in hs if h.get("cgroup")]
+    used = sum(p["gib"] for p in procs or []
+               if p.get("container") in ctrs or any(p.get("cgroup", "").startswith(c) for c in cgs))
+    kept = max(0.0, need - used)
+    why = (f"need {need:.1f} GiB" + (f" (reserve {reserve:g}" + (f", holds {max(declared):.1f}" if declared else "")
+                                     + ")") + f", the builds use {used:.1f} GiB now")
+    return kept, why
+
+
+def gpu_yield(cls: str, prio: str, pid: int | None = None) -> str | None:
+    """Why the running gpu job (pid) must stop and run again later for production GPU memory (None: it may run on).
+    The free GPU memory is below what is kept for the builds plus the need of prod gpu jobs that waited HEAVY_YIELD_S
+    for GPU memory. Only the job with the lowest priority, newest first, that uses GPU memory now yields (one at each
+    check; the next one at a later check if still needed)."""
+    if cls not in GPU_CLASSES or prio == "prod":
+        return None
+    after = float(os.environ.get("HEAVY_YIELD_S", "60") or 0)
+    now = time.time()
+    waiters = [w for w in waiting() if w.get("class") == cls and w.get("prio") == "prod"
+               and w.get("blocked") == "gpu-mem" and after > 0 and now - float(w.get("since") or now) >= after]
+    held = holders()
+    declared = [h.get("gpu_gib") for h in gpu_holds(held)]
+    if not waiters and gpu_build_reserve_gib() <= 0 and not any(isinstance(g, (int, float)) and g > 0 for g in declared):
+        return None  # nothing kept for production: no nvidia-smi call
+    procs = gpu_procs()
+    if procs is None:
+        return None
+    kept, kept_why = build_gpu_kept(procs, held)
+    want = kept + sum(_gpu_need(w.get("gpu_mem")) for w in waiters)
+    if want <= 0:
+        return None
+    free = gpu_free_gib()
+    if free is None or free >= want:
+        return None
+    use: dict = {}
+    for p in procs:
+        if p.get("unit"):
+            use[p["unit"]] = use.get(p["unit"], 0.0) + p["gib"]
+    others = [h for h in held if str(h.get("slot", "")).split(".")[0] == cls and h.get("prio") in ("low", "normal")
+              and not (h.get("name") or "").startswith("hold:") and use.get(h.get("unit"), 0) > 0]
+    first = min(others, key=lambda h: (PRIOS[h["prio"]], -(h.get("since") or 0)), default=None)
+    if first is None or (pid is not None and first.get("pid") != pid):
+        return None
+    parts = [f"{kept:.1f} GiB kept for production builds ({kept_why})"] if kept else []
+    parts += [f"prod job {w.get('who')} ({w.get('name') or w.get('cmd', '')[:60]}) waits for "
+              f"{_gpu_need(w.get('gpu_mem')):.1f} GiB" for w in waiters]
+    return (f"GPU memory: {free:.1f} GiB free < {want:.1f} GiB needed for production: " + "; ".join(parts)
+            + f"; this job uses {use.get(first.get('unit'), 0):.1f} GiB")
+
+
+def gpu_status() -> list[str]:
+    """heavy status lines: the GPU memory of each process, by owner (#897)."""
+    procs = gpu_procs()
+    if procs is None:
+        return []
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,memory.used,memory.free",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout
+        total, used, free = (float(x) / 1024 for x in out.splitlines()[0].split(","))
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return []
+    held = holders()
+    kept, why = build_gpu_kept(procs, held)
+    lines = [f"gpu memory: {used:.1f} of {total:.1f} GiB used, {free:.1f} GiB free"
+             + (f"; kept for production builds: {kept:.1f} GiB ({why})" if kept or why else "")]
+    jobs = {h.get("unit"): h for h in held if h.get("unit")}
+    ctrs = set(prod_containers())
+    owners: dict = {}
+    for p in procs:
+        if p.get("unit") and p["unit"] in jobs:
+            h = jobs[p["unit"]]
+            key = f"{p['unit']} [{h.get('prio') or 'normal'}] {h.get('who')}: {h.get('name') or h.get('cmd', '')[:60]}"
+        elif p.get("unit"):
+            key = f"{p['unit']} (heavy job)"
+        elif p.get("container"):
+            key = f"container {p['container']}" + (" [production builds]" if p["container"] in ctrs else "")
+        else:
+            key = f"pid {p['pid']} {p['name']} (outside heavy)"
+        owners[key] = owners.get(key, 0.0) + p["gib"]
+    for key, gib in sorted(owners.items(), key=lambda kv: -kv[1]):
+        lines.append(f"  {gib:5.1f} GiB {key}")
+    return lines
 
 
 # ------------------------------------------------------------- waiting jobs (for heavy status)
@@ -809,7 +1004,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         if why is None:
             why = ahead(cls, prio, info["pid"])
         if why is None:
-            why = gpu_room(cls, gpu_mem)
+            why = gpu_room(cls, gpu_mem, prio)
             blocked = "gpu-mem" if why else None
         if why is None:
             slot = take_slot(cls, info)
@@ -843,7 +1038,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
     unit = f"heavy-{cls}-{os.getpid()}"
     info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
-            "mem": mem, "prio": prio, "since": time.time()}
+            "mem": mem, "prio": prio, "since": time.time(),
+            **({"gpu_mem": gpu_mem} if gpu_mem is not None else {})}
     sweep()
     props = ["-p", f"MemoryMax={mem}", "-p", f"MemorySwapMax={swap}"]
     if cpus:
@@ -888,14 +1084,19 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                     now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
                     use = {k: max(v, use.get(k, 0)) for k, v in now.items()} or use
                     _ctr_usage(unit, ctrs)
-                    yielded = yield_to(cls, prio, info["pid"])
+                    w = yield_to(cls, prio, info["pid"])
+                    if w:
+                        yielded = (f"yielding the {cls} slot to the prod job {w.get('who')} "
+                                   f"({w.get('name') or w.get('cmd', '')[:60]})")
+                    else:
+                        why = gpu_yield(cls, prio, info["pid"])  # #897: GPU memory for production builds
+                        yielded = f"yielding GPU memory: {why}" if why else None
                     if yielded and proc.poll() is not None:  # it ended meanwhile: keep its exit code, no re-run
                         rc, yielded = proc.poll(), None
                         break
                     if yielded:
-                        print(f"heavy: yielding the {cls} slot to the prod job {yielded.get('who')} "
-                              f"({yielded.get('name') or yielded.get('cmd', '')[:60]}); this job runs again later",
-                              file=sys.stderr, flush=True)
+                        print(f"heavy: {yielded}; this job is stopped and runs again later", file=sys.stderr,
+                              flush=True)
                         break
         finally:
             if proc.poll() is None:
@@ -935,6 +1136,7 @@ def status() -> str:
             lines.append(f"  {h.get('who')} for {age} min, {h.get('unit')}"
                          + (f" [{h['prio']}]" if h.get("prio") not in (None, "normal") else "")
                          + f": {h.get('name') or h.get('cmd', '')[:100]}")
+    lines += gpu_status()
     why = gate()
     lines.append(f"gate: {'closed: ' + why if why else 'open'}")
     for h in holds():

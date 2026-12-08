@@ -892,6 +892,12 @@ heavy status          # who holds which slots; is the gate open
 - **Room for big jobs:** a big job (`--mem` 4G or more) starts only if its `--mem`, plus
   (declared peak - used now) of each hold and (`--mem` - used now) of each running big
   heavy job (its scope and labelled containers), fits in MemAvailable minus a 2 GiB margin.
+- **GPU memory for production builds:** `HEAVY_GPU_BUILD_RESERVE_GIB` (a number or `<toml>:<key>`; 0: off)
+  is GPU memory kept free for the builds of `HEAVY_GPU_PROD_CONTAINERS` and of build holds (a hold can
+  declare `gpu_gib`). A gpu job that is not `--prio prod` starts only next to it. If free GPU memory falls
+  below it, the lowest-priority, newest gpu job that uses GPU memory is stopped and runs again from the
+  start later (not paused: a paused CUDA process keeps its memory). `heavy status` lists the GPU memory of
+  every process. Run research and test GPU jobs with `--prio low`, and make them safe to restart.
 - **Stops with its caller:** stopping heavy stops the scope and the Docker
   containers labelled `heavy.unit=$HEAVY_UNIT`; the uptime monitor sweeps up what a
   hard-killed heavy left.

@@ -622,5 +622,179 @@ class PagingTests(unittest.TestCase):
         self.assertIsNotNone(heavy._swap_pages())  # this machine has /proc/vmstat
 
 
+class GpuBuildReserveTests(unittest.TestCase):
+    """placeframe #897: a low research gpu job held 10.5 GiB while a production build (no hold, in the reconstructor
+    container) started; the build failed CUDA out of memory. GPU memory is kept for the builds; low jobs yield it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(heavy, "LOG", self.data / "heavy" / "jobs.jsonl"),
+                  mock.patch.object(config, "DATA_DIR", self.data),
+                  mock.patch.object(config, "HEAVY_SLOTS", "gpu=3,default=2"),
+                  mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]),
+                  mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1", "HEAVY_GPU_BUILD_RESERVE_GIB": "5",
+                                               "HEAVY_GPU_PROD_CONTAINERS": "placeframe-reconstructor-cuda-1",
+                                               "HEAVY_GPU_MEM_GIB": "4.5", "HEAVY_GPU_MARGIN_GIB": "1"})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.other = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(self.other.wait)
+        self.addCleanup(self.other.kill)
+
+    @staticmethod
+    def proc(gib, unit=None, container=None, cgroup=""):
+        return {"pid": 1, "gib": gib, "cgroup": cgroup, "unit": unit, "container": container, "name": "python3"}
+
+    def test_reserve_from_number_and_central_toml(self):
+        self.assertEqual(heavy.gpu_build_reserve_gib(), 5.0)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "c.toml"
+            f.write_text("[home]\nheavy_gpu_build_reserve_gib = 5.5\n")
+            with mock.patch.dict(os.environ, {"HEAVY_GPU_BUILD_RESERVE_GIB": f"{f}:home.heavy_gpu_build_reserve_gib"}):
+                self.assertEqual(heavy.gpu_build_reserve_gib(), 5.5)
+        with mock.patch.dict(os.environ, {"HEAVY_GPU_BUILD_RESERVE_GIB": ""}):
+            self.assertEqual(heavy.gpu_build_reserve_gib(), 0.0)  # off by default
+            self.assertEqual(heavy.build_gpu_kept([], [])[0], 0.0)
+
+    def test_kept_is_the_need_less_what_the_builds_use(self):
+        self.assertEqual(heavy.build_gpu_kept([], [])[0], 5.0)  # no build runs: the whole reserve stays free
+        procs = [self.proc(1.2, container="placeframe-reconstructor-cuda-1"), self.proc(4.3, container="pf-edge-gpu")]
+        self.assertAlmostEqual(heavy.build_gpu_kept(procs, [])[0], 3.8)
+        hold = {"slot": "gpu.0", "pid": 7, "name": "hold: big reconstruction x (up to 20 GiB)", "gpu_gib": 9.0,
+                "cgroup": "/system.slice/docker-abc.scope"}
+        procs.append(self.proc(2.0, cgroup="/system.slice/docker-abc.scope"))
+        self.assertAlmostEqual(heavy.build_gpu_kept(procs, [hold])[0], 9.0 - 3.2)  # the hold declares more
+        marker_only = {**hold, "slot": "hold.0"}  # a CPU stage: only the marker slot, no gpu slot
+        self.assertAlmostEqual(heavy.build_gpu_kept(procs, [marker_only])[0], 3.8)
+
+    def test_non_prod_jobs_leave_the_kept_memory_free_at_start(self):
+        with mock.patch.object(heavy, "gpu_free_gib", return_value=8.0), \
+                mock.patch.object(heavy, "gpu_procs", return_value=[]), mock.patch.object(heavy, "holders", return_value=[]):
+            self.assertIn("kept for production builds", heavy.gpu_room("gpu", 4.5, "low"))  # 5.5 + 5 > 8
+            self.assertIn("kept for production builds", heavy.gpu_room("gpu", 4.5, "normal"))
+            self.assertIsNone(heavy.gpu_room("gpu", 4.5, "prod"))  # 5.5 <= 8
+            self.assertIsNone(heavy.gpu_room("gpu", 2.0, "low"))  # 3 + 5 <= 8
+
+    def running(self, pid, prio, age, unit):
+        s = heavy.take_slot("gpu", {"pid": pid, "unit": unit, "prio": prio, "since": time.time() - age, "who": "x"})
+        self.addCleanup(s.release)
+
+    def test_the_lowest_newest_job_using_gpu_memory_yields(self):
+        self.running(11, "low", 100, "heavy-gpu-11")
+        self.running(12, "low", 10, "heavy-gpu-12")  # newest low, but uses no GPU memory
+        self.running(13, "normal", 5, "heavy-gpu-13")
+        procs = [self.proc(10.5, unit="heavy-gpu-11"), self.proc(3.0, unit="heavy-gpu-13")]
+        with mock.patch.object(heavy, "gpu_procs", return_value=procs):
+            with mock.patch.object(heavy, "gpu_free_gib", return_value=6.0):  # 6 >= 5 kept: nobody yields
+                self.assertIsNone(heavy.gpu_yield("gpu", "low", 11))
+            with mock.patch.object(heavy, "gpu_free_gib", return_value=0.3):  # the 12-08 case
+                why = heavy.gpu_yield("gpu", "low", 11)
+                self.assertIn("5.0 GiB kept for production builds", why)
+                self.assertIn("this job uses 10.5 GiB", why)
+                self.assertIsNone(heavy.gpu_yield("gpu", "low", 12))  # uses nothing: stopping it frees nothing
+                self.assertIsNone(heavy.gpu_yield("gpu", "normal", 13))  # the low job goes first
+                self.assertIsNone(heavy.gpu_yield("gpu", "prod", 14))  # prod never yields
+                self.assertIsNone(heavy.gpu_yield("default", "low", 11))  # not a GPU class
+        procs = [self.proc(3.0, unit="heavy-gpu-13")]  # the low job is gone: the normal one is next
+        with mock.patch.object(heavy, "gpu_procs", return_value=procs), \
+                mock.patch.object(heavy, "gpu_free_gib", return_value=0.3):
+            self.assertIsNotNone(heavy.gpu_yield("gpu", "normal", 13))
+
+    def test_prod_job_waiting_for_gpu_memory_makes_a_low_job_yield(self):
+        self.running(11, "low", 100, "heavy-gpu-11")
+        procs = [self.proc(10.5, unit="heavy-gpu-11")]
+        with mock.patch.dict(os.environ, {"HEAVY_GPU_BUILD_RESERVE_GIB": "0"}), \
+                mock.patch.object(heavy, "gpu_procs", return_value=procs), \
+                mock.patch.object(heavy, "gpu_free_gib", return_value=6.0):
+            self.assertIsNone(heavy.gpu_yield("gpu", "low", 11))  # no build reserve, no waiter
+            heavy._say_wait({"pid": self.other.pid, "who": "w", "name": "prod gpu", "prio": "prod", "gpu_mem": 8.0,
+                             "blocked": "gpu-mem", "since": time.time() - 10}, "gpu", "GPU memory")
+            self.assertIn("prod job w (prod gpu) waits for 9.0 GiB", heavy.gpu_yield("gpu", "low", 11))
+
+    def test_gpu_procs_maps_processes_to_heavy_jobs_and_containers(self):
+        me = os.getpid()
+        smi = subprocess.CompletedProcess([], 0, f"{me}, 2048\n", "")
+        with mock.patch.object(heavy.subprocess, "run", return_value=smi), \
+                mock.patch.object(heavy.shutil, "which", return_value=None):
+            procs = heavy.gpu_procs()
+        self.assertEqual((procs[0]["pid"], procs[0]["gib"]), (me, 2.0))
+        cg = "/user.slice/user-1000.slice/user@1000.service/app.slice/heavy-gpu-123.scope"
+        cid = "a" * 64
+        runs = [subprocess.CompletedProcess([], 0, f"{me}, 1024\n{me}, 512\n", ""),
+                subprocess.CompletedProcess([], 0, f"{cid} placeframe-reconstructor-cuda-1 \n", "")]
+        reads = iter([f"0::{cg}\n", f"0::/system.slice/docker-{cid}.scope\n"])
+        real_read = Path.read_text
+
+        def read_text(path, *a, **k):
+            return next(reads) if str(path).endswith("/cgroup") else real_read(path, *a, **k)
+
+        with mock.patch.object(heavy.subprocess, "run", side_effect=runs), \
+                mock.patch.object(heavy.shutil, "which", return_value="/usr/bin/docker"), \
+                mock.patch.object(Path, "read_text", read_text):
+            procs = heavy.gpu_procs()
+        self.assertEqual(procs[0]["unit"], "heavy-gpu-123")
+        self.assertEqual(procs[1]["container"], "placeframe-reconstructor-cuda-1")
+        with mock.patch.object(heavy.subprocess, "run", side_effect=OSError):
+            self.assertIsNone(heavy.gpu_procs())  # no nvidia-smi
+
+    def test_running_low_job_yields_gpu_memory_and_runs_again(self):
+        started, yields = [], iter(["GPU memory: 0.3 GiB free < 5.0 GiB needed"])
+
+        class Proc:
+            pid = 1
+            rc = None
+
+            def wait(self, timeout=None):
+                if self.rc is None and len(started) == 1:
+                    raise subprocess.TimeoutExpired("x", timeout)
+                self.rc = 0 if self.rc is None else self.rc
+                return self.rc
+
+            def poll(self):
+                return self.rc
+
+            @property
+            def returncode(self):
+                return self.rc
+
+        procs = []
+
+        def popen(args, **kw):
+            started.append(args)
+            procs.append(Proc())
+            return procs[-1]
+
+        def stop_unit(unit):
+            if len(started) == 1:
+                procs[0].rc = -15
+
+        with mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit", stop_unit), \
+                mock.patch.object(heavy, "gpu_yield", side_effect=lambda *a: next(yields, None)), \
+                mock.patch.object(heavy, "gpu_room", return_value=None), mock.patch.object(heavy, "_unit_gone"), \
+                mock.patch.object(heavy, "_usage", return_value={}), mock.patch.object(heavy, "_ctr_usage"), \
+                mock.patch("sys.stderr") as err:
+            rc = heavy.run("gpu", ["true"], "1G", "0", None, max_wait=30, force=False, prio="low", gpu_mem=6.0)
+        self.assertEqual((rc, len(started)), (0, 2))
+        rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((rec["yielded"], rec["gpu_mem"]), (1, 6.0))
+        self.assertIn("yielding GPU memory", "".join(c.args[0] for c in err.write.call_args_list))
+
+    def test_status_lists_gpu_memory_by_owner(self):
+        self.running(11, "low", 100, "heavy-gpu-11")
+        procs = [self.proc(10.5, unit="heavy-gpu-11"), self.proc(3.7, container="placeframe-localizer-cuda-1"),
+                 self.proc(1.2, container="placeframe-reconstructor-cuda-1"), {**self.proc(0.5), "pid": 99}]
+        smi = subprocess.CompletedProcess([], 0, "24576, 16384, 8192\n", "")
+        with mock.patch.object(heavy, "gpu_procs", return_value=procs), \
+                mock.patch.object(heavy.subprocess, "run", return_value=smi):
+            text = "\n".join(heavy.gpu_status())
+        self.assertIn("gpu memory: 16.0 of 24.0 GiB used, 8.0 GiB free; kept for production builds: 3.8 GiB", text)
+        self.assertIn("10.5 GiB heavy-gpu-11 [low] x", text)
+        self.assertIn("1.2 GiB container placeframe-reconstructor-cuda-1 [production builds]", text)
+        self.assertIn("pid 99 python3 (outside heavy)", text)
+
+
 if __name__ == "__main__":
     unittest.main()
