@@ -4,6 +4,7 @@
 """
 
 import json
+import os
 import sqlite3
 import subprocess
 import tempfile
@@ -105,7 +106,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 data = json.loads(await response.text())
                 self.assertEqual((data["window"], data["step"]), (window, step))
                 self.assertEqual(data["items"]["open"][-1], 1)
-                self.assertEqual(set(data["workers"]), {"active", "idle"})
+                self.assertEqual(set(data["agents"]), {"agents_working", "subagents_working", "idle"})
                 self.assertEqual(response.headers["Cache-Control"], "no-store")
             response = await self.client.get("/tok/history")
             self.assertEqual(json.loads(await response.text())["window"], "24h")
@@ -197,16 +198,81 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(dashboard_history.item_counts(events, times), {
             "open": [0, 2, 1, 0, 0], "claimed": [0, 0, 1, 1, 0], "blocked": [0, 0, 0, 1, 1]})
 
-    def test_worker_counts_and_gaps(self):
-        samples = [(100.0, 2, 1), (160.0, 3, 0), (1000.0, 1, 1)]
-        out = dashboard_history.worker_counts(samples, [50.0, 150.0, 200.0, 600.0, 1000.0], 60)
+    def test_agent_counts_and_gaps(self):
+        samples = [(100.0, 2, 1, ()), (160.0, 3, 0, ()), (1000.0, 1, 1, ())]
+        out = dashboard_history.agent_counts(samples, [50.0, 150.0, 200.0, 600.0, 1000.0], 60)
         # 600: the last sample is 440 s old (more than SAMPLE_MAX_AGE): no point.
-        self.assertEqual(out, {"active": [None, 2, 3, None, 1], "idle": [None, 1, 0, None, 1]})
+        self.assertEqual(out, {"working": [None, 2, 3, None, 1], "idle": [None, 1, 0, None, 1]})
 
     def test_summarize_states(self):
+        # Working: a turn runs in the foreground. A turn that only waits for its subagents is idle.
         line = json.loads(idle_line(5, "busy", "background", "idle", "limit", "dormant", "stopped"))
-        self.assertEqual(dashboard_history.summarize(line), (5.0, 2, 3))
+        self.assertEqual(dashboard_history.summarize(line), (5.0, 1, 4, ("a0@m", "a1@m", "a2@m", "a3@m", "a4@m")))
         self.assertIsNone(dashboard_history.summarize({"agents": []}))
+
+    def test_subagents_from_worklog_activity(self):
+        t = self.NOW
+        hb = "provider process active; automatic heartbeat"
+        events = [
+            (snowflake(t - 3000, 1), {"op": "add", "by": "a0@m", "title": "One"}),
+            (snowflake(t - 3000, 2), {"op": "add", "by": "a0@m", "title": "Two"}),
+            # sub-1 claims #1 and then only heartbeats keep it: idle after 10 min, but it holds a claim.
+            (snowflake(t - 2500), {"op": "claim", "by": "a0@m/sub-1", "task": 1, "text": "start"}),
+            (snowflake(t - 300), {"op": "checkin", "by": "a0@m/sub-1", "task": 1, "text": hb}),
+            # sub-2 works: a note 2 min ago.
+            (snowflake(t - 120), {"op": "note", "by": "a0@m/sub-2", "task": 2, "text": "built the APK"}),
+            # sub-3 only says it waits: not working; it had real activity 20 min ago, so it is idle.
+            (snowflake(t - 1200), {"op": "send", "by": "a0@m/sub-3", "to": "a0@m", "text": "started"}),
+            (snowflake(t - 60), {"op": "checkin", "by": "a0@m/sub-3", "task": 2, "text": "waits for the build"}),
+            # A dispatch claim in the agent's name is not its work; other agents' subagents do not count.
+            (snowflake(t - 100), {"op": "claim", "by": "a0@m/sub-4", "task": 2, "text": "dispatched by the harness"}),
+            (snowflake(t - 100, 1), {"op": "note", "by": "zz@m/sub-1", "task": 2, "text": "x"}),
+        ]
+        items, subs, per_agent = dashboard_history.replay(events, [t - 2000, t], {"a0@m"})
+        self.assertEqual(subs, {"working": [1, 1], "idle": [0, 3]})  # at t: sub-2 works; sub-1, sub-3, sub-4 idle
+        self.assertEqual(per_agent, {"a0@m": 1})
+        self.assertEqual(items["claimed"], [1, 2])
+
+    def _task_file(self, session: str, name: str, age: float, subagent: bool = True) -> None:
+        tasks = self.dir / "claude-1000" / "-home-x" / session / "tasks"
+        tasks.mkdir(parents=True, exist_ok=True)
+        path = tasks / f"{name}.output"
+        if subagent:
+            (self.dir / "subagents").mkdir(exist_ok=True)
+            target = self.dir / "subagents" / f"agent-{name}.jsonl"
+            target.write_text("{}\n")  # the content is never read
+            os.utime(target, (self.NOW - age, self.NOW - age))
+            path.symlink_to(target)
+        else:
+            path.write_text("")
+            os.utime(path, (self.NOW - age, self.NOW - age))
+
+    def test_live_subagents_from_task_files(self):
+        self._task_file("s1", "a1", 30)
+        self._task_file("s1", "a2", 200)
+        self._task_file("s1", "a3", 3600)  # ended an hour ago
+        self._task_file("s1", "b1", 5, subagent=False)  # a background shell command
+        self._task_file("s2", "a4", 5)  # a session of no known agent
+        self.assertEqual(dashboard_history.live_subagents({"s1": "a0@m"}, self.NOW, self.dir), {"a0@m": 2})
+        events = [(1, {"op": "register", "by": "a0@m", "session": "s0"}),
+                  (2, {"op": "register", "by": "a0@m", "session": "s1"}),
+                  (3, {"op": "register", "by": "a0@m/sub-1", "session": "s9"})]
+        self.assertEqual(dashboard_history.sessions_of(events), {"s0": "a0@m", "s1": "a0@m"})
+
+    def test_build_totals_add_task_files(self):
+        path = self.dir / (time.strftime("%Y-%m", time.localtime(self.NOW)) + ".jsonl")
+        path.write_text(idle_line(self.NOW - 30, "background", "busy"))
+        events = [(snowflake(self.NOW - 3600), {"op": "add", "by": "a0@m", "title": "One"}),
+                  (snowflake(self.NOW - 60), {"op": "note", "by": "a0@m/sub-1", "task": 1, "text": "x"})]
+        for name in ("a1", "a2", "a3"):
+            self._task_file("s1", name, 20)
+        data = dashboard_history.build(events, dashboard_history.SampleReader(self.dir), "24h", self.NOW,
+                                       sessions={"s1": "a0@m"}, root=self.dir)
+        # wl shows 1 working subagent of a0, the task files 3: 3 working subagents.
+        self.assertEqual(data["agents"]["subagents_working"][-1], 3)
+        self.assertEqual((data["agents"]["agents_working"][-1], data["agents"]["idle"][-1]), (1, 1))
+        self.assertEqual(data["totals"], {"agents": 2, "subagents": 3, "working": 4, "idle": 1,
+                                          "subagents_working": {"a0@m": 3}})
 
     def test_sample_reader_reads_only_new_lines(self):
         t = self.NOW
@@ -214,11 +280,12 @@ class HistoryTests(unittest.TestCase):
         path.write_text(idle_line(t - 120, "busy", "idle") + "not json\n" + idle_line(t - 60, "idle", "idle")
                         + '{"t": ')  # the last line is being written
         reader = dashboard_history.SampleReader(self.dir)
-        self.assertEqual(reader.samples(t - 3600, t), [(t - 120, 1, 1), (t - 60, 0, 2)])
+        two = ("a0@m", "a1@m")
+        self.assertEqual(reader.samples(t - 3600, t), [(t - 120, 1, 1, two), (t - 60, 0, 2, two)])
         with open(path, "a") as f:
             f.write(f"{t - 30}" + ', "agents": [{"s": "busy"}]}\n')
-        self.assertEqual(reader.samples(t - 3600, t)[-1], (t - 30, 1, 0))
-        self.assertEqual(reader.samples(t - 100, t), [(t - 120, 1, 1), (t - 60, 0, 2), (t - 30, 1, 0)])
+        self.assertEqual(reader.samples(t - 3600, t)[-1], (t - 30, 1, 0, ()))
+        self.assertEqual(reader.samples(t - 100, t), [(t - 120, 1, 1, two), (t - 60, 0, 2, two), (t - 30, 1, 0, ())])
 
     def test_build(self):
         path = self.dir / (time.strftime("%Y-%m", time.localtime(self.NOW)) + ".jsonl")
@@ -229,8 +296,9 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(len(data["times"]), len(data["items"]["open"]))
         self.assertEqual(data["items"]["open"][-1], 1)
         self.assertEqual(data["items"]["open"][0], 0)
-        self.assertEqual((data["workers"]["active"][-1], data["workers"]["idle"][-1]), (1, 1))
-        self.assertIsNone(data["workers"]["active"][0])
+        self.assertEqual((data["agents"]["agents_working"][-1], data["agents"]["idle"][-1]), (1, 1))
+        self.assertIsNone(data["agents"]["agents_working"][0])
+        self.assertIsNone(data["agents"]["idle"][0])
 
 
 if __name__ == "__main__":

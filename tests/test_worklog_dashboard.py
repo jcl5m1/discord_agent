@@ -165,11 +165,14 @@ class PageTests(unittest.TestCase):
 
     def test_page_has_filters_counts_and_live_updates(self):
         for element_id in (
-            "search", "stats", "live-status", "topic-list", "trends", "chart-workers", "chart-items",
+            "search", "stats", "live-status", "topic-list", "trends", "chart-agents", "chart-items",
             "leases", "history", "error", "no-matches",
         ):
             self.assertIn(f'id="{element_id}"', self.html)
         # No Refresh button: the page updates live, and the user can reload it.
+        self.assertNotIn('id="chart-workers"', self.html)
+        self.assertIn("Agents and subagents on this machine", self.html)
+        self.assertIn("function agentTotals", self.html)
         self.assertNotIn('id="refresh"', self.html)
         self.assertNotIn(">Refresh<", self.html)
         self.assertNotIn("refreshButton", self.html)

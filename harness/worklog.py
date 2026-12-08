@@ -73,6 +73,7 @@ def fmt_time(t: float | None) -> str:
 
 
 HEARTBEAT_TEXT = "provider process active; automatic heartbeat"
+DISPATCHED_TEXT = "dispatched by the harness"  # the text of the claim that a dispatch posts
 # A check-in that says the work waits (for an update, memory, production, ...) is not progress.
 WAIT_RE = re.compile(r"\b(wait|waits|waiting|queued|pending|starts after|resumes after|start after)\b", re.I)
 
@@ -101,6 +102,26 @@ def no_progress(task: Task, now: float) -> tuple[float, str]:
             since, kind = at, ""
         prev = line
     return max(0.0, now - since), kind
+
+
+# The events that show real work by their sender (an agent or a subagent). Not: register, focus, the
+# parts of a long event, update events; and not a check-in that is an automatic heartbeat or only
+# says that the work waits (no_progress uses the same rule).
+ACTIVITY_OPS = frozenset({"add", "claim", "note", "done", "block", "release", "drop", "reopen", "depends",
+                          "pass", "send", "topic", "topic_set", "area", "area_set", "lease", "unlease", "long"})
+
+
+def is_activity(ev: dict) -> bool:
+    """The event shows real activity of its sender (for idle seconds)."""
+    op = ev.get("op")
+    if ev.get("harness"):
+        return False
+    if op == "claim" and str(ev.get("text", "")).strip() == DISPATCHED_TEXT:
+        return False  # the harness claims a dispatched work item in the agent's name
+    if op == "checkin":
+        line = str(ev.get("text", "")).strip()
+        return bool(line) and line != HEARTBEAT_TEXT and not WAIT_RE.search(line)
+    return op in ACTIVITY_OPS
 
 
 def same_agent(a: str, b: str) -> bool:

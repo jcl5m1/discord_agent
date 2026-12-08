@@ -216,8 +216,9 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Models &amp; usage", html)
         self.assertIn("function renderUsage(usage)", html)
         self.assertIn("renderUsage(data.usage || null);", html)
-        self.assertIn("['usage', 'workers', 'leases', 'history']", html)
-        self.assertLess(html.index('id="side-usage"'), html.index('id="side-workers"'))
+        self.assertIn("['usage', 'leases', 'history']", html)
+        self.assertNotIn('id="side-workers"', html)  # the charts over time replace the old panel
+        self.assertLess(html.index('id="side-usage"'), html.index('id="side-leases"'))
 
 
 if __name__ == "__main__":

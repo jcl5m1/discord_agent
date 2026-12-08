@@ -7,7 +7,8 @@ a reply, drop, topic note or new work item. It reads data/worklog.db directly
 and makes changes with `bin/wl`, so it runs without the bot.
 
 <token>/history?window=24h|7d gives the data of the "Over time" charts (harness/dashboard_history.py):
-work items from the worklog events, workers from the idle checker's samples in data/idle/.
+work items from the worklog events; agents from the idle checker's samples in data/idle/; subagents
+from the worklog events and the Claude task output files (their times only).
 
 It also serves the read-only topic feed (harness/feed.py, GET /api/feed with a key from
 `wl feed-key add`) on its own port, FEED_HOST:FEED_PORT (default 127.0.0.1:8092), and at
@@ -136,13 +137,15 @@ def history_data(window: str, now: float | None = None) -> dict:
         cached = _history_cache.get(window)
         if cached and cached[0] == key:
             return cached[1]
-        data = dashboard_history.build(load_events(), SAMPLES, window, now)
+        events = load_events()
+        data = dashboard_history.build(events, SAMPLES, window, now, sessions=dashboard_history.sessions_of(events))
         _history_cache[window] = (key, data)
         return data
 
 
 async def history(request):
-    """GET history?window=24h|7d: workers (active, idle) and work items (open, claimed, blocked) over time."""
+    """GET history?window=24h|7d: agents and subagents (working, idle) and work items (open, claimed,
+    blocked) over time."""
     window = request.query.get("window", dashboard_history.DEFAULT_WINDOW)
     if window not in dashboard_history.WINDOWS:
         return web.json_response({"ok": False, "text": "window must be one of: " + ", ".join(dashboard_history.WINDOWS)},

@@ -42,8 +42,9 @@ import discord
 from aiohttp import web
 
 from . import config, coordinator, feed, tokenuse, worklog_dashboard
-from .worklog import (CHECKIN_EVERY, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError, Worklog, decode,
-                      encode, fmt_time, no_progress, run_command, split_event, topic_keys, topic_matches)
+from .worklog import (CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
+                      Worklog, decode, encode, fmt_time, no_progress, run_command, split_event, topic_keys,
+                      topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -621,7 +622,7 @@ class WorklogService:
                 plan.findings.append(coordinator.Finding(task.num, "wake-limit", [worker]))
                 continue
             ok, outcome = await self.post({"op": "claim", "by": worker, "task": task.num,
-                                           "text": "dispatched by the harness"})
+                                           "text": DISPATCHED_TEXT})
             if not ok:
                 log.info("worklog: dispatch of #%d to %s skipped: %s", task.num, worker, outcome)
                 continue

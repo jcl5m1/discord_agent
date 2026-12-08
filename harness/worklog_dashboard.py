@@ -562,6 +562,7 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .chart-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .chart { position: relative; min-width: 0; margin: 0; padding: 12px 12px 8px; border: 1px solid var(--line); border-radius: 11px; background: rgba(14, 22, 35, .55); }
 .chart h3 { margin: 0 0 6px; font-size: 13px; }
+.chart-summary { margin: 0 0 6px; color: var(--text); font-size: 13px; }
 .chart-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 6px; color: var(--muted); font-size: 12px; }
 .chart-legend .key { display: inline-flex; align-items: center; gap: 6px; }
 .chart-legend .swatch { display: inline-block; width: 14px; height: 0; border-top: 2px solid currentColor; border-radius: 1px; }
@@ -685,7 +686,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Over time</h2>
     <span id="window-toggle" class="window-toggle" role="group" aria-label="Time window"><button type="button" data-window="24h" aria-pressed="true">24 h</button><button type="button" data-window="7d" aria-pressed="false">7 days</button></span></summary>
   <div class="chart-row">
-    <figure id="chart-workers" class="chart" aria-label="Workers over time"></figure>
+    <figure id="chart-agents" class="chart" aria-label="Agents and subagents over time"></figure>
     <figure id="chart-items" class="chart" aria-label="Work items over time"></figure>
   </div>
 </details>
@@ -2264,14 +2265,27 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       container.append(empty('No usage samples yet; the first one lands within 10 minutes of a bot restart.'));
   }
 
+  // "4 agents, 11 subagents: 13 working, 2 idle" (now), from the history data's totals.
+  function agentTotals(data) {
+    const t = data && data.totals;
+    if (!t) return '';
+    const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+    return plural(t.agents, 'agent') + ', ' + plural(t.subagents, 'subagent') + ': ' + t.working + ' working, ' + t.idle + ' idle';
+  }
+
   // Charts over time (in place of the old Workers panel). Data: GET history?window=24h|7d
   // (harness/dashboard_history.py). Two stacked area charts in inline SVG; the top of
   // each stack is the total. Hover or arrow keys show all values at one time.
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const CHARTS = [
-    {id: 'chart-workers', title: 'Workers on this machine', key: 'workers',
-     note: 'Active: busy, or waits for subagents. Idle: idle, waits for the usage limit, or not used lately. Stopped agents are not counted.',
-     series: [{key: 'active', label: 'Active', color: 'var(--series-1)'}, {key: 'idle', label: 'Idle', color: 'var(--series-2)'}]},
+    {id: 'chart-agents', title: 'Agents and subagents on this machine', key: 'agents', summary: agentTotals,
+     note: 'Agent: a harness session. Subagent: a background helper that an agent started (agent/sub-x). ' +
+       'Working: real activity (a running turn; for a subagent, a worklog action other than a heartbeat or a "waits" check-in ' +
+       'in the last 10 min, or a change of its task output file). Idle: no real activity (an agent that only waits for its ' +
+       'subagents is idle). Stopped agents are not counted.',
+     series: [{key: 'agents_working', label: 'Agents working', color: 'var(--series-1)'},
+              {key: 'subagents_working', label: 'Subagents working', color: 'var(--series-3)'},
+              {key: 'idle', label: 'Idle', color: 'var(--series-2)'}]},
     {id: 'chart-items', title: 'Work items', key: 'items',
      note: 'Counts rebuilt from the worklog events.',
      series: [{key: 'open', label: 'Open', color: 'var(--series-1)'}, {key: 'claimed', label: 'Claimed', color: 'var(--series-2)'},
@@ -2332,6 +2346,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const fig = document.getElementById(def.id);
     fig.replaceChildren();
     fig.append(node('h3', '', def.title));
+    const summary = def.summary && data ? def.summary(data) : '';
+    if (summary) fig.append(node('p', 'chart-summary', summary));
     if (!data) {
       fig.append(empty(chartError || 'Loading…'));
       return;
