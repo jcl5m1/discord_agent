@@ -354,10 +354,21 @@ class AnswerTests(unittest.TestCase):
 
     def test_page_offers_send_ok_and_done(self):
         html = page()
-        self.assertIn("label: 'Send OK', text: 'OK, go ahead.'", html)
+        self.assertIn("label: 'OK', text: 'OK, go ahead.'", html)
         self.assertIn("label: 'Done', text: 'Done: I ran the command.", html)
         self.assertIn("} else if (quick && QUICK[quick.answer]) {\n      buttons.push(quickButton(", html)
         self.assertIn("if (QUICK[item.answer]) {", html)
+
+    def test_todo_rows_have_short_reply_ok_done_buttons(self):
+        html = page()
+        # Each to-do row: a short "Reply" (opens the reply box), then OK / Done if asked; no long focus button.
+        self.assertIn("const reply = node('button', 'reply-submit', 'Reply');", html)
+        start = html.index("function renderTodo(")
+        body = html[start:html.index("function packTodo(", start)]
+        self.assertNotIn("Talk to", body.replace("\"Talk to <agent> now\"", ""))
+        self.assertIn("showTask(item.num);", body)
+        # Focus stays in the work item's reply box.
+        self.assertIn("'Talk to ' + agent + ' now'", html)
 
     def test_quick_answers_take_their_note_from_the_reply_box(self):
         html = page()
@@ -426,7 +437,7 @@ class AnsweredTests(unittest.TestCase):
         html = page()
         self.assertIn("'✔ You answered '", html)
         self.assertIn("'Waiting for ' + (item.owner || 'the agent') + ' to answer.'", html)
-        self.assertIn("} else if (QUICK[item.answer]) {", html)
+        self.assertIn("li.append(done);\n        } else {\n          // Short buttons: Reply", html)
 
 
 class FileLinkTests(unittest.TestCase):

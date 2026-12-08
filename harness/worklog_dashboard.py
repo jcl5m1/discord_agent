@@ -36,7 +36,7 @@ _TODO_RES = [(key, title, re.compile(pattern, re.I)) for key, title, pattern in 
 # The command a block reason gives to run: the text after the last "run:" or "run this one line:".
 _COMMAND_RE = re.compile(r"\brun(?: this(?: one)?(?: line)?)?:\s*(.+)$", re.I | re.S)
 SUMMARY_LIMIT = 140
-# A block reason that asks only for the user's OK (the dashboard offers "Send OK")...
+# A block reason that asks only for the user's OK (the dashboard offers "OK")...
 _CONFIRM_RE = re.compile(r"go-ahead|\bapprov|\bconfirm|\buser'?s? (explicit )?ok\b|\byour ok\b|\bneeds? ok\b|\bok to\b",
                          re.I)
 # ... unless it asks the user to choose between options.
@@ -1114,7 +1114,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   // One-tap answers to a task that waits for the user (see "answer" in todo()).
   const QUICK = {
-    ok: {label: 'Send OK', text: 'OK, go ahead.', title: 'Tell the agent you agree, so it continues'},
+    ok: {label: 'OK', text: 'OK, go ahead.', title: 'Tell the agent you agree, so it continues'},
     done: {label: 'Done', text: 'Done: I ran the command. Please check the result and continue.',
            title: 'Tell the agent you ran the command'}
   };
@@ -1621,18 +1621,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         li.title = item.reason;
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
         if (item.command) li.append(copyBlock(item.command));
-        const target = (findTask(item.num) || {}).focus_agent;
-        if (target) {
-          const talk = node('button', 'reply-submit', 'Talk to ' + target + ' now');
-          talk.type = 'button';
-          talk.title = 'Open #' + item.num + ' and its reply box; send with "Talk to ' + target + ' now"';
-          talk.addEventListener('click', () => {
-            showTask(item.num);
-            const f = replyForms.get(item.num);
-            if (f) f.textarea.focus();
-          });
-          li.append(talk);
-        }
         if (item.answered) {
           // The user acted: show that (and the agent's answer) instead of the buttons again.
           const done = node('div', 'todo-answered');
@@ -1642,13 +1630,27 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
             ? node('div', 'todo-ack', '↩ ' + item.ack.by + ' ' + formatTime(item.ack.at) + ': ' + String(item.ack.text).slice(0, 200))
             : node('div', 'todo-wait', 'Waiting for ' + (item.owner || 'the agent') + ' to answer.'));
           li.append(done);
-        } else if (QUICK[item.answer]) {
+        } else {
+          // Short buttons: Reply opens the work item's reply box (there: Send, or "Talk to <agent> now"
+          // for focus); OK / Done (if the item asks for one) send their canned answer at once.
           const row = node('div', 'todo-answer');
           const feedback = replyFeedback.get(item.num);
           const note = node('span', 'reply-status' + (feedback ? ' ' + feedback.kind : ''), feedback ? feedback.text : '');
-          row.append(quickButton(item.num, item.owner, item.answer, result => {
-            if (result) { note.textContent = result.text; note.className = 'reply-status ' + result.kind; }
-          }), note);
+          const reply = node('button', 'reply-submit', 'Reply');
+          reply.type = 'button';
+          reply.title = 'Open #' + item.num + ' and its reply box (there you can also ask the agent to answer you first)';
+          reply.addEventListener('click', () => {
+            showTask(item.num);
+            const f = replyForms.get(item.num);
+            if (f) f.textarea.focus();
+          });
+          row.append(reply);
+          if (QUICK[item.answer]) {
+            row.append(quickButton(item.num, item.owner, item.answer, result => {
+              if (result) { note.textContent = result.text; note.className = 'reply-status ' + result.kind; }
+            }));
+          }
+          row.append(note);
           li.append(row);
         }
         list.append(li);

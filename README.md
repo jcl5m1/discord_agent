@@ -555,9 +555,10 @@ provides it, so sessions don't each build their own.
   stop). A "Work items for you" panel at the top groups the blocked work items that wait for the
   user by action (go-ahead, run a command, phone check, accounts, decide, parked); each
   entry links to its work item (`#task-<n>`), and a command in the block message gets a Copy
-  button. When a work item asks only for the user's OK, the entry and the work item's Reply row get
-  **Send OK** ("OK, go ahead."); when it asks the user to run a command, the entry gets
-  **Done**. Each topic has **Topic details**: web links (shown as chips in the topic's
+  button. Each entry has a short **Reply** button: it opens the work item with its reply box
+  (there, **Talk to <agent> now** starts focus). When a work item asks only for the user's OK, the
+  entry and the work item's Reply row also get **OK** ("OK, go ahead."); when it asks the user to
+  run a command, the entry also gets **Done**. Each topic has **Topic details**: web links (shown as chips in the topic's
   title row) and notes, shared through the worklog. Agents set links with
   `wl topic <name> --link URL --label NAME`; the user adds notes and links in the page.
   **New work item** (top right of the page header) opens a form: title, optional description, topic
