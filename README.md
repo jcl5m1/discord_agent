@@ -984,7 +984,12 @@ PATH). The onboarding tells them the rules:
   rows of tables are bold. `tests/gdoc_render_live.py` publishes a sample of
   every feature to a scratch Doc, checks each block through the Docs API, both
   for a new Doc and for an in-place update, and deletes the Doc (needs the
-  setup below and network; not part of the unit tests).
+  setup below and network; not part of the unit tests). It also checks the
+  links (a changed table cell keeps no piece of its old link; file names such
+  as `edge/check.py` do not become links) and a new tab with 50 tables. The
+  in-place update makes a run of new tables in about three passes: the
+  paragraphs first, then all the tables, then their text. A link that the
+  Markdown does not have is a difference: the update clears it.
 - **Tabs:** the report (its Markdown file) is the Doc's first tab. A line
   `<!-- gdoc-tab: Archive = report_archive.md -->` in the report (a path
   relative to it; GitHub does not show the line) puts that second Markdown file

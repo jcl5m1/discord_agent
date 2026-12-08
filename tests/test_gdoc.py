@@ -361,3 +361,119 @@ class SyncNewTablesTests(unittest.TestCase):
         self.assertIn("wanted 'state'", lines[0])
         self.assertEqual(gs.differences(table("a", "b"), table("a", "b")), [])
         self.assertIn("missing in the Doc", gs.differences(doc_of("a"), doc_of("a", "b"))[0])
+
+
+def runs_para(i: int, *runs: tuple[str, dict]) -> dict:
+    """A Doc paragraph at index i of text runs (text, text style); the last run ends with the newline."""
+    elements, j = [], i
+    for text, style in runs:
+        elements.append({"startIndex": j, "endIndex": j + len(text), "textRun": {"content": text, "textStyle": style}})
+        j += len(text)
+    return {"startIndex": i, "endIndex": j, "paragraph": {"elements": elements}}
+
+
+class SyncLinkTests(unittest.TestCase):
+    """Task #752: a link is cleared on its own range. A clear of "link" on a range that starts in text without a link
+    does nothing in the Docs API, so a changed cell kept a fragment of an old link and the sync made no progress."""
+
+    LINK = {"link": {"url": "https://example.com/gradual-deployments"}}
+
+    def cell_doc(self, *runs: tuple[str, dict]) -> dict:
+        cell = {"content": [runs_para(3, *runs)]}
+        end = cell["content"][0]["endIndex"]
+        return {"body": {"content": [{"startIndex": 1, "endIndex": end + 1, "table": {"tableRows": [
+            {"tableCells": [cell]}]}}, runs_para(end + 1, ("end\n", {}))]}}
+
+    def clears(self, reqs: list[dict]) -> list[tuple[int, int]]:
+        return [(r["updateTextStyle"]["range"]["startIndex"], r["updateTextStyle"]["range"]["endIndex"])
+                for r in reqs if r.get("updateTextStyle", {}).get("fields") == "link"]
+
+    def test_link_in_a_changed_cell_is_cleared_on_its_own_range_first(self):
+        from harness import gdoc_sync as gs
+        old = self.cell_doc(("run the ed", {}), ("ge check script ", self.LINK), ("for it\n", {}))
+        new = self.cell_doc(("run the edge check script for it\n", {}))
+        reqs = gs.plan(gs._blocks(old, {}), gs._blocks(new, {}), new, 100)
+        self.assertEqual(reqs[0], {"updateTextStyle": {"range": {"startIndex": 13, "endIndex": 29}, "textStyle": {},
+                                                       "fields": "link"}})
+        self.assertIn((13, 29), self.clears(reqs))
+
+    def test_link_cleared_before_the_text_edits(self):
+        from harness import gdoc_sync as gs
+        old = self.cell_doc(("see ", {}), ("gradual deployments", self.LINK), (" for it\n", {}))
+        new = self.cell_doc(("run the edge check script for it\n", {}))
+        reqs = gs.plan(gs._blocks(old, {}), gs._blocks(new, {}), new, 100)
+        first_edit = next(k for k, r in enumerate(reqs) if "insertText" in r or "deleteContentRange" in r)
+        self.assertIn((7, 26), self.clears(reqs[:first_edit]))  # old indices, before any text moves
+
+    def test_unexpected_link_is_a_difference_and_is_cleared(self):
+        # Docs links file names such as edge/check.py in new text by itself; the Markdown has no link there.
+        from harness import gdoc_sync as gs
+        old = self.cell_doc(("run ", {}), ("edge/check.py", {"link": {"url": "http://edge/check.py"}}), ("\n", {}))
+        new = self.cell_doc(("run edge/check.py\n", {}))
+        self.assertTrue(gs.differences(old, new))
+        self.assertIn((7, 20), self.clears(gs.plan(gs._blocks(old, {}), gs._blocks(new, {}), new, 100)))
+
+    def test_wanted_link_is_set_after_the_clear(self):
+        from harness import gdoc_sync as gs
+        old = self.cell_doc(("see ", {}), ("docs", self.LINK), ("\n", {}))
+        new = self.cell_doc(("see the ", {}), ("docs", self.LINK), ("\n", {}))
+        reqs = gs.plan(gs._blocks(old, {}), gs._blocks(new, {}), new, 100)
+        sets = [k for k, r in enumerate(reqs) if "link" in r.get("updateTextStyle", {}).get("textStyle", {})]
+        self.assertTrue(sets)
+        self.assertLess(max(k for k, r in enumerate(reqs) if self.clears([r])), min(sets))
+
+    def test_unchanged_paragraph_with_a_link_is_not_touched(self):
+        from harness import gdoc_sync as gs
+        doc = self.cell_doc(("see ", {}), ("docs", self.LINK), ("\n", {}))
+        self.assertEqual(gs.plan(gs._blocks(doc, {}), gs._blocks(doc, {}), doc, 100), [])
+
+
+class SyncManyTablesTests(unittest.TestCase):
+    """Task #752: a run of new blocks with many tables is inserted in two passes, not one pass per table."""
+
+    @staticmethod
+    def table(i: int) -> dict:
+        cell = {"content": [runs_para(i + 3, ("x\n", {}))]}
+        return {"startIndex": i, "endIndex": i + 6, "table": {"tableRows": [{"tableCells": [cell]}]}}
+
+    def new_doc(self, n: int) -> dict:
+        content, i = [], 1
+        for k in range(n):
+            content.append(runs_para(i, (f"p{k}\n", {})))
+            i = content[-1]["endIndex"]
+            content.append(self.table(i))
+            i += 6
+        content.append(runs_para(i, ("end\n", {})))
+        return {"body": {"content": content}}
+
+    def test_paragraphs_first_then_all_tables_in_one_pass(self):
+        from harness import gdoc_sync as gs
+        new = self.new_doc(50)
+        old = {"body": {"content": [runs_para(1, ("end\n", {}))]}}
+        reqs = gs.plan(gs._blocks(old, {}), gs._blocks(new, {}), new, 5)
+        self.assertFalse([r for r in reqs if "insertTable" in r])
+        text = "".join(r["insertText"]["text"] for r in reqs if "insertText" in r)
+        self.assertEqual(text, "".join(f"p{k}\n" for k in range(50)))
+        # Next pass: the paragraphs are there; every table goes in, from the end of the Doc backwards.
+        old = {"body": {"content": [runs_para(1 + 3 * k if k < 10 else 31 + 4 * (k - 10),
+                                              (f"p{k}\n", {})) for k in range(50)]}}
+        end = old["body"]["content"][-1]["endIndex"]
+        old["body"]["content"].append(runs_para(end, ("end\n", {})))
+        reqs = gs.plan(gs._blocks(old, {}), gs._blocks(new, {}), new, end + 4)
+        at = [r["insertTable"]["location"]["index"] for r in reqs if "insertTable" in r]
+        self.assertEqual(len(at), 50)
+        self.assertEqual(at, sorted(at, reverse=True))
+        self.assertEqual(at, [p["endIndex"] - 1 for p in reversed(old["body"]["content"][:50])])
+
+    def test_pass_limit_grows_with_the_new_tables(self):
+        from harness import gdoc_sync as gs
+        tables = [gs.Table(1, 2, []) for _ in range(50)]
+        plans = iter([[{"x": 1}] * (80 - i) for i in range(80)] + [[]])
+        posts = []
+        api = lambda method, url, body: posts.append(body) or {} if method == "POST" else {}  # noqa: E731
+        with mock.patch.object(gs, "plan", side_effect=lambda *a: next(plans)), \
+                mock.patch.object(gs, "list_plan", return_value=[]), \
+                mock.patch.object(gs, "_blocks", return_value=tables), mock.patch.object(gs, "_body_end", return_value=1), \
+                mock.patch.object(gs, "SETTLE_S", 0):
+            gs.sync(api, "T", "S")
+        self.assertEqual(len(posts), 80)  # more than MAX_PASSES, fewer than MAX_PASSES + 50

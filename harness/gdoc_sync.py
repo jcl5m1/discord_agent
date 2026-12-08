@@ -30,7 +30,7 @@ TEXT_KEYS = ("bold", "italic", "underline", "strikethrough", "smallCaps", "basel
 PARA_KEYS = ("namedStyleType", "alignment", "lineSpacing", "direction", "spaceAbove", "spaceBelow",
              "indentFirstLine", "indentStart", "indentEnd", "keepLinesTogether", "keepWithNext", "avoidWidowAndOrphan")
 INDENTS = ("indentFirstLine", "indentStart", "indentEnd")
-MAX_PASSES = 40  # hard cap; a sync also stops after STALL_PASSES passes without fewer differences
+MAX_PASSES = 40  # hard cap, plus one per table of the new version; a sync also stops after STALL_PASSES passes without fewer differences
 STALL_PASSES = 3
 SETTLE_S = 1.0  # wait after an update before reading the Doc again (the API can lag behind its last edit)
 
@@ -78,11 +78,15 @@ def sync(api: Api, target: str, source: str, tab: str | None = None) -> int:
     images: dict[str, str] = {}
     total = 0
     best, stalled = None, 0
-    for n in range(MAX_PASSES):
+    limit, n = MAX_PASSES, 0
+    while n < limit:
         if n:
             time.sleep(SETTLE_S)
         tgt, src = tab_content(api, target, tab), api("GET", f"{DOCS}/{source}", None)
         old, new = _blocks(tgt, images), _blocks(src, images)
+        if not n:  # a new table can take passes of its own (made, then filled): more tables, more passes
+            limit += sum(isinstance(b, Table) for b in new)
+        n += 1
         reqs = plan(old, new, src, _body_end(tgt))
         if not reqs:  # text and styles match: now the lists (which paragraphs are list items, at which level)
             reqs = list_plan(tgt, src)
@@ -109,7 +113,7 @@ def sync(api: Api, target: str, source: str, tab: str | None = None) -> int:
     except (KeyError, IndexError, TypeError, ValueError) as e:  # the report of the stop must not hide it
         shown = [f"(cannot list them: {e!r})"]
     more = f"\n  ... and {len(shown) - MAX_SHOWN} more (gdoc diff <file.md> shows all)" if len(shown) > MAX_SHOWN else ""
-    raise SystemExit(f"the Doc {target} still differs from the new version after {n + 1} passes "
+    raise SystemExit(f"the Doc {target} still differs from the new version after {n} passes "
                      f"({len(reqs)} edits left, no progress for {stalled} passes); nothing was lost, but check the Doc. "
                      f"Edits left: {_short_reqs(reqs)}\nDifferences left:\n  " + "\n  ".join(shown[:MAX_SHOWN]) + more)
 
@@ -310,6 +314,12 @@ def _pair(old: list, new: list) -> tuple[list, list, list]:
 
 
 def _edit_para(o: Para, n: Para, src_doc: dict) -> list[dict]:
+    # The links of the Doc's paragraph are cleared first, each on its own range, while the old indices are still
+    # valid: _style_para then sets the links of the new version. A link must be cleared on a range that starts in the
+    # link: an updateTextStyle that clears "link" on a range that starts in text without a link does nothing (task
+    # #752: a cell kept a fragment of an old link on every pass, as the clear over the whole paragraph started before
+    # it). Inserted text does not take a link from the old text next to it either.
+    clear = _clear_links(o) if (o.text != n.text or o.runs != n.runs) else []
     if [x[1] for x in o.images] != [x[1] for x in n.images] or (o.atomic and o.text != n.text):
         # An image changed (or the paragraph holds an equation, from older imports of "$"): replace the paragraph's content and keep its newline. Deleting the whole paragraph
         # fails when a table follows it (the newline before a table cannot be deleted).
@@ -318,7 +328,7 @@ def _edit_para(o: Para, n: Para, src_doc: dict) -> list[dict]:
         if text:
             reqs.append({"insertText": {"location": {"index": o.start}, "text": text}})
         reqs += [_image(o.start + off, props) for off, _, props in n.images]
-        return reqs + _style_para(o.start, n)
+        return clear + reqs + _style_para(o.start, n)
     reqs = []
     a, b = o.text[:-1], n.text[:-1]
     for tag, i1, i2, j1, j2 in reversed(difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()):
@@ -329,7 +339,14 @@ def _edit_para(o: Para, n: Para, src_doc: dict) -> list[dict]:
             reqs.append({"deleteContentRange": {"range": {"startIndex": x1, "endIndex": x2}}})
     if reqs or o.runs != n.runs or o.style != n.style:
         reqs += _style_para(o.start, n)
-    return reqs
+    return clear + reqs
+
+
+def _clear_links(o: Para) -> list[dict]:
+    """Requests that clear each link of the Doc's paragraph o, on the exact range of the link (see _edit_para)."""
+    return [{"updateTextStyle": {"range": {"startIndex": o.start + a, "endIndex": o.start + b}, "textStyle": {},
+                                 "fields": "link"}}
+            for a, b, style in reversed(o.runs) if b > a and "link" in json.loads(style)]
 
 
 def _edit_table(o: Table, n: Table, src_doc: dict) -> list[dict]:
@@ -357,13 +374,16 @@ def _cell(t: Table, row: int) -> dict:
 
 
 def _insert_blocks(old: list, at: int, new: list, src_doc: dict, seg_end: int) -> list[dict]:
-    # New blocks go before old[at] (or at the end). A table is inserted alone; the blocks after it follow on the
-    # next pass, when its index is known.
+    # New blocks go before old[at] (or at the end). A run with tables is inserted in two passes, whatever the number
+    # of tables: first all its paragraphs (without the tables); on the next pass each table is a run of its own between
+    # two paragraphs that exist, and all of them are inserted (from the end backwards), then filled on the pass after.
+    # Before task #752 the blocks after a table waited for the next pass: a new tab with 60 tables needed more than
+    # MAX_PASSES passes.
     tables = [k for k, b in enumerate(new) if isinstance(b, Table)]
     if tables:
         k = tables[0]
         if k > 0:
-            new = new[:k]
+            new = [b for b in new if not isinstance(b, Table)]
         else:
             t = new[0]
             prev = old[at - 1] if at > 0 else None
@@ -411,6 +431,9 @@ def _style_para(start: int, n: Para) -> list[dict]:
     reqs.append({"updateParagraphStyle": {"range": {"startIndex": start, "endIndex": end},
                                           "paragraphStyle": style, "fields": ",".join(keys)}})
     # A link is not removed by an update that clears it along with the other fields: clear links on their own first.
+    # This clear works only when the range starts in the link (text inserted after a link takes the link); a link
+    # inside the range (Docs links file names such as edge/check.py in new text by itself) stays, and the next pass
+    # clears it on its own range (_clear_links).
     reqs.append({"updateTextStyle": {"range": {"startIndex": start, "endIndex": end}, "textStyle": {},
                                      "fields": "link"}})
     for a, b, style in n.runs:

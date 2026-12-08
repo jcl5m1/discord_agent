@@ -4,7 +4,9 @@
 Publishes a sample report (every Markdown feature reports use) into a scratch Doc in the reports folder, reads the
 Doc back with the Docs API and checks each block: headings, paragraphs, bullet and numbered lists with their nesting
 levels, code, quotes, tables and links. Then it updates the same Doc in place to a changed version (gdoc_sync, the
-path every re-publish takes) and checks again, and does the same in a second tab (gdoc-tab). The scratch Doc is deleted at the end. Needs the gdoc setup
+path every re-publish takes) and checks again, and does the same in a second tab (gdoc-tab), then
+makes a third tab with 50 tables. Links are checked too: a changed cell keeps no piece of its old link, and file
+names (edge/check.py, deploy.sh) do not become links. The scratch Doc is deleted at the end. Needs the gdoc setup
 (`gdoc check`) and network access, so it is not part of the unit tests:
 
   .venv/bin/python tests/gdoc_render_live.py [--keep]     # exit 0 when every block renders as expected
@@ -51,6 +53,7 @@ code line 2 x=$A y=$B
 |---|---|
 | alpha | 1 |
 | beta | 2 |
+| gamma | see [gradual deployments](https://example.com/gradual-deployments) for it |
 
 - **Bold start:** text after a bold label, with a continuation
   line indented by two spaces.
@@ -73,7 +76,9 @@ EXPECT_A = [("h1", "Render test"), ("p", "A paragraph with"),
 SAMPLE_B = SAMPLE_A.replace("- second bullet\n  - nested bullet (2 spaces)\n",
                             "- second bullet, changed\n  - nested bullet (2 spaces)\n  - a new nested bullet\n") \
                    .replace("- third bullet\n", "- third bullet\n- a new fourth bullet\n") \
-                   .replace("2. step two\n   - a bullet inside a numbered item\n", "2. step two\n")
+                   .replace("2. step two\n   - a bullet inside a numbered item\n", "2. step two\n") \
+                   .replace("see [gradual deployments](https://example.com/gradual-deployments) for it",
+                            "run the edge check script edge/check.py and deploy.sh for it")
 EXPECT_B = [("h1", "Render test"), ("p", "A paragraph with"),
             ("ul0", "first bullet"), ("ul0", "second bullet, changed"), ("ul1", "nested bullet"),
             ("ul1", "a new nested bullet"), ("ul2", "nested twice"), ("ul0", "third bullet"),
@@ -81,6 +86,22 @@ EXPECT_B = [("h1", "Render test"), ("p", "A paragraph with"),
             ("ol0", "step three"), ("h3", "Code, quote and table"), ("code", "code line 1"), ("quote", "a quoted line"),
             ("table", "Name"), ("ul0", "Bold start:"), ("ul0", "last item"),
             ("p", "Prices: $0.20 and $0.40/h, as x=$A y=$B and x=$A y=$B.")]
+
+
+# Linked texts (in paragraphs and table cells) in each version: a changed cell must not keep a piece of its old link,
+# and file names such as edge/check.py or deploy.sh must not become links (task #752).
+LINKS_A = ["link", "gradual deployments"]
+LINKS_B = ["link"]
+
+# Many new tables in a new tab (task #752: one pass per new table went over the pass limit).
+N_TABLES = 50
+SAMPLE_T = "# Tables\n\n" + "\n".join(
+    f"## Part {i}\n\nText {i} before the table.\n\n| File | Note |\n|---|---|\n"
+    f"| edge/check.py | run deploy.sh {i} |\n| row {i} | see [docs](https://example.com/{i}) |\n"
+    for i in range(N_TABLES)) + "\nThe end.\n"
+EXPECT_T = [("h1", "Tables")] + [x for i in range(N_TABLES) for x in
+                                 (("h2", f"Part {i}"), ("p", f"Text {i} before"), ("table", "File"))] + [("p", "The end.")]
+LINKS_T = ["docs"] * N_TABLES
 
 
 EQ = "<equation>"  # the import makes "$x ... y=$" an equation unless prevented
@@ -126,6 +147,35 @@ def blocks(doc: dict) -> list[tuple[str, str]]:
     return out
 
 
+def links(doc: dict) -> list[str]:
+    """The texts that are links, in order, in paragraphs and table cells."""
+    out: list[str] = []
+
+    def walk(content: list) -> None:
+        for el in content:
+            if "table" in el:
+                for row in el["table"]["tableRows"]:
+                    for cell in row["tableCells"]:
+                        walk(cell["content"])
+            for r in el.get("paragraph", {}).get("elements", []):
+                run = r.get("textRun", {})
+                if run.get("textStyle", {}).get("link"):
+                    if out and out[-1][1] == r["startIndex"]:  # one link split in runs
+                        out[-1] = (out[-1][0] + run["content"], r["endIndex"])
+                    else:
+                        out.append((run["content"], r["endIndex"]))
+    walk(doc["body"]["content"])
+    return [t.strip() for t, _ in out]
+
+
+def compare_links(doc: dict, want: list[str], label: str) -> int:
+    got = links(doc)
+    if got != want:
+        print(f"  [{label}] LINKS: Doc {got}, wanted {want}")
+        return 1
+    return 0
+
+
 def compare(got: list[tuple[str, str]], want: list[tuple[str, str]], label: str) -> int:
     """Each expected block must appear in order; prints every mismatch. Returns the number of problems."""
     problems, i = 0, 0
@@ -164,9 +214,10 @@ def main() -> int:
     print(f"scratch Doc https://docs.google.com/document/d/{doc}/edit")
     try:
         get = lambda: gdoc._docs_api("GET", f"https://docs.googleapis.com/v1/documents/{doc}", None)  # noqa: E731
-        n_a = compare(blocks(get()), EXPECT_A, "new Doc")
+        n_a = compare(blocks(get()), EXPECT_A, "new Doc") + compare_links(get(), LINKS_A, "new Doc")
         edits = gdoc._update_in_place(doc, title, page(SAMPLE_B, title), gdoc.list_kinds(SAMPLE_B))
-        n_b = compare(blocks(get()), EXPECT_B, f"in-place update, {edits} edits")
+        label = f"in-place update, {edits} edits"
+        n_b = compare(blocks(get()), EXPECT_B, label) + compare_links(get(), LINKS_B, label)
         # A second tab ("Archive", from its own Markdown file, as a gdoc-tab line makes it): made, then updated in
         # place; the first tab must not change.
         with tempfile.TemporaryDirectory() as tmp:
@@ -174,13 +225,27 @@ def main() -> int:
             md.write_text(SAMPLE_A)
             tab = gdoc._publish_tab(doc, "Archive", md, {}, {})
             tab_get = lambda: gdoc.gdoc_sync.tab_content(gdoc._docs_api, doc, tab)  # noqa: E731
-            n_t = compare(blocks(tab_get()), EXPECT_A, "new tab")
+            n_t = compare(blocks(tab_get()), EXPECT_A, "new tab") + compare_links(tab_get(), LINKS_A, "new tab")
             md.write_text(SAMPLE_B)
             n_t += compare(blocks(tab_get()) if gdoc._publish_tab(doc, "Archive", md, {}, {}) == tab else [],
                            EXPECT_B, "tab updated in place")
+            n_t += compare_links(tab_get(), LINKS_B, "tab updated in place")
+            # A third tab with many tables, made in one publish.
+            many = Path(tmp) / "tables.md"
+            many.write_text(SAMPLE_T)
+            t0 = time.time()
+            tab3 = gdoc._publish_tab(doc, "Tables", many, {}, {})
+            got = blocks(gdoc.gdoc_sync.tab_content(gdoc._docs_api, doc, tab3))
+            n_m = compare(got, EXPECT_T, f"tab with {N_TABLES} tables")
+            n_m += compare_links(gdoc.gdoc_sync.tab_content(gdoc._docs_api, doc, tab3), LINKS_T, "tab with tables")
+            if sum(k == "table" for k, _ in got) != N_TABLES:
+                print(f"  [tab with tables] {sum(k == 'table' for k, _ in got)} tables, wanted {N_TABLES}")
+                n_m += 1
+            print(f"  tab with {N_TABLES} tables made in {time.time() - t0:.0f} s")
         n_t += compare(blocks(get()), EXPECT_B, "first tab after the tab updates")
-        print(f"new Doc: {n_a} problems; in-place update: {n_b} problems; second tab: {n_t} problems")
-        return 1 if n_a or n_b or n_t else 0
+        print(f"new Doc: {n_a} problems; in-place update: {n_b} problems; second tab: {n_t} problems; "
+              f"tab with {N_TABLES} tables: {n_m} problems")
+        return 1 if n_a or n_b or n_t or n_m else 0
     finally:
         if not keep:
             gdoc._api("DELETE", f"{gdoc.API}/files/{doc}")
