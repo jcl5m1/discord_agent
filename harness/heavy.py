@@ -50,6 +50,8 @@ Every agent on the machine shares it, so jobs stop colliding:
 - RAM rule (HEAVY_RAM_MAX_FRACTION, placeframe #786/#485): when set (a number, or "<toml>:<key>" of a central
   config), a big job starts when --mem + max(machine RAM used now, --mem of running big jobs + declared peaks of
   holds) <= fraction x MemTotal; this replaces the margin rule above (holds without a declared peak still block).
+  While the RAM rule is on, a big job also waits while the machine pages: swap in + out >= HEAVY_SWAP_MBS_MAX
+  (default 32 MB/s; 0: off; placeframe #807). MemAvailable does not count what the services keep in swap.
 - Priority (--prio, or HEAVY_PRIO; placeframe #786): prod > normal (default) > low. A job does not start while a
   job of a higher priority waits for the same class. Yield: a running job that is not prod is stopped when a prod
   job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot of its class (only the newest non-prod job of the
@@ -340,7 +342,7 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
             in_reserve = bool(hs)  # the job itself must still fit in the free memory now (below)
     frac = ram_max_fraction()
     if frac is not None:  # the RAM rule: every big job, with or without running jobs and holds
-        return _room_fraction(frac, cls, mem, need, jobs, declared, avail)
+        return paging_room(mem) or _room_fraction(frac, cls, mem, need, jobs, declared, avail)
     if not declared and not jobs and not in_reserve:
         return None
     avail = mem_available() if avail is None else avail
@@ -390,6 +392,55 @@ def _room_fraction(frac: float, cls: str, mem: str, need: int | None, jobs: list
         return None
     return (f"RAM rule: this job needs {mem} + max(used now {used / GIB:.1f}, reserved by running jobs and holds "
             f"{reserved / GIB:.1f}) GiB > {frac:.0%} of {total / GIB:.1f} GiB ({cap / GIB:.1f} GiB)")
+
+
+def swap_mbs_max() -> float:
+    """HEAVY_SWAP_MBS_MAX: the swap traffic (in + out, MB/s) at which big jobs wait (placeframe #807); 0: off."""
+    try:
+        return float(os.environ.get("HEAVY_SWAP_MBS_MAX", "32"))
+    except ValueError:
+        return 32.0
+
+
+_swap_last: tuple[float, int] | None = None  # (monotonic time, pages swapped in + out) of the last sample
+
+
+def _swap_pages() -> int | None:
+    try:
+        v = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines() if line.startswith("pswp"))
+        return int(v["pswpin"]) + int(v["pswpout"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def swap_rate(sample_s: float = 1.0) -> float | None:
+    """Swap traffic now, MB/s (pages in + out of /proc/vmstat). A waiting job polls every POLL s: then the rate is
+    the mean since its last check; else (first check, or an old sample) a sample of sample_s."""
+    global _swap_last
+    now, pages = time.monotonic(), _swap_pages()
+    if pages is None:
+        return None
+    if _swap_last is None or not 0.5 <= now - _swap_last[0] <= 60:
+        time.sleep(sample_s)
+        _swap_last = (now, pages)
+        now, pages = time.monotonic(), _swap_pages()
+        if pages is None:
+            return None
+    t0, p0 = _swap_last
+    _swap_last = (now, pages)
+    return max(0, pages - p0) * os.sysconf("SC_PAGE_SIZE") / 1e6 / max(now - t0, 1e-3)
+
+
+def paging_room(mem: str, rate: float | None = None) -> str | None:
+    """Why a big job waits while the machine pages (placeframe #807): MemAvailable does not count what the services
+    keep in swap, so the RAM rule alone admits jobs that push them out and page them back in. None: not paging."""
+    limit = swap_mbs_max()
+    if limit <= 0:
+        return None
+    rate = swap_rate() if rate is None else rate
+    if rate is None or rate < limit:
+        return None
+    return f"the machine pages: swap in + out {rate:.0f} MB/s >= {limit:g} MB/s (HEAVY_SWAP_MBS_MAX); this job needs {mem}"
 
 
 # ------------------------------------------------------------- priority and GPU memory (placeframe #786)

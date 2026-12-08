@@ -577,11 +577,49 @@ class RamFractionTests(unittest.TestCase):
 
     def test_room_uses_the_rule_when_set(self):
         with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": "0.9"}), \
+                mock.patch.object(heavy, "swap_rate", return_value=0.0), \
                 mock.patch.object(heavy, "holders", return_value=[]), \
                 mock.patch.object(heavy, "mem_total", return_value=30 * self.G):
             self.assertIsNone(heavy.room("default", "13G", held=[], avail=int(16.3 * self.G)))
             self.assertIn("RAM rule", heavy.room("default", "13G", held=[], avail=int(15 * self.G)))
             self.assertIsNone(heavy.room("default", "2G", held=[], avail=1))  # small jobs: not checked
+
+
+class PagingTests(unittest.TestCase):
+    """placeframe #807: a big job waits while the machine pages (swap in + out at or above HEAVY_SWAP_MBS_MAX)."""
+    G = 1024 ** 3
+
+    def test_paging_room(self):
+        with mock.patch.dict(os.environ, {"HEAVY_SWAP_MBS_MAX": "32"}):
+            self.assertIsNone(heavy.paging_room("8G", rate=5.0))
+            self.assertIn("the machine pages", heavy.paging_room("8G", rate=190.0))
+        with mock.patch.dict(os.environ, {"HEAVY_SWAP_MBS_MAX": "0"}):
+            self.assertIsNone(heavy.paging_room("8G", rate=190.0))  # 0: off
+
+    def test_room_waits_while_paging_with_the_ram_rule(self):
+        # the 12-08 02:14 case: 10 GiB available (the services' 16 GiB in swap not counted), swap-out 190 MB/s
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": "0.9", "HEAVY_SWAP_MBS_MAX": "32"}), \
+                mock.patch.object(heavy, "holders", return_value=[]), \
+                mock.patch.object(heavy, "mem_total", return_value=30 * self.G):
+            with mock.patch.object(heavy, "swap_rate", return_value=190.0):
+                self.assertIn("the machine pages", heavy.room("default", "6G", held=[], avail=int(20 * self.G)))
+                self.assertIsNone(heavy.room("default", "2G", held=[], avail=int(20 * self.G)))  # small: not checked
+            with mock.patch.object(heavy, "swap_rate", return_value=3.0):
+                self.assertIsNone(heavy.room("default", "6G", held=[], avail=int(20 * self.G)))
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": ""}), \
+                mock.patch.object(heavy, "holders", return_value=[]), \
+                mock.patch.object(heavy, "swap_rate", return_value=190.0):
+            self.assertIsNone(heavy.room("default", "6G", held=[], avail=int(20 * self.G)))  # margin rule: unchanged
+
+    def test_swap_rate_from_vmstat(self):
+        pages = iter([1000, 1000 + 25600])  # 25,600 pages of 4 KiB in 1 s: about 105 MB/s
+        with mock.patch.object(heavy, "_swap_pages", side_effect=lambda: next(pages)), \
+                mock.patch.object(heavy, "_swap_last", None), \
+                mock.patch.object(heavy.os, "sysconf", return_value=4096), \
+                mock.patch.object(heavy.time, "sleep"), \
+                mock.patch.object(heavy.time, "monotonic", side_effect=[100.0, 101.0]):
+            self.assertAlmostEqual(heavy.swap_rate(), 104.8576, places=3)
+        self.assertIsNotNone(heavy._swap_pages())  # this machine has /proc/vmstat
 
 
 if __name__ == "__main__":
