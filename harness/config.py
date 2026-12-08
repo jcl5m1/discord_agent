@@ -320,7 +320,12 @@ UPDATE_DRAIN_MAX_MIN: float = float(os.environ.get("UPDATE_DRAIN_MAX_MIN", "60")
 # - a ready work item unclaimed longer than the limit of its priority (P1/P2/P3) that no dispatch gives
 #   out: an agent of its topic with a free subagent slot (fewer than IDLEMON_SUBAGENT_CAP working) gets
 #   "start a subagent for #N"; IDLEMON_ESCALATE_MIN later (or at once, when no agent can take it)
-#   the health agent gets it;
+#   the health agent gets it. Exception (#834): when the cause is capacity (its agents are busy, or have
+#   WORKLOG_DISPATCH_MAX_PER_AGENT dispatches in flight), a wait is normal back-pressure: while the agents
+#   of its topic show progress (an agent or subagent works, or a claim was made in IDLEMON_ESCALATE_MIN),
+#   nothing more is sent until it is unclaimed IDLEMON_CAPACITY_REMIND_X times its priority limit. Then (or
+#   at once when they show no progress) the owning agent gets one reminder, not the health agent. Only at
+#   IDLEMON_CAPACITY_ESCALATE_X times the limit does the health agent get it (and a review item);
 # - a pending harness update or a held message older than IDLEMON_UPDATE_MAX_MIN: an alert, and the
 #   update is dropped (the drain's own limit is UPDATE_DRAIN_MAX_MIN; this is the backstop).
 # Each final action adds to ONE review work item per cause (topic IDLEMON_REVIEW_TOPIC), at most one
@@ -333,6 +338,8 @@ IDLEMON_P1_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P1_UNCLAIMED_MIN
 IDLEMON_P2_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P2_UNCLAIMED_MIN", "15"))
 IDLEMON_P3_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P3_UNCLAIMED_MIN", "60"))
 IDLEMON_ESCALATE_MIN: float = float(os.environ.get("IDLEMON_ESCALATE_MIN", "15"))
+IDLEMON_CAPACITY_REMIND_X: float = float(os.environ.get("IDLEMON_CAPACITY_REMIND_X", "4"))
+IDLEMON_CAPACITY_ESCALATE_X: float = float(os.environ.get("IDLEMON_CAPACITY_ESCALATE_X", "8"))
 IDLEMON_SUBAGENT_CAP: int = int(os.environ.get("IDLEMON_SUBAGENT_CAP", "20"))
 IDLEMON_UPDATE_MAX_MIN: float = float(os.environ.get("IDLEMON_UPDATE_MAX_MIN", "75"))
 IDLEMON_REVIEW_TOPIC: str = os.environ.get("IDLEMON_REVIEW_TOPIC", "harness")

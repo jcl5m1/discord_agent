@@ -82,7 +82,8 @@ class Base(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         # the tests use fixed limits; the live defaults (config.py) can change without breaking them
         for k, v in {"IDLEMON_CLAIM_IDLE_MIN": 60, "IDLEMON_CLAIM_GRACE_MIN": 30, "IDLEMON_P1_UNCLAIMED_MIN": 30,
-                     "IDLEMON_P2_UNCLAIMED_MIN": 120, "IDLEMON_P3_UNCLAIMED_MIN": 0, "IDLEMON_ESCALATE_MIN": 60}.items():
+                     "IDLEMON_P2_UNCLAIMED_MIN": 120, "IDLEMON_P3_UNCLAIMED_MIN": 0, "IDLEMON_ESCALATE_MIN": 60,
+                     "IDLEMON_CAPACITY_REMIND_X": 4, "IDLEMON_CAPACITY_ESCALATE_X": 8}.items():
             p = mock.patch.object(config, k, v)
             p.start()
             self.addCleanup(p.stop)
@@ -296,7 +297,7 @@ class UnclaimedTests(Base):
         self.svc.at(t).apply({"op": "add", "by": B, "title": f"p{prio} work", "topic": "app", "prio": prio})
         return len(self.svc.state.tasks)
 
-    async def test_p1_over_limit_asks_an_agent_with_free_slots_then_escalates(self):
+    async def test_p1_over_limit_asks_an_agent_with_free_slots_then_reminds_then_escalates(self):
         n = self.add(1)
         self.svc.findings = [coordinator.Finding(n, "busy", [])]
         busy = [agent_row(A, "busy", last_event=None), agent_row(B, "idle", 0)]
@@ -309,14 +310,67 @@ class UnclaimedTests(Base):
         self.assertIn("start a subagent", text)
         self.assertIn(f"#{n}", text)
         self.assertIn("asked to start a subagent", alerts[0])
-        await self.tick(60 * MIN, busy)
-        self.assertEqual((len(self.svc.delivered), self.svc.reports), (1, []))  # one message per cause
-        await self.tick(92 * MIN, busy)  # IDLEMON_ESCALATE_MIN after the message
+        # #834: A works (progress), so a capacity wait is back-pressure: no reminder, no health agent,
+        # no review item, until 4x the limit.
+        for t in (60, 92, 119):
+            await self.tick(t * MIN, busy)
+        self.assertEqual((len(self.svc.delivered), self.svc.reports), (1, []))
+        alerts = await self.tick(120 * MIN, busy)  # 4x the p1 limit: one reminder to the owning agent
+        self.assertEqual(len(self.svc.delivered), 2)
+        worker, text = self.svc.delivered[1]
+        self.assertEqual(worker, A)
+        self.assertIn("wait for a free slot", text)
+        self.assertIn("reminded", alerts[0])
+        self.assertEqual(self.svc.reports, [])
+        self.assertFalse(any(t.title.startswith("[idlemon:") for t in self.svc.state.tasks.values()))
+        await self.tick(200 * MIN, busy)
+        self.assertEqual((len(self.svc.delivered), self.svc.reports), (2, []))
+        await self.tick(240 * MIN, busy)  # 8x the p1 limit: the health agent and a review item
         self.assertEqual(len(self.svc.reports), 1)
         self.assertIn(f"#{n}", self.svc.reports[0])
         self.assertTrue(any(t.title.startswith("[idlemon:unclaimed:busy]") for t in self.svc.state.tasks.values()))
-        await self.tick(200 * MIN, busy)
-        self.assertEqual(len(self.svc.reports), 1)  # escalated once
+        await self.tick(300 * MIN, busy)
+        self.assertEqual((len(self.svc.delivered), len(self.svc.reports)), (2, 1))  # escalated once
+
+    async def test_capacity_wait_with_no_progress_reminds_the_owning_agent_not_the_health_agent(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "agent-limit", [])]
+        await self.tick(31 * MIN)  # A is idle with no activity: asked to start a subagent
+        self.assertEqual([w for w, _ in self.svc.delivered], [A])
+        await self.tick(90 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)  # IDLEMON_ESCALATE_MIN after the ask not yet passed
+        await self.tick(92 * MIN)  # no progress: the owning agent gets a reminder at once
+        self.assertEqual([w for w, _ in self.svc.delivered], [A, A])
+        self.assertIn("no progress by your agents", self.svc.delivered[1][1])
+        self.assertEqual(self.svc.reports, [])
+        self.assertFalse(any(t.title.startswith("[idlemon:") for t in self.svc.state.tasks.values()))
+        await self.tick(239 * MIN)
+        self.assertEqual(self.svc.reports, [])
+        await self.tick(240 * MIN)
+        self.assertEqual(len(self.svc.reports), 1)
+        self.assertIn("WORKLOG_DISPATCH_MAX_PER_AGENT", self.svc.reports[0])
+
+    async def test_a_recent_claim_by_a_subagent_is_progress(self):
+        n = self.add(1)
+        self.add(2)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        await self.tick(31 * MIN)
+        self.svc.at(80 * MIN).apply({"op": "claim", "by": f"{A}/sub-x", "task": n + 1})
+        await self.tick(92 * MIN)
+        self.assertEqual((len(self.svc.delivered), self.svc.reports), (1, []))
+        await self.tick(141 * MIN)  # the claim is older than IDLEMON_ESCALATE_MIN (and 4x the limit passed)
+        self.assertEqual(sum("wait for a free slot" in x for _, x in self.svc.delivered), 1)
+
+    async def test_capacity_reminder_waits_for_the_wake_limit(self):
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        await self.tick(31 * MIN)
+        self.svc.wake_ok = False
+        await self.tick(92 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)
+        self.svc.wake_ok = True
+        await self.tick(93 * MIN)
+        self.assertEqual(len(self.svc.delivered), 2)
 
     async def test_p2_limit_is_longer(self):
         n = self.add(2)

@@ -32,6 +32,12 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
    IDLEMON_SUBAGENT_CAP working), that agent gets one message "start a subagent for #N". When the
    item is still unclaimed IDLEMON_ESCALATE_MIN later, or no agent can take it (dispatch retries
    used up, every agent passed, its agents are dormant), the health agent gets one escalation.
+   Capacity causes (SLOT_REASONS: its agents are busy or have their dispatches in flight) are normal
+   back-pressure, not a failure (#834): after the "start a subagent" message, nothing more is sent while
+   the agents of its topic show progress (an agent or subagent works, or a claim was made or finished in
+   IDLEMON_ESCALATE_MIN), until the item is unclaimed IDLEMON_CAPACITY_REMIND_X times its limit. Then (or
+   at once when they show no progress) the owning agent gets one reminder. Only at
+   IDLEMON_CAPACITY_ESCALATE_X times its limit does the health agent get it (and a review event).
    Nothing is sent for the states that end by themselves (offered, file overlap, backoff, wake
    limit, no free slot, an idle agent that ended a turn just now), nothing while a harness update is
    pending (no new work then) or in the HOLD_GRACE_S after it (the dispatcher goes first), and nothing
@@ -358,6 +364,8 @@ class Monitor:
         self.prompted: dict[str, float] = s.get("prompted", {})  # "num|owner|since" -> prompt time
         self.acted: dict[str, float] = s.get("acted", {})  # "num|since" -> "start a subagent" time
         self.escalated: dict[str, float] = s.get("escalated", {})  # "num|since" -> escalation time
+        self.asked: dict[str, str] = s.get("asked", {})  # "num|since" -> the agent asked to start a subagent
+        self.reminded: dict[str, float] = s.get("reminded", {})  # "num|since" -> capacity reminder time (#834)
         self.updates: dict[str, float] = s.get("updates", {})  # "since" -> alert time
         self.reviews: dict[str, dict] = s.get("reviews", {})  # pattern -> {"num", "noted", "pending": []}
         self.held: float = float(s.get("held", 0.0))  # the last tick while a harness update was pending
@@ -373,6 +381,7 @@ class Monitor:
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / (STATE + ".tmp")
         tmp.write_text(json.dumps({"prompted": self.prompted, "acted": self.acted, "escalated": self.escalated,
+                                   "asked": self.asked, "reminded": self.reminded,
                                    "updates": self.updates, "reviews": self.reviews,
                                    "held": self.held}))
         tmp.replace(self.dir / STATE)
@@ -485,6 +494,39 @@ class Monitor:
                 out.append(r)
         return sorted(out, key=lambda r: (r["raw"] == "busy", -r["slots_free"], r["name"]))
 
+    def _owners(self, service, snap: dict, task, first: str | None) -> list[str]:
+        """This bot's agents of the work item's topic that did not pass on it and are not stopped
+        (the agent asked to start a subagent first)."""
+        state = service.state
+        out = []
+        for r in snap["agents"]:
+            rec = state.workers.get(r["name"])
+            if rec is None or r["raw"] == "stopped" or r["name"] in task.passes:
+                continue
+            if task.topic and topic_matches(task.topic, topic_keys(rec, config.WORKLOG_TOPIC_ALIASES),
+                                            state.topic_parents):
+                out.append(r["name"])
+        return sorted(out, key=lambda w: (w != first, w))
+
+    @staticmethod
+    def _progress(service, snap: dict, owners: list[str], now: float, window: float) -> bool:
+        """The owning agents make progress: one of them or one of their subagents works now, or one of
+        them (or a subagent) claimed or finished a work item in the window. Then a capacity wait is
+        normal back-pressure (#834)."""
+        own = set(owners)
+        if any(r["name"] in own and r["state"] == "working" for r in snap["agents"]):
+            return True
+        if any(s["parent"] in own and s["state"] == "working" for s in snap["subagents"]):
+            return True
+        for t in service.state.tasks.values():
+            if not t.owner or t.owner.split("/")[0] not in own:
+                continue
+            if t.status == "claimed" and now - (t.claimed_at or 0) < window:
+                return True
+            if t.status == "done" and now - (t.updated or 0) < window:
+                return True
+        return False
+
     async def _unclaimed(self, service, snap: dict, now: float, alerts: list[str], escalations: list[str]) -> None:
         try:
             plan = service._plan(now)
@@ -495,6 +537,7 @@ class Monitor:
         assigned = {t.num for _, t in plan.assign}
         wait = config.IDLEMON_ESCALATE_MIN * 60
         asks: dict[str, list[str]] = {}
+        reminders: dict[str, list] = {}
         live = set()
         for o in snap["open"]:
             if not o["ready"] or not o["limit_s"] or o["unclaimed_s"] < o["limit_s"]:
@@ -513,15 +556,35 @@ class Monitor:
                     f"{fmt_s(o['limit_s'])}): {REASON_TEXT.get(reason, reason)}")
             if reason in SLOT_REASONS:
                 if key in self.acted:
-                    if now - self.acted[key] >= wait:
-                        self.escalated[key] = now
-                        escalations.append(line + f"; a subagent was asked for {fmt_s(now - self.acted[key])} ago")
-                        self.events.append((f"unclaimed:{reason}", line))
+                    # Capacity is back-pressure, not a failure (#834): the owning agent first, the health
+                    # agent only when the wait lasts much longer than the limit.
+                    asked_ago = now - self.acted[key]
+                    if asked_ago < wait:
+                        continue
+                    over = o["unclaimed_s"] / o["limit_s"]
+                    if key in self.reminded:
+                        top = config.IDLEMON_CAPACITY_ESCALATE_X
+                        if top > 0 and over >= top and now - self.reminded[key] >= wait:
+                            self.escalated[key] = now
+                            escalations.append(line + f"; a subagent was asked for {fmt_s(asked_ago)} ago, and its "
+                                               f"agent was reminded {fmt_s(now - self.reminded[key])} ago")
+                            self.events.append((f"unclaimed:{reason}", line))
+                        continue
+                    owners = self._owners(service, snap, task, self.asked.get(key))
+                    progress = self._progress(service, snap, owners, now, wait)
+                    remind_x = config.IDLEMON_CAPACITY_REMIND_X
+                    if progress and (remind_x <= 0 or over < remind_x):
+                        continue  # the agents work through their queue: normal back-pressure
+                    if not owners:
+                        self.reminded[key] = now  # no agent to remind: the health agent at the further limit
+                        continue
+                    reminders.setdefault(owners[0], []).append((key, o, progress))
                     continue
                 targets = self._targets(service, snap, task, now)
                 if not targets:
                     continue  # no free subagent slot: the agents are full; it ends by itself
                 asks.setdefault(targets[0]["name"], []).append((key, o, task))
+                self.asked[key] = targets[0]["name"]
             elif reason in ESCALATE_NOW:
                 self.escalated[key] = now
                 escalations.append(line)
@@ -542,9 +605,30 @@ class Monitor:
                 f"their limit, and you have free subagent slots:\n{lines}\n"
                 f"For each one: start a background subagent now (its `wl` commands use `--as {agent}/sub-<name>`); "
                 "it claims the work item first (wl claim N), reads it (wl show N) and does the work. If a work item "
-                "is not yours, pass on it: wl pass N \"why\". If nobody claims it within "
-                f"{wait / 60:.0f} min, the health agent gets it."))
+                "is not yours, pass on it: wl pass N \"why\". When no slot is free, it waits for one; you get a "
+                "reminder when it waits much longer than its limit."))
+        for agent, items in sorted(reminders.items()):
+            if not service._may_wake(agent):
+                continue  # WAKE_LIMIT: try again next minute
+            for key, _, _ in items:
+                self.reminded[key] = now
+            nums = ", ".join(f"#{o['n']}" for _, o, _ in items)
+            log.warning("idle monitor: %s reminded of unclaimed work items %s", agent, nums)
+            alerts.append(f"{agent}: reminded of {nums} (unclaimed long past the limit; its topic's agents are full).")
+            lines = "\n".join(f"- #{o['n']} p{o['prio']} [{o['topic']}] {o['title']} (unclaimed "
+                              f"{fmt_s(o['unclaimed_s'])}, limit {fmt_s(o['limit_s'])}"
+                              + ("" if progress else "; no progress by your agents or subagents") + ")"
+                              for _, o, progress in items)
+            top = config.IDLEMON_CAPACITY_ESCALATE_X
+            await service.deliver(agent, "harness", (
+                "[Idle monitor: work items wait for a free slot] These ready work items in your topics are still "
+                f"unclaimed, long after a subagent was asked for:\n{lines}\n"
+                "For each one: start a subagent on it when a slot frees (it claims it first: wl claim N), or pass on "
+                "it (wl pass N \"why\"), or defer it (wl defer N ...) or block it when it waits for something."
+                + (f" If it stays unclaimed past {top:g}x its limit, the health agent gets it." if top > 0 else "")))
         self.acted = {k: v for k, v in self.acted.items() if k in live}
+        self.asked = {k: v for k, v in self.asked.items() if k in live}
+        self.reminded = {k: v for k, v in self.reminded.items() if k in live}
         self.escalated = {k: v for k, v in self.escalated.items() if k in live}
 
     # 3. A pending harness update or held mail past the limit
