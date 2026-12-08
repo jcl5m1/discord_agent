@@ -6,6 +6,9 @@ port to it and adds the Tailscale-User-Login header, which names the sender of
 a reply, drop, topic note or new work item. It reads data/worklog.db directly
 and makes changes with `bin/wl`, so it runs without the bot.
 
+<token>/history?window=24h|7d gives the data of the "Over time" charts (harness/dashboard_history.py):
+work items from the worklog events, workers from the idle checker's samples in data/idle/.
+
 It also serves the read-only topic feed (harness/feed.py, GET /api/feed with a key from
 `wl feed-key add`) on its own port, FEED_HOST:FEED_PORT (default 127.0.0.1:8092), and at
 /api/feed on the dashboard port. The feed port serves nothing else, so it can be published
@@ -25,11 +28,13 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 from aiohttp import web
 
-from . import config, feed as feed_mod
+from . import config, dashboard_history, feed as feed_mod
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
 
@@ -60,11 +65,16 @@ def sender(request) -> str:
     return login if login and " " not in login and len(login) <= 100 else "human:dashboard"
 
 
+def load_events() -> list[tuple[int, dict]]:
+    with sqlite3.connect(WORKLOG_DB) as db:
+        return [(event_id, json.loads(payload))
+                for event_id, payload in db.execute("select id, json from events order by id")]
+
+
 def load_state() -> Worklog:
     state = Worklog()
-    with sqlite3.connect(WORKLOG_DB) as db:
-        for event_id, payload in db.execute("select id, json from events order by id"):
-            state.apply(event_id, json.loads(payload))
+    for event_id, ev in load_events():
+        state.apply(event_id, ev)
     return state
 
 
@@ -111,6 +121,33 @@ async def dashboard(request):
 
 async def state(request):
     return web.json_response(current_state(), headers=NO_STORE)
+
+
+SAMPLES = dashboard_history.SampleReader(config.DATA_DIR / "idle")
+_history_cache: dict[str, tuple[tuple, dict]] = {}  # window -> (key, data)
+_history_lock = threading.Lock()  # requests run in threads; SAMPLES is not thread-safe
+
+
+def history_data(window: str, now: float | None = None) -> dict:
+    """The chart data; made again after a worklog change or once a minute (the samples are per minute)."""
+    now = time.time() if now is None else now
+    with _history_lock:
+        key = (last_event_id(), int(now // 60))
+        cached = _history_cache.get(window)
+        if cached and cached[0] == key:
+            return cached[1]
+        data = dashboard_history.build(load_events(), SAMPLES, window, now)
+        _history_cache[window] = (key, data)
+        return data
+
+
+async def history(request):
+    """GET history?window=24h|7d: workers (active, idle) and work items (open, claimed, blocked) over time."""
+    window = request.query.get("window", dashboard_history.DEFAULT_WINDOW)
+    if window not in dashboard_history.WINDOWS:
+        return web.json_response({"ok": False, "text": "window must be one of: " + ", ".join(dashboard_history.WINDOWS)},
+                                 status=400, headers=NO_STORE)
+    return web.json_response(await asyncio.to_thread(history_data, window), headers=NO_STORE)
 
 
 async def reply(request):
@@ -297,6 +334,7 @@ def make_app(token: str) -> web.Application:
         app.router.add_get(f"/{prefix}/state", state)
         app.router.add_get(f"/{prefix}/events", events)
         app.router.add_get(f"/{prefix}/file", file)
+        app.router.add_get(f"/{prefix}/history", history)
         for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
             app.router.add_post(f"/{prefix}/{name}", handler)
     return app

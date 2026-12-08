@@ -165,7 +165,7 @@ class PageTests(unittest.TestCase):
 
     def test_page_has_filters_counts_and_live_updates(self):
         for element_id in (
-            "search", "stats", "live-status", "topic-list", "workers",
+            "search", "stats", "live-status", "topic-list", "trends", "chart-workers", "chart-items",
             "leases", "history", "error", "no-matches",
         ):
             self.assertIn(f'id="{element_id}"', self.html)
@@ -241,7 +241,9 @@ class PageTests(unittest.TestCase):
         self.assertIn("node('details', 'section')", self.html)
         self.assertIn("Depends on", self.html)
         self.assertIn("No work items in this worklog.", self.html)
-        self.assertIn("No workers registered.", self.html)
+        # The Workers panel is gone; charts over time are in its place.
+        self.assertNotIn('id="side-workers"', self.html)
+        self.assertNotIn("renderWorkers", self.html)
         self.assertIn("No recent activity.", self.html)
         self.assertIn("element.textContent = String(text)", self.html)
         self.assertNotIn("innerHTML", self.html)
@@ -504,7 +506,7 @@ class TopicTests(unittest.TestCase):
         html = page()
         # Panels in the page HTML are details elements, closed in the HTML.
         for piece in ('<details id="todo" class="todo"', '<details id="topics" class="topics">',
-                      '<details id="side-workers" class="side-section">', '<details id="side-leases" class="side-section">',
+                      '<details id="side-leases" class="side-section">',
                       '<details id="side-history" class="side-section">', 'id="collapse-all"', 'id="expand-all"',
                       ">Collapse all<", ">Expand all<"):
             self.assertIn(piece, html)

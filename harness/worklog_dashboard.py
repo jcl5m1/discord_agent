@@ -543,6 +543,44 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .new-item input { width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
 .new-item input:disabled, .new-item select:disabled { cursor: not-allowed; opacity: .6; }
 .aside { display: grid; gap: 14px; }
+/* Charts over time (data: <token>/history, harness/dashboard_history.py). Series colors: the
+   dataviz reference palette, dark steps, slots 1-3 in fixed order; validated against the panel
+   surface #121926 (scripts/validate_palette.js --mode dark: all checks pass). */
+.trends {
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --grid: #222d3f;
+  margin: 18px 0; padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+}
+.trends .section-head { margin: 0; }
+.trends[open] > .section-head { margin: 0 0 12px; }
+.window-toggle { display: flex; gap: 6px; margin-left: auto; }
+.window-toggle button { padding: 3px 10px; cursor: pointer; font-size: 11px; }
+.window-toggle button[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .22); }
+.chart-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.chart { position: relative; min-width: 0; margin: 0; padding: 12px 12px 8px; border: 1px solid var(--line); border-radius: 11px; background: rgba(14, 22, 35, .55); }
+.chart h3 { margin: 0 0 6px; font-size: 13px; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 6px; color: var(--muted); font-size: 12px; }
+.chart-legend .key { display: inline-flex; align-items: center; gap: 6px; }
+.chart-legend .swatch { display: inline-block; width: 14px; height: 0; border-top: 2px solid currentColor; border-radius: 1px; }
+.chart-legend .total .swatch { border-top-style: dotted; }
+.chart-legend .val { color: var(--text); }
+.chart svg { display: block; width: 100%; height: 190px; overflow: visible; }
+.chart svg:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.chart svg text { fill: var(--muted); font-size: 10px; }
+.chart svg text.end-label { fill: var(--text); font-size: 11px; }
+.chart-tip { position: absolute; z-index: 2; min-width: 120px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-strong); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); font-size: 12px; pointer-events: none; }
+.chart-tip .tip-time { margin-bottom: 3px; color: var(--muted); font-size: 11px; }
+.chart-tip .tip-row { display: flex; align-items: center; gap: 6px; }
+.chart-tip .tip-row .val { min-width: 1.6em; color: var(--text); text-align: right; }
+.chart-tip .swatch { display: inline-block; width: 10px; border-top: 2px solid currentColor; }
+.chart-table { margin-top: 4px; color: var(--muted); font-size: 11px; }
+.chart-table summary { cursor: pointer; }
+.chart-table table { width: 100%; margin-top: 6px; border-collapse: collapse; }
+.chart-table th, .chart-table td { padding: 2px 6px; border-top: 1px solid var(--line); text-align: right; font-weight: normal; }
+.chart-table th:first-child, .chart-table td:first-child { text-align: left; }
+.chart .empty { margin: 8px 0; padding: 30px 8px; }
 .side-section { padding: 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
 .side-section .section-head { margin: 0; }
 .side-section[open] > .section-head { margin: 0 0 11px; }
@@ -562,6 +600,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   .stats { grid-template-columns: repeat(3, 1fr); }
 }
 @media (max-width: 780px) {
+  .chart-row { grid-template-columns: 1fr; }
   .shell { padding-top: 20px; }
   .topbar { display: block; }
   .live-meta { margin-top: 14px; text-align: left; }
@@ -647,6 +686,14 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
 <section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
+<details id="trends" class="trends">
+  <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Over time</h2>
+    <span id="window-toggle" class="window-toggle" role="group" aria-label="Time window"><button type="button" data-window="24h" aria-pressed="true">24 h</button><button type="button" data-window="7d" aria-pressed="false">7 days</button></span></summary>
+  <div class="chart-row">
+    <figure id="chart-workers" class="chart" aria-label="Workers over time"></figure>
+    <figure id="chart-items" class="chart" aria-label="Work items over time"></figure>
+  </div>
+</details>
 <div class="content">
   <main>
     <details id="topics" class="topics">
@@ -660,10 +707,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <details id="side-usage" class="side-section">
       <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Models &amp; usage</h2><span id="usage-count" class="section-count"></span></summary>
       <div id="usage"></div>
-    </details>
-    <details id="side-workers" class="side-section">
-      <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Workers</h2><span id="worker-count" class="section-count"></span></summary>
-      <div id="workers"></div>
     </details>
     <details id="side-leases" class="side-section">
       <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Leases</h2><span id="lease-count" class="section-count"></span></summary>
@@ -2101,7 +2144,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function initPanels() {
     remember(document.getElementById('todo'), 'todo', false, () => keepView(packTodo));
     remember(topicsPanel, 'topics');
-    ['usage', 'workers', 'leases', 'history'].forEach(name => remember(document.getElementById('side-' + name), 'side:' + name));
+    ['usage', 'leases', 'history'].forEach(name => remember(document.getElementById('side-' + name), 'side:' + name));
     const bulk = (id, fn) => document.getElementById(id).addEventListener('click', event => {
       event.preventDefault();  // a button in the summary: do not also toggle the list
       event.stopPropagation();
@@ -2218,30 +2261,275 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       container.append(empty('No usage samples yet; the first one lands within 10 minutes of a bot restart.'));
   }
 
-  function renderWorkers(workers) {
-    if (!changed('workers', [workers, (currentState && currentState.focus) || {}])) return;
-    const container = document.getElementById('workers');
-    container.replaceChildren();
-    document.getElementById('worker-count').textContent = String(workers.length);
-    if (!workers.length) {
-      container.append(empty('No workers registered.'));
+  // Charts over time (in place of the old Workers panel). Data: GET history?window=24h|7d
+  // (harness/dashboard_history.py). Two stacked area charts in inline SVG; the top of
+  // each stack is the total. Hover or arrow keys show all values at one time.
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const CHARTS = [
+    {id: 'chart-workers', title: 'Workers on this machine', key: 'workers',
+     note: 'Active: busy, or waits for subagents. Idle: idle, waits for the usage limit, or not used lately. Stopped agents are not counted.',
+     series: [{key: 'active', label: 'Active', color: 'var(--series-1)'}, {key: 'idle', label: 'Idle', color: 'var(--series-2)'}]},
+    {id: 'chart-items', title: 'Work items', key: 'items',
+     note: 'Counts rebuilt from the worklog events.',
+     series: [{key: 'open', label: 'Open', color: 'var(--series-1)'}, {key: 'claimed', label: 'Claimed', color: 'var(--series-2)'},
+              {key: 'blocked', label: 'Blocked', color: 'var(--series-3)'}]}
+  ];
+  const WINDOW_KEY = 'worklog-chart-window';
+  const trendsPanel = document.getElementById('trends');
+  let chartWindow = (() => { try { return localStorage.getItem(WINDOW_KEY) || '24h'; } catch (err) { return '24h'; } })();
+  let chartData = null;
+  let chartError = '';
+  let chartBusy = false;
+
+  function svg(tag, attrs) {
+    const element = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs || {}).forEach(([k, v]) => element.setAttribute(k, String(v)));
+    return element;
+  }
+
+  // A whole-number tick step that gives about 4 grid lines.
+  function tickStepFor(value) {
+    const rough = Math.max(1, value / 4);
+    const base = Math.pow(10, Math.floor(Math.log10(rough)));
+    for (const m of [1, 2, 5, 10]) if (m * base >= rough) return m * base;
+    return 10 * base;
+  }
+
+  function tickLabel(seconds, week) {
+    const date = new Date(seconds * 1000);
+    if (week) return date.toLocaleDateString(undefined, {weekday: 'short', day: 'numeric'});
+    return date.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'});
+  }
+
+  function swatch(color, cls) {
+    const span = node('span', 'swatch' + (cls ? ' ' + cls : ''));
+    span.style.color = color;
+    return span;
+  }
+
+  // The stack: for each series, [bottom, top] at each point; null where there is no sample.
+  function stackOf(def, data) {
+    const block = data[def.key] || {};
+    const n = data.times.length;
+    const tops = new Array(n).fill(0);
+    return def.series.map(s => {
+      const values = Array.isArray(block[s.key]) ? block[s.key] : [];
+      const band = [];
+      for (let i = 0; i < n; i++) {
+        const v = values[i];
+        if (typeof v !== 'number' || tops[i] === null) { band.push(null); tops[i] = null; continue; }
+        band.push([tops[i], tops[i] + v]);
+        tops[i] += v;
+      }
+      return {def: s, values: values, band: band};
+    });
+  }
+
+  function drawChart(def, data) {
+    const fig = document.getElementById(def.id);
+    fig.replaceChildren();
+    fig.append(node('h3', '', def.title));
+    if (!data) {
+      fig.append(empty(chartError || 'Loading…'));
       return;
     }
-    workers.forEach(worker => {
-      const item = node('div', 'worker');
-      item.append(node('div', 'worker-name', worker.name));
-      item.append(node('div', 'item-meta', (worker.machine || 'Unknown machine') + ' · Seen ' + formatTime(worker.seen)));
-      if (worker.desc) item.append(node('p', 'worker-desc', worker.desc));
-      const focus = ((currentState && currentState.focus) || {})[worker.name];
-      if (focus) item.append(node('p', 'worker-desc', '🎯 focus on #' + focus.task + ' for ' + focus.by +
-        ' until ' + clock(focus.until)));
-      if (worker.topics && worker.topics.length) {
-        const tags = node('div', 'tags');
-        worker.topics.forEach(topic => tags.append(node('span', 'tag', topic)));
-        item.append(tags);
-      }
-      container.append(item);
+    const times = data.times;
+    const n = times.length;
+    const stack = stackOf(def, data);
+    const totals = times.map((_, i) => stack.every(s => s.band[i]) ? stack[stack.length - 1].band[i][1] : null);
+    let last = -1;
+    for (let i = n - 1; i >= 0; i--) if (totals[i] !== null) { last = i; break; }
+    const legend = node('div', 'chart-legend');
+    stack.forEach(s => {
+      const key = node('span', 'key');
+      key.append(swatch(s.def.color), document.createTextNode(s.def.label + ' '), node('span', 'val', last >= 0 ? s.values[last] : '—'));
+      legend.append(key);
     });
+    const totalKey = node('span', 'key total');
+    totalKey.append(swatch('var(--text)'), document.createTextNode('Total '), node('span', 'val', last >= 0 ? totals[last] : '—'));
+    legend.append(totalKey);
+    fig.append(legend);
+    if (last < 0) {
+      fig.append(empty('No data for this time window.'));
+      return;
+    }
+
+    const W = Math.max(260, fig.clientWidth - 24), H = 190;
+    const pad = {l: 30, r: 54, t: 10, b: 22};
+    const t0 = times[0], t1 = times[n - 1];
+    const yStep = tickStepFor(Math.max(1, ...totals.filter(v => v !== null)));
+    const ymax = Math.max(yStep, Math.ceil(Math.max(1, ...totals.filter(v => v !== null)) / yStep) * yStep);
+    const x = t => pad.l + (t1 > t0 ? (t - t0) / (t1 - t0) : 1) * (W - pad.l - pad.r);
+    const y = v => H - pad.b - v / ymax * (H - pad.t - pad.b);
+    const chart = svg('svg', {viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, tabindex: 0, role: 'img'});
+    chart.setAttribute('aria-label', def.title + ', last ' + (data.window === '7d' ? '7 days' : '24 hours') + '. Now: ' +
+      stack.map(s => s.def.label + ' ' + s.values[last]).join(', ') + ', total ' + totals[last] + '. Arrow keys show each time.');
+
+    // Recessive grid: hairlines, solid.
+    for (let v = 0; v <= ymax; v += yStep) {
+      chart.append(svg('line', {x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v), stroke: 'var(--grid)', 'stroke-width': 1}));
+      const label = svg('text', {x: pad.l - 6, y: y(v) + 3, 'text-anchor': 'end'});
+      label.textContent = String(v);
+      chart.append(label);
+    }
+    const week = data.window === '7d';
+    const tickStep = week ? 86400 : 6 * 3600;
+    const offset = new Date().getTimezoneOffset() * 60;  // ticks at local midnight / 6 h steps
+    for (let t = Math.ceil((t0 - offset) / tickStep) * tickStep + offset; t <= t1; t += tickStep) {
+      const label = svg('text', {x: x(t), y: H - 6, 'text-anchor': 'middle'});
+      label.textContent = tickLabel(t, week);
+      chart.append(label);
+      chart.append(svg('line', {x1: x(t), x2: x(t), y1: H - pad.b, y2: H - pad.b + 4, stroke: 'var(--grid)', 'stroke-width': 1}));
+    }
+
+    // Runs of points with data (a gap breaks the areas and lines).
+    const runs = [];
+    let run = null;
+    for (let i = 0; i < n; i++) {
+      if (totals[i] === null) { run = null; continue; }
+      if (!run) { run = []; runs.push(run); }
+      run.push(i);
+    }
+    stack.forEach(s => {
+      runs.forEach(r => {
+        const top = r.map(i => x(times[i]).toFixed(1) + ',' + y(s.band[i][1]).toFixed(1));
+        const bottom = r.slice().reverse().map(i => x(times[i]).toFixed(1) + ',' + y(s.band[i][0]).toFixed(1));
+        chart.append(svg('path', {d: 'M' + top.join('L') + 'L' + bottom.join('L') + 'Z', fill: s.def.color, 'fill-opacity': 0.28, stroke: 'none'}));
+      });
+    });
+    stack.forEach(s => {
+      runs.forEach(r => {
+        const top = r.map(i => x(times[i]).toFixed(1) + ',' + y(s.band[i][1]).toFixed(1));
+        chart.append(svg('path', {d: 'M' + top.join('L'), fill: 'none', stroke: s.def.color, 'stroke-width': 2,
+          'stroke-linejoin': 'round', 'stroke-linecap': 'round'}));
+      });
+    });
+    // The total: the top of the stack, a dotted line in the text color and a label at the end.
+    runs.forEach(r => {
+      chart.append(svg('path', {d: 'M' + r.map(i => x(times[i]).toFixed(1) + ',' + y(totals[i]).toFixed(1)).join('L'),
+        fill: 'none', stroke: 'var(--text)', 'stroke-width': 1, 'stroke-dasharray': '1 3', 'stroke-linecap': 'round'}));
+    });
+    chart.append(svg('circle', {cx: x(times[last]), cy: y(totals[last]), r: 4, fill: 'var(--text)', stroke: '#121926', 'stroke-width': 2}));
+    const endLabel = svg('text', {x: x(times[last]) + 8, y: y(totals[last]) + 4, class: 'end-label'});
+    endLabel.textContent = 'Total ' + totals[last];
+    chart.append(endLabel);
+
+    // Hover and keys: a crosshair and one readout with every series at that time.
+    const cross = svg('line', {y1: pad.t, y2: H - pad.b, stroke: 'var(--muted)', 'stroke-width': 1, visibility: 'hidden'});
+    chart.append(cross);
+    const hit = svg('rect', {x: pad.l, y: 0, width: Math.max(1, W - pad.l - pad.r), height: H - pad.b, fill: 'transparent'});
+    chart.append(hit);
+    const tip = node('div', 'chart-tip');
+    tip.hidden = true;
+    let index = last;
+    function show(i) {
+      index = Math.max(0, Math.min(n - 1, i));
+      const px = x(times[index]);
+      cross.setAttribute('x1', px);
+      cross.setAttribute('x2', px);
+      cross.setAttribute('visibility', 'visible');
+      tip.replaceChildren(node('div', 'tip-time', formatTime(times[index])));
+      const row = (color, label, value, cls) => {
+        const line = node('div', 'tip-row');
+        line.append(swatch(color, cls), node('span', 'val', value === null || value === undefined ? '—' : value), document.createTextNode(label));
+        tip.append(line);
+      };
+      row('var(--text)', 'Total', totals[index]);
+      stack.slice().reverse().forEach(s => row(s.def.color, s.def.label, totals[index] === null ? null : s.values[index]));
+      tip.hidden = false;
+      const scale = chart.getBoundingClientRect().width / W || 1;
+      const left = 12 + px * scale;
+      tip.style.top = '64px';
+      tip.style.left = (left + 140 > fig.clientWidth ? left - 140 : left + 10) + 'px';
+    }
+    function hide() { cross.setAttribute('visibility', 'hidden'); tip.hidden = true; }
+    chart.addEventListener('pointermove', event => {
+      const box = chart.getBoundingClientRect();
+      const px = (event.clientX - box.left) * W / box.width;
+      let best = 0;
+      for (let i = 1; i < n; i++) if (Math.abs(x(times[i]) - px) < Math.abs(x(times[best]) - px)) best = i;
+      show(best);
+    });
+    chart.addEventListener('pointerleave', hide);
+    chart.addEventListener('blur', hide);
+    chart.addEventListener('focus', () => show(index));
+    chart.addEventListener('keydown', event => {
+      const move = {ArrowLeft: -1, ArrowRight: 1, Home: -n, End: n}[event.key];
+      if (move === undefined) return;
+      event.preventDefault();
+      show(index + move);
+    });
+    fig.append(chart, tip);
+
+    // The same data as a table (one row each hour, or each 6 h in the 7-day window).
+    const table = node('details', 'chart-table');
+    table.append(node('summary', '', 'Table'));
+    const grid = node('table');
+    const head = node('tr');
+    ['Time', 'Total', ...def.series.map(s => s.label)].forEach(text => head.append(node('th', '', text)));
+    grid.append(head);
+    const every = Math.max(1, Math.round((week ? 6 * 3600 : 3600) / (data.step || 300)));
+    for (let i = n - 1; i >= 0; i -= every) {
+      const tr = node('tr');
+      [formatTime(times[i]), totals[i], ...stack.map(s => totals[i] === null ? null : s.values[i])]
+        .forEach(v => tr.append(node('td', '', v === null ? '—' : v)));
+      grid.append(tr);
+    }
+    table.append(grid);
+    const note = node('p', '', def.note);
+    table.append(note);
+    fig.append(table);
+  }
+
+  function drawCharts() {
+    if (!trendsPanel.open) return;
+    CHARTS.forEach(def => drawChart(def, chartData));
+  }
+
+  async function loadHistory() {
+    if (chartBusy || !trendsPanel.open) return;
+    chartBusy = true;
+    try {
+      const query = new URLSearchParams(window.location.search);
+      query.set('window', chartWindow);
+      const response = await fetch('history?' + query.toString(), {headers: {'Accept': 'application/json'}});
+      if (response.status === 404) throw new Error('this server has no history (open the dashboard server page, port 8100)');
+      if (!response.ok) throw new Error('history request returned HTTP ' + response.status);
+      chartData = await readJson(response);
+      chartError = '';
+    } catch (error) {
+      chartData = null;
+      chartError = 'No charts: ' + (error instanceof Error ? error.message : String(error));
+    } finally {
+      chartBusy = false;
+    }
+    drawCharts();
+  }
+
+  function initCharts() {
+    const buttons = Array.from(document.querySelectorAll('#window-toggle button'));
+    const mark = () => buttons.forEach(b => b.setAttribute('aria-pressed', b.dataset.window === chartWindow ? 'true' : 'false'));
+    if (!buttons.some(b => b.dataset.window === chartWindow)) chartWindow = '24h';
+    mark();
+    buttons.forEach(b => b.addEventListener('click', event => {
+      event.preventDefault();  // a button in the summary: do not also toggle the panel
+      event.stopPropagation();
+      chartWindow = b.dataset.window;
+      try { localStorage.setItem(WINDOW_KEY, chartWindow); } catch (err) { /* private mode */ }
+      mark();
+      if (!trendsPanel.open) trendsPanel.open = true;
+      chartData = null;
+      drawCharts();
+      void loadHistory();
+    }));
+    remember(trendsPanel, 'trends', true, open => { if (open) { drawCharts(); void loadHistory(); } });
+    let width = 0;
+    if (window.ResizeObserver) new ResizeObserver(entries => {
+      const w = Math.round(entries[0].contentRect.width);
+      if (w !== width) { width = w; drawCharts(); }
+    }).observe(trendsPanel);
+    void loadHistory();
+    window.setInterval(() => { if (!document.hidden) void loadHistory(); }, 60000);
   }
 
   function renderLeases(leases) {
@@ -2291,7 +2579,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderTasks();
       renderPreview();
       renderUsage(data.usage || null);
-      renderWorkers(Array.isArray(data.workers) ? data.workers : []);
       renderLeases(Array.isArray(data.leases) ? data.leases : []);
       renderHistory(Array.isArray(data.history) ? data.history : []);
       renderTopicList(data);
@@ -2448,6 +2735,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   loadDrafts();
   initPanels();
   initNewForm();
+  initCharts();
   window.setInterval(saveDrafts, DRAFT_EVERY);
   window.addEventListener('beforeunload', saveDrafts);
   search.addEventListener('input', () => keepView(renderTasks));
