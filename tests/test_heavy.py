@@ -416,12 +416,18 @@ class PriorityTests(unittest.TestCase):
                   mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1"})):
             p.start()
             self.addCleanup(p.stop)
+        self.other = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(self.other.wait)
+        self.addCleanup(self.other.kill)
 
     def prod_waits(self, blocked="slot", age=10.0):
-        # a live pid (this test's) so waiting() keeps the file
-        heavy._say_wait({"pid": os.getpid(), "who": "worker", "name": "phone build", "prio": "prod",
-                         "blocked": blocked, "waits_since": time.time() - age, "since": time.time() - age},
-                        "gpu", "all 1 gpu slots are in use")
+        # another live pid (a sleep child) so waiting() keeps the file and ahead() does not skip it as our own
+        heavy._say_wait({"pid": self.other.pid, "who": "worker", "name": "phone build", "prio": "prod",
+                         "blocked": blocked, "waits_since": time.time() - age if blocked == "slot" else None,
+                         "since": time.time() - age}, "gpu", "all 1 gpu slots are in use")
+
+    def prod_done(self):
+        heavy._say_wait({"pid": self.other.pid}, "gpu", None)
 
     def test_prio_from_env_and_default(self):
         self.assertEqual(heavy.prio_name(None), "normal")
@@ -431,10 +437,20 @@ class PriorityTests(unittest.TestCase):
 
     def test_lower_prio_waits_behind_a_waiting_prod_job(self):
         self.prod_waits()
-        self.assertIn("prod job waits", heavy.ahead("gpu", "normal", pid=1))
-        self.assertIn("prod job waits", heavy.ahead("gpu", "low", pid=1))
-        self.assertIsNone(heavy.ahead("gpu", "prod", pid=1))
-        self.assertIsNone(heavy.ahead("default", "low", pid=1))  # another class
+        self.assertIn("prod job waits", heavy.ahead("gpu", "normal", pid=os.getpid()))
+        self.assertIn("prod job waits", heavy.ahead("gpu", "low", pid=os.getpid()))
+        self.assertIsNone(heavy.ahead("gpu", "prod", pid=os.getpid()))
+        self.assertIsNone(heavy.ahead("default", "low", pid=os.getpid()))  # another class
+
+    def test_only_the_newest_non_prod_holder_yields(self):
+        with mock.patch.object(config, "HEAVY_SLOTS", "gpu=2"):
+            old = heavy.take_slot("gpu", {"pid": 11, "prio": "normal", "since": time.time() - 100})
+            new = heavy.take_slot("gpu", {"pid": 12, "prio": "normal", "since": time.time() - 10})
+            self.addCleanup(old.release)
+            self.addCleanup(new.release)
+            self.prod_waits(age=10.0)
+            self.assertIsNone(heavy.yield_to("gpu", "normal", pid=11))
+            self.assertIsNotNone(heavy.yield_to("gpu", "normal", pid=12))
 
     def test_yield_only_to_prod_waiting_long_enough_for_a_slot(self):
         self.prod_waits(age=0.0)
@@ -443,6 +459,8 @@ class PriorityTests(unittest.TestCase):
         self.assertEqual(heavy.yield_to("gpu", "normal")["name"], "phone build")
         self.assertIsNone(heavy.yield_to("gpu", "prod"))  # prod never yields
         self.prod_waits(blocked=None, age=10.0)  # waits for the health gate, not for this job's slot
+        self.assertIsNone(heavy.yield_to("gpu", "low"))
+        self.prod_waits(blocked="gpu-mem", age=10.0)  # GPU memory: stopping this job may not help; no yield
         self.assertIsNone(heavy.yield_to("gpu", "low"))
         with mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0"}):
             self.prod_waits(age=10.0)
@@ -496,16 +514,26 @@ class PriorityTests(unittest.TestCase):
 
         def stop_unit(unit):
             stops.append(unit)
-            if len(started) == 1:  # the yield stops the job; the prod job then takes the slot and ends
+            if len(started) == 1:  # the yield stops the job
                 procs[0].rc = -15
-                heavy._say_wait({"pid": os.getpid()}, "gpu", None)
+
+        sleeps = [0]
+        real_sleep = time.sleep
+
+        def sleep(sec):  # the low job waits again behind the prod job; the prod job ends after a few polls
+            sleeps[0] += 1
+            if len(started) == 1 and sleeps[0] >= 3:
+                self.prod_done()
+            real_sleep(min(sec, 0.01))
 
         with mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit", stop_unit), \
+                mock.patch.object(heavy.time, "sleep", sleep), mock.patch.object(heavy, "_unit_gone"), \
                 mock.patch.object(heavy, "_usage", return_value={}), mock.patch.object(heavy, "_ctr_usage"), \
                 mock.patch("sys.stderr") as err:
             rc = heavy.run("gpu", ["true"], "1G", "0", None, max_wait=30, force=False, prio="low")
         self.assertEqual(rc, 0)
         self.assertEqual(len(started), 2)  # ran again after the yield
+        self.assertGreaterEqual(sleeps[0], 3)  # ... only after the prod job stopped waiting
         rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
         self.assertEqual((rec["yielded"], rec["prio"]), (1, "low"))
         self.assertIn("yielding the gpu slot", "".join(c.args[0] for c in err.write.call_args_list))

@@ -49,8 +49,9 @@ Every agent on the machine shares it, so jobs stop colliding:
 
 - Priority (--prio, or HEAVY_PRIO; placeframe #786): prod > normal (default) > low. A job does not start while a
   job of a higher priority waits for the same class. Yield: a running job that is not prod is stopped when a prod
-  job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot or GPU memory of its class; it waits again and then
-  runs its command again from the start (the log line has "yielded": n). A build hold that waits for its gpu slots
+  job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot of its class (only the newest non-prod job of the
+  class yields); it waits again (max_wait again) and then runs its command again from the start (the log line has
+  "yielded": n). A signal while it waits again stops heavy, as usual. A build hold that waits for its gpu slots
   (placeframe reconstruct_ram.HeavyHold) writes a prod wait file too.
 - GPU memory (class gpu): a job starts only if the GPU has --gpu-mem (GiB, default HEAVY_GPU_MEM_GIB 4.5) plus
   HEAVY_GPU_MARGIN_GIB (default 1) free now (nvidia-smi). So the gpu class can have more than 1 slot on a big card.
@@ -354,17 +355,21 @@ def ahead(cls: str, prio: str, pid: int | None = None) -> str | None:
     return None
 
 
-def yield_to(cls: str, prio: str) -> dict | None:
-    """The prod job that a running job of prio must yield to: it waits for a slot or GPU memory of cls for
-    HEAVY_YIELD_S or longer (None: no yield). prod jobs never yield."""
+def yield_to(cls: str, prio: str, pid: int | None = None) -> dict | None:
+    """The prod job that a running job of prio must yield to: it has waited for a slot of cls (not for memory or
+    the gate) for HEAVY_YIELD_S or longer (None: no yield). prod jobs never yield. Only the newest running non-prod
+    job of the class yields (one slot for one waiter; the next one yields at a later check if still needed)."""
     after = float(os.environ.get("HEAVY_YIELD_S", "60") or 0)
     if prio == "prod" or after <= 0:
         return None
     now = time.time()
     for w in waiting():
-        if (w.get("class") == cls and w.get("prio") == "prod" and w.get("blocked") in ("slot", "gpu-mem")
-                and now - float(w.get("waits_since") or w.get("since") or now) >= after):
-            return w
+        if (w.get("class") == cls and w.get("prio") == "prod" and w.get("blocked") == "slot"
+                and now - float(w.get("waits_since") or now) >= after):
+            others = [h for h in holders(cls) if h.get("prio") in ("low", "normal")]
+            newest = max(others, key=lambda h: (PRIOS[h["prio"]] * -1, h.get("since") or 0), default=None)
+            if pid is None or newest is None or newest.get("pid") == pid:
+                return w
     return None
 
 
@@ -668,10 +673,24 @@ def gradle_cmd(cmd: list[str], env: dict) -> list[str]:
     return cmd
 
 
+def _unit_gone(unit: str, timeout: float = 30.0) -> None:
+    """Wait until systemd has unloaded a scope (a re-run after a yield uses the same unit name)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            state = subprocess.run(["systemctl", "--user", "show", "-p", "LoadState", "--value", f"{unit}.scope"],
+                                   capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        if state in ("", "not-found"):
+            return
+        time.sleep(0.5)
+
+
 def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, prio: str,
                gpu_mem: float | None) -> "Slot | None":
     """Wait for the gate, the room, a higher-priority waiter, GPU memory and a slot; None after max_wait."""
-    started_wait, said = time.time(), ""
+    started_wait, said, slot_since = time.time(), "", None
     while True:
         blocked = None
         why = None if force else gate()
@@ -694,7 +713,8 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         if why.split(";")[0] != said.split(";")[0]:  # not again for each change of the free memory
             print(f"heavy: waiting: {why}", file=sys.stderr, flush=True)
         said = why
-        _say_wait({**info, "blocked": blocked, "waits_since": started_wait}, cls, why)
+        slot_since = (slot_since or time.time()) if blocked == "slot" else None  # yield_to counts only slot waits
+        _say_wait({**info, "blocked": blocked, "waits_since": slot_since}, cls, why)
         if time.time() - started_wait > max_wait:
             _say_wait(info, cls, None)
             return None
@@ -736,15 +756,16 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     t_start, waited, yields = time.time(), 0.0, 0
     while True:
         w0 = time.time()
-        slot = _wait_slot(cls, info, mem, max_wait - waited, force, prio, gpu_mem)
+        slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem)  # each wait (also after a yield): max_wait
         waited += time.time() - w0
         if slot is None:
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
             return 75
+        if yields:
+            _unit_gone(unit)  # the scope of the run before must be unloaded, else systemd-run refuses the name
         proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit,
                                  *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, stop)
+        old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
         yielded = None
         try:
             t0 = time.monotonic()
@@ -757,7 +778,10 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                     now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
                     use = {k: max(v, use.get(k, 0)) for k, v in now.items()} or use
                     _ctr_usage(unit, ctrs)
-                    yielded = yield_to(cls, prio)
+                    yielded = yield_to(cls, prio, info["pid"])
+                    if yielded and proc.poll() is not None:  # it ended meanwhile: keep its exit code, no re-run
+                        rc, yielded = proc.poll(), None
+                        break
                     if yielded:
                         print(f"heavy: yielding the {cls} slot to the prod job {yielded.get('who')} "
                               f"({yielded.get('name') or yielded.get('cmd', '')[:60]}); this job runs again later",
@@ -769,8 +793,11 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                 proc.wait()
                 rc = proc.returncode
             else:
+                rc = proc.poll()
                 _stop_unit(unit)  # what the job left running in its scope or in labelled containers
             slot.release()
+            for sig, h in old_handlers.items():  # a signal while it waits again stops heavy, as before the run
+                signal.signal(sig, h)
         if not yielded:
             break
         yields += 1
