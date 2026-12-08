@@ -857,6 +857,8 @@ class TwoBotTests(TwoBotBase):
         (bot, worker, sender, text) = self.delivered[-1]
         self.assertEqual((bot, worker, sender), (2, "bob@m2", "harness"))
         self.assertIn("#1 Long build (held by bob@m2/sub-1", text)
+        # #849: the new subagent claims again first, so a live agent with the same name makes wl warn it.
+        self.assertIn("`wl claim <id> --as <name>` first", text)
 
     async def test_after_a_restart_live_subagents_are_not_called_stopped(self):
         # #849: a subagent that claimed or checked in after the restart runs: the reminder must not name it.

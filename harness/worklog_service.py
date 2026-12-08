@@ -493,8 +493,9 @@ class WorklogService:
                 f"(no claim or check-in since the restart):\n{lines}\n"
                 "Subagents that you started after the restart are not in this list: they still run. "
                 "Before you start a new subagent, make sure that no running subagent has its name. "
-                "For each claim in the list, start a new subagent on it at once, with the same `--as` name, and tell it to "
-                "read the work item notes and continue. If you don't continue a work item, release it: "
+                "For each claim in the list, start a new subagent on it at once, with the same `--as` name. Tell it to "
+                "run `wl claim <id> --as <name>` first (wl warns if an agent with that name is live: then it stops and "
+                "tells you), then read the work item notes and continue. If you don't continue a work item, release it: "
                 '`wl release <id> --as <name>`. Run long jobs as systemd units, not inside a subagent, '
                 "so a restart does not stop them."))
 
