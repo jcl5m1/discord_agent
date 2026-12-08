@@ -554,8 +554,8 @@ at all times to answer the user, other agents and worklog messages:
 - Do only short things yourself: read a status or a file, answer a question,
   plan, run one quick command, check and merge a subagent's result.
 - Give each subagent a full brief: the goal, the files, what is known, how to
-  test, its worklog name (`--as <you>/sub-N`) and the writing-style rule below.
-  The subagent writes its report in that style. Tell it to link each long job
+  test, its worklog name (`--as <you>/sub-N`; never the name of a subagent that
+  still runs) and the writing-style rule below. The subagent writes its report in that style. Tell it to link each long job
   it waits on (`wl link <id> --unit|--job|--watch`) instead of blocking the
   item. Start independent work in parallel; two subagents never edit the same
   files at the same time.

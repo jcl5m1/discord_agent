@@ -849,6 +849,7 @@ class TwoBotTests(TwoBotBase):
         await self.b.run(["add", "Other"], "bob@m2")
         await self.b.run(["claim", "2"], "bob@m2")  # the agent's own claim: not listed
         await asyncio.sleep(0.3)
+        self.b.started_at = self.a.started_at = time.time() + 1  # the restart came after the claims
         self.assertEqual({w: [t.num for t in ts] for w, ts in self.b.orphaned_subagents().items()},
                          {"bob@m2": [1]})
         self.assertEqual(self.a.orphaned_subagents(), {})  # bob runs on bot b
@@ -856,6 +857,59 @@ class TwoBotTests(TwoBotBase):
         (bot, worker, sender, text) = self.delivered[-1]
         self.assertEqual((bot, worker, sender), (2, "bob@m2", "harness"))
         self.assertIn("#1 Long build (held by bob@m2/sub-1", text)
+
+    async def test_after_a_restart_live_subagents_are_not_called_stopped(self):
+        # #849: a subagent that claimed or checked in after the restart runs: the reminder must not name it.
+        await self.b.run(["add", "Old build"], "bob@m2")
+        await self.b.run(["add", "New build"], "bob@m2")
+        await self.b.run(["add", "Checked in"], "bob@m2")
+        await self.b.run(["claim", "1"], "bob@m2/sub-1")
+        await self.b.run(["claim", "3"], "bob@m2/sub-3")
+        await asyncio.sleep(0.3)
+        restart = time.time()
+        await asyncio.sleep(0.05)
+        await self.b.run(["claim", "2"], "bob@m2/sub-2")  # started after the restart
+        await self.b.run(["checkin", "3", "still running"], "bob@m2/sub-3")  # survived: it checked in
+        await asyncio.sleep(0.3)
+        with mock.patch.object(self.b, "started_at", restart):
+            self.assertEqual({w: [t.num for t in ts] for w, ts in self.b.orphaned_subagents().items()},
+                             {"bob@m2": [1]})
+            await self.b._after_restart(delay=0)
+        text = self.delivered[-1][3]
+        self.assertIn("#1 Old build", text)
+        self.assertNotIn("#2 New build", text)
+        self.assertNotIn("#3 Checked in", text)
+        self.assertIn("still run", text)
+
+    async def test_after_a_restart_no_reminder_when_every_subagent_is_live(self):
+        await self.b.run(["add", "New build"], "bob@m2")
+        await self.b.run(["claim", "1"], "bob@m2/sub-1")  # after this process started
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.b.orphaned_subagents(), {})
+        n = len(self.delivered)
+        await self.b._after_restart(delay=0)
+        self.assertEqual(len(self.delivered), n)
+
+    async def test_claim_warns_when_a_live_agent_has_the_same_name(self):
+        # #849: a second subagent with the same --as name claims the item of a live one: warn it.
+        await self.b.run(["add", "Build"], "bob@m2")
+        ok, text = await self.b.run(["claim", "1"], "bob@m2/sub-1")
+        self.assertTrue(ok, text)
+        self.assertNotIn("warning", text)
+        await asyncio.sleep(0.3)
+        ok, text = await self.b.run(["claim", "1"], "bob@m2/sub-1")
+        self.assertTrue(ok, text)
+        self.assertIn("warning: bob@m2/sub-1 already holds #1", text)
+        self.assertIn("probably live", text)
+        await asyncio.sleep(0.3)
+        # The holder's last check-in is older than the restart (the restart stopped it): no warning.
+        with mock.patch.object(self.b, "started_at", time.time() + 1):
+            ok, text = await self.b.run(["claim", "1"], "bob@m2/sub-1")
+        self.assertTrue(ok, text)
+        self.assertNotIn("warning", text)
+        # Another name, or the agent itself: no warning (the claim rules handle those).
+        self.assertEqual(self.b.live_name_warning("bob@m2/sub-2", 1), "")
+        self.assertEqual(self.b.live_name_warning("bob@m2", 1), "")
 
     async def test_late_event_triggers_replay(self):
         now = time.time()

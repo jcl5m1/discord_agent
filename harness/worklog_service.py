@@ -133,6 +133,9 @@ class WorklogService:
         self.channel: discord.TextChannel | None = None
         self.ready = asyncio.Event()
         self.live_from = 0  # side effects only for events newer than the startup sync
+        # When this harness process started. A claim or check-in after this time comes from a process that runs
+        # now: the restart did not stop it (#849).
+        self.started_at = time.time()
         self._db = self._open_db()
         self._post_lock = asyncio.Lock()
         self._wakes: dict[str, deque] = {}
@@ -452,15 +455,31 @@ class WorklogService:
         return {w.session: name for name, w in self.state.workers.items() if w.session}
 
     def orphaned_subagents(self) -> dict[str, list]:
-        """For each agent of this bot, the tasks its subagents (`<agent>/sub-N`) still hold. At startup these
-        subagents are gone: they ran inside the agent's process, which the restart stopped."""
+        """For each agent of this bot, the tasks that its subagents (`<agent>/sub-N`) still hold and that the
+        restart stopped. The subagents ran inside the agent's process, which the restart stopped. But a subagent
+        that claimed or checked in after this process started is live: the agent started it after the restart
+        (#849). Such a task is not in the list."""
         mine = self.my_workers()
         out: dict[str, list] = {}
         for task in sorted(self.state.tasks.values(), key=lambda t: t.num):
             parent = task.owner.split("/")[0]
-            if task.status == "claimed" and "/" in task.owner and parent in mine:
+            if (task.status == "claimed" and "/" in task.owner and parent in mine
+                    and task.checkin_at < self.started_at):
                 out.setdefault(parent, []).append(task)
         return out
+
+    def live_name_warning(self, owner: str, num: int) -> str:
+        """A warning for a claim of #num by `owner` when `owner` already holds #num and claimed or checked in
+        after this harness process started: then an agent with this name is live, and a second agent with the
+        same name does the same work again (#849). Empty if there is no such holder."""
+        task = self.state.tasks.get(num)
+        if (task is None or task.status != "claimed" or task.owner != owner or "/" not in owner
+                or task.checkin_at < self.started_at):
+            return ""
+        return (f"\n  warning: {owner} already holds #{num} (claimed {fmt_time(task.claimed_at)}, last check-in "
+                f"{fmt_time(task.checkin_at)}, after the last harness restart), so an agent with this name is "
+                "probably live. If you are a new agent with this name, stop and tell your parent agent: two agents "
+                "with one name do the same work twice.")
 
     async def _after_restart(self, delay: float = 45) -> None:
         # After the resume turns have started, so the message goes into them where there is one.
@@ -470,9 +489,11 @@ class WorklogService:
                               for t in tasks)
             log.info("worklog: telling %s about %d subagent claims cut off by the restart", worker, len(tasks))
             await self.deliver(worker, "harness", (
-                "The harness restarted, and that stopped your background subagents. "
-                f"They still hold these claims:\n{lines}\n"
-                "For each one, start a new subagent on it at once, with the same `--as` name, and tell it to "
+                "The harness restarted, and that stopped the background subagents that held these claims "
+                f"(no claim or check-in since the restart):\n{lines}\n"
+                "Subagents that you started after the restart are not in this list: they still run. "
+                "Before you start a new subagent, make sure that no running subagent has its name. "
+                "For each claim in the list, start a new subagent on it at once, with the same `--as` name, and tell it to "
                 "read the work item notes and continue. If you don't continue a work item, release it: "
                 '`wl release <id> --as <name>`. Run long jobs as systemd units, not inside a subagent, '
                 "so a restart does not stop them."))
@@ -1166,11 +1187,12 @@ class WorklogService:
         if ev["op"] == "update":
             # Like `/update all:True`: every bot (this one too: ingest runs it) updates.
             log.warning("wl update by %s (force=%s)", ev["by"], ev["force"])
+        live = self.live_name_warning(ev["by"], ev["task"]) if ev["op"] == "claim" else ""
         ok, outcome = await self.post(ev)
         if ok and note:
             outcome += note
         if ok and ev["op"] == "claim":
-            outcome += self._overlaps(ev["task"])
+            outcome += live + self._overlaps(ev["task"])
         if ok and ev["op"] == "update":
             reqs = [r for r, u in self.state.updates.items()
                     if u["by"] == ev["by"] and u["machine"] == self.machine]
