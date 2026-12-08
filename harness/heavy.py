@@ -410,7 +410,7 @@ def ahead(cls: str, prio: str, pid: int | None = None) -> str | None:
     """Why a job of prio must not start: a job of a higher priority waits for the same class (None: none)."""
     for w in waiting():
         if w.get("class") == cls and w.get("pid") != pid and _rank(w) > PRIOS[prio]:
-            return f"a {w.get('prio')} job waits for the {cls} class first: {w.get('who')} ({w.get('name') or w.get('cmd', '')[:60]})"
+            return f"a {w.get('prio') or 'normal'} job waits for the {cls} class first: {w.get('who')} ({w.get('name') or w.get('cmd', '')[:60]})"
     return None
 
 
