@@ -350,6 +350,9 @@ class Worklog:
         if ev.get("owner"):
             task = self.tasks[num]
             task.owner, task.status, task.checkin_at, task.claimed_at = str(ev["owner"]), "claimed", t, t
+        if ev.get("for"):  # --owner of a busy agent: the item stays open (run_command, #1213)
+            return True, (f"added #{num} {self.tasks[num].title} (open, not claimed for {ev['for']}: "
+                          "it holds a claim; it claims this item when it starts)")
         return True, f"added #{num} {self.tasks[num].title}"
 
     def _op_claim(self, by, t, ev):
@@ -1042,6 +1045,7 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl list [--all] | show N | log [-n 30] | workers [--all] (the worklog names of agents and subagents)
   wl add "title" [--desc ..] [--topic ..] [--files a.py,b.py] [--prio 1-3] [--after 42,43]
                                     [--until YYYY-MM-DD[THH:MM]]  (not ready before that time, UTC)
+                                    [--owner AGENT]  (claimed for AGENT only if it holds no claim; else open)
   wl defer N --until YYYY-MM-DD[THH:MM] | --clear   N is not ready before that time (UTC)
   wl next                           the best open work item in your topics
   wl topics [a,b,c]                 show or set the extra topics you take work in (with their subtopics)
@@ -1131,6 +1135,18 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
         # The wire events keep the old field names ("area", "areas"), so older bots apply them too.
         ev = {"op": "add", "by": who, "title": a.title, "desc": a.desc, "area": a.topic,
               "files": a.files, "prio": a.prio, "owner": a.owner, "after": _nums(a.after)}
+        owner = a.owner.strip()
+        held = [t.num for t in state.owned_by(owner)] if owner and owner != who else []
+        if held:
+            # #1213: another agent's --owner made claims for a busy agent (7 issue reports for a worker that
+            # worked on one other item); the claims got no progress until the idle monitor released them.
+            # A claim for someone else is made only when that agent holds no claim; else the item stays
+            # open for it (the desc says so) and it, or another agent of the topic, claims it at the start.
+            nums = ", ".join(f"#{n}" for n in held)
+            ev.update(owner="", **{"for": owner})
+            ev["desc"] = (a.desc + "\n\n" if a.desc else "") + (
+                f"For {owner}. Not claimed for it: it held {nums} when this item was added. "
+                "Claim this item only when you start it.")
         if a.until:
             ev["until"] = parse_until(a.until)
         return "", ev, []

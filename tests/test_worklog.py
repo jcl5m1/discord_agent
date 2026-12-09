@@ -526,6 +526,39 @@ class LeaseAndMessageTests(unittest.TestCase):
         self.assertEqual(run_command(log.state, "inbox", "a", set())[0], "(no unread messages)")
 
 
+class OwnerOnAddTests(unittest.TestCase):
+    """#1213: `wl add --owner X` by another agent claims for X only when X holds no claim."""
+
+    def setUp(self):
+        self.log = Log()
+
+    def test_add_for_a_free_agent_claims_for_it(self):
+        ok, text = self.log.wl(0, "issues", 'add "report 1" --owner w3')
+        self.assertTrue(ok, text)
+        self.assertEqual((self.log.state.tasks[1].status, self.log.state.tasks[1].owner), ("claimed", "w3"))
+
+    def test_add_for_a_busy_agent_leaves_the_item_open(self):
+        self.log.wl(0, "w3", 'add "stuck merge job"')
+        self.log.wl(1, "w3", "claim 1")
+        for i in range(3):
+            ok, text = self.log.wl(2 + i, "issues", f'add "report {i}" --desc "from the app" --owner w3')
+            self.assertTrue(ok, text)
+            self.assertTrue(text.startswith(f"added #{2 + i} "), text)  # issues.py takes the first #N
+            self.assertIn("not claimed for w3", text)
+        self.assertEqual([t.num for t in self.log.state.owned_by("w3")], [1])
+        task = self.log.state.tasks[2]
+        self.assertEqual((task.status, task.owner), ("open", ""))
+        self.assertTrue(task.desc.startswith("from the app\n\nFor w3."), task.desc)
+        self.assertIn("it held #1", task.desc)
+        self.assertTrue(self.log.wl(10, "w3", "claim 2")[0])
+
+    def test_own_owner_still_claims(self):
+        self.log.wl(0, "a", 'add "x"')
+        self.log.wl(1, "a", "claim 1")
+        self.log.wl(2, "a", 'add "y" --owner a')
+        self.assertEqual(self.log.state.tasks[2].owner, "a")
+
+
 class OrderTests(unittest.TestCase):
     def test_same_events_same_state_and_earlier_claim_wins(self):
         events = [(sid(T0, 1), {"op": "add", "by": "a", "title": "x"}),
