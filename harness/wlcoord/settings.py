@@ -47,8 +47,15 @@ class Settings:
     # Escalations go to this agent (the main session), at most once per item and reason per REPEAT minutes.
     escalate_to: str = os.environ.get("COORD_ESCALATE_TO", "placeframe@28palomas-rtx3090")
     repeat_min: float = _f("COORD_REPEAT_MIN", 360)
-    # Agents that get no dispatch (a person's session, a stopped bot) and dormant agents.
+    # Dormant agents (no user message for 2 days): all of them get work with COORD_WAKE_DORMANT=1; else only the agents
+    # whose name starts with one of these prefixes (user 12-09, D6: every placeframe* agent).
     wake_dormant: bool = os.environ.get("COORD_WAKE_DORMANT", "0") == "1"
+    wake_dormant_prefixes: tuple[str, ...] = tuple(
+        p for p in os.environ.get("COORD_WAKE_DORMANT_PREFIXES", "placeframe").split(",") if p)
+    # Project items only go to that project's agents: an item whose topic path starts with the key goes only to agents
+    # whose name starts with it (user 12-09, D6: non-placeframe agents get no new Placeframe work).
+    project_prefixes: tuple[str, ...] = tuple(
+        p for p in os.environ.get("COORD_PROJECT_PREFIXES", "placeframe").split(",") if p)
 
 
 SETTINGS = Settings()

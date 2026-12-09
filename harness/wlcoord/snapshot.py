@@ -32,10 +32,10 @@ class AgentView:
     busy_subs: set[str] = field(default_factory=set)  # its subagents that work now
     machine: str = ""
 
-    def eligible(self, wake_dormant: bool) -> bool:
+    def eligible(self, wake_dormant: bool, prefixes: tuple[str, ...] = ()) -> bool:
         if self.state in ("stopped", "limit"):
             return False
-        return self.state != "dormant" or wake_dormant
+        return self.state != "dormant" or wake_dormant or self.name.startswith(prefixes)
 
 
 @dataclass
@@ -165,7 +165,17 @@ def agents_from_sample(sample: dict, wl: Worklog, worker_real: dict[str, float],
     return out
 
 
-def matches(task, agent: AgentView, wl: Worklog) -> bool:
+def project_of(task, wl: Worklog, prefixes: tuple[str, ...]) -> str:
+    """The project prefix the item belongs to (its topic path starts with it), or ""."""
+    path = wl.topic_path(task.topic).lower() if task.topic else ""
+    return next((p for p in prefixes if path.startswith(p)), "")
+
+
+def matches(task, agent: AgentView, wl: Worklog, prefixes: tuple[str, ...] = ()) -> bool:
+    """The agent takes the item: its topic matches, and a project item (prefixes) goes only to that project's agents."""
+    project = project_of(task, wl, prefixes)
+    if project and not agent.name.startswith(project):
+        return False
     return topic_matches(task.topic, agent.keys, wl.topic_parents)
 
 

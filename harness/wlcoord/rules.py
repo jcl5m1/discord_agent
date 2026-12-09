@@ -320,10 +320,10 @@ def follow_up(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentV
             out.append(Action("resend", num, a["agent"], why=f"no ack in {s.ack_min[p]:.0f} min (attempt "
                                                               f"{a['attempts']})", tasks=[num]))
             continue
-        others = [g for g in eligible if g.name not in a["tried"] and matches(t, g, snap.wl)
+        others = [g for g in eligible if g.name not in a["tried"] and matches(t, g, snap.wl, s.project_prefixes)
                   and g.name not in t.passes]
         if others:
-            g = min(others, key=lambda g: len(g.busy_subs))
+            g = min(others, key=lambda g: (g.state == "dormant", len(g.busy_subs)))
             a.update(agent=g.name, at=now, attempts=1)
             a["tried"].append(g.name)
             out.append(Action("reassign", num, g.name, why=f"no ack from {a['tried'][-2]}", tasks=[num]))
@@ -371,7 +371,7 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
             continue  # in flight, or dropped as a duplicate
         if now - st.flagged.get(f"hold|{t.num}", 0) < s.repeat_min * 60:
             continue  # no agent acked it: escalated, held until the escalation repeats
-        topical = [g for g in snap.agents.values() if matches(t, g, snap.wl)]
+        topical = [g for g in snap.agents.values() if matches(t, g, snap.wl, s.project_prefixes)]
         open_to = [g for g in topical if g.name not in t.passes]
         cands = [g for g in eligible if g in open_to and g.bg_ok]
         for g in cands:
@@ -389,7 +389,10 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
         free = [g for g in cands if cap[g.name]["busy"] + cap[g.name]["in_flight"] < s.agent_cap]
         if not free or free_machine <= 0:
             continue  # back-pressure: the machine is at its subagent cap
-        g = min(free, key=lambda g: (cap[g.name]["busy"] + cap[g.name]["in_flight"], g.state != "idle", g.name))
+        # The least loaded agent; on a tie an active agent before a dormant one (D6: dormant placeframe* agents
+        # take work too).
+        g = min(free, key=lambda g: (cap[g.name]["busy"] + cap[g.name]["in_flight"], g.state == "dormant",
+                                     g.state != "idle", g.name))
         cap[g.name]["in_flight"] += 1
         for c in cands:
             want[c.name] -= 1  # given out: no more demand from this item
@@ -416,7 +419,7 @@ def decide(snap: Snapshot, st: CoordState, s: Settings, followups: bool = True) 
     followups=False (the replay over history): a dispatch waits for its ack with no resend or reassign,
     because the history cannot answer a dispatch that was never sent."""
     st.prune(snap.now)
-    eligible = [g for g in snap.agents.values() if g.eligible(s.wake_dormant)]
+    eligible = [g for g in snap.agents.values() if g.eligible(s.wake_dormant, s.wake_dormant_prefixes)]
     if followups:
         actions = follow_up(snap, st, s, eligible)
     else:

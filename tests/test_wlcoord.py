@@ -18,7 +18,7 @@ from harness.worklog import DISCORD_EPOCH_MS, DISPATCHED_TEXT, HEARTBEAT_TEXT
 
 T0 = 1_796_700_000.0
 MAIN = "placeframe@m1"
-W3 = "worker@m1"
+W3 = "placeframe-worker@m1"
 
 
 def eid(t: float, k: int = 0) -> int:
@@ -156,10 +156,22 @@ class AssignTests(unittest.TestCase):
         self.assertEqual(sum(len(a.tasks) for a in disp), 3)  # 4 cap - 1 busy
         self.assertEqual(cap[MAIN]["target"], 7)
 
+    def test_dormant_placeframe_agent_gets_work_others_do_not(self):  # D6, user 12-09
+        h = History().register().add(0)
+        other = "beacon@m1"
+        agents = {MAIN: AgentView(MAIN, "dormant", {"placeframe"}),
+                  other: AgentView(other, "idle", {"placeframe"})}
+        acts, _ = rules.decide(snap_at(h, 30, agents), rules.CoordState(), S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("dispatch", MAIN)])
+        # A non-placeframe agent never gets a Placeframe item, even when it is the only one.
+        acts, _ = rules.decide(snap_at(h, 30, {other: agents[other]}), rules.CoordState(), S)
+        self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
+        self.assertIn("no agent takes its topic", acts[0].why)
+
     def test_dormant_stopped_and_passed(self):
         h = History().register().add(0)
         h.ev(0.5, op="pass", by=W3, task=1, text="not mine")
-        agents = {MAIN: AgentView(MAIN, "dormant", {"placeframe"}), W3: AgentView(W3, "idle", {"placeframe"})}
+        agents = {MAIN: AgentView(MAIN, "stopped", {"placeframe"}), W3: AgentView(W3, "idle", {"placeframe"})}
         acts, _ = rules.decide(snap_at(h, 30, agents), rules.CoordState(), S)
         self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
         self.assertIn("stopped, dormant", acts[0].why)
