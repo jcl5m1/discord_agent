@@ -172,6 +172,45 @@ class RoomNextToHoldsTests(unittest.TestCase):
         self.assertIsNone(heavy.room("default", "6G", [{**hold, "name": "hold: a small build"}], avail=GIB))
 
 
+class PassHoldTests(unittest.TestCase):
+    """placeframe #1119 (demo mode): a "big" hold that lets jobs of some kinds or priorities pass, and blocks a priority."""
+    DEMO = {"slot": "demo-hold.0", "pid": 7, "who": "demo", "name": "hold: big demo mode (#1119)",
+            "pass_kinds": ["phone", "demo"], "block_prio": ["low"]}
+
+    def test_big_job_waits_unless_its_kind_passes(self):
+        self.assertIn("no declared peak", heavy.room("default", "6G", [self.DEMO], avail=100 * GIB))
+        self.assertIn("no declared peak", heavy.room("default", "6G", [self.DEMO], avail=100 * GIB, kind="research", prio="prod"))
+        self.assertIsNone(heavy.room("default", "6G", [self.DEMO], avail=100 * GIB, kind="phone", prio="prod"))
+        self.assertIsNone(heavy.room("default", "6G", [self.DEMO], avail=100 * GIB, kind="demo"))
+
+    def test_pass_prio(self):
+        hold = {**self.DEMO, "pass_prio": ["prod"]}
+        self.assertIsNone(heavy.room("default", "6G", [hold], avail=100 * GIB, prio="prod"))
+        self.assertIsNotNone(heavy.room("default", "6G", [hold], avail=100 * GIB, prio="normal"))
+
+    def test_blocked_prio_waits_also_when_small(self):
+        why = heavy.room("default", "1G", [self.DEMO], avail=100 * GIB, prio="low")
+        self.assertIn("low jobs wait", why)
+        self.assertIsNone(heavy.room("default", "1G", [self.DEMO], avail=100 * GIB, prio="normal"))
+        self.assertIsNone(heavy.room("default", "1G", [self.DEMO], avail=100 * GIB, prio="low", kind="phone"))
+
+    def test_other_holds_still_count_for_a_passing_job(self):
+        build = {"slot": "gpu.0", "pid": 8, "who": "m", "name": "hold: big reconstruction 6d515cee"}
+        self.assertIsNotNone(heavy.room("default", "6G", [self.DEMO, build], avail=100 * GIB, kind="phone"))
+
+    def test_holds_and_status_show_the_lists(self):
+        h = heavy.holds([self.DEMO])[0]
+        self.assertEqual((h["pass_kinds"], h["pass_prio"], h["block_prio"]), (["phone", "demo"], [], ["low"]))
+        with mock.patch.object(heavy, "holders", return_value=[self.DEMO]), \
+                mock.patch.object(heavy, "gpu_status", return_value=[]), \
+                mock.patch.object(heavy, "gate", return_value=None), \
+                mock.patch.object(heavy, "waiting", return_value=[]), \
+                mock.patch.object(heavy, "recent_stops", return_value=[]):
+            out = heavy.status()
+        self.assertIn("passes kinds phone,demo", out)
+        self.assertIn("blocks prio low", out)
+
+
 class ReserveTests(unittest.TestCase):
     """HEAVY_RESERVE: a class with memory that holds cannot take (placeframe #728: the ingest part of an upload)."""
 
