@@ -2774,6 +2774,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     fields.forEach(f => { f.disabled = true; });
     setNewStatus('', 'Creating…');
     let created = null;
+    let unconfirmed = false;  // HTTP 504: wl got no answer; the harness can still add it later
     try {
       const response = await fetch('add' + window.location.search, {
         method: 'POST',
@@ -2781,6 +2782,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         body: JSON.stringify({title: title, desc: desc, topic: topic, prio: Number(newPrio.value)})
       });
       const data = await readJson(response);
+      unconfirmed = response.status === 504;
       if (!response.ok || !data.ok) throw new Error(data.text || ('Add request returned HTTP ' + response.status));
       created = typeof data.num === 'number' ? data.num : null;
       newTitle.value = '';
@@ -2792,7 +2794,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       setNewStatus('success', 'Work item ' + (created !== null ? '#' + created + ' ' : '') + 'created in ' + topic +
         '; an idle ' + topic + ' agent gets it within a few minutes.');
     } catch (error) {
-      setNewStatus('error', 'Not created: ' + (error instanceof Error ? error.message : String(error)) + ' (your text is kept)');
+      setNewStatus('error', (unconfirmed ? 'Not confirmed: ' : 'Not created: ') + (error instanceof Error ? error.message : String(error)) + ' (your text is kept)');
     } finally {
       fields.forEach(f => { f.disabled = false; });
     }

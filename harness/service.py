@@ -232,3 +232,22 @@ if __name__ == "__main__":
     # /update runs this in a child process of the bot, which shares its cgroup.
     changed = sync()
     print("updated: " + ", ".join(changed) if changed else "unchanged")
+
+
+def freezer_state(unit: str = BOT_UNIT) -> str:
+    """The unit's FreezerState ("running", "frozen", ...), or "" when systemctl does not answer."""
+    try:
+        out = subprocess.run(["systemctl", "--user", "show", unit, "-p", "FreezerState", "--value"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def thaw(unit: str = BOT_UNIT) -> bool:
+    """Thaw a frozen unit (`systemctl --user thaw`); True if systemctl did it."""
+    try:
+        return subprocess.run(["systemctl", "--user", "thaw", unit], capture_output=True, text=True,
+                              timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False

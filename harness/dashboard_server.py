@@ -21,6 +21,7 @@ It also serves the read-only topic feed (harness/feed.py, GET /api/feed with a k
 from __future__ import annotations
 
 import asyncio
+import logging
 import json
 import re
 import secrets
@@ -39,6 +40,7 @@ from . import config, dashboard_history, feed as feed_mod, idlemon
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
 
+log = logging.getLogger("discord_agent.dashboard")
 MACHINE = socket.gethostname().split(".")[0]
 WORKLOG_DB = config.DATA_DIR / "worklog.db"
 WL = str(config.BASE_DIR / "bin" / "wl")
@@ -91,11 +93,66 @@ def last_event_id() -> int:
         return db.execute("select max(id) from events").fetchone()[0] or 0
 
 
-def _wl(request, argv: list[str]):
-    """Run `wl` as the request's sender in a thread; returns the CompletedProcess."""
+WL_TIMEOUT = 60  # seconds
+
+
+class WlError(Exception):
+    """`wl` did not run to the end (a timeout, or it could not start): the dashboard gets JSON with this text."""
+
+    def __init__(self, text: str, status: int = 504):
+        super().__init__(text)
+        self.text, self.status = text, status
+
+
+def _harness_hint() -> str:
+    from . import service  # here: only on an error
+    state = service.freezer_state(service.BOT_UNIT)
+    if state in ("frozen", "freezing"):
+        return (f" The harness unit {service.BOT_UNIT} is {state}: run `systemctl --user thaw {service.BOT_UNIT}` "
+                "(the watchdog also thaws it within a minute or two).")
+    return " The harness is busy or hung; try again in a minute, or check `journalctl --user -u discord-agent`."
+
+
+async def _wl(request, argv: list[str]):
+    """Run `wl` as the request's sender in a thread; returns the CompletedProcess.
+
+    Raises WlError when wl does not finish in WL_TIMEOUT seconds or does not start."""
     cmd = [sys.executable, WL, "--as", sender(request), *argv]
-    return asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=60,
-                             cwd=config.BASE_DIR)
+    try:
+        return await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=WL_TIMEOUT,
+                                       cwd=config.BASE_DIR)
+    except subprocess.TimeoutExpired:
+        hint = await asyncio.to_thread(_harness_hint)
+        raise WlError(f"`wl {argv[0]}` got no answer from the harness in {WL_TIMEOUT} s. The change is not "
+                      f"confirmed: the harness can still apply it when it answers again, so check the list "
+                      f"before you try again.{hint}", 504) from None
+    except OSError as e:
+        raise WlError(f"`wl {argv[0]}` could not start: {e}", 502) from None
+
+
+async def _wl_more(request, argv: list[str]) -> None:
+    """A follow-up wl call after the main change (a note, a message): its failure is logged, not returned."""
+    try:
+        await _wl(request, argv)
+    except WlError as e:
+        log.warning("dashboard: follow-up wl %s failed: %s", argv[0], e.text)
+
+
+@web.middleware
+async def _json_errors(request, handler):
+    """A POST always gets JSON {"ok": false, "text": ...}, never aiohttp's plain 500 page."""
+    try:
+        return await handler(request)
+    except web.HTTPException:
+        raise
+    except WlError as e:
+        return web.json_response({"ok": False, "text": e.text}, status=e.status, headers=NO_STORE)
+    except Exception as e:
+        if request.method != "POST":
+            raise
+        log.exception("dashboard: %s %s failed", request.method, request.path)
+        return web.json_response({"ok": False, "text": f"the dashboard server failed: {type(e).__name__}: {e}"},
+                                 status=500, headers=NO_STORE)
 
 
 def _result(result, fail_status: int = 409, **extra) -> web.Response:
@@ -174,9 +231,9 @@ async def reply(request):
         result = await _wl(request, ["reopen", str(num)])
         if result.returncode != 0:
             return web.json_response({"ok": False, "text": result.stdout.strip() or result.stderr.strip()}, status=409)
-        await _wl(request, ["note", str(num), f"[reopened] {text}"])
+        await _wl_more(request, ["note", str(num), f"[reopened] {text}"])
         if agent and agent != who:
-            await _wl(request, ["send", agent, f"#{num} '{task['title']}' was {task['status']}; {who} reopened it "
+            await _wl_more(request, ["send", agent, f"#{num} '{task['title']}' was {task['status']}; {who} reopened it "
                                 f"from the dashboard. It is open and unclaimed again; the harness dispatches it, or "
                                 f"claim it (`wl claim {num}`) if you continue it. The reply: {text}", "--task", str(num)])
         return web.json_response({"ok": True, "text": f"#{num} reopened", "reopened": True, "status": "open",
@@ -185,7 +242,7 @@ async def reply(request):
         result = await _wl(request, ["note", str(num), f"[comment] {text}"])
     else:
         if body.get("focus") is True and task.get("focus_agent"):
-            await _wl(request, ["focus", task["focus_agent"], str(num)])
+            await _wl_more(request, ["focus", task["focus_agent"], str(num)])
         result = await _wl(request, ["send", task["owner"], text, "--task", str(num)])
     return _result(result)
 
@@ -223,7 +280,7 @@ async def drop(request):
     result = await _wl(request, ["drop", str(num), reason or "Dropped from the dashboard", "--force"])
     if result.returncode == 0 and task["owner"]:
         text = f"The user dropped #{num} from the dashboard. Stop work on it." + (f" Reason: {reason}" if reason else "")
-        await _wl(request, ["send", task["owner"], text, "--task", str(num)])
+        await _wl_more(request, ["send", task["owner"], text, "--task", str(num)])
     return _result(result)
 
 
@@ -329,7 +386,7 @@ def make_app(token: str) -> web.Application:
         # "/" and a link with an old token (from before a restart) go to the current page.
         raise web.HTTPFound(f"/{token}/")
 
-    app = web.Application()
+    app = web.Application(middlewares=[_json_errors])
     app.router.add_get("/", to_current)
     app.router.add_get("/api/feed", feed)
     for prefix in (token, "{old}"):

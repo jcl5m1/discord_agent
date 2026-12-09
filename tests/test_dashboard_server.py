@@ -165,6 +165,53 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(run.call_args.args[0][-4:], ["topic", "harness", "--link", "https://x"])
 
 
+    async def test_wl_timeout_gives_json(self):
+        """#1068: a hung harness (here: a frozen unit) gives JSON with the reason, not a plain 500."""
+        hung = subprocess.TimeoutExpired(["wl"], 60)
+        with mock.patch.object(dashboard_server.subprocess, "run", side_effect=hung), \
+                mock.patch("harness.service.freezer_state", return_value="frozen"):
+            response = await self.client.post("/tok/add", json={"title": "x", "topic": "a"})
+            self.assertEqual(response.status, 504)
+            data = json.loads(await response.text())
+            self.assertFalse(data["ok"])
+            self.assertIn("no answer from the harness in 60 s", data["text"])
+            self.assertIn("check the list before you try again", data["text"])
+            self.assertIn("systemctl --user thaw discord-agent.service", data["text"])
+            for path, body in (("topic", {"topic": "a", "note": "n"}), ("focus", {"agent": "a@m", "off": True})):
+                response = await self.client.post(f"/tok/{path}", json=body)
+                self.assertEqual(response.status, 504, path)
+                self.assertFalse(json.loads(await response.text())["ok"])
+        with mock.patch.object(dashboard_server.subprocess, "run", side_effect=hung), \
+                mock.patch("harness.service.freezer_state", return_value="running"):
+            response = await self.client.post("/tok/add", json={"title": "x", "topic": "a"})
+            self.assertIn("busy or hung", json.loads(await response.text())["text"])
+
+    async def test_wl_start_failure_and_other_errors_give_json(self):
+        with mock.patch.object(dashboard_server.subprocess, "run", side_effect=FileNotFoundError("no python")):
+            response = await self.client.post("/tok/add", json={"title": "x", "topic": "a"})
+            self.assertEqual(response.status, 502)
+            self.assertIn("could not start", json.loads(await response.text())["text"])
+        with mock.patch.object(dashboard_server.subprocess, "run", side_effect=RuntimeError("boom")):
+            response = await self.client.post("/tok/add", json={"title": "x", "topic": "a"})
+            self.assertEqual(response.status, 500)
+            data = json.loads(await response.text())
+            self.assertEqual((data["ok"], data["text"]), (False, "the dashboard server failed: RuntimeError: boom"))
+
+    async def test_follow_up_timeout_keeps_the_result(self):
+        """A drop that worked stays ok when the message to the owner then times out."""
+        with sqlite3.connect(dashboard_server.WORKLOG_DB) as db:
+            db.execute("insert into events values (1, ?)", (json.dumps({"op": "add", "by": "a@m", "title": "Plan"}),))
+            db.execute("insert into events values (2, ?)", (json.dumps({"op": "claim", "by": "b@m", "task": 1}),))
+        done = subprocess.CompletedProcess([], 0, stdout="dropped #1", stderr="")
+        with mock.patch.object(dashboard_server.subprocess, "run",
+                               side_effect=[done, subprocess.TimeoutExpired(["wl"], 60)]) as run, \
+                mock.patch("harness.service.freezer_state", return_value="running"):
+            response = await self.client.post("/tok/drop", json={"task": 1})
+            self.assertEqual(response.status, 200)
+            self.assertTrue(json.loads(await response.text())["ok"])
+            self.assertEqual(run.call_count, 2)
+
+
 class HistoryTests(unittest.TestCase):
     """harness/dashboard_history.py: the counts for the charts."""
 

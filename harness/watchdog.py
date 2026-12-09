@@ -15,6 +15,9 @@ REST API with the bot token (no gateway connection needed):
   (90% used), critical (95%) or full (under 500 MB free) → one alert per rise,
   with the biggest folders in the home folder; "back to normal" under 85%.
   The bot can't report this itself once the disk is full.
+- the harness unit (discord-agent.service) is frozen (`systemctl --user freeze`, for example an
+  agent that paused "big jobs" by PID and hit a process of the harness's cgroup) → thaw it at
+  once and alert. A frozen harness answers no `wl` call: the dashboard, check-ins and agents hang.
 - system health (data/health.json, from the uptime monitor) rises to `warn`
   or `critical` → one alert per rise, with the reasons and the top memory
   users, and the actions the monitor took. (The bot tells the health agent to
@@ -32,7 +35,7 @@ import logging
 import time
 import urllib.request
 
-from . import config, disk, health, logfile
+from . import config, disk, health, logfile, service
 
 log = logging.getLogger("discord_agent.watchdog")
 
@@ -142,6 +145,20 @@ def _check_health(prev: str, now: float) -> str:
     return key
 
 
+def _check_frozen(channels: list[int]) -> bool:
+    """Thaw the harness unit if something froze it; True if it was frozen."""
+    if service.freezer_state(service.BOT_UNIT) not in ("frozen", "freezing"):
+        return False
+    ok = service.thaw(service.BOT_UNIT)
+    log.error("%s was frozen; thaw %s", service.BOT_UNIT, "done" if ok else "FAILED")
+    _post_all(channels, f"🧊 **the harness unit `{service.BOT_UNIT}` was frozen** "
+              f"(`systemctl --user freeze`): no `wl` call, check-in or dashboard change worked. "
+              + ("The watchdog thawed it." if ok else f"The thaw failed: run `systemctl --user thaw {service.BOT_UNIT}`.")
+              + " To pause a job, freeze its own `heavy-*.scope`, never a unit found by PID "
+              "without a check: a process an agent started can be in the harness's cgroup.")
+    return True
+
+
 def main() -> None:
     logfile.setup("watchdog")  # here, not at import: tests import this module
     if not config.BOT_TOKEN:
@@ -167,6 +184,7 @@ def main() -> None:
         except (OSError, ValueError):
             pass
         _check_disks(disk_levels, last_channels)
+        _check_frozen(last_channels)
         try:
             payload = json.loads(config.HEARTBEAT_PATH.read_text())
             age = now - payload["ts"]

@@ -3,6 +3,7 @@
     .venv/bin/python -m unittest tests.test_service
 """
 
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -92,6 +93,30 @@ class TmpcareUnitTests(unittest.TestCase):
             self.assertNotIn(service.TMPCARE_UNIT, enable)
             self.assertIn(["systemctl", "--user", "--no-block", "restart", service.TMPCARE_TIMER], calls)
 
+
+
+class FreezerTests(unittest.TestCase):
+    """#1068: the watchdog thaws a frozen harness unit."""
+
+    def test_freezer_state(self):
+        out = subprocess.CompletedProcess([], 0, stdout="frozen\n", stderr="")
+        with mock.patch.object(service.subprocess, "run", return_value=out) as run:
+            self.assertEqual(service.freezer_state(), "frozen")
+        self.assertEqual(run.call_args.args[0],
+                         ["systemctl", "--user", "show", service.BOT_UNIT, "-p", "FreezerState", "--value"])
+        for effect in (FileNotFoundError(), subprocess.TimeoutExpired(["systemctl"], 10),
+                       subprocess.CompletedProcess([], 1, stdout="", stderr="no bus")):
+            kw = {"side_effect": effect} if isinstance(effect, BaseException) else {"return_value": effect}
+            with mock.patch.object(service.subprocess, "run", **kw):
+                self.assertEqual(service.freezer_state(), "")
+
+    def test_thaw(self):
+        with mock.patch.object(service.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            self.assertTrue(service.thaw())
+        self.assertEqual(run.call_args.args[0], ["systemctl", "--user", "thaw", service.BOT_UNIT])
+        with mock.patch.object(service.subprocess, "run", side_effect=OSError()):
+            self.assertFalse(service.thaw())
 
 if __name__ == "__main__":
     unittest.main()
