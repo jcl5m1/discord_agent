@@ -355,6 +355,10 @@ IDLEMON: bool = os.environ.get("IDLEMON", "1").lower() not in ("0", "false", "no
 IDLEMON_WORKING_S: int = int(os.environ.get("IDLEMON_WORKING_S", "600"))
 IDLEMON_CLAIM_IDLE_MIN: float = float(os.environ.get("IDLEMON_CLAIM_IDLE_MIN", "20"))
 IDLEMON_CLAIM_GRACE_MIN: float = float(os.environ.get("IDLEMON_CLAIM_GRACE_MIN", "10"))
+# A priority-1 claim held by an agent itself (not a subagent), e.g. a reported issue given to the main agent
+# (`wl add --owner`): its prompt comes after this many minutes with no note or real check-in on the item, the
+# agent's work on other things does not count, and the prompt is not held by WAKE_LIMIT (placeframe #1114).
+IDLEMON_P1_AGENT_CLAIM_IDLE_MIN: float = float(os.environ.get("IDLEMON_P1_AGENT_CLAIM_IDLE_MIN", "10"))
 IDLEMON_P1_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P1_UNCLAIMED_MIN", "5"))
 IDLEMON_P2_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P2_UNCLAIMED_MIN", "15"))
 IDLEMON_P3_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P3_UNCLAIMED_MIN", "60"))

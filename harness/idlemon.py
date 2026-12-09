@@ -274,7 +274,10 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
             since, kind = job_progress[t.num], ""
         holder = t.owner
         base = holder.split("/")[0]
-        if len(owned.get(holder, [])) == 1:  # the holder's own activity is progress on its only claim
+        # The holder's own activity is progress on its only claim. Not for a priority-1 claim of an agent itself
+        # (placeframe #1114): a busy main agent works on other things; only a note or check-in on the item counts.
+        p1_agent = t.prio == 1 and "/" not in holder
+        if len(owned.get(holder, [])) == 1 and not p1_agent:
             if "/" in holder:
                 sub = next((s for s in subs if s["name"] == holder), None)
                 if sub and sub["idle_s"] is not None:
@@ -284,6 +287,7 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
                 if row and row["idle_s"] is not None and row["raw"] == "busy":
                     since = max(since, now - row["idle_s"])
         claims.append({"n": t.num, "owner": holder, "agent": base, "mine": base in mine, "prio": t.prio,
+                       "p1_agent": p1_agent,
                        "idle_s": now - since, "since": int(since), "kind": kind, "title": t.title[:80],
                        "jobs": job_rows.get(t.num, [])})
 
@@ -523,8 +527,11 @@ class Monitor:
         prompts: dict[str, list[str]] = {}
         released: dict[str, list[str]] = {}
         live = set()
+        p1_limit = config.IDLEMON_P1_AGENT_CLAIM_IDLE_MIN * 60
+        urgent: set[str] = set()
         for c in snap["claims"]:
-            if c["agent"] not in mine or c["idle_s"] < limit or service.focus_of(c["agent"], now):
+            own = p1_limit if c.get("p1_agent") and p1_limit > 0 else limit
+            if c["agent"] not in mine or c["idle_s"] < own or service.focus_of(c["agent"], now):
                 continue
             key = f"{c['n']}|{c['owner']}|{c['since']}"
             live.add(key)
@@ -532,6 +539,8 @@ class Monitor:
                 f" ({c['kind']} only)" if c["kind"] else "")
             if key not in self.prompted:
                 prompts.setdefault(c["agent"], []).append((key, what))
+                if c.get("p1_agent"):
+                    urgent.add(c["agent"])
             elif now - self.prompted[key] >= grace:
                 task = service.state.tasks.get(c["n"])
                 ok, _ = await service.post({"op": "release", "by": f"harness@{service.machine}", "task": c["n"],
@@ -552,8 +561,8 @@ class Monitor:
                         f"#{c['n']} '{task.title[:80]}' was released from {c['owner']}: no progress for "
                         f"{fmt_s(c['idle_s'])}. It is open again."))
         for agent, items in sorted(prompts.items()):
-            if not service._may_wake(agent):
-                continue  # WAKE_LIMIT: try again next minute
+            if not service._may_wake(agent, urgent=agent in urgent):
+                continue  # WAKE_LIMIT: try again next minute (a priority-1 claim of the agent itself: not held)
             for key, _ in items:
                 self.prompted[key] = now
             log.warning("idle monitor: %d idle claim(s) of %s: agent prompted", len(items), agent)

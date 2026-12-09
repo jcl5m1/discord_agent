@@ -57,6 +57,10 @@ EVENTS_GATHER = 0.3  # wait this long after a change, so a burst of events sends
 SETTLE = 2.5  # seconds after posting before a change is confirmed
 REMIND_AT = CHECKIN_EVERY - 5 * 60  # remind this long after the last check-in
 WAKE_LIMIT = 12  # deliveries that start a turn, per worker per hour
+# A message about a priority-1 work item is never left in the inbox by WAKE_LIMIT (placeframe #1114: the
+# "Work item #N (p1) is yours" messages of two web issue reports came when the main agent had used its 12
+# deliveries; they stayed in its inbox and nobody started work for about an hour). It still counts.
+URGENT_PRIO = 1
 OFFER_AFTER = 10 * 60  # an agent idle this long with no claim is offered the best open task
 OFFER_WAIT = 30 * 60  # a task offered to one agent isn't offered to another for this long
 OFFER_GAP = 60 * 60  # at most one offer per agent per this long
@@ -399,8 +403,9 @@ class WorklogService:
             if to in mine:
                 prefix = (f"(re #{m.task}) " if m.task else "") + (f"(to {m.to}) " if to != m.to else "")
                 # The worklog coordinator (harness/wlcoord, #1115) limits its own messages (one dispatch message per
-                # agent per tick, acks and resends): WAKE_LIMIT must not drop them (12-08: 427 messages left unread).
-                if m.sender.startswith("coordinator@") or self._may_wake(to):
+                # agent per tick, acks and resends): WAKE_LIMIT must not drop them (12-08: 428 messages left unread).
+                # Messages about p1 items pass too (#1114).
+                if m.sender.startswith("coordinator@") or self._may_wake(to, urgent=self.urgent_task(m.task)):
                     await self.deliver(to, m.sender, prefix + m.text)
                 else:
                     log.info("worklog: %s has had %d deliveries this hour; message left in inbox",
@@ -438,12 +443,17 @@ class WorklogService:
         except Exception:  # noqa: BLE001 - a failed post must not stop mail delivery
             log.exception("worklog: block notice for #%d failed", num)
 
-    def _may_wake(self, worker: str) -> bool:
+    def urgent_task(self, num) -> bool:
+        """Work item #num is open or claimed and has priority URGENT_PRIO (its messages pass WAKE_LIMIT)."""
+        task = self.state.tasks.get(num) if type(num) is int else None
+        return task is not None and task.prio == URGENT_PRIO and task.status in ("open", "claimed")
+
+    def _may_wake(self, worker: str, urgent: bool = False) -> bool:
         now = time.time()
         times = self._wakes.setdefault(worker, deque())
         while times and now - times[0] > 3600:
             times.popleft()
-        if len(times) >= WAKE_LIMIT:
+        if len(times) >= WAKE_LIMIT and not urgent:
             return False
         times.append(now)
         return True
