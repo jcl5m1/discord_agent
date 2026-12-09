@@ -1,0 +1,268 @@
+"""The worklog coordinator (#1115): progress, claims, acks and retries, dedupe, blocks, capacity.
+
+    .venv/bin/python -m unittest tests.test_wlcoord
+"""
+
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness.wlcoord import rules, run
+from harness.wlcoord.settings import Settings
+from harness.wlcoord.snapshot import AgentView, Feed, Snapshot, real_activity
+from harness.worklog import DISCORD_EPOCH_MS, DISPATCHED_TEXT, HEARTBEAT_TEXT
+
+T0 = 1_796_700_000.0
+MAIN = "placeframe@m1"
+W3 = "worker@m1"
+
+
+def eid(t: float, k: int = 0) -> int:
+    return (int(t * 1000) - DISCORD_EPOCH_MS) << 22 | k
+
+
+class History:
+    """Worklog events at given times (minutes after T0)."""
+
+    def __init__(self):
+        self.events = []
+        self.k = 0
+
+    def ev(self, minute: float, **ev):
+        self.k += 1
+        self.events.append((eid(T0 + minute * 60, self.k), ev))
+        return self
+
+    def add(self, minute, by=MAIN, title="Fix the thing that breaks", topic="placeframe", prio=2, **kw):
+        return self.ev(minute, op="add", by=by, title=title, area=topic, prio=prio, desc=kw.pop("desc", ""),
+                       files=kw.pop("files", ""), owner=kw.pop("owner", ""), after=kw.pop("after", []), **kw)
+
+    def register(self, name=MAIN, desc="claude in /home/u/github"):
+        return self.ev(-100, op="register", by=name, machine="m1", bot=1, channel=1, session="s", desc=desc)
+
+    def feed(self, minute) -> Feed:
+        f = Feed(sorted(self.events))
+        f.upto(T0 + minute * 60)
+        return f
+
+
+def snap_at(h: History, minute: float, agents=None, **extra) -> Snapshot:
+    f = h.feed(minute)
+    if agents is None:
+        agents = {MAIN: AgentView(MAIN, "idle", {"placeframe"})}
+    return Snapshot(T0 + minute * 60, f.wl, agents, f.last_real, f.first_real, f.worker_real, f.releases, **extra)
+
+
+S = Settings()
+
+
+class ProgressTests(unittest.TestCase):
+    def test_heartbeat_is_never_progress(self):
+        h = History().register().add(0).ev(1, op="claim", by=f"{MAIN}/sub-1", task=1, text="start")
+        for m in range(30, 200, 30):
+            h.ev(m, op="checkin", by=f"{MAIN}/sub-1", task=1, text=HEARTBEAT_TEXT)
+        snap = snap_at(h, 200)
+        at, src = rules.progress_at(snap.wl.tasks[1], snap)
+        self.assertEqual((at, src), (T0 + 60, "claim"))
+        acts = rules.claims(snap, rules.CoordState(), S)
+        self.assertEqual([a.kind for a in acts], ["release"])
+
+    def test_note_commit_and_linked_job_are_progress(self):
+        h = History().register().add(0).ev(1, op="claim", by=f"{MAIN}/sub-1", task=1, text="start")
+        snap = snap_at(h, 120, jobs={1: T0 + 110 * 60})
+        self.assertEqual(rules.progress_at(snap.wl.tasks[1], snap)[1], "linked job")
+        self.assertEqual(rules.claims(snap, rules.CoordState(), S), [])
+        snap = snap_at(h, 120, commits={1: T0 + 100 * 60})
+        self.assertEqual(rules.progress_at(snap.wl.tasks[1], snap)[1], "commit")
+        h.ev(115, op="note", by=f"{MAIN}/sub-1", task=1, text="found the cause")
+        snap = snap_at(h, 120)
+        self.assertEqual(rules.progress_at(snap.wl.tasks[1], snap), (T0 + 115 * 60, "activity"))
+
+    def test_wait_checkins_park_and_nudge(self):
+        h = History().register().add(0).ev(1, op="claim", by=f"{MAIN}/sub-1", task=1, text="start")
+        h.ev(5, op="checkin", by=f"{MAIN}/sub-1", task=1, text="waits for the deploy")
+        h.ev(40, op="checkin", by=f"{MAIN}/sub-1", task=1, text="still waiting for deploy")
+        st = rules.CoordState()
+        kinds = [a.kind for a in rules.claims(snap_at(h, 70), st, S)]
+        self.assertEqual(kinds, ["park", "nudge"])
+        self.assertEqual(rules.claims(snap_at(h, 71), st, S), [])  # each once
+
+    def test_release_loop_escalates(self):
+        h = History().register().add(0)
+        for m in (1, 100, 200):
+            h.ev(m, op="claim", by=f"{MAIN}/sub-1", task=1, text="go")
+            h.ev(m + 95, op="release", by="harness@m1", task=1, harness=True, text="no check-in")
+        h.ev(300, op="claim", by=f"{MAIN}/sub-1", task=1, text="go")
+        acts = rules.claims(snap_at(h, 400), rules.CoordState(), S)
+        self.assertEqual([a.kind for a in acts], ["release", "escalate"])
+
+
+class P1AgentClaimTests(unittest.TestCase):
+    def test_report_held_by_agent_with_only_heartbeats_is_dispatched(self):
+        # #1098: report_watch files a p1 item with --owner main; only heartbeats follow.
+        h = History().register().add(0, prio=1, owner=MAIN, title="Web report: phone image rotated")
+        h.ev(0.05, op="note", by=MAIN, task=1, text="From 1 issue report(s) 20261209-045200-195a25")
+        h.ev(25, op="checkin", by=MAIN, task=1, text=HEARTBEAT_TEXT)
+        st = rules.CoordState()
+        acts, _ = rules.decide(snap_at(h, 12), st, S)
+        self.assertEqual([a.kind for a in acts if a.task == 1], ["dispatch"])
+        self.assertEqual(st.assigned[1]["agent"], MAIN)
+        # The ack: a subagent claims it.
+        h.ev(14, op="note", by=f"{MAIN}/sub-1098", task=1, text="sub-1098 started: reading the report")
+        acts, _ = rules.decide(snap_at(h, 15), st, S)
+        self.assertNotIn(1, st.assigned)
+        self.assertEqual(st.acks[-1][0], 1)
+
+    def test_agent_working_on_it_itself_is_not_redispatched(self):
+        h = History().register().add(0, prio=1, owner=MAIN, title="App report: clock directions")
+        h.ev(5, op="note", by=MAIN, task=1, text="fix committed, tests pass")
+        acts, _ = rules.decide(snap_at(h, 12), rules.CoordState(), S)
+        self.assertEqual([a for a in acts if a.task == 1], [])
+
+
+class AssignTests(unittest.TestCase):
+    def agents(self, busy_main=0, busy_w3=0):
+        return {MAIN: AgentView(MAIN, "busy", {"placeframe"}, busy_subs={f"{MAIN}/sub-{i}" for i in range(busy_main)}),
+                W3: AgentView(W3, "idle", {"placeframe"}, busy_subs={f"{W3}/sub-{i}" for i in range(busy_w3)})}
+
+    def test_fewest_busy_agent_gets_it_and_ack_resend_reassign_escalate(self):
+        h = History().register().register(W3).add(0, prio=2)
+        st = rules.CoordState()
+        acts, cap = rules.decide(snap_at(h, 1, self.agents(busy_main=5, busy_w3=1)), st, S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("dispatch", W3)])
+        self.assertEqual(cap[W3]["signal"], "up")
+        acts, _ = rules.decide(snap_at(h, 22, self.agents(5, 1)), st, S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("resend", W3)])
+        acts, _ = rules.decide(snap_at(h, 43, self.agents(5, 1)), st, S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("reassign", MAIN)])
+        acts, _ = rules.decide(snap_at(h, 64, self.agents(5, 1)), st, S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("resend", MAIN)])
+        acts, _ = rules.decide(snap_at(h, 85, self.agents(5, 1)), st, S)
+        self.assertEqual([a.kind for a in acts], ["escalate"])
+
+    def test_machine_cap_and_no_per_agent_limit_of_one(self):
+        h = History().register()
+        for words in ("viewer zoom wheel", "upload page button", "rooms anchor grow", "voice text store",
+                      "tile memory cap", "deploy lock flock"):
+            h.add(0, title=f"Fix the {words} now")
+        s = Settings(subagent_cap=4)
+        acts, cap = rules.decide(snap_at(h, 1, {MAIN: AgentView(MAIN, "background", {"placeframe"},
+                                                                busy_subs={"a/sub-1"})}), rules.CoordState(), s)
+        disp = [a for a in acts if a.kind == "dispatch"]
+        self.assertEqual(sum(len(a.tasks) for a in disp), 3)  # 4 cap - 1 busy
+        self.assertEqual(cap[MAIN]["target"], 7)
+
+    def test_dormant_stopped_and_passed(self):
+        h = History().register().add(0)
+        h.ev(0.5, op="pass", by=W3, task=1, text="not mine")
+        agents = {MAIN: AgentView(MAIN, "dormant", {"placeframe"}), W3: AgentView(W3, "idle", {"placeframe"})}
+        acts, _ = rules.decide(snap_at(h, 30, agents), rules.CoordState(), S)
+        self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
+        self.assertIn("stopped, dormant", acts[0].why)
+
+    def test_file_overlap_protects(self):
+        h = History().register().add(0, files="a.py").add(0, title="Another different change here", files="a.py")
+        h.ev(1, op="claim", by=f"{MAIN}/sub-1", task=1, text="go")
+        acts, _ = rules.decide(snap_at(h, 2), rules.CoordState(), S)
+        self.assertEqual([a for a in acts if a.kind == "dispatch"], [])
+
+
+class DedupeTests(unittest.TestCase):
+    def test_same_problem_group_and_similar_titles(self):
+        h = History().register()
+        for i in range(3):
+            h.add(i, title=f"Dashboard problem (new-camera-model): new camera, lens ?x?. Find it: /tmp/tmp{i}/x.insv")
+        h.add(5, title="Viewer street view arrows point the wrong way on stairs")
+        h.add(6, title="Viewer street view arrows point the wrong way on the stairs")
+        st = rules.CoordState()
+        acts = rules.dedupe(snap_at(h, 10), st, S)
+        self.assertEqual([(a.kind, a.task, a.tasks) for a in acts],
+                         [("duplicate", 2, [1]), ("duplicate", 3, [1]), ("duplicate", 5, [4])])
+        acts, _ = rules.decide(snap_at(h, 11), st, S)
+        self.assertEqual(sorted(n for a in acts if a.kind == "dispatch" for n in a.tasks), [1, 4])
+
+    def test_source_keys(self):
+        h = History().register().add(0, title="[waste:read:floorplan] Repeated work").add(
+            0, title="[upstream] Answer bob on outernet-foundation/placeframe#12")
+        f = h.feed(1)
+        self.assertEqual(rules.source_key(f.wl.tasks[1]), "waste:read:floorplan")
+        self.assertEqual(rules.source_key(f.wl.tasks[2]), "github:outernet-foundation/placeframe#12")
+
+
+class BlockTests(unittest.TestCase):
+    def test_block_on_done_item_and_block_without_ask(self):
+        h = History().register().add(0).add(0, title="Second piece of separate work").add(
+            0, title="Third piece of other work here")
+        h.ev(1, op="block", by=MAIN, task=2, text="waits for #1 to finish")
+        h.ev(1, op="block", by=MAIN, task=3, text="waits for the 2026-12-14 date")
+        h.ev(2, op="done", by=MAIN, task=1, text="ok")
+        with mock.patch.object(rules, "user_ask", lambda text: ""):
+            acts = rules.deps_and_blocks(snap_at(h, 3), rules.CoordState())
+        self.assertEqual([(a.kind, a.task) for a in acts], [("unblock", 2), ("block_no_ask", 3)])
+        self.assertIn("defer --until 2026-12-14", acts[1].why)
+
+    def test_missing_dependency(self):
+        h = History().register().add(0, after=[999])
+        acts = rules.deps_and_blocks(snap_at(h, 1), rules.CoordState())
+        self.assertEqual([(a.kind, a.tasks) for a in acts], [("dep_missing", [999])])
+
+
+class FeedTests(unittest.TestCase):
+    def test_activity_rules(self):
+        self.assertFalse(real_activity({"op": "checkin", "by": "a", "text": HEARTBEAT_TEXT}))
+        self.assertFalse(real_activity({"op": "claim", "by": "a", "text": DISPATCHED_TEXT}))
+        self.assertFalse(real_activity({"op": "send", "by": "a", "text": "hi"}))
+        self.assertFalse(real_activity({"op": "release", "by": "harness@m", "harness": True}))
+        self.assertTrue(real_activity({"op": "note", "by": "a/sub-1", "text": "did x"}))
+
+    def test_source_script_events_are_not_first_agent_work(self):
+        h = History().register().add(0, owner=MAIN).ev(0.1, op="note", by=MAIN, task=1, text="From 1 report")
+        h.ev(30, op="note", by=f"{MAIN}/sub-1", task=1, text="found it")
+        f = h.feed(40)
+        self.assertEqual(f.first_real[1], T0 + 30 * 60)
+
+
+class RunTests(unittest.TestCase):
+    def test_shadow_tick_and_replay_change_nothing(self):
+        h = History().register().add(0, title="Ready work for the coordinator to give out")
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d)
+            (data / "idle").mkdir()
+            db = sqlite3.connect(data / "worklog.db")
+            db.execute("create table events(id integer primary key, json text not null)")
+            db.executemany("insert into events values (?, ?)", [(i, json.dumps(e)) for i, e in h.events])
+            db.commit()
+            db.close()
+            before = (data / "worklog.db").read_bytes()
+            now = T0 + 600
+            (data / "idle" / "idlemon.json").write_text(json.dumps(
+                {"t": now, "agents": [{"name": MAIN, "raw": "idle", "bg_ok": True}], "subagents": []}))
+            (data / "idle" / "2026-12.jsonl").write_text(json.dumps(
+                {"t": T0 + 60, "agents": [{"w": MAIN, "s": "idle"}]}) + "\n")
+            with mock.patch.object(run, "DATA", data), mock.patch.object(run, "OUT", data / "wlcoord"), \
+                    mock.patch.object(run, "REPOS", []), mock.patch.object(run.time, "time", lambda: now), \
+                    mock.patch.dict(os.environ, {"COORD_ACT": ""}):
+                res = run.tick("shadow")
+                self.assertEqual([r["kind"] for r in res["actions"]], ["dispatch"])
+                self.assertTrue((data / "wlcoord" / "shadow.jsonl").exists())
+                self.assertEqual(json.loads((data / "wlcoord" / "state.json").read_text())["assigned"]["1"]["agent"],
+                                 MAIN)
+                rep = run.replay(days=600 / 86400, step=60, end=now)
+                self.assertEqual(rep["dispatched_items"], 1)
+            self.assertEqual((data / "worklog.db").read_bytes(), before)
+
+    def test_act_commands(self):
+        h = History().register().add(0, title="Ready work for the coordinator to give out")
+        snap = snap_at(h, 1)
+        cmds = run.to_wl(rules.Action("dispatch", 1, MAIN, tasks=[1]), snap)
+        self.assertEqual(cmds[0][:2], ["send", MAIN])
+        self.assertIn("#1 (p2)", cmds[0][2])
+        self.assertEqual(run.to_wl(rules.Action("release", 1, MAIN, why="x"), snap)[0][:3], ["release", "1", "--force"])
+
+
+if __name__ == "__main__":
+    unittest.main()

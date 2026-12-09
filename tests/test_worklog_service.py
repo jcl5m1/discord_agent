@@ -116,6 +116,16 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
 
 
 class TwoBotTests(TwoBotBase):
+    async def test_coordinator_messages_pass_wake_limit(self):
+        """#1115: WAKE_LIMIT left 427 messages unread on 12-08; the coordinator's dispatches always go out."""
+        with mock.patch.object(svc, "WAKE_LIMIT", 1):
+            await self.a.run(["send", "alice@m1", "one"], "bob@m2")
+            await self.a.run(["send", "alice@m1", "two"], "bob@m2")
+            await self.a.run(["send", "alice@m1", "dispatch"], "coordinator@m1")
+            await asyncio.sleep(0.5)
+        got = [(w, s, t) for _, w, s, t in self.delivered if w == "alice@m1"]
+        self.assertEqual([t for _, _, t in got], ["one", "dispatch"])  # "two" stays in the inbox
+
     async def test_simultaneous_claims_one_winner_everywhere(self):
         await self.a.run(["add", "Speed up reconstructor", "--files", "r.py"], "alice@m1")
         (oa, _), (ob, tb) = await asyncio.gather(self.a.run(["claim", "1"], "alice@m1"),

@@ -398,7 +398,9 @@ class WorklogService:
                 continue
             if to in mine:
                 prefix = (f"(re #{m.task}) " if m.task else "") + (f"(to {m.to}) " if to != m.to else "")
-                if self._may_wake(to):
+                # The worklog coordinator (harness/wlcoord, #1115) limits its own messages (one dispatch message per
+                # agent per tick, acks and resends): WAKE_LIMIT must not drop them (12-08: 427 messages left unread).
+                if m.sender.startswith("coordinator@") or self._may_wake(to):
                     await self.deliver(to, m.sender, prefix + m.text)
                 else:
                     log.info("worklog: %s has had %d deliveries this hour; message left in inbox",

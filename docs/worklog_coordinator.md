@@ -1,0 +1,305 @@
+# Worklog coordinator: audit of stalls, and one deterministic owner of assignment
+
+Work item #1115 (user 12-09). Author: placeframe@28palomas-rtx3090/sub-1115. Date: 2026-12-09 (UTC).
+Code: discord_agent branch `wl-coordinator-1115` (`harness/wlcoord/`, `tools/wl_audit.py`), placeframe-insta360 branch
+`wl-coordinator-1115` (the `[worklog] coordinator` switch). Shadow mode runs now (user timer `wlcoord.timer`).
+
+## Decisions for you
+
+Reply "ok" to take all recommendations, or give the number and your choice.
+
+| # | Decision | Options | Recommendation |
+|---|---|---|---|
+| D1 | Where the coordinator runs | (a) its own systemd user timer, each minute, outside `discord-agent.service`; (b) inside the harness duty loop | **(a)**. A frozen or restarting harness does not stop it, and it has no LLM. |
+| D2 | What keeps a claim alive | (a) progress only: a note, a new check-in line, a commit that names #N, a linked job that changes, a working subagent; never a heartbeat; (b) as now: heartbeats renew the claims of a running agent | **(a)**, with one clock per priority: prompt at 20/45/90 min (p1/p2/p3), release and re-dispatch at 40/90/180 min. |
+| D3 | Who assigns intake items (app/web reports, dashboard problems, waste, GitHub) | (a) the coordinator: the scripts only file the item; (b) as now: each script assigns with `--owner` and its own "is yours" message and resends | **(a)**: set `[worklog] coordinator = 1` with act mode (migration step 3). |
+| D4 | WAKE_LIMIT (12 deliveries per agent per hour) | (a) coordinator messages pass it; (b) as now | **(a)**. On 12-08 it left 428 messages unread with no signal to the sender. |
+| D5 | Agent capacity | (a) one machine cap of 20 busy subagents, shared; each agent gets ready items while it has free slots, the least busy agent first; (b) as now: 1 dispatch in flight per agent | **(a)**. The per-agent limit of 1 kept agents idle for 121 agent-hours with ready work. |
+| D6 | Dormant agents (no user message for 2 days) | (a) they get dispatches; (b) as now: no dispatch | **(b) for now, and you choose the agents**: name the agents that may get work with no user message (for example placeframe-compute). It was idle 64.6 h with ready work. |
+| D7 | Duplicates | (a) the same source key, or titles 80% alike in one topic with both unclaimed: the newer item is dropped with a note on the older one; 60-80%: a note only; (b) a note only | **(a)**. |
+| D8 | Blocks without a user ask | (a) the coordinator changes them: a date becomes `wl defer`, an open #N becomes `wl depends`, else the item opens again; (b) a note only | **(a)**. A block is only for a user action. |
+| D9 | When to switch from shadow to act mode | (a) after 24 h of shadow logs, after the 12-09 demo, at a time that main picks (harness restart); (b) at once | **(a)**. |
+
+## Summary
+
+- The audit covers 4 days (12-04 23:00 to 12-08 23:00 PST). It counts 15 failure patterns from the worklog
+  history, the harness log, the idle-monitor samples and the report and incident logs. The script is
+  `tools/wl_audit.py`; it reproduces each number.
+- The largest losses: claims kept alive with no progress (808 item-hours on 160 items), items waiting on a
+  finished dependency (686 item-hours), report and problem items with no agent for more than 15 min (146 items,
+  488 h), duplicates (77 items), and idle agents while ready work waited (194 agent-hours; 73.7 of 96 wall-clock
+  hours had at least one).
+- Six components decide parts of assignment today, with different clocks and rules. They disagree on when a claim
+  is dead, when an agent is idle, and who sends work to whom.
+- The new coordinator is one library (`harness/wlcoord/`) and one timer. It owns intake dedupe, dependencies,
+  assignment with an ack and retries, progress rules, release and escalation, capacity, and the metrics. It does not
+  need an LLM.
+- A replay of the coordinator's rules over the same 4 days: it would have dispatched 166 items before the first
+  real agent work came, by a median of 17.6 min (92 items more than 15 min earlier).
+
+## 1. Audit
+
+Window: 12-04 23:00 to 12-08 23:00 PST (96 h). Sources: `data/worklog.db` (20 202 events), `data/logs/bot.log*`,
+`data/idle/2026-12.jsonl` (5 697 idle-monitor samples), `~/pf_watchdog/report_watch.log`, `incidents.jsonl`,
+`attention_tasks.json`, `report_tasks.json`.
+
+Hours are item-hours or agent-hours. Patterns overlap (one parked claim can count in three rows), so do not add the
+rows.
+
+| Pattern | Count | Items | Hours lost | Examples |
+|---|---|---|---|---|
+| Report or problem with no agent work for more than 15 min | 146 | 146 | 488.5 | #596-#619 (27 "new camera" problems on 12-07, first agent work after up to 17 h); #1098 (58 min, see 1.2) |
+| Claim kept alive with no progress (heartbeats, or the same check-in line again) | 402 stretches | 160 | 808.6 | #359 (76 h), #485 and #486 (51 h), #492 ("tiles selected; compute runs final proof at home" every 20 min for 22 h) |
+| Claim released, claimed again, released again (2 or more harness releases) | 19 | 19 | 51.0 | #1021 (4 releases on 12-08 while its rented VLM job ran), #1094 (3), #551 (11.9 h) |
+| Lost dispatch message (left in the inbox by WAKE_LIMIT) | 566 | - | - | 459 to placeframe main, 428 of them on 12-08; #1098 and #1100 "is yours" messages |
+| Dispatch passed on at once (wrong agent) | 17 | 17 | - | #518, #494, #483: dispatched to worker-3, which passed ("placeframe-compute owns it") |
+| Harness dispatch with no agent activity before release | 0 | 0 | 0 | every harness dispatch got an answer (often a pass) |
+| Duplicate items | 80 | 77 | 240.4 | #597-#619 closed as duplicates of #596 (17 h each) |
+| Item waiting on a finished or missing dependency | 49 | 38 | 686.1 | #359 blocked on #360-#363, done 12-05 15:02; #521 on #499; #44 on #63 (done 11-18) |
+| Blocked with no user action | 21 | 19 | 217.0 | #629 "waits for date" (needs `wl defer`), #551, #776, #638 "waits for run" (need `wl link`) |
+| Subagent claim lapsed while its job ran (same subagent back within 60 min) | 110 | 84 | 8.6 (plus the re-claims) | #749, #1046, #518; #1021 and #1094 tonight |
+| Linked job did not count as progress (harness release with a `wl link`) | 17 | 11 | (in the row above) | #1021 (pf-fp1021-vlm), #1094 (sub1094-rent3/4.service), #683 |
+| Deploy collision (reported in notes) | 4 | 4 | not measured | #56 (blur build failed the same minute as the #697 reconstructor recreate); #1081 added the deploy lock |
+| Main checkout behind origin (reported in notes) | 4 | 4 | not measured | #793 ("ACTION for main: one more pull"), #869 |
+| Wait loop that never ended (check-ins only say "waits" for more than 2 h) | 25 | 23 | 265.7 | #359 (163 h of "waits for 362 install and 364 board test"), #485, #486, #525 |
+| Agent idle while ready work waited in its topics | - | - | 194.5 agent-h | placeframe main 69.2 h; placeframe-compute 64.6 h (longest 12.9 h from 12-06 17:10); worker-3 56.2 h |
+
+Time to the first agent work, per source (items filed in the window):
+
+| Source | Items | Median | 90th percentile | Over 15 min |
+|---|---|---|---|---|
+| Web report | 59 | 61 min | 488 min | 44 |
+| App report | 23 | 12 min | 47 min | 11 |
+| Dashboard problem | 82 | 80 min | 834 min | 65 |
+| Waste item | 30 | 22 min | 69 min | 25 |
+
+Why idle agents did not get ready work (idle-monitor block reason, agent-hours): WORKLOG_DISPATCH_MAX_PER_AGENT
+(1 dispatch in flight per agent) 121.0 h; no reason recorded 58.6 h; an offer to another agent 7.4 h; not idle long
+enough in one stretch 6.5 h.
+
+### 1.1 Three examples in full
+
+- **#1098 (web report, p1), 58 min with no agent.** report_watch filed it at 20:58 with `--owner placeframe` and
+  sent "is yours". The harness left the message in the inbox: main had used its 12 deliveries of the hour (bot.log
+  20:58:22). The claim then lived on two automatic heartbeats (21:23, 21:53). The idle monitor counted main's work on
+  other items as progress on this claim. At 21:56 main released it and sub-1098 fixed it in 6 min.
+- **#1021 (p1), 4 releases in 4 h while the work ran.** sub-1021 ran a rented VLM job (`wl link` unit
+  pf-fp1021-vlm). Subagent claims get no heartbeat, and the 30-min check-in rule does not read linked jobs, so the
+  harness released the claim at 18:56, 19:30, 20:15 and 22:26. Each time the subagent claimed it again.
+- **#596-#619 (dashboard problems), 27 items, up to 17 h with no agent.** Each new recording of an unknown camera
+  made a new incident key (the file path was in the key). attention_watch filed 27 items overnight with no owner. No
+  agent of the topic was free (dispatch limit 1 per agent). On 12-07 19:24 one agent closed 26 as duplicates of #596
+  and fixed the key.
+
+### 1.2 Who owns which part of the logic today
+
+| Logic | Owner today | Rule |
+|---|---|---|
+| Claim alive or dead (1) | `worklog_service._check_claims` | release at 30 min with no check-in; a heartbeat renews the claims of a top-level agent while its provider process runs |
+| Claim alive or dead (2) | `idlemon` | no progress for 20 min: prompt; 10 min later: release; linked jobs count; the holder's own activity counts when it has one claim |
+| Claim alive or dead (3) | `worklog_service._check_stalls` | no progress for 3 h: prompt; 60 min later: release; linked jobs count |
+| Agent idle | `coordinator.agent_state` (dispatch) and `idlemon` (prompts, `wl agents`) | dormant after 2 days with no user message (no dispatch) against idle by activity |
+| Dispatch | `coordinator.plan` | 1 dispatch in flight per agent; claims the item in the agent's name; retries 3 times with backoff |
+| "Start a subagent" prompts | `idlemon` | unclaimed for 5/15/60 min (p1/p2/p3); subagent cap 20 |
+| Offers | `worklog_service._offer_work` | 60-min gap per agent |
+| Delivery | `worklog_service._side_effects` | WAKE_LIMIT 12 per hour; the rest stays in the inbox, with no signal |
+| Report intake | placeframe `ops/report_watch.py` | `--owner` the area agent, "is yours" message, resend after 10 min (3 times), incident |
+| Problem intake | placeframe `ops/attention_watch.py` | one item per incident key, no owner |
+| Waste intake | placeframe `ops/waste_monitor.py` | one item per `[waste:pattern]` tag, no owner |
+| GitHub intake | placeframe `ops/gh_watch.py` | message to placeframe main plus an item with no owner |
+| Stale blocks | `idlemon` (#885) and the dashboard To-do (`user_ask`) | blocked 24 h with no ask: message, then open again |
+| Dependencies | `Worklog.ready` | `wl depends` only; a missing dependency is ignored; "waits for #N" in a block text is not read |
+
+Where two components disagree:
+
+1. **Three clocks for one claim.** A top-level agent's claim never dies (heartbeats), and a subagent's claim dies at
+   30 min even while its linked job runs. The idle monitor and `_check_stalls` read linked jobs; `_check_claims` does
+   not. Result: 160 items held with no progress, and 110 lapses of working subagents.
+2. **Two meanings of idle.** The dispatcher calls placeframe-compute "dormant" (no user message for 2 days), so it
+   gets no dispatch. The idle monitor calls it idle and counts the ready work it could do (64.6 h).
+3. **Four assignment paths.** The dispatcher, the idle monitor prompts, the offers and the intake scripts' own
+   messages each pick an agent, with their own limits (1 per agent, 20 subagents, a 60-min gap, none). The intake
+   scripts also bypass the dispatcher with `--owner`, which looks like a claim to every other rule.
+4. **Delivery drops messages that other parts count on.** The dispatcher, report_watch and the idle monitor send
+   messages and assume they arrive. WAKE_LIMIT drops them silently (566 times).
+5. **Dedupe exists only per source.** report_watch clusters reports, attention_watch groups incidents, waste_monitor
+   keys by tag, gh_watch checks titles. Items that agents add have none, and no rule compares two sources.
+
+## 2. Design
+
+### 2.1 Overview
+
+One deterministic coordinator: the library `harness/wlcoord/` and one systemd user timer (`wlcoord.timer`, each
+60 s). Each tick:
+
+1. **Snapshot.** Replay the worklog events (0.15 s for 20 000 events) and read the idle monitor's agent view
+   (`data/idle/idlemon.json`: agent states, working subagents), the linked-job state (`data/idle/linkjobs.json`) and
+   the commits of the last 24 h that name an item (`git log --all` of placeframe-insta360, placeframe and
+   discord_agent).
+2. **Rules** (`rules.decide`, pure functions, no files, no network). The same code runs the live tick, the replay over
+   history and the tests.
+3. **Effects.** Shadow mode: write the actions to `data/wlcoord/shadow.jsonl`, next to what the current logic did with
+   the same item. Act mode: post them through the local worklog API as `coordinator@<machine>`.
+4. **Metrics.** One line per tick in `data/wlcoord/metrics.jsonl` and `data/wlcoord/capacity.json`.
+
+It has no LLM and no model calls. All limits are in `harness/wlcoord/settings.py` (one place, each with an
+environment override).
+
+### 2.2 Intake from all sources
+
+Sources: app and web reports (report_watch), dashboard problems (attention_watch), waste (waste_monitor), GitHub
+(gh_watch), and agents and the user (`wl add`, the dashboard). In act mode the source scripts only file the item. They
+do not pick an owner, send a message or resend (`[worklog] coordinator = 1`). The coordinator sees each new item in
+the next tick (at most 60 s) and treats all sources the same way.
+
+Each item gets a **source key** (`rules.source_key`): `report:<report ids>`, `problem:<kind>:<summary without
+numbers>` (the attention_watch key), `waste:<pattern>`, `idlemon:<pattern>`, `github:<repo>#<n>`.
+
+### 2.3 Dedupe
+
+- Same source key as an open item: the newer item is a duplicate.
+- Title words 80% alike (Jaccard), same topic, both unclaimed: a duplicate. 60-80%: a note on the newer item, no drop.
+- Act mode: a note on the older item, and `wl drop` of the newer one with "duplicate of #N". The newer item gets no
+  dispatch.
+
+### 2.4 Dependencies and dates
+
+- `after` on an item that does not exist: a note (the dependency is ignored today with no signal).
+- A blocked item whose block text names #N, where #N is done, and the text says it waits: open again.
+- A block with no ask to the user (the dashboard's `user_ask` rule): a date in the text becomes `wl defer --until`;
+  an open #N becomes `wl depends --on`; a wait for a job becomes `wl link`; else open again.
+- `wl defer` items become ready at their time and go into the next tick's assignment.
+
+### 2.5 Assignment and dispatch, with an ack and a retry
+
+- Ready items (open, no open dependency, not deferred, not for a person), best first (priority, then number).
+- Candidates: the agents of the item's topic that are not stopped, not at their limit, not dormant (D6), whose CLI
+  runs background subagents, and that did not pass on it.
+- Pick the candidate with the fewest busy subagents plus dispatches in flight. One message per agent per tick lists
+  up to 4 items: "start one subagent per item". The file-overlap rule stays: an item whose files a claimed item edits
+  waits.
+- **Ack**: real activity on the item by the agent or its subagent (a claim, a note, a real check-in, done or block),
+  or a working subagent on it. Ack window: 10/20/30 min (p1/p2/p3).
+- **Retry**: no ack in the window: send again once. No ack again: give it to the next candidate. No candidate left:
+  escalate to main once, and hold the item for 6 h (no new dispatch loop).
+- A p1 item that a top-level agent holds with no work on it for 10 min (the `--owner` case of #1098) is dispatched to
+  that agent as "start a subagent".
+- Coordinator messages pass WAKE_LIMIT (D4, a one-line harness change on the branch, with a test).
+
+### 2.6 Progress rules
+
+`rules.progress_at` gives the time of the last progress on a claim, from:
+
+- the claim itself;
+- a note, done or block by the owner's agent or subagent;
+- a check-in whose line is new and does not say it waits;
+- a commit (any branch) whose message names #N, after the claim;
+- a change of a linked job (`wl link`: unit, job or file);
+- a working subagent on the item (the idle monitor's task-file writes).
+
+Never progress: an automatic heartbeat, a check-in that only says it waits, the same check-in line again, a message
+(`wl send`), the harness's or the coordinator's own events.
+
+### 2.7 Escalation and release
+
+| Priority | Prompt (one per stretch) | Release and dispatch again |
+|---|---|---|
+| p1 | 20 min | 40 min |
+| p2 | 45 min | 90 min |
+| p3 | 90 min | 180 min |
+
+- **Parked claim**: check-ins only say it waits for 60 min: one message, "use `wl depends`, `wl defer` or
+  `wl link`, or release it". A parked claim hides the item and holds a slot.
+- **Release loop**: the second release of one item in 24 h also escalates to main with the evidence, once per 6 h.
+- **Orphan**: a ready item with no candidate agent (no agent of its topic, all passed, all dormant or stopped)
+  escalates once per 6 h.
+- Escalations go to placeframe main (`COORD_ESCALATE_TO`).
+
+### 2.8 Agent capacity and scaling
+
+- The machine cap is 20 busy subagents (user 12-07), shared by all agents on the machine (`COORD_SUBAGENT_CAP`).
+  A subagent is busy when the idle monitor says it works, or when it had real worklog activity in the last 30 min.
+- Per agent: busy, in flight, **target** = busy + in flight + ready items in its topics that no other agent took
+  (at most 20), and a **signal**: "up" (target over busy: the dispatch message asks for more subagents), "down" (no
+  ready work: start no new subagents; subagents end when their item is done), "hold".
+- `data/wlcoord/capacity.json` holds the per-agent view each tick; the dashboard reads it (migration step 4).
+- There is no per-agent limit of 1 dispatch (today's main cause of idle agents). Back-pressure is the machine cap.
+
+### 2.9 Metrics on the dashboard
+
+Each tick (`metrics.jsonl`): open, claimed, blocked, ready, ready and unassigned, oldest ready item (min), dispatches
+not acked, busy subagents, agents idle with ready work, **stall hours** (the time over the prompt limit, summed over all
+claims), **time to first agent** (median of the last 24 h), **ack time** (median of the last 50 acks).
+The dashboard gets one card with the open-count trend (24 h and 7 days), time to first agent, idle agents with ready
+work, and stall hours, plus a table of the agents' capacity (migration step 4).
+
+### 2.10 What it replaces
+
+| Existing logic | After the migration |
+|---|---|
+| `worklog_service._check_claims`: heartbeat, check-in reminder, 30-min release | off; one progress clock (2.7). The heartbeat stays only as a "process alive" signal for the dashboard |
+| `worklog_service._check_stalls` (3 h + 60 min) | off (2.7) |
+| `worklog_service._dispatch_work`, `_offer_work`, `coordinator.plan` | off; `coordinator.py` keeps agent state and the model fallback |
+| `idlemon` actions 1 (claim idle), 2 ("start a subagent"), 5 (stale blocks) | off; idlemon keeps measuring (`idlemon.json` is the coordinator's agent input) and actions 3 and 4 |
+| `idlewatch` offer-gap reset | removed |
+| report_watch `--owner`, "is yours", resends, report-dispatch incident | off with `[worklog] coordinator = 1` |
+| gh_watch message to main | off with `[worklog] coordinator = 1` (the item stays) |
+| attention_watch, waste_monitor | no change (they file items with no owner already) |
+| WAKE_LIMIT for coordinator messages | passed |
+
+### 2.11 Limits of this design
+
+- The coordinator sees agents only on the machine whose idle monitor it reads (28palomas). Other machines' agents
+  stay with today's logic until their idle monitors publish the same file (a later step).
+- It cannot start a subagent itself. It asks the agent's main session, and checks the ack. An agent that does not
+  answer is the retry and escalation path, not a silent stall.
+- The replay has no linked-job, commit or task-file data for the past, so its release count is an upper bound.
+
+## 3. Build and shadow mode
+
+Done on the branches (not merged; the harness was not restarted):
+
+- `harness/wlcoord/`: `settings.py`, `snapshot.py` (the event feed, agent views, linked jobs, commits), `rules.py`
+  (all decisions and metrics), `run.py` (`tick`, `replay`, `compare`). 19 tests in `tests/test_wlcoord.py` and
+  `tests/test_worklog_service.py` (WAKE_LIMIT bypass).
+- `tools/wl_audit.py`: the audit of section 1.
+- `tools/systemd/wlcoord.service` and `wlcoord.timer`. Installed now as a user timer in shadow mode, from the branch
+  worktree (drop-in `shadow-branch.conf`). It reads the worklog database read-only and posts nothing.
+- placeframe-insta360: `[worklog] coordinator = 0` in `config/placeframe.toml`; report_watch and gh_watch file only
+  when it is 1 (test added). Default 0: no change.
+
+Commands:
+
+    .venv/bin/python -m harness.wlcoord tick --mode shadow   # one tick (the timer runs this)
+    .venv/bin/python -m harness.wlcoord compare --hours 24   # shadow actions next to what the current logic did
+    .venv/bin/python -m harness.wlcoord replay --days 4      # the rules over the history
+    python3 tools/wl_audit.py --days 4                       # the audit
+
+Replay over the audit window (a tick each 5 min, agents from the idle samples; no effects):
+
+| Action | Count |
+|---|---|
+| Dispatches (items) | 274 (236) |
+| Items dispatched before their first real agent work | 166; median 17.6 min earlier; 92 more than 15 min earlier |
+| Prompts on claims with no progress | 254 |
+| Releases (upper bound, see 2.11) | 133 |
+| Parked claims | 46 |
+| Blocks on finished work opened again | 41 |
+| Blocks with no user ask | 22 |
+| Duplicates dropped / flagged | 33 / 15 |
+| Orphans / escalations | 17 / 13 |
+
+## 4. Migration steps
+
+1. **Shadow (now).** The timer logs each tick. After 24 h: `compare --hours 24`, and check each action class by
+   hand against what happened (false releases, false duplicates).
+2. **Merge and restart (main picks the time, after the 12-09 demo).** Merge `wl-coordinator-1115` into discord_agent
+   main; remove the drop-in `shadow-branch.conf`; `wl update`. The WAKE_LIMIT bypass is live from then.
+3. **Act mode, intake.** `COORD_MODE=act` and `COORD_ACT=1` in the unit; `[worklog] coordinator = 1` in
+   placeframe-insta360; in the harness, `WORKLOG_DISPATCH=0`, `WORKLOG_OFFERS=0`, idlemon actions 1, 2 and 5 off,
+   `_check_claims` releases and `_check_stalls` off (new settings, one commit). Watch the metrics for 24 h.
+4. **Dashboard card** for the metrics and the capacity table (2.9).
+5. **Remove** the replaced code (2.10) after a week with no regression, and update the agent brief (claims live on
+   progress; `wl link` long jobs; a block is for the user only).
+6. **Other machines**: each machine's idle monitor publishes its agent file; the coordinator reads them all, and one
+   lease (`wlcoord`) keeps one coordinator active.

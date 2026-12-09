@@ -1,0 +1,462 @@
+"""The coordinator's rules: pure functions of a Snapshot and the coordinator's own memory (CoordState).
+
+decide() returns the actions of one tick, in this order: acks and retries of earlier dispatches, dedupe,
+dependencies and blocks, claim progress (nudge, park, release, escalate), then assignment by capacity.
+Nothing here reads files or posts events: run.py does that, so the replay over history and the tests use
+the same rules as the live tick.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass, field
+
+from ..worklog import HEARTBEAT_TEXT, WAIT_RE, same_agent
+from .settings import Settings
+from .snapshot import AgentView, Snapshot, matches
+
+DAY = 86400.0
+
+
+@dataclass
+class Action:
+    kind: str  # dispatch | resend | reassign | nudge | park | release | escalate | duplicate | dup_flag |
+    #            dep_missing | unblock | block_no_ask | orphan
+    task: int | None
+    agent: str = ""
+    why: str = ""
+    tasks: list[int] = field(default_factory=list)  # dispatch: all items of one message
+
+    def to_dict(self) -> dict:
+        return {k: v for k, v in asdict(self).items() if v not in ("", [], None) or k == "task"}
+
+
+@dataclass
+class CoordState:
+    """The coordinator's memory between ticks (data/wlcoord/state.json)."""
+    # item -> {"agent", "at", "attempts", "tried": [agents], "first": first dispatch time}
+    assigned: dict[int, dict] = field(default_factory=dict)
+    nudged: dict[str, float] = field(default_factory=dict)  # "task|owner|since" -> when
+    escalated: dict[str, float] = field(default_factory=dict)  # "task|reason" -> when
+    flagged: dict[str, float] = field(default_factory=dict)  # one-time findings (dedupe, deps, blocks, parks)
+    acks: list[tuple[int, float]] = field(default_factory=list)  # (item, seconds from first dispatch to ack)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> CoordState:
+        st = cls()
+        st.assigned = {int(k): v for k, v in d.get("assigned", {}).items()}
+        st.nudged = dict(d.get("nudged", {}))
+        st.escalated = dict(d.get("escalated", {}))
+        st.flagged = dict(d.get("flagged", {}))
+        st.acks = [tuple(x) for x in d.get("acks", [])][-500:]
+        return st
+
+    def to_dict(self) -> dict:
+        return {"assigned": self.assigned, "nudged": self.nudged, "escalated": self.escalated,
+                "flagged": self.flagged, "acks": self.acks[-500:]}
+
+    def prune(self, now: float) -> None:
+        for d in (self.nudged, self.escalated, self.flagged):
+            for k in [k for k, t in d.items() if now - t > 3 * DAY]:
+                del d[k]
+
+
+# ------------------------------------------------------------------ progress
+
+def progress_at(task, snap: Snapshot) -> tuple[float, str]:
+    """(time of the last real progress on a claimed item, its source). Progress: the claim itself, a note or a
+    real check-in by the owner's agent or subagent, done/block, a commit that names the item after the claim,
+    a change of a linked job, a working subagent on it (idle monitor). Never a heartbeat or a check-in that only
+    says it waits."""
+    best, src = task.claimed_at or task.checkin_at, "claim"
+    last = snap.last_real.get(task.num)
+    if last and same_agent(last[1], task.owner) and last[0] > best:
+        best, src = last[0], "activity"
+    for t, name in ((snap.jobs.get(task.num, 0), "linked job"), (snap.commits.get(task.num, 0), "commit"),
+                    (snap.working.get(task.num, 0), "working subagent")):
+        if t > best and (name != "commit" or t >= (task.claimed_at or 0)):
+            best, src = t, name
+    return best, src
+
+
+def only_waits_since(task, since: float) -> tuple[bool, float]:
+    """(the owner's check-ins since `since` only say it waits, when the first such check-in was)."""
+    first, prev = 0.0, None
+    for at, by, text in task.notes:
+        if at < since or not text.startswith("[check-in] "):
+            continue
+        line = text[len("[check-in] "):]
+        if line == HEARTBEAT_TEXT:
+            continue
+        repeat, prev = line == prev, line
+        if WAIT_RE.search(line) or (repeat and first):
+            first = first or at
+        else:
+            return False, 0.0
+    return bool(first), first
+
+
+def subagent_started(task, snap: Snapshot, since: float) -> bool:
+    """A subagent of the owner's agent works on the item (activity on it since `since`, or the idle monitor)."""
+    last = snap.last_real.get(task.num)
+    if last and "/" in last[1] and same_agent(last[1], task.owner) and last[0] >= since:
+        return True
+    return snap.working.get(task.num, 0) >= since
+
+
+# ------------------------------------------------------------------ dedupe
+
+REPORT_ID = re.compile(r"\b(20\d{6}-\d{6}-[0-9a-f]{6})\b")
+TAG = re.compile(r"^\[(waste|idlemon):([^\]]+)\]")
+PROBLEM = re.compile(r"^Dashboard problem \(([\w-]+)\):\s*(.*)$")
+UPSTREAM = re.compile(r"^\[upstream\] Answer .* on ([\w./-]+#\d+)")
+WORD = re.compile(r"[a-z0-9]{3,}")
+STOP = set("the and for with from that this into when are not its was has have all one per app web report "
+           "dashboard problem map maps".split())
+
+
+def source_key(task) -> str:
+    """The key of the thing an item is about, when a source filed it: one item per key."""
+    m = TAG.match(task.title)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+    m = UPSTREAM.match(task.title)
+    if m:
+        return f"github:{m.group(1)}"
+    m = PROBLEM.match(task.title)
+    if m:
+        summary = m.group(2).split(". Find")[0]  # attention_watch.key_of: the part before ". Find"
+        summary = re.sub(r"\b(?![0-9a-f]{8,}\b)\d+(\.\d+)?\b", "#", summary)
+        return f"problem:{m.group(1)}:{summary[:120]}"
+    ids = REPORT_ID.findall(task.title + " " + task.desc + " " + " ".join(n[2][:300] for n in task.notes[:2]))
+    if ids and task.title.startswith(("Web report", "App report", "[dev] Web report", "[dev] App report")):
+        return "report:" + ",".join(sorted(set(ids)))
+    return ""
+
+
+def title_words(title: str) -> set[str]:
+    return {w for w in WORD.findall(title.lower()) if w not in STOP}
+
+
+def likeness(a: str, b: str) -> float:
+    wa, wb = title_words(a), title_words(b)
+    if len(wa) < 3 or len(wb) < 3:
+        return 0.0
+    return len(wa & wb) / len(wa | wb)
+
+
+def dedupe(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
+    out: list[Action] = []
+    live = [t for t in snap.wl.tasks.values() if t.status in ("open", "claimed", "blocked")
+            and snap.now - t.created < s.dup_window_h * 3600]
+    older = sorted((t for t in snap.wl.tasks.values() if t.status in ("open", "claimed", "blocked")),
+                   key=lambda t: t.num)
+    keys: dict[str, int] = {}
+    for t in older:
+        k = source_key(t)
+        if k and k not in keys:
+            keys[k] = t.num
+    for t in sorted(live, key=lambda t: t.num):
+        k = source_key(t)
+        first = keys.get(k) if k else None
+        if first and first != t.num:
+            key = f"dup|{t.num}"
+            if key not in st.flagged:
+                st.flagged[key] = snap.now
+                st.flagged[f"dupdrop|{t.num}"] = snap.now
+                out.append(Action("duplicate", t.num, why=f"same source as #{first} ({k[:60]})", tasks=[first]))
+            continue
+        for o in older:
+            if o.num >= t.num or o.topic != t.topic:
+                continue
+            j = likeness(o.title, t.title)
+            if j < s.dup_flag:
+                continue
+            both_free = t.status == "open" and o.status in ("open", "claimed")
+            kind = "duplicate" if j >= s.dup_drop and both_free else "dup_flag"
+            key = f"dup|{t.num}"
+            if key not in st.flagged:
+                st.flagged[key] = snap.now
+                if kind == "duplicate":
+                    st.flagged[f"dupdrop|{t.num}"] = snap.now
+                out.append(Action(kind, t.num, why=f"title words {j:.0%} like #{o.num}", tasks=[o.num]))
+            break
+    return out
+
+
+# ------------------------------------------------------------------ dependencies, dates, blocks
+
+DATE = re.compile(r"\b(20\d\d-\d\d-\d\d)(?:[T ](\d\d:\d\d))?")
+REF = re.compile(r"#(\d{1,5})\b")
+BLOCK_WAIT = re.compile(r"\b(wait|waits|waiting|until|after|once|revisit|tabled|parked|later|depends on|"
+                        r"blocked (on|by))\b", re.I)
+
+
+def user_ask(text: str) -> str:
+    """The dashboard's own rule (worklog_dashboard.user_ask): "ask", "unsure" or ""."""
+    try:
+        from ..worklog_dashboard import user_ask as dash_user_ask
+        return dash_user_ask(text)
+    except Exception:  # noqa: BLE001 - the dashboard module needs aiohttp; tests may not have it
+        return "ask" if re.search(r"ACTION for you|needs? your|\buser\b", text or "", re.I) else ""
+
+
+def deps_and_blocks(snap: Snapshot, st: CoordState) -> list[Action]:
+    out: list[Action] = []
+    tasks = snap.wl.tasks
+    for t in tasks.values():
+        if t.status not in ("open", "blocked", "claimed"):
+            continue
+        missing = [n for n in t.after if n not in tasks]
+        if missing and f"dep|{t.num}" not in st.flagged:
+            st.flagged[f"dep|{t.num}"] = snap.now
+            out.append(Action("dep_missing", t.num, why=f"depends on missing #{missing}", tasks=missing))
+        if t.status != "blocked" or t.for_person():
+            continue
+        if any(n in tasks and tasks[n].status not in ("done", "dropped") for n in t.after):
+            continue  # it waits for open work: `wl depends` keeps it out of the pool, that is right
+        text = t.result or ""
+        refs = [int(n) for n in REF.findall(text) if int(n) in tasks and int(n) != t.num]
+        ended = [n for n in set(refs + list(t.after)) if n in tasks and tasks[n].status in ("done", "dropped")]
+        key = f"block|{t.num}|{t.updated}"
+        if key in st.flagged:
+            continue
+        ask = user_ask(text)
+        if ended and BLOCK_WAIT.search(text) and ask != "ask":
+            st.flagged[key] = snap.now
+            out.append(Action("unblock", t.num, why=f"blocked on #{','.join(map(str, sorted(ended)))}, now ended: "
+                                                     "reopen", tasks=sorted(ended)))
+        elif not ask:
+            st.flagged[key] = snap.now
+            date = DATE.search(text)
+            open_refs = [n for n in refs if tasks[n].status not in ("done", "dropped")]
+            fix = (f"defer --until {date.group(1)}" if date else
+                   f"depends --on {','.join(map(str, open_refs))}" if open_refs else
+                   "defer to a date, or link the job it waits for" if BLOCK_WAIT.search(text) else
+                   "reopen (a block is for a user action)")
+            out.append(Action("block_no_ask", t.num, why=f"block has no user ask: {fix}"))
+    return out
+
+
+# ------------------------------------------------------------------ claims
+
+def claims(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
+    out: list[Action] = []
+    now = snap.now
+    for t in sorted(snap.wl.tasks.values(), key=lambda t: (t.prio, t.num)):
+        if t.status != "claimed" or not t.owner:
+            continue
+        p = min(max(t.prio, 1), 3)
+        at, src = progress_at(t, snap)
+        age = now - at
+        owner_is_agent = "/" not in t.owner
+        if (p == 1 and owner_is_agent and s.p1_agent_claim_is_unstarted and t.num not in st.assigned
+                and age > s.ack_min[p] * 60 and not subagent_started(t, snap, at)):
+            # A p1 item its agent holds with no work on it since the claim (only heartbeats; the agent's work on
+            # other items does not count): not started (#1098, #1100). Its agent gets it as a dispatch.
+            out.append(Action("dispatch", t.num, t.owner, why=f"p1 held by {t.owner}, no work on it for "
+                                                            f"{age / 60:.0f} min: start a subagent", tasks=[t.num]))
+            st.assigned[t.num] = {"agent": t.owner, "at": now, "attempts": 1, "tried": [t.owner], "first": now}
+            continue
+        waits, w0 = only_waits_since(t, at)
+        if waits and now - w0 > s.park_min * 60 and f"park|{t.num}|{w0}" not in st.flagged:
+            st.flagged[f"park|{t.num}|{w0}"] = now
+            out.append(Action("park", t.num, t.owner, why=f"check-ins only say it waits for {(now - w0) / 60:.0f} min:"
+                                                         " use wl depends / defer / link, or release"))
+        if age > s.release_min[p] * 60:
+            key = f"rel|{t.num}|{t.owner}|{int(at)}"
+            if key in st.flagged:
+                continue  # shadow and replay: the release was decided already (act mode: it happened)
+            st.flagged[key] = now
+            loops = [r for r in snap.releases.get(t.num, []) if now - r < DAY]
+            out.append(Action("release", t.num, t.owner, why=f"no progress for {age / 60:.0f} min (last: {src})"))
+            if len(loops) + 1 >= s.loop_releases:
+                out += escalate(st, now, s, t.num, "loop", f"#{t.num} released {len(loops) + 1} times in 24 h")
+        elif age > s.nudge_min[p] * 60:
+            key = f"{t.num}|{t.owner}|{int(at)}"
+            if key not in st.nudged:
+                st.nudged[key] = now
+                out.append(Action("nudge", t.num, t.owner, why=f"no progress for {age / 60:.0f} min (last: {src})"))
+    return out
+
+
+def escalate(st: CoordState, now: float, s: Settings, num: int | None, reason: str, why: str) -> list[Action]:
+    key = f"{num}|{reason}"
+    if now - st.escalated.get(key, 0) < s.repeat_min * 60:
+        return []
+    st.escalated[key] = now
+    return [Action("escalate", num, s.escalate_to, why=why)]
+
+
+# ------------------------------------------------------------------ acks and retries
+
+def acked(num: int, a: dict, snap: Snapshot) -> bool:
+    t = snap.wl.tasks.get(num)
+    if t is None or t.status in ("done", "dropped", "blocked"):
+        return True
+    last = snap.last_real.get(num)
+    if last and last[0] >= a["at"] - 1 and (same_agent(last[1], a["agent"]) or t.status == "claimed"):
+        return True
+    if t.status == "claimed" and t.owner and not same_agent(t.owner, a["agent"]):
+        return True  # another agent took it
+    return snap.working.get(num, 0) >= a["at"]
+
+
+def follow_up(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView]) -> list[Action]:
+    out: list[Action] = []
+    now = snap.now
+    for num, a in list(st.assigned.items()):
+        if acked(num, a, snap):
+            st.acks.append((num, round(now - a.get("first", a["at"]))))
+            del st.assigned[num]
+            continue
+        t = snap.wl.tasks[num]
+        p = min(max(t.prio, 1), 3)
+        if now - a["at"] < s.ack_min[p] * 60:
+            continue
+        if a["attempts"] <= s.resends:
+            a["attempts"] += 1
+            a["at"] = now
+            out.append(Action("resend", num, a["agent"], why=f"no ack in {s.ack_min[p]:.0f} min (attempt "
+                                                              f"{a['attempts']})", tasks=[num]))
+            continue
+        others = [g for g in eligible if g.name not in a["tried"] and matches(t, g, snap.wl)
+                  and g.name not in t.passes]
+        if others:
+            g = min(others, key=lambda g: len(g.busy_subs))
+            a.update(agent=g.name, at=now, attempts=1)
+            a["tried"].append(g.name)
+            out.append(Action("reassign", num, g.name, why=f"no ack from {a['tried'][-2]}", tasks=[num]))
+            continue
+        del st.assigned[num]
+        st.flagged[f"hold|{num}"] = now  # not dispatched again before the escalation's repeat time
+        out += escalate(st, now, s, num, "no-ack", f"#{num}: no agent acked the dispatch ({', '.join(a['tried'])})")
+    return out
+
+
+# ------------------------------------------------------------------ assignment by capacity
+
+def capacity(snap: Snapshot, st: CoordState, s: Settings) -> dict[str, dict]:
+    """Per agent: busy subagents, dispatches in flight, its target and free slots; the machine cap is shared."""
+    out = {}
+    for g in snap.agents.values():
+        flight = sum(1 for a in st.assigned.values() if a["agent"] == g.name)
+        out[g.name] = {"busy": len(g.busy_subs), "in_flight": flight, "state": g.state}
+    return out
+
+
+def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView],
+           released: set[int] = frozenset()) -> tuple[list[Action], dict]:
+    """Ready items, best first, to the eligible agents of their topic with free subagent capacity (fewest busy
+    first). `released`: items this tick releases (ready now; the worklog event comes later)."""
+    now = snap.now
+    cap = capacity(snap, st, s)
+    used = sum(c["busy"] + c["in_flight"] for c in cap.values())
+    free_machine = max(0, s.subagent_cap - used)
+    claimed_files: set[str] = set()
+    for t in snap.wl.tasks.values():
+        if t.status == "claimed" and t.files:
+            claimed_files |= {f.strip() for f in t.files.split(",") if f.strip()}
+    batches: dict[str, list[int]] = {}
+    out: list[Action] = []
+    want: dict[str, int] = {g.name: 0 for g in eligible}
+    ready = snap.wl.ready(now=now)
+    for n in released:
+        t = snap.wl.tasks[n]
+        if not snap.wl.waiting_on(t) and not t.deferred(now) and not t.for_person():
+            ready.append(t)
+    ready.sort(key=lambda t: (t.prio, t.num))
+    for t in ready:
+        if t.num in st.assigned or f"dupdrop|{t.num}" in st.flagged:
+            continue  # in flight, or dropped as a duplicate
+        if now - st.flagged.get(f"hold|{t.num}", 0) < s.repeat_min * 60:
+            continue  # no agent acked it: escalated, held until the escalation repeats
+        topical = [g for g in snap.agents.values() if matches(t, g, snap.wl)]
+        open_to = [g for g in topical if g.name not in t.passes]
+        cands = [g for g in eligible if g in open_to and g.bg_ok]
+        for g in cands:
+            want[g.name] += 1
+        files = {f.strip() for f in t.files.split(",") if f.strip()} if t.files else set()
+        if files & claimed_files:
+            continue  # protects the work: another claim edits these files
+        if not cands:
+            reason = ("no agent takes its topic" if not topical else "every agent of its topic passed"
+                      if not open_to else "its agents are stopped, dormant or at their limit")
+            if now - (t.open_since or t.created) > s.ack_min[min(max(t.prio, 1), 3)] * 60:
+                out += [Action("orphan", t.num, why=reason)] + escalate(st, now, s, t.num, "orphan",
+                                                                        f"#{t.num} has no agent: {reason}")
+            continue
+        free = [g for g in cands if cap[g.name]["busy"] + cap[g.name]["in_flight"] < s.agent_cap]
+        if not free or free_machine <= 0:
+            continue  # back-pressure: the machine is at its subagent cap
+        g = min(free, key=lambda g: (cap[g.name]["busy"] + cap[g.name]["in_flight"], g.state != "idle", g.name))
+        cap[g.name]["in_flight"] += 1
+        for c in cands:
+            want[c.name] -= 1  # given out: no more demand from this item
+        free_machine -= 1
+        claimed_files |= files
+        st.assigned[t.num] = {"agent": g.name, "at": now, "attempts": 1, "tried": [g.name], "first": now}
+        batches.setdefault(g.name, []).append(t.num)
+    for name, nums in batches.items():
+        for i in range(0, len(nums), s.batch):
+            part = nums[i:i + s.batch]
+            out.append(Action("dispatch", part[0], name, why=f"start {len(part)} subagent(s)", tasks=part))
+    for name in cap:
+        c = cap[name]
+        c["target"] = min(s.agent_cap, c["busy"] + c["in_flight"] + want.get(name, 0))
+        c["signal"] = "up" if c["target"] > c["busy"] else "down" if c["busy"] > c["target"] else "hold"
+    return out, cap
+
+
+# ------------------------------------------------------------------ one tick
+
+def decide(snap: Snapshot, st: CoordState, s: Settings, followups: bool = True) -> tuple[list[Action], dict]:
+    """All actions of one tick, and the capacity view (for the metrics and the dashboard).
+
+    followups=False (the replay over history): a dispatch waits for its ack with no resend or reassign,
+    because the history cannot answer a dispatch that was never sent."""
+    st.prune(snap.now)
+    eligible = [g for g in snap.agents.values() if g.eligible(s.wake_dormant)]
+    if followups:
+        actions = follow_up(snap, st, s, eligible)
+    else:
+        actions = []
+        for num, a in list(st.assigned.items()):
+            if acked(num, a, snap):
+                st.acks.append((num, round(snap.now - a.get("first", a["at"]))))
+                del st.assigned[num]
+    actions += dedupe(snap, st, s)
+    actions += deps_and_blocks(snap, st)
+    actions += claims(snap, st, s)
+    released = {a.task for a in actions if a.kind == "release"}
+    more, cap = assign(snap, st, s, eligible, released)
+    return actions + more, cap
+
+
+def metrics(snap: Snapshot, st: CoordState, s: Settings, cap: dict) -> dict:
+    """The numbers of one tick (data/wlcoord/metrics.jsonl and the dashboard)."""
+    now = snap.now
+    tasks = snap.wl.tasks.values()
+    ready = snap.wl.ready(now=now)
+    stall_h = 0.0
+    for t in tasks:
+        if t.status == "claimed":
+            at, _ = progress_at(t, snap)
+            stall_h += max(0.0, now - at - s.nudge_min[min(max(t.prio, 1), 3)] * 60) / 3600
+    recent = [snap.first_real[n] - t.created for n, t in snap.wl.tasks.items()
+              if n in snap.first_real and now - t.created < DAY]
+    recent.sort()
+    idle_with_ready = [n for n, c in cap.items() if c.get("signal") == "up" and c["busy"] == 0]
+    return {
+        "t": round(now), "open": sum(t.status == "open" for t in tasks),
+        "claimed": sum(t.status == "claimed" for t in tasks), "blocked": sum(t.status == "blocked" for t in tasks),
+        "ready": len(ready), "ready_unassigned": sum(t.num not in st.assigned for t in ready),
+        "oldest_ready_min": round(max((now - (t.open_since or t.created) for t in ready), default=0) / 60),
+        "assigned_unacked": len(st.assigned),
+        "busy_subagents": sum(c["busy"] for c in cap.values()),
+        "agents_idle_with_ready": len(idle_with_ready),
+        "stall_hours": round(stall_h, 2),
+        "ttfa_median_min_24h": round(recent[len(recent) // 2] / 60, 1) if recent else None,
+        "ack_median_min": (round(sorted(x for _, x in st.acks[-50:])[len(st.acks[-50:]) // 2] / 60, 1)
+                           if st.acks else None),
+    }

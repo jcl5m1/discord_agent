@@ -1,0 +1,54 @@
+"""The coordinator's limits: one place (central config). Each value can be set in the environment."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+def _f(name: str, default: float) -> float:
+    return float(os.environ.get(name, default))
+
+
+def _prio(name: str, p1: float, p2: float, p3: float) -> dict[int, float]:
+    """Minutes per priority: NAME_P1, NAME_P2, NAME_P3."""
+    return {1: _f(f"{name}_P1", p1), 2: _f(f"{name}_P2", p2), 3: _f(f"{name}_P3", p3)}
+
+
+@dataclass
+class Settings:
+    # Assignment: a dispatch must be acknowledged (real activity on the item by the agent or its subagent)
+    # within ACK minutes, else it is sent again; after RESENDS it goes to another agent; then it escalates.
+    ack_min: dict[int, float] = field(default_factory=lambda: _prio("COORD_ACK", 10, 20, 30))
+    resends: int = int(_f("COORD_RESENDS", 1))
+    # Progress: a claim with no progress for NUDGE minutes gets one prompt; at RELEASE minutes it is released
+    # and dispatched again. Heartbeats and "waits" check-ins are never progress.
+    nudge_min: dict[int, float] = field(default_factory=lambda: _prio("COORD_NUDGE", 20, 45, 90))
+    release_min: dict[int, float] = field(default_factory=lambda: _prio("COORD_RELEASE", 40, 90, 180))
+    # A claim whose check-ins only say that it waits, for PARK minutes: it must become `wl depends`,
+    # `wl defer` or `wl link` (a parked claim hides the item from the pool).
+    park_min: float = _f("COORD_PARK_MIN", 60)
+    # A p1 item held by a top-level agent (not a subagent) with no subagent activity for ACK minutes was
+    # not started (report items filed with --owner, #1098): it is dispatched like an unclaimed item.
+    p1_agent_claim_is_unstarted: bool = os.environ.get("COORD_P1_AGENT_CLAIM", "1") != "0"
+    # Releases of one item in 24 h before it escalates instead of another dispatch (a release loop).
+    loop_releases: int = int(_f("COORD_LOOP_RELEASES", 2))
+    # Capacity: busy subagents per machine (user 12-07: up to 20) and per agent.
+    subagent_cap: int = int(_f("COORD_SUBAGENT_CAP", 20))
+    agent_cap: int = int(_f("COORD_AGENT_CAP", 20))
+    # Items per dispatch message (one message can ask for several subagents).
+    batch: int = int(_f("COORD_BATCH", 4))
+    # A subagent counts as busy when it had real activity this recently (or the idle monitor says working).
+    busy_s: float = _f("COORD_BUSY_S", 1800)
+    # Dedupe: title word overlap (Jaccard) for "same item" among open items of one topic.
+    dup_drop: float = _f("COORD_DUP_DROP", 0.8)
+    dup_flag: float = _f("COORD_DUP_FLAG", 0.6)
+    dup_window_h: float = _f("COORD_DUP_WINDOW_H", 48)
+    # Escalations go to this agent (the main session), at most once per item and reason per REPEAT minutes.
+    escalate_to: str = os.environ.get("COORD_ESCALATE_TO", "placeframe@28palomas-rtx3090")
+    repeat_min: float = _f("COORD_REPEAT_MIN", 360)
+    # Agents that get no dispatch (a person's session, a stopped bot) and dormant agents.
+    wake_dormant: bool = os.environ.get("COORD_WAKE_DORMANT", "0") == "1"
+
+
+SETTINGS = Settings()
