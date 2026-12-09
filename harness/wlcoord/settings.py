@@ -36,6 +36,12 @@ class Settings:
     # Capacity: busy subagents per machine (user 12-07: up to 20) and per agent.
     subagent_cap: int = int(_f("COORD_SUBAGENT_CAP", 20))
     agent_cap: int = int(_f("COORD_AGENT_CAP", 20))
+    # A new item that an agent filed (no source key) waits this long before a dispatch, so that its author can start
+    # it first (12-09 shadow: #1244 was sent to another agent 12 s before the author's subagent claimed it).
+    new_grace_min: float = _f("COORD_NEW_GRACE_MIN", 3)
+    # An item that an agent (or its subagent) worked on in the last AFFINITY_H hours goes back to that agent first
+    # (12-09 shadow: #1053, #1115, #1005 went to another agent when their deferral ended).
+    affinity_h: float = _f("COORD_AFFINITY_H", 72)
     # Items per dispatch message (one message can ask for several subagents).
     batch: int = int(_f("COORD_BATCH", 4))
     # A subagent counts as busy when it had real activity this recently (or the idle monitor says working).

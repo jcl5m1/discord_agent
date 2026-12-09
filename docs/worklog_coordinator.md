@@ -406,3 +406,30 @@ Fix (discord_agent 8509820, on this branch):
 
 State repair: the agents and main closed #830, #871, #909, #924, #965, #1006, #1007, #1052, #1061, #1067 again;
 sub-1115 closed #883 and #1073 again; #971 is blocked again; #636 stays open and deferred to 12-15 (main).
+
+## 7. Shadow review of 12-09 and the fixes before act mode
+
+Reviewer: placeframe@28palomas-rtx3090/sub-1115b. Data: `data/wlcoord/shadow.jsonl` from 12-08 22:55 to 12-09 15:25
+PST (3 328 lines), with the worklog events of the same items. Command: `python -m harness.wlcoord compare --hours 2`.
+
+In shadow mode no agent gets the messages, so a "no ack" resend or reassign is expected when nobody else worked on the
+item. The list below has only the faults where the rules were wrong against what the agents did.
+
+| # | Fault | Examples | Fix |
+|---|---|---|---|
+| F1 | A dispatch stayed in flight after the item left the pool. The resend and the reassign went out for a deferred item. | #1238: harness-2 deferred it to 14:45 at 13:40; resend 13:45, reassign 14:05 | `follow_up` drops the dispatch when the open item is deferred, waits for open work, or is for a person |
+| F2 | When a deferral ended, the item went to the least busy agent, not to the agent that did the work. That makes a duplicate. | #1053 (sub-1053 of main resumed 14:35; shadow sent it to worker-3 at 14:20); #1115 (to harness-2, which passed); #1005 | Affinity: the agent whose subagent last worked on the item (72 h, `COORD_AFFINITY_H`) gets it first, also outside its topics. Not after a pass; a Placeframe item only to a placeframe* agent |
+| F3 | A new item that an agent filed for its own subagent went to another agent in the next tick. | #1244: shadow dispatch to worker-3 12 s before main's sub-1244 claimed it | Items with no source key wait 3 min (`COORD_NEW_GRACE_MIN`). Report, problem and waste items have no wait |
+| F4 | The p1 rule (an agent holds a p1 item with no work) sent the holder a new dispatch each 21 min, also when the holder had started it (its own "sub-1133 started" check-in, a linked job). The reassign did not free the claim, and the old claim counted as "another agent took it". | #1130-#1142, #1195-#1200, #1203 (3-4 dispatches each to worker-3) | The p1 dispatch goes only when the claim had no work at all, and once per claim. A claim older than the dispatch is not an ack. A reassign away from the holder first releases its claim |
+| F5 | After an ack with no claim yet (a note), the next tick can dispatch the item again. Found in the code while F4 was fixed. | - | No new dispatch for one ack window after an ack |
+| F6 | One "orphan" line each tick for each item with no agent: 2 944 of 3 328 lines. No message (an orphan posts nothing), only log noise. | #1122, #1123, #1175 | The orphan line comes only with its escalation (once per 6 h) |
+
+Correct in the shadow log: the duplicates (#1148-#1156 and #1205-#1211, same source key as #1147 and #1202), the
+releases of claims with no progress (#1195-#1200, 40 min), the escalations of items with no agent of their topic
+(#1122, #1123, #1175: they have no topic), and the release loop of #1028.
+
+Not fixed (a limit): #1245 is a duplicate of #1184 with different words (title likeness under 60 %). The dedupe
+cannot see it.
+
+Replay over the last 24 h (a tick each 60 s, no follow-ups): dispatches 189 before the fixes, 161 after.
+Tests: `tests/test_wlcoord.py` ShadowReviewTests (8 new; 28 in all).

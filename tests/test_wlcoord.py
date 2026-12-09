@@ -54,6 +54,7 @@ def snap_at(h: History, minute: float, agents=None, **extra) -> Snapshot:
     f = h.feed(minute)
     if agents is None:
         agents = {MAIN: AgentView(MAIN, "idle", {"placeframe"})}
+    extra.setdefault("last_worker", f.last_worker)
     return Snapshot(T0 + minute * 60, f.wl, agents, f.last_real, f.first_real, f.worker_real, f.releases, **extra)
 
 
@@ -130,7 +131,7 @@ class AssignTests(unittest.TestCase):
                 W3: AgentView(W3, "idle", {"placeframe"}, busy_subs={f"{W3}/sub-{i}" for i in range(busy_w3)})}
 
     def test_fewest_busy_agent_gets_it_and_ack_resend_reassign_escalate(self):
-        h = History().register().register(W3).add(0, prio=2)
+        h = History().register().register(W3).add(-5, prio=2)  # older than the new-item grace
         st = rules.CoordState()
         acts, cap = rules.decide(snap_at(h, 1, self.agents(busy_main=5, busy_w3=1)), st, S)
         self.assertEqual([(a.kind, a.agent) for a in acts], [("dispatch", W3)])
@@ -148,7 +149,7 @@ class AssignTests(unittest.TestCase):
         h = History().register()
         for words in ("viewer zoom wheel", "upload page button", "rooms anchor grow", "voice text store",
                       "tile memory cap", "deploy lock flock"):
-            h.add(0, title=f"Fix the {words} now")
+            h.add(-5, title=f"Fix the {words} now")
         s = Settings(subagent_cap=4)
         acts, cap = rules.decide(snap_at(h, 1, {MAIN: AgentView(MAIN, "background", {"placeframe"},
                                                                 busy_subs={"a/sub-1"})}), rules.CoordState(), s)
@@ -181,6 +182,96 @@ class AssignTests(unittest.TestCase):
         h.ev(1, op="claim", by=f"{MAIN}/sub-1", task=1, text="go")
         acts, _ = rules.decide(snap_at(h, 2), rules.CoordState(), S)
         self.assertEqual([a for a in acts if a.kind == "dispatch"], [])
+
+
+class ShadowReviewTests(unittest.TestCase):
+    """The faults found in the 12-09 shadow log (sub-1115b)."""
+
+    def agents(self):
+        return {MAIN: AgentView(MAIN, "background", {"placeframe"}, busy_subs={f"{MAIN}/sub-a", f"{MAIN}/sub-b"}),
+                W3: AgentView(W3, "idle", {"placeframe"})}
+
+    def test_deferred_after_dispatch_is_not_sent_again(self):  # #1238
+        h = History().register().register(W3).add(-5)
+        st = rules.CoordState()
+        acts, _ = rules.decide(snap_at(h, 1, self.agents()), st, S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("dispatch", W3)])
+        h.ev(5, op="defer", by="harness-2@m1", task=1, until=T0 + 120 * 60)
+        acts, _ = rules.decide(snap_at(h, 25, self.agents()), st, S)
+        self.assertEqual(acts, [])
+        self.assertNotIn(1, st.assigned)
+
+    def test_item_goes_back_to_the_agent_that_worked_on_it(self):  # #1053, #1115, #1005
+        h = History().register().register(W3).add(-600)
+        h.ev(-500, op="claim", by=f"{MAIN}/sub-1", task=1, text="go")
+        h.ev(-400, op="note", by=f"{MAIN}/sub-1", task=1, text="rebased; merge after the demo")
+        h.ev(-399, op="release", by=f"{MAIN}/sub-1", task=1)
+        h.ev(-398, op="defer", by=f"{MAIN}/sub-1", task=1, until=T0)
+        acts, _ = rules.decide(snap_at(h, 1, self.agents()), rules.CoordState(), S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("dispatch", MAIN)])  # not the less busy W3
+
+    def test_affinity_does_not_cross_projects_or_passes(self):
+        other = "harness-2@m1"
+        h = History().register().register(W3).add(-600)
+        h.ev(-500, op="note", by=other, task=1, text="deferred: demo")
+        h.ev(-400, op="note", by=f"{MAIN}/sub-1", task=1, text="looked")
+        h.ev(-300, op="pass", by=MAIN, task=1, text="not mine")
+        agents = {**self.agents(), other: AgentView(other, "idle", {"harness"})}
+        acts, _ = rules.decide(snap_at(h, 1, agents), rules.CoordState(), S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("dispatch", W3)])
+
+    def test_new_agent_item_waits_for_its_author(self):  # #1244
+        h = History().register().register(W3).add(0)
+        st = rules.CoordState()
+        acts, _ = rules.decide(snap_at(h, 1, self.agents()), st, S)
+        self.assertEqual(acts, [])
+        h.ev(1.5, op="claim", by=f"{MAIN}/sub-9", task=1, text="go")
+        acts, _ = rules.decide(snap_at(h, 4, self.agents()), st, S)
+        self.assertEqual([a for a in acts if a.kind == "dispatch"], [])
+        # A source item (a report) has no grace.
+        h2 = History().register().register(W3).add(0, title="Dashboard problem (disk): disk full. Find it: x")
+        acts, _ = rules.decide(snap_at(h2, 1, self.agents()), rules.CoordState(), S)
+        self.assertEqual([a.kind for a in acts], ["dispatch"])
+
+    def test_p1_holder_is_asked_once_then_released_for_the_next_agent(self):  # #1195-#1200
+        h = History().register().register(W3).add(0, prio=1, owner=W3, title="App report: mic opens again")
+        st = rules.CoordState()
+        seen = []
+        for m in range(1, 60):
+            acts, _ = rules.decide(snap_at(h, m, self.agents()), st, S)
+            seen += [(m, a.kind, a.agent) for a in acts if a.kind != "nudge"]
+        kinds = [k for _, k, _ in seen]
+        self.assertEqual(kinds.count("dispatch"), 1)
+        self.assertIn(("release", W3), [(k, g) for _, k, g in seen])
+        self.assertIn(("reassign", MAIN), [(k, g) for _, k, g in seen])
+        rel = next(i for i, x in enumerate(seen) if x[1] == "release")
+        self.assertEqual(seen[rel + 1][1:], ("reassign", MAIN))
+
+    def test_p1_holder_that_worked_on_it_gets_no_dispatch(self):  # #1133: "sub-1133 started" by the agent
+        h = History().register().register(W3).add(0, prio=1, owner=W3, title="App report: stale walking cues")
+        h.ev(5, op="checkin", by=W3, task=1, text="sub-1133 started: drop stale cues", family=True)
+        st = rules.CoordState()
+        for m in range(6, 40):
+            acts, _ = rules.decide(snap_at(h, m, self.agents()), st, S)
+            self.assertEqual([a for a in acts if a.kind == "dispatch"], [], m)
+
+    def test_ack_then_no_second_dispatch_at_once(self):
+        h = History().register().register(W3).add(-5)
+        st = rules.CoordState()
+        rules.decide(snap_at(h, 1, self.agents()), st, S)
+        h.ev(3, op="note", by=f"{W3}/sub-1", task=1, text="started, reading")
+        acts, _ = rules.decide(snap_at(h, 4, self.agents()), st, S)
+        self.assertEqual([a for a in acts if a.kind == "dispatch"], [])
+        self.assertNotIn(1, st.assigned)
+
+    def test_orphan_line_only_with_its_escalation(self):
+        h = History().register().add(-60, topic="nobody")
+        st = rules.CoordState()
+        kinds = []
+        for m in range(0, 10):
+            acts, _ = rules.decide(snap_at(h, m, {MAIN: AgentView(MAIN, "idle", {"placeframe"})}), st, S)
+            kinds += [a.kind for a in acts]
+        self.assertEqual(kinds, ["orphan", "escalate"])
 
 
 class DedupeTests(unittest.TestCase):

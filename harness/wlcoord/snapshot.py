@@ -50,6 +50,8 @@ class Snapshot:
     jobs: dict[int, float] = field(default_factory=dict)  # item -> last change of a linked job
     commits: dict[int, float] = field(default_factory=dict)  # item -> last commit that names it
     working: dict[int, float] = field(default_factory=dict)  # item -> a subagent works on it now (idle monitor)
+    last_worker: dict[int, tuple[float, str]] = field(default_factory=dict)  # item -> (time, who) of the last agent
+    #                                                                         work on it (no pass, no source script)
 
     def agent_of(self, worker: str) -> str:
         return worker.split("/")[0]
@@ -68,6 +70,7 @@ class Feed:
         self.releases: dict[int, list[float]] = {}
         self.added: dict[int, float] = {}
         self.last_checkin: dict[int, str] = {}
+        self.last_worker: dict[int, tuple[float, str]] = {}
 
     def upto(self, t: float) -> None:
         while self.pos < len(self.events):
@@ -104,8 +107,11 @@ class Feed:
             task = self.wl.tasks[num]
             # The source script's own events right after the add (owner claim, "From N reports" note) are
             # not agent work.
-            if num not in self.first_real and not (by == task.created_by and t - self.added.get(num, 0) < 60):
-                self.first_real[num] = t
+            if not (by == task.created_by and t - self.added.get(num, 0) < 60):
+                if num not in self.first_real:
+                    self.first_real[num] = t
+                if op != "pass":
+                    self.last_worker[num] = (t, by)
 
 
 def real_activity(ev: dict) -> bool:

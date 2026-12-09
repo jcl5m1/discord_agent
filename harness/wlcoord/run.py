@@ -73,7 +73,7 @@ def live_snapshot(now: float | None = None) -> Snapshot:
     return Snapshot(now, feed.wl, agents_from_idlemon(idle, feed.wl, config.WORKLOG_TOPIC_ALIASES),
                     feed.last_real, feed.first_real, feed.worker_real, feed.releases,
                     jobs=linked_job_changes(str(DATA / "idle" / "linkjobs.json")),
-                    commits=commit_refs(REPOS), working=working_items(idle, now))
+                    commits=commit_refs(REPOS), working=working_items(idle, now), last_worker=feed.last_worker)
 
 
 # ------------------------------------------------------------------ what the current logic did
@@ -208,7 +208,8 @@ def replay(days: float, step: float, s: Settings = SETTINGS, end: float | None =
         sample = samples[si] if samples and samples[si]["t"] <= t else {"agents": []}
         snap = Snapshot(t, feed.wl, agents_from_sample(sample, feed.wl, feed.worker_real, t, s.busy_s,
                                                        config.WORKLOG_TOPIC_ALIASES),
-                        feed.last_real, feed.first_real, feed.worker_real, feed.releases)
+                        feed.last_real, feed.first_real, feed.worker_real, feed.releases,
+                        last_worker=feed.last_worker)
         actions, cap = rules.decide(snap, st, s, followups=False)
         for a in actions:
             counts[a.kind] += 1

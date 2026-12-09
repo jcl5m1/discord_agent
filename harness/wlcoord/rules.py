@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 
 from ..worklog import HEARTBEAT_TEXT, WAIT_RE, same_agent
 from .settings import Settings
-from .snapshot import AgentView, Snapshot, matches
+from .snapshot import AgentView, Snapshot, matches, project_of
 
 DAY = 86400.0
 
@@ -250,10 +250,16 @@ def claims(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
         at, src = progress_at(t, snap)
         age = now - at
         owner_is_agent = "/" not in t.owner
+        p1_key = f"p1|{t.num}|{t.owner}|{int(t.claimed_at)}"
         if (p == 1 and owner_is_agent and s.p1_agent_claim_is_unstarted and t.num not in st.assigned
-                and age > s.ack_min[p] * 60 and not subagent_started(t, snap, at)):
+                and p1_key not in st.flagged and at - t.claimed_at <= 60 and age > s.ack_min[p] * 60
+                and not subagent_started(t, snap, at)):
             # A p1 item its agent holds with no work on it since the claim (only heartbeats; the agent's work on
-            # other items does not count): not started (#1098, #1100). Its agent gets it as a dispatch.
+            # other items does not count; its own note, check-in or linked job on the item more than 60 s after the
+            # claim does; the source script note right after the add does not): not started (#1098, #1100).
+            # Its agent gets it as a dispatch, once per claim (12-09 shadow: #1195-#1200 were dispatched again
+            # each 21 min to the same holder).
+            st.flagged[p1_key] = now
             out.append(Action("dispatch", t.num, t.owner, why=f"p1 held by {t.owner}, no work on it for "
                                                             f"{age / 60:.0f} min: start a subagent", tasks=[t.num]))
             st.assigned[t.num] = {"agent": t.owner, "at": now, "attempts": 1, "tried": [t.owner], "first": now}
@@ -294,12 +300,19 @@ def acked(num: int, a: dict, snap: Snapshot) -> bool:
     t = snap.wl.tasks.get(num)
     if t is None or t.status in ("done", "dropped", "blocked"):
         return True
+    first = a.get("first", a["at"])
+    new_claim = t.status == "claimed" and t.claimed_at >= first - 1  # claimed after the first dispatch
     last = snap.last_real.get(num)
-    if last and last[0] >= a["at"] - 1 and (same_agent(last[1], a["agent"]) or t.status == "claimed"):
+    if last and last[0] >= a["at"] - 1 and (same_agent(last[1], a["agent"]) or new_claim):
         return True
-    if t.status == "claimed" and t.owner and not same_agent(t.owner, a["agent"]):
-        return True  # another agent took it
+    if new_claim and t.owner and not same_agent(t.owner, a["agent"]):
+        return True  # another agent took it (a claim older than the dispatch is not an ack: 12-09 shadow, #1195)
     return snap.working.get(num, 0) >= a["at"]
+
+
+def not_ready(t, snap: Snapshot) -> bool:
+    """An open item that left the pool after its dispatch: deferred, waits for open work, or for a person."""
+    return t.status == "open" and (t.deferred(snap.now) or bool(snap.wl.waiting_on(t)) or t.for_person())
 
 
 def follow_up(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView]) -> list[Action]:
@@ -308,9 +321,13 @@ def follow_up(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentV
     for num, a in list(st.assigned.items()):
         if acked(num, a, snap):
             st.acks.append((num, round(now - a.get("first", a["at"]))))
+            st.flagged[f"acked|{num}"] = now  # no new dispatch while the acking agent starts it (assign)
             del st.assigned[num]
             continue
         t = snap.wl.tasks[num]
+        if not_ready(t, snap):
+            del st.assigned[num]  # 12-09 shadow: #1238 was deferred, the dispatch was still sent again
+            continue
         p = min(max(t.prio, 1), 3)
         if now - a["at"] < s.ack_min[p] * 60:
             continue
@@ -324,9 +341,13 @@ def follow_up(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentV
                   and g.name not in t.passes]
         if others:
             g = min(others, key=lambda g: (g.state == "dormant", len(g.busy_subs)))
+            prev = a["agent"]
             a.update(agent=g.name, at=now, attempts=1)
             a["tried"].append(g.name)
-            out.append(Action("reassign", num, g.name, why=f"no ack from {a['tried'][-2]}", tasks=[num]))
+            if t.status == "claimed" and same_agent(t.owner, prev):
+                # The p1 dispatch to its holder: free the claim, so that the next agent can claim it.
+                out.append(Action("release", num, t.owner, why=f"no ack from {prev}: given to {g.name}"))
+            out.append(Action("reassign", num, g.name, why=f"no ack from {prev}", tasks=[num]))
             continue
         del st.assigned[num]
         st.flagged[f"hold|{num}"] = now  # not dispatched again before the escalation's repeat time
@@ -343,6 +364,21 @@ def capacity(snap: Snapshot, st: CoordState, s: Settings) -> dict[str, dict]:
         flight = sum(1 for a in st.assigned.values() if a["agent"] == g.name)
         out[g.name] = {"busy": len(g.busy_subs), "in_flight": flight, "state": g.state}
     return out
+
+
+def affine_agent(t, snap: Snapshot, eligible: list[AgentView], s: Settings) -> AgentView | None:
+    """The eligible agent whose subagent (or itself) last worked on the item in the last affinity_h hours: it gets
+    the item back (its branch, worktree and notes are there), also outside its topics. Not when it passed, and a
+    project item only to that project's agents."""
+    last = snap.last_worker.get(t.num)
+    if not last or snap.now - last[0] > s.affinity_h * 3600:
+        return None
+    name = last[1].split("/")[0]
+    g = next((g for g in eligible if g.name == name), None)
+    if g is None or not g.bg_ok or name in t.passes:
+        return None
+    project = project_of(t, snap.wl, s.project_prefixes)
+    return g if not project or name.startswith(project) else None
 
 
 def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView],
@@ -371,9 +407,18 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
             continue  # in flight, or dropped as a duplicate
         if now - st.flagged.get(f"hold|{t.num}", 0) < s.repeat_min * 60:
             continue  # no agent acked it: escalated, held until the escalation repeats
+        p = min(max(t.prio, 1), 3)
+        if now - st.flagged.get(f"acked|{t.num}", 0) < s.ack_min[p] * 60:
+            continue  # an agent acked it a moment ago and starts it (its claim comes next)
+        if (not source_key(t) and not t.created_by.startswith(("harness@", "coordinator@"))
+                and now - t.created < s.new_grace_min * 60):
+            continue  # an agent filed it just now: it may start it itself
         topical = [g for g in snap.agents.values() if matches(t, g, snap.wl, s.project_prefixes)]
         open_to = [g for g in topical if g.name not in t.passes]
         cands = [g for g in eligible if g in open_to and g.bg_ok]
+        prev = affine_agent(t, snap, eligible, s)
+        if prev and prev not in cands:
+            cands.append(prev)
         for g in cands:
             want[g.name] += 1
         files = {f.strip() for f in t.files.split(",") if f.strip()} if t.files else set()
@@ -382,17 +427,18 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
         if not cands:
             reason = ("no agent takes its topic" if not topical else "every agent of its topic passed"
                       if not open_to else "its agents are stopped, dormant or at their limit")
-            if now - (t.open_since or t.created) > s.ack_min[min(max(t.prio, 1), 3)] * 60:
-                out += [Action("orphan", t.num, why=reason)] + escalate(st, now, s, t.num, "orphan",
-                                                                        f"#{t.num} has no agent: {reason}")
+            if now - (t.open_since or t.created) > s.ack_min[p] * 60:
+                esc = escalate(st, now, s, t.num, "orphan", f"#{t.num} has no agent: {reason}")
+                if esc:  # the orphan line only with its escalation (12-09 shadow: 2 944 of 3 328 lines)
+                    out += [Action("orphan", t.num, why=reason)] + esc
             continue
         free = [g for g in cands if cap[g.name]["busy"] + cap[g.name]["in_flight"] < s.agent_cap]
         if not free or free_machine <= 0:
             continue  # back-pressure: the machine is at its subagent cap
-        # The least loaded agent; on a tie an active agent before a dormant one (D6: dormant placeframe* agents
-        # take work too).
-        g = min(free, key=lambda g: (cap[g.name]["busy"] + cap[g.name]["in_flight"], g.state == "dormant",
-                                     g.state != "idle", g.name))
+        # The agent that worked on it before; else the least loaded agent; on a tie an active agent before a
+        # dormant one (D6: dormant placeframe* agents take work too).
+        g = prev if prev in free else min(free, key=lambda g: (cap[g.name]["busy"] + cap[g.name]["in_flight"],
+                                                              g.state == "dormant", g.state != "idle", g.name))
         cap[g.name]["in_flight"] += 1
         for c in cands:
             want[c.name] -= 1  # given out: no more demand from this item
