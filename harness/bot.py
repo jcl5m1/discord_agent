@@ -13,6 +13,7 @@ import gzip
 import io
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -312,13 +313,25 @@ def _wa_task(coro) -> None:
     asyncio.get_running_loop().create_task(coro)
 
 
+_gateway_ok_at = time.time()  # the last heartbeat with the Discord gateway connected (start: a grace period)
+
+
 async def _heartbeat_loop() -> None:
-    """Rewrite data/heartbeat.json so the watchdog can detect a crash or wedge."""
+    """Rewrite data/heartbeat.json so the watchdog can detect a crash or wedge, and a bot that is alive but
+    not connected to Discord (gateway_ok, gateway_ok_at; placeframe #1070). This runs on the event loop: a
+    blocked loop or a frozen process stops the heartbeat."""
+    global _gateway_ok_at
     while True:
         try:
+            now = time.time()
+            gateway_ok = client.is_ready() and not client.is_closed() and math.isfinite(client.latency)
+            if gateway_ok:
+                _gateway_ok_at = now
             payload = {
-                "ts": time.time(),
+                "ts": now,
                 "pid": os.getpid(),
+                "gateway_ok": gateway_ok,
+                "gateway_ok_at": _gateway_ok_at,
                 "last_channel_id": _last_channel_id,
                 "turns": [
                     {

@@ -15,13 +15,21 @@ REST API with the bot token (no gateway connection needed):
   (90% used), critical (95%) or full (under 500 MB free) → one alert per rise,
   with the biggest folders in the home folder; "back to normal" under 85%.
   The bot can't report this itself once the disk is full.
-- the harness unit (discord-agent.service) is frozen (`systemctl --user freeze`, for example an
-  agent that paused "big jobs" by PID and hit a process of the harness's cgroup) → thaw it at
-  once and alert. A frozen harness answers no `wl` call: the dashboard, check-ins and agents hang.
 - system health (data/health.json, from the uptime monitor) rises to `warn`
   or `critical` → one alert per rise, with the reasons and the top memory
   users, and the actions the monitor took. (The bot tells the health agent to
   act; see harness/health.py.)
+
+- a harness unit frozen (systemd FreezerState "frozen"/"freezing", e.g. `systemctl --user freeze`, for
+  example an agent that paused "big jobs" by PID and hit a process of the harness's cgroup) for
+  >= WATCHDOG_FROZEN_AFTER (default 0: the first check) → thaw it (WATCHDOG_AUTO_THAW) and alert once
+  (#1068). A frozen harness answers no `wl` call: the dashboard, check-ins and agents hang; a heartbeat stale while the bot
+  process still exists → "alive but not processing" (event loop blocked or frozen), not "down"; the bot's
+  Discord gateway down for > WATCHDOG_GATEWAY_AFTER while its heartbeat is fresh → alert (placeframe #1070).
+  The unit check reads systemd, not the bot: it works while the bot is stuck.
+
+Posts send a User-Agent: Discord's Cloudflare refuses Python's default one (403, error 1010), which made
+every watchdog alert fail until 2026-12-08.
 
 Alerts go to channels with an active turn, falling back to the channel that
 last saw user activity. Long-turn "still working" updates while the harness is
@@ -32,12 +40,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import urllib.request
 
 from . import config, disk, health, logfile, service
 
 log = logging.getLogger("discord_agent.watchdog")
+
+
+USER_AGENT = "DiscordBot (https://github.com/jcl5m1/discord_agent, 1.0) discord-agent-watchdog"
 
 
 def _fmt_age(seconds: float) -> str:
@@ -56,6 +68,8 @@ def _post(channel_id: int, content: str) -> None:
         headers={
             "Authorization": f"Bot {config.BOT_TOKEN}",
             "Content-Type": "application/json",
+            # Discord's Cloudflare refuses urllib's default User-Agent (HTTP 403, error code 1010).
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )
@@ -145,18 +159,102 @@ def _check_health(prev: str, now: float) -> str:
     return key
 
 
-def _check_frozen(channels: list[int]) -> bool:
-    """Thaw the harness unit if something froze it; True if it was frozen."""
-    if service.freezer_state(service.BOT_UNIT) not in ("frozen", "freezing"):
+def _units() -> list[str]:
+    """The harness units the watchdog checks (not itself: a frozen watchdog can't check)."""
+    return [service.BOT_UNIT, service.UPTIME_UNIT, service.DASHBOARD_UNIT]
+
+
+# One source for the systemctl calls (service.py); names here so tests can patch them.
+freezer_state = service.freezer_state
+thaw = service.thaw
+
+
+def check_frozen(frozen_since: dict[str, float], alerted: set[str], channels: list[int], now: float) -> None:
+    """Alert once when a harness unit is frozen (after WATCHDOG_FROZEN_AFTER; default 0: at the first
+    check), and thaw it (WATCHDOG_AUTO_THAW); say when it runs again (#1068, placeframe #1070)."""
+    for unit in _units():
+        state = freezer_state(unit)
+        if state not in ("frozen", "freezing"):
+            frozen_since.pop(unit, None)
+            if unit in alerted and state:  # "": systemctl did not answer
+                alerted.discard(unit)
+                log.info("unit %s runs again (FreezerState %s)", unit, state)
+                _post_all(channels, f"🟢 **`{unit}` runs again** (no longer frozen).")
+            continue
+        since = frozen_since.setdefault(unit, now)
+        if now - since < config.WATCHDOG_FROZEN_AFTER or unit in alerted:
+            continue
+        log.error("unit %s is %s for %.0fs", unit, state, now - since)
+        text = (f"🧊 **`{unit}` is frozen** (FreezerState {state}"
+                + (f", for {_fmt_age(now - since)}" if now - since >= 1 else "") + "): "
+                "its processes do not run" + (" (the bot and every agent session)" if unit == _units()[0] else "")
+                + ". Someone ran `systemctl --user freeze` on it (or on the unit of a job in its cgroup)."
+                + (" No `wl` call, check-in or dashboard change works while it is frozen." if unit == _units()[0] else ""))
+        ok = config.WATCHDOG_AUTO_THAW and thaw(unit)
+        if config.WATCHDOG_AUTO_THAW:
+            log.warning("thaw %s: %s", unit, "ok" if ok else "failed")
+            text += (" The watchdog thawed it." if ok else
+                     f" Thaw failed: run `systemctl --user thaw {unit}`.")
+        else:
+            text += f" Thaw it: `systemctl --user thaw {unit}`."
+        if ok:
+            frozen_since.pop(unit, None)  # one alert per freeze; a new freeze alerts again
+        else:
+            alerted.add(unit)  # alert once; "runs again" when someone thaws it
+        text += (" To pause big jobs, use `heavy stop <job>|--class C|--all-nonprod`; never freeze or stop "
+                 "a unit found by a pid lookup.")
+        _post_all(channels, text)
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (TypeError, ValueError, ProcessLookupError):
         return False
-    ok = service.thaw(service.BOT_UNIT)
-    log.error("%s was frozen; thaw %s", service.BOT_UNIT, "done" if ok else "FAILED")
-    _post_all(channels, f"🧊 **the harness unit `{service.BOT_UNIT}` was frozen** "
-              f"(`systemctl --user freeze`): no `wl` call, check-in or dashboard change worked. "
-              + ("The watchdog thawed it." if ok else f"The thaw failed: run `systemctl --user thaw {service.BOT_UNIT}`.")
-              + " To pause a job, freeze its own `heavy-*.scope`, never a unit found by PID "
-              "without a check: a process an agent started can be in the harness's cgroup.")
+    except PermissionError:
+        return True
     return True
+
+
+def stale_alert(payload: dict, age: float, disk_full: bool) -> str:
+    """The text for a stale heartbeat: down (no process) or alive but not processing (frozen or stuck)."""
+    pid = payload.get("pid")
+    if _pid_alive(pid):
+        state = freezer_state(_units()[0])
+        why = (f"its unit is {state} (`systemctl --user thaw {_units()[0]}`)" if state in ("frozen", "freezing")
+               else "its event loop is blocked or the process is stopped")
+        text = (f"🔴 **harness alive but not processing** — process {pid} runs, but no heartbeat for "
+                f"{_fmt_age(age)}: {why}. Messages and turns wait until it recovers; "
+                "if it does not, restart it (`systemctl --user restart discord-agent.service` from a shell).")
+    else:
+        text = (f"🔴 **harness appears down** — no heartbeat for {_fmt_age(age)} "
+                f"(pid {pid}). Any turn in progress is stuck; "
+                "restart with `./run.sh`. Sessions are kept and will resume.")
+    if disk_full:
+        text += "\n🛑 A disk is full: that is the likely cause. Free space first."
+    return text
+
+
+def check_gateway(payload: dict, alerted: bool, now: float) -> bool:
+    """Alert once when the bot is alive (fresh heartbeat) but its Discord gateway has been down for
+    WATCHDOG_GATEWAY_AFTER; say when it is back. Returns whether the alert stands."""
+    ok_at = payload.get("gateway_ok_at")
+    if ok_at is None:
+        return alerted  # a bot without the field (older version)
+    down = now - ok_at
+    if not payload.get("gateway_ok") and down > config.WATCHDOG_GATEWAY_AFTER:
+        if not alerted:
+            log.error("discord gateway down for %.0fs while the bot is alive", down)
+            _post_all(_alert_channels(payload),
+                      f"🟠 **harness alive but not connected to Discord** for {_fmt_age(down)}: "
+                      "the bot runs, but it gets no messages. It reconnects by itself; if it does not, "
+                      "restart it.")
+        return True
+    if alerted and payload.get("gateway_ok"):
+        log.info("discord gateway back")
+        _post_all(_alert_channels(payload), "🟢 **harness connected to Discord again**.")
+        return False
+    return alerted
 
 
 def main() -> None:
@@ -175,6 +273,9 @@ def main() -> None:
     disk_levels: dict[str, str] = {}
     last_channels: list[int] = []
     stall_warned: set[int] = set()
+    frozen_since: dict[str, float] = {}
+    frozen_alerted: set[str] = set()
+    gateway_alerted = False
     while True:
         time.sleep(config.WATCHDOG_CHECK_INTERVAL)
         now = time.time()
@@ -183,8 +284,11 @@ def main() -> None:
             last_channels = _alert_channels(json.loads(config.HEARTBEAT_PATH.read_text())) or last_channels
         except (OSError, ValueError):
             pass
+        try:
+            check_frozen(frozen_since, frozen_alerted, last_channels, now)
+        except Exception:
+            log.exception("freezer check failed")
         _check_disks(disk_levels, last_channels)
-        _check_frozen(last_channels)
         try:
             payload = json.loads(config.HEARTBEAT_PATH.read_text())
             age = now - payload["ts"]
@@ -203,14 +307,8 @@ def main() -> None:
             if not harness_down:
                 harness_down = True
                 log.error("harness heartbeat stale for %.0fs — treating as down", age)
-                _post_all(
-                    _alert_channels(payload),
-                    f"🔴 **harness appears down** — no heartbeat for {_fmt_age(age)} "
-                    f"(pid {payload.get('pid')}). Any turn in progress is stuck; "
-                    "restart with `./run.sh`. Sessions are kept and will resume."
-                    + ("\n🛑 A disk is full: that is the likely cause. Free space first."
-                       if "full" in disk_levels.values() else ""),
-                )
+                _post_all(_alert_channels(payload),
+                          stale_alert(payload, age, "full" in disk_levels.values()))
             continue
 
         if harness_down:
@@ -222,6 +320,7 @@ def main() -> None:
                 "Send a message in a channel to resume its session.",
             )
 
+        gateway_alerted = check_gateway(payload, gateway_alerted, now)
         stall_warned = {
             cid for cid in stall_warned
             if any(t.get("channel_id") == cid for t in payload.get("turns", []))

@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 import os
+import shlex
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -32,6 +34,19 @@ _STALL_WARN_INTERVAL = 300.0  # seconds
 # After a turn ends with a message unread, how long to wait for Claude to start
 # answering it before closing its input.
 _UNREAD_GRACE = 20
+
+
+def guard_settings() -> str | None:
+    """The --settings JSON with the PreToolUse hook that refuses Bash commands that would freeze, stop or
+    kill the harness's own units (harness/unitguard.py, placeframe #1069). None off Linux (no systemd)."""
+    if not sys.platform.startswith("linux") or not config.UNIT_GUARD:
+        return None
+    from .. import service  # the unit names: one source
+    units = [service.BOT_UNIT, service.WATCHDOG_UNIT, service.UPTIME_UNIT, service.DASHBOARD_UNIT]
+    script = Path(__file__).resolve().parent.parent / "unitguard.py"
+    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(script))} --units {','.join(units)}"
+    return json.dumps({"hooks": {"PreToolUse": [
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 15}]}]}})
 
 
 _SCAN_FILES = 200  # newest transcripts read per listing, so autocomplete stays fast
@@ -112,6 +127,8 @@ class ClaudeProvider(AgentProvider):
         cmd += ["--model", self.resolve_model(model)]
         if config.CLAUDE_PERMISSION_MODE:
             cmd += ["--permission-mode", config.CLAUDE_PERMISSION_MODE]
+        if settings := guard_settings():
+            cmd += ["--settings", settings]
         # The prompt goes in on stdin as stream-json, which keeps the turn open for
         # messages sent while it runs and for graceful interrupts (and avoids
         # command-line length and quoting limits). Replayed user messages tell us
