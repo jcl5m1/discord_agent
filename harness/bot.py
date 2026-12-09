@@ -551,6 +551,11 @@ through `heavy` (on your PATH), e.g. `heavy --class video-decode --mem 8G -- ffm
 the job a memory limit and a machine-wide slot per class, waits while the machine is short of
 memory, and stops the job if you stop. Give Docker containers `--memory` and
 `--label heavy.unit=$HEAVY_UNIT`. `heavy status` shows who holds the slots.
+Scratch space: /tmp is a RAM disk on Linux (tmpfs: each GB in it takes a GB of RAM or swap).
+Put git worktrees, clones, builds, APKs and other large output on the SSD: a worktree in
+`~/github/<repo>-wt-<name>`, other scratch in a folder under your home folder (the project may name
+one). Never in /tmp. Delete them when the work item is done. A timer removes /tmp folders of done
+work items and /tmp folders unchanged for 24 h that nothing uses (`python -m harness.tmpcare status`).
 Gmail drafts: when the user asks for an email, write it as a Gmail draft with
 `gmail draft --to <address> --subject "..." --body-file <file>` (on your PATH;
 also --cc, --bcc, --html, --attach FILE, --reply-to-thread ID). It prints the
@@ -1652,10 +1657,24 @@ and the harness). The monitor already cleaned safe caches{moved}. Work quickly:
 4. Report in one short message what you did, how much space is free, and what owners must change."""
 
 
+_TMP_ORDERS = """\
+/tmp is a RAM disk (tmpfs): each GB in it takes a GB of RAM or swap. The rule: git worktrees, clones, builds,
+APKs and other large output go on the SSD (`~/github/<repo>-wt-<name>`, a scratch folder under the home folder),
+never in /tmp. The timer `discord-agent-tmpcare` already removed what was safe to remove (unused folders of done
+work items, and unused folders unchanged for 24 h). Work quickly:
+1. For each big entry above, find its owner: the work item number in its name (`wl show N`), the process that
+   uses it (`fuser -v <path>`), or `ls -la <path>`.
+2. Ask the owner to move it to the SSD or delete it now: `wl send <worker> "..."`. A git worktree with changes:
+   the owner commits and pushes, or moves it (`git worktree move <path> ~/github/<repo>-wt-<name>`).
+3. Never delete a folder that a process uses or a worktree with uncommitted or unpushed changes yourself.
+4. Report in one short message what you did and what is left (`python -m harness.tmpcare status`)."""
+
+
 async def _health_loop() -> None:
     """Tell the health agent to act when system health is warn or critical (harness/health.py)."""
-    from . import diskcare, health, idlemon, idlewatch, iomon, memmon
+    from . import diskcare, health, idlemon, idlewatch, iomon, memmon, tmpcare
     last_level, last_cause, last_sent = "ok", "memory", 0.0
+    tmp_level, tmp_sent = "ok", 0.0
     warn_snap, held = None, 0  # what the last WARN turn saw; repeat WARNs held back since then
     disk_level, disk_sent = "ok", 0.0
     watcher, idle_next = idlewatch.Watcher(), 0.0
@@ -1689,6 +1708,25 @@ async def _health_loop() -> None:
                     anchor = await channel.send(f"💾 **disk {dl}**: {dstate.get('pct')}% used, "
                                                 f"{disk.fmt_bytes(dstate.get('free', 0))} free — taking preventive measures")
                     log.warning("[%s] disk %s: health agent told", inst.name, dl)
+                    if not _steer(inst, anchor, prompt):
+                        asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
+            tstate = tmpcare.read_state()
+            if tstate and time.time() - tstate.get("ts", 0) < 1800:
+                tl = tstate.get("level", "ok")
+                tell = tl == "warn" and (tmp_level != "warn" or time.time() - tmp_sent > 3 * 3600)
+                tmp_level = tl
+                inst = _health_agent() if tell else None
+                channel = client.get_channel(inst.channel_id) if inst else None
+                if isinstance(channel, discord.TextChannel):
+                    tmp_sent = time.time()
+                    gb = 2**30
+                    big = "\n".join(f"- {e['bytes'] / gb:.2f} GB {e['path']}" + (f" ({e['why']})" if e.get("why") else "")
+                                    for e in tstate.get("top", []))
+                    prompt = (f"[System health: /tmp WARN] /tmp holds {tstate['used'] / gb:.1f} GB "
+                              f"(over {tstate['warn_bytes'] / gb:.0f} GB). Biggest entries:\n{big}\n" + _TMP_ORDERS)
+                    anchor = await channel.send(f"🟠 **/tmp {tstate['used'] / gb:.1f} GB** (RAM disk; over "
+                                                f"{tstate['warn_bytes'] / gb:.0f} GB) — asking the owners to move it")
+                    log.warning("[%s] /tmp %.1f GB: health agent told", inst.name, tstate["used"] / gb)
                     if not _steer(inst, anchor, prompt):
                         asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
             state = health.read_state()

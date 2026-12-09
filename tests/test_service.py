@@ -78,5 +78,20 @@ class DashboardUnitTests(unittest.TestCase):
             self.assertTrue((unit_dir / service.DASHBOARD_UNIT).exists())
 
 
+class TmpcareUnitTests(unittest.TestCase):
+    def test_timer_is_enabled_and_started_the_service_is_not_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            with mock.patch.object(service, "UNIT_DIR", Path(tmp)), \
+                    mock.patch.object(service.subprocess, "run", side_effect=lambda argv, **kw: calls.append(argv)):
+                changed = service.sync(service.BOT_UNIT)
+            self.assertIn(service.TMPCARE_TIMER, changed)
+            self.assertIn("-m harness.tmpcare clean", (Path(tmp) / service.TMPCARE_UNIT).read_text())
+            enable = next(c for c in calls if "enable" in c)
+            self.assertIn(service.TMPCARE_TIMER, enable)
+            self.assertNotIn(service.TMPCARE_UNIT, enable)
+            self.assertIn(["systemctl", "--user", "--no-block", "restart", service.TMPCARE_TIMER], calls)
+
+
 if __name__ == "__main__":
     unittest.main()

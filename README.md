@@ -872,6 +872,34 @@ disk every 10 minutes (at once when its level rises):
 Each action goes to `data/disk_actions.jsonl` and `/uptime`'s event log. By hand:
 `python -m harness.diskcare status | scan | clean | offload <folder> | restore <folder>`.
 
+### /tmp care (a RAM disk)
+
+On most Linux machines `/tmp` is a tmpfs: each GB in it takes a GB of RAM, or of
+swap when RAM is short. On 12-08 agent worktrees and builds in `/tmp` held 7 GB
+of a 30 GB machine that was short of memory (#1024).
+
+- **The rule** (also in the agents' onboarding): git worktrees, clones, builds,
+  APKs and other large output go on the SSD: a worktree in
+  `~/github/<repo>-wt-<name>`, other scratch in a folder under the home folder
+  (Placeframe: `~/pf_data/tmp/<name>`). Never in `/tmp`.
+- **The timer** `discord-agent-tmpcare.timer` (every 15 min; `harness/service.py`
+  installs it) runs `python -m harness.tmpcare clean`. It removes this user's
+  top-level entries in `/tmp` that nothing uses and that belong to a done or
+  dropped work item (a 3- or 4-digit number in the name, e.g. `wt-1013`,
+  `sub982`; unchanged for 1 h) or are unchanged for 24 h. It keeps an entry that
+  a process uses (working folder, open or mapped file; the bind mounts of running
+  containers), a git checkout or registered worktree with uncommitted or
+  untracked files or commits on no remote branch, system and tool folders
+  (`systemd-private-*`, `tmux-*`, `claude-*`, …), lock, pid and socket files, and
+  files under 1 MB. A clean registered worktree goes with `git worktree remove`.
+  Each removal is a line in `data/tmpcare.jsonl`.
+- **The flag**: the state is in `data/tmp.json` (size, the biggest entries and
+  why each stays). Over 4 GB (`TMP_WARN_GB`) the bot tells the health agent, with
+  the biggest entries, to have their owners move or delete them (again every 3 h
+  while it stays over).
+
+By hand: `python -m harness.tmpcare status | clean [--dry-run]`.
+
 ### Heavy jobs (`heavy`)
 
 Agents run heavy work through one shared runner, so jobs don't collide
