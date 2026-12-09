@@ -5,7 +5,8 @@ stall: when a disk is saturated, tasks also wait in memory reclaim (page cache),
 rises while much RAM is available. See health.cause().
 
     s = Sampler()
-    s.sample()               # each tick: cheap (io.stat of the deepest cgroups, /proc/<pid>/io, /proc/diskstats)
+    s.sample()               # each tick: cheap (io.stat of the deepest cgroups, /proc/diskstats,
+                             # /proc/<pid>/io only in the busiest cgroups)
     s.report(ctx)            # the rates since the previous sample, with owners (owners.Context)
 
 Only sysfs and procfs are read: no scan of a disk.
@@ -103,27 +104,74 @@ def cgroup_bytes() -> tuple[dict[str, dict[str, tuple[int, int]]], set[str]]:
     return out, agg
 
 
-def proc_bytes() -> dict[int, tuple[int, int]]:
-    """{pid: (read bytes, written bytes)} from /proc/<pid>/io (storage bytes; only readable ones)."""
+def proc_bytes(pids) -> dict[int, tuple[int, int]]:
+    """{pid: (read bytes, written bytes)} from /proc/<pid>/io (storage bytes) of these pids.
+
+    Another user's process can be unreadable: it is left out."""
     out = {}
-    try:
-        pids = [d for d in os.listdir("/proc") if d.isdigit()]
-    except OSError:
-        return out
-    for d in pids:
+    for pid in pids:
         try:
-            f = dict(line.split(": ", 1) for line in Path(f"/proc/{d}/io").read_text().splitlines())
-            out[int(d)] = (int(f.get("read_bytes", 0)), int(f.get("write_bytes", 0)))
-        except (OSError, ValueError):
+            f = dict(line.split(": ", 1) for line in Path(f"/proc/{pid}/io").read_text().splitlines())
+            out[pid] = (int(f["read_bytes"]), int(f["write_bytes"]))
+        except (OSError, ValueError, KeyError):
             continue
     return out
 
 
-def _cgroup_of(pid: int) -> str:
-    try:
-        return Path(f"/proc/{pid}/cgroup").read_text().split(":", 2)[2].strip()
-    except (OSError, IndexError):
-        return ""
+def cgroup_procs(path: str, deep: bool = False) -> dict[int, str]:
+    """{pid: its cgroup path} of the processes in a cgroup; with deep, also in its child cgroups."""
+    out: dict[int, str] = {}
+    top = CG_ROOT / path.lstrip("/")
+    for root in ([r for r, _d, _f in os.walk(top)] if deep else [str(top)]):
+        try:
+            pids = Path(root, "cgroup.procs").read_text().split()
+        except OSError:
+            continue
+        cg = root[len(str(CG_ROOT)):] or "/"
+        out.update((int(p), cg) for p in pids if p.isdigit())
+    return out
+
+
+def _cg_rates(cg0: dict, cg1: dict, dt: float) -> dict[str, tuple[float, float, dict]]:
+    """{cgroup path: (read bytes/s, written bytes/s, {major:minor: (read, written bytes)})} between two samples."""
+    out = {}
+    for path, devs in cg1.items():
+        before = cg0.get(path)
+        if before is None:
+            continue
+        per = {d: (max(r - before.get(d, (r, w))[0], 0), max(w - before.get(d, (r, w))[1], 0))
+               for d, (r, w) in devs.items()}
+        out[path] = (sum(v[0] for v in per.values()) / dt, sum(v[1] for v in per.values()) / dt, per)
+    return out
+
+
+def _attribute(path: str, rd: float, wr: float, device: str, procs: dict[int, str],
+               pr0: dict, pr1: dict, dt: float) -> list[dict]:
+    """The IO users of one busy cgroup: its processes that do the IO (/proc/<pid>/io deltas).
+
+    A cgroup can hold many processes (cron.service: all cron jobs), so its first pid is not named.
+    IO that no readable process explains stays on a cgroup line with its process count and no pid."""
+    def user(cg, r, w, **kw):
+        return {"cgroup": cg, "read_mbs": round(r / 1e6, 1), "write_mbs": round(w / 1e6, 1), "device": device, **kw}
+
+    out, done_r, done_w, unmeasured = [], 0.0, 0.0, 0
+    for pid, cg in sorted(procs.items()):
+        if pid not in pr0 or pid not in pr1:
+            unmeasured += 1  # unreadable (another user), or new since the previous sample
+            continue
+        prd, pwr = max(pr1[pid][0] - pr0[pid][0], 0) / dt, max(pr1[pid][1] - pr0[pid][1], 0) / dt
+        if prd + pwr < MIN_RATE:
+            continue
+        prd, pwr = min(prd, rd), min(pwr, wr)  # /proc/<pid>/io can jump while threads exit
+        out.append(user(cg, prd, pwr, pid=pid))
+        done_r, done_w = done_r + prd, done_w + pwr
+    if not out and unmeasured == 1 and len(procs) == 1:
+        pid, cg = next(iter(procs.items()))  # the only process: it does the IO
+        return [user(cg, rd, wr, pid=pid)]
+    left_r, left_w = max(rd - done_r, 0.0), max(wr - done_w, 0.0)
+    if not out or (unmeasured and left_r + left_w >= MIN_RATE):
+        out.append(user(path, left_r, left_w, nprocs=len(procs)))
+    return out
 
 
 def disk_stats() -> dict[str, tuple[int, int, int]]:
@@ -149,50 +197,45 @@ def disk_stats() -> dict[str, tuple[int, int, int]]:
 
 
 class Sampler:
-    """Rates between two samples: per cgroup (read/write bytes/s, main device) and per disk (busy %)."""
+    """Rates between two samples: per IO user (read/write bytes/s, main device) and per disk (busy %)."""
 
     def __init__(self) -> None:
-        self.prev: tuple | None = None  # (monotonic time, cgroup bytes, aggregates, disk stats, process bytes)
+        self.prev: tuple | None = None  # (time, cgroup bytes, aggregates, disk stats, process bytes, members)
         self.last: tuple | None = None
 
     def sample(self) -> None:
+        """io.stat of the cgroups, /proc/diskstats, and /proc/<pid>/io of the processes in the busiest cgroups.
+
+        A process gets a rate when its cgroup was busy in two samples in a row."""
+        now = time.monotonic()
+        if self.last is not None and now - self.last[0] < 0.5:
+            return
         cg, agg = cgroup_bytes()
-        cur = (time.monotonic(), cg, agg, disk_stats(), proc_bytes())
-        if self.last is None or cur[0] - self.last[0] >= 0.5:
-            self.prev, self.last = self.last, cur
+        members: dict[str, dict[int, str]] = {}
+        if self.last is not None:
+            rates = _cg_rates(self.last[1], cg, max(now - self.last[0], 1e-3))
+            busy = sorted((p for p, (r, w, _) in rates.items() if r + w >= MIN_RATE),
+                          key=lambda p: -(rates[p][0] + rates[p][1]))[:TOP_N * 2]
+            members = {p: cgroup_procs(p, p in agg) for p in busy}
+        pids = {pid for m in members.values() for pid in m}
+        self.prev, self.last = self.last, (now, cg, agg, disk_stats(), proc_bytes(pids), members)
 
     def rates(self) -> tuple[list[dict], list[dict]]:
-        """(top IO cgroups, busy disks) between the last two samples, biggest first."""
+        """(top IO users, busy disks) between the last two samples, biggest first.
+
+        An IO user is a process (with pid) or, when no readable process explains the IO, a cgroup
+        (with nprocs and no pid)."""
         if not self.prev or not self.last:
             return [], []
-        (t0, cg0, _, dk0, pr0), (t1, cg1, agg, dk1, pr1) = self.prev, self.last
+        (t0, cg0, _, dk0, pr0, _), (t1, cg1, _, dk1, pr1, members) = self.prev, self.last
         dt = max(t1 - t0, 1e-3)
-        procs = []  # processes that did IO, for the aggregates
-        for pid, (r, w) in pr1.items():
-            r0, w0 = pr0.get(pid, (r, w))
-            rd, wr = max(r - r0, 0) / dt, max(w - w0, 0) / dt
-            if rd + wr >= MIN_RATE:
-                procs.append((pid, rd, wr))
         users = []
-        for path, devs in cg1.items():
-            before = cg0.get(path)
-            if before is None:
-                continue
-            per = {d: (max(r - before.get(d, (r, w))[0], 0), max(w - before.get(d, (r, w))[1], 0))
-                   for d, (r, w) in devs.items()}
-            rd, wr = sum(v[0] for v in per.values()) / dt, sum(v[1] for v in per.values()) / dt
+        for path, (rd, wr, per) in _cg_rates(cg0, cg1, dt).items():
             if rd + wr < MIN_RATE:
                 continue
             main = dev_name(max(per, key=lambda d: sum(per[d])))
-            inner = [(pid, prd, pwr) for pid, prd, pwr in procs if path in agg
-                     and _cgroup_of(pid).startswith(path + "/")]
-            if inner:  # an aggregate: name its processes
-                # /proc/<pid>/io can jump while threads exit: no process does more than its cgroup
-                users += [{"cgroup": _cgroup_of(pid) or path, "pid": pid, "read_mbs": round(min(prd, rd) / 1e6, 1),
-                           "write_mbs": round(min(pwr, wr) / 1e6, 1), "device": main} for pid, prd, pwr in inner]
-                continue
-            users.append({"cgroup": path, "read_mbs": round(rd / 1e6, 1), "write_mbs": round(wr / 1e6, 1),
-                          "device": main})
+            users += _attribute(path, rd, wr, main, members.get(path, {}), pr0, pr1, dt)
+        users = [u for u in users if u["read_mbs"] + u["write_mbs"] > 0]
         users.sort(key=lambda u: -(u["read_mbs"] + u["write_mbs"]))
         disks = []
         for name, (rs, ws, busy) in dk1.items():
@@ -219,14 +262,10 @@ class Sampler:
 
 
 def describe(cgroup: str, ctx=None, pid: int | None = None) -> tuple[str, int | None, str]:
-    """(owner, a pid in it, its command) for a cgroup path (or one of its processes), as owners.py names them."""
+    """(owner, pid, its command) of a process, or (owner of the cgroup, None, "") without a pid.
+
+    No pid is guessed: a cgroup's first process need not be the one that does the IO."""
     from . import owners
-    if pid is None:
-        try:
-            first = (CG_ROOT / cgroup.lstrip("/") / "cgroup.procs").read_text().split()
-            pid = int(first[0]) if first else None
-        except (OSError, ValueError):
-            pass
     cmd = ""
     if pid:
         try:
@@ -242,10 +281,16 @@ def describe(cgroup: str, ctx=None, pid: int | None = None) -> tuple[str, int | 
 
 
 def fmt_users(top_io: list[dict], n: int = 5, cmd_len: int = 100) -> list[str]:
-    """One line per IO user: 'read 245.0 MB/s, write 0.0 MB/s on hdd12t-data [owner: ...] pid N: cmd'."""
+    """One line per IO user: 'read 245.0 MB/s, write 0.0 MB/s on hdd12t-data [owner: ...] pid N: cmd'.
+
+    Without a pid: '... [owner: cron] cgroup /system.slice/cron.service, 13 processes'."""
     out = []
     for u in top_io[:n]:
-        pid = f" pid {u['pid']}" if u.get("pid") else ""
+        if u.get("pid"):
+            pid = f" pid {u['pid']}"
+        else:  # the cgroup: no process explains its IO
+            k = u.get("nprocs")
+            pid = f" cgroup {u.get('cgroup', '?')}" + (f", {k} process{'es' if k != 1 else ''}" if k else "")
         cmd = f": {u['cmd'][:cmd_len]}" if u.get("cmd") else ""
         out.append(f"read {u['read_mbs']:.1f} MB/s, write {u['write_mbs']:.1f} MB/s on {u.get('device', '?')} "
                    f"[owner: {u.get('owner', '?')}]{pid}{cmd}")

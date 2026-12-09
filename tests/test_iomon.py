@@ -59,28 +59,46 @@ class IoSamplerTests(unittest.TestCase):
             f" 252       1 dm-1 1 0 {sectors} 0 1 0 0 0 0 {busy_ms} 0\n"
             f"   7       0 loop0 1 0 5 0 1 0 0 0 0 5 0\n")
 
-    def test_top_io_users_with_owners_and_busy_disks(self):
+    def run_samples(self, steps, io_by_step, cgroup_lines=None):
+        """Samples at t=100, 110, ...; steps: write() arguments; io_by_step: {pid: (read, written)} per step.
+
+        Returns (the report, the pid sets that proc_bytes read)."""
         s = iomon.Sampler()
-        procs = iter([{77: (0, 0), 78: (0, 0)}, {77: (20 * MB, 0), 78: (100, 0)}])
-        clock = iter([100.0, 110.0])
-        with mock.patch.object(iomon, "proc_bytes", side_effect=lambda: next(procs)), \
-                mock.patch.object(iomon, "_cgroup_of", return_value="/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope"), \
+        clock = iter(100.0 + 10 * i for i in range(len(steps)))
+        asked, step = [], [0]
+
+        def proc_bytes(pids):
+            asked.append(set(pids))
+            return {p: v for p, v in io_by_step[step[0]].items() if p in pids}
+
+        with mock.patch.object(iomon, "proc_bytes", side_effect=proc_bytes), \
                 mock.patch.object(iomon.time, "monotonic", side_effect=lambda: next(clock)):
-            self.write(0, 0, 0, 0)
-            s.sample()
-            self.write(2450 * MB, 20 * MB, 9700, 2470 * MB // 512)
-            s.sample()
-            with mock.patch("harness.owners.owner", side_effect=lambda pid, ctx, cg=None: f"owner of {pid}"), \
+            for i, args in enumerate(steps):
+                step[0] = i
+                self.write(*args)
+                for path, text in (cgroup_lines or {}).items():
+                    (path / "io.stat").write_text(text(i))
+                s.sample()
+            with mock.patch("harness.owners.owner", side_effect=lambda pid, ctx, cg=None: f"owner of {pid or cg}"), \
                     mock.patch.object(iomon, "Path", wraps=Path) as P:
                 P.side_effect = lambda p, *a: Path(self.d / "cmd") if str(p).endswith("cmdline") else Path(p, *a)
                 (self.d / "cmd").write_bytes(b"minio\0server\0/data")
-                report = s.report(ctx=object())
+                return s.report(ctx=object()), asked
+
+    def test_top_io_users_with_owners_and_busy_disks(self):
+        (self.user / "app.slice" / "x.scope" / "cgroup.procs").write_text("77\n78\n")
+        steps = [(0, 0, 0, 0), (2450 * MB, 20 * MB, 9700, 2470 * MB // 512),
+                 (4900 * MB, 40 * MB, 19400, 2 * 2470 * MB // 512)]
+        io = [{}, {77: (0, 0), 78: (0, 0)}, {77: (20 * MB, 0), 78: (100, 0)}]
+        report, asked = self.run_samples(steps, io)
+        self.assertEqual(asked, [set(), {4242, 77, 78}, {4242, 77, 78}])  # only the pids of the busy cgroups
         top = report["top_io"]
         self.assertEqual(top[0]["read_mbs"], 245.0)
         self.assertEqual(top[0]["write_mbs"], 0.1)
         self.assertEqual(top[0]["device"], "hdd12t-data")
         self.assertEqual((top[0]["pid"], top[0]["owner"]), (4242, "owner of 4242"))
         self.assertEqual((top[1]["pid"], top[1]["read_mbs"]), (77, 2.0))  # a process of the aggregate user@1000
+        self.assertEqual(top[1]["cgroup"], "/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope")
         self.assertEqual(len(top), 2)  # the parent system.slice and process 78 (under 1 MB/s) are not listed
         self.assertEqual([d["device"] for d in report["disks"]], ["sda", "hdd12t-data"])
         self.assertEqual(report["disks"][0]["busy_pct"], 97)
@@ -88,6 +106,40 @@ class IoSamplerTests(unittest.TestCase):
         self.assertIn("read 245.0 MB/s, write 0.1 MB/s on hdd12t-data [owner: owner of 4242] pid 4242: minio server /data",
                       lines[0])
         self.assertIn("hdd12t-data 97% busy (read 247.0 MB/s", iomon.fmt_disks(report["disks"]))
+
+    def cron(self, pids):
+        cron = self.d / "cg" / "system.slice" / "cron.service"
+        cron.mkdir()
+        (cron / "cgroup.procs").write_text("".join(f"{p}\n" for p in pids))
+        return {cron: lambda i: f"252:1 rbytes={i * 400 * MB} wbytes=0\n"}  # 40 MB/s
+
+    def test_shared_cgroup_names_the_process_that_does_the_io(self):
+        # cron.service: sampler.py (14265, first, little IO), watchdog.py (1858104, the IO), and an unreadable pid
+        lines = self.cron([14265, 1858104, 99])
+        steps = [(0, 0, 0, 0)] * 3
+        io = [{}, {14265: (0, 0), 1858104: (0, 0)}, {14265: (1000, 0), 1858104: (300 * MB, 0)}]
+        report, _ = self.run_samples(steps, io, lines)
+        top = report["top_io"]
+        self.assertEqual([(u.get("pid"), u["read_mbs"]) for u in top], [(1858104, 30.0), (None, 10.0)])
+        self.assertEqual(top[1]["cgroup"], "/system.slice/cron.service")  # the IO no readable process explains
+        self.assertEqual(top[1]["nprocs"], 3)
+        self.assertNotIn(14265, [u.get("pid") for u in top])
+        self.assertIn("pid 1858104: minio", iomon.fmt_users(top)[0])
+        self.assertTrue(iomon.fmt_users(top)[1].endswith(
+            "[owner: owner of /system.slice/cron.service] cgroup /system.slice/cron.service, 3 processes"))
+
+    def test_shared_cgroup_with_unreadable_processes_names_no_pid(self):
+        lines = self.cron([14265, 1858104])
+        report, _ = self.run_samples([(0, 0, 0, 0)] * 3, [{}, {}, {}], lines)
+        (u,) = report["top_io"]
+        self.assertEqual((u["pid"], u["cmd"], u["nprocs"], u["read_mbs"]), (None, "", 2, 40.0))
+        self.assertIn("cgroup /system.slice/cron.service, 2 processes", iomon.fmt_users([u])[0])
+
+    def test_a_cgroup_busy_for_one_sample_only_has_no_pid_rates_yet(self):
+        lines = self.cron([14265, 1858104])
+        report, asked = self.run_samples([(0, 0, 0, 0)] * 2, [{}, {14265: (0, 0), 1858104: (5 * MB, 0)}], lines)
+        self.assertEqual(asked, [set(), {14265, 1858104}])
+        self.assertEqual([(u["pid"], u["nprocs"]) for u in report["top_io"]], [(None, 2)])
 
     def test_unreadable_and_vanished_files_are_quiet(self):
         s = iomon.Sampler()
