@@ -1499,11 +1499,34 @@ watchdog checks it every `WATCHDOG_CHECK_INTERVAL` seconds (default 60) and
 posts an alert via the Discord REST API when:
 
 - the heartbeat is stale for more than `WATCHDOG_STALE_AFTER` seconds
-  (default 180) → 🔴 "harness appears down", then 🟢 when it recovers;
+  (default 180) → 🔴 "harness appears down" when the bot process is gone, or
+  🔴 "harness alive but not processing" when it still exists (event loop
+  blocked, or its unit frozen), then 🟢 when it recovers;
+- the bot unit, the uptime unit or the dashboard unit is frozen (systemd
+  `FreezerState` not `running`) for more than `WATCHDOG_FROZEN_AFTER` seconds
+  (default 60) → 🧊 alert; the watchdog thaws it (`WATCHDOG_AUTO_THAW`, default
+  true). It reads systemd, not the bot, so it works while the bot is stuck;
+- the heartbeat is fresh but the bot's Discord gateway has been down for more
+  than `WATCHDOG_GATEWAY_AFTER` seconds (default 300) → 🟠 "alive but not
+  connected to Discord";
 - a turn produces no agent output for more than `WATCHDOG_STALL_AFTER` seconds
   (default 1800) while the harness is alive → ⚠️ "agent may be hung".
 
 Alerts go to the channel with the active turn (or the last active channel).
+The posts send a `DiscordBot` User-Agent: Discord's Cloudflare refuses Python's
+default one (HTTP 403, error code 1010).
+
+**Agents can't freeze, stop or kill the harness.** Each Claude session gets a
+PreToolUse hook (`harness/unitguard.py`, passed with `--settings`; `UNIT_GUARD`,
+default true) that refuses Bash commands that freeze, stop, kill, mask or
+disable the harness units (bot, watchdog, uptime, dashboard) or the slices
+that hold them, restart the bot unit, kill their main processes (`kill`,
+`pkill`, `killall`, `kill -1`) or write their `cgroup.freeze`/`cgroup.kill`.
+A unit it can't read (`$(...)`, a variable, xargs) is refused for freeze, stop
+and kill. Jobs started from an agent session run in the bot's cgroup, so
+"freeze the unit of PID X" means the harness: stop only the job's own process
+tree, or start long jobs with `heavy` or `systemd-run --user --unit=<name>`.
+/restart and `wl update` restart the harness.
 
 ## Repository layout
 
@@ -1515,6 +1538,7 @@ harness/
 ├── discord_markdown.py # adapts replies to Discord's Markdown, splits long ones
 ├── logfile.py          # log files for each process, and the /logs export
 ├── guard.py            # keeps slash commands to this bot's own channels
+├── unitguard.py        # hook: agents can't freeze, stop or kill the harness's own units
 ├── pending.py          # queued messages: edits and deletes reach the agent
 ├── whatsapp.py         # optional WhatsApp mirror: one group per instance (neonize)
 ├── worklog.py          # shared worklog: event rules and the `wl` commands

@@ -93,6 +93,16 @@ AGENT_STALL_AFTER: float = float(os.environ.get("AGENT_STALL_AFTER", "1800"))
 # waits as detached jobs (harness/coordinator.py). 0 disables it.
 AGENT_TURN_MAX: float = float(os.environ.get("AGENT_TURN_MAX", str(4 * 3600)))
 
+# Claude sessions get a PreToolUse hook that refuses Bash commands that freeze, stop or kill the
+# harness's own units (harness/unitguard.py, placeframe #1069). false turns it off.
+UNIT_GUARD: bool = os.environ.get("UNIT_GUARD", "true").lower() not in {"0", "false", "no"}
+# Watchdog (placeframe #1070): a harness unit whose FreezerState is not "running" this long is reported,
+# and thawed when WATCHDOG_AUTO_THAW is on. The bot's Discord gateway down this long (while its
+# heartbeat is fresh) is reported as "alive but not processing".
+WATCHDOG_FROZEN_AFTER: int = int(os.environ.get("WATCHDOG_FROZEN_AFTER", "60"))
+WATCHDOG_AUTO_THAW: bool = os.environ.get("WATCHDOG_AUTO_THAW", "true").lower() not in {"0", "false", "no"}
+WATCHDOG_GATEWAY_AFTER: int = int(os.environ.get("WATCHDOG_GATEWAY_AFTER", "300"))
+
 # *_BIN: configured CLI paths. providers.base.resolve_bin falls back to PATH at each use.
 KIMI_BIN: str = os.path.expanduser(os.environ.get("KIMI_BIN", "~/.kimi-code/bin/kimi"))
 KIMI_MODEL: str | None = os.environ.get("KIMI_MODEL") or None
