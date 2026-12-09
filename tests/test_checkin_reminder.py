@@ -8,7 +8,7 @@ import asyncio
 import tempfile
 import time
 import unittest
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -352,8 +352,8 @@ class QuietChannelTests(unittest.IsolatedAsyncioTestCase):
 
 
 class IdleCheckPostTests(unittest.IsolatedAsyncioTestCase):
-    """The idle check's findings and the idle monitor's alerts go to the health agent's channel as a
-    post, also with WORKLOG_CHANNEL_ECHO off (an alert that nobody sees does not help)."""
+    """The idle check's findings and the idle monitor's alerts go to the log only, not to Discord
+    (946a029: the user found those posts noise). WORKLOG_CHANNEL_ECHO does not change this."""
 
     async def tick(self, echo, message="📊 **idle check** (last 30 min): 1 finding(s)", alerts=()):
         channel = mock.MagicMock(spec=discord.TextChannel)
@@ -364,31 +364,32 @@ class IdleCheckPostTests(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(bot, "_idlewatch_agents", return_value=[]), \
              mock.patch.object(bot, "_health_agent", return_value=NS(channel_id=17, name="health")), \
              mock.patch.object(bot.client, "get_channel", return_value=channel), \
-             mock.patch.object(bot.config, "WORKLOG_CHANNEL_ECHO", echo):
-            await bot._idlewatch_tick(watcher, monitor)
+             mock.patch.object(bot.config, "WORKLOG_CHANNEL_ECHO", echo), \
+             self.assertNoLogs("discord_agent", level="WARNING"):
+            with self.assertLogs("discord_agent", level="INFO") if (message or alerts) else nullcontext() as cm:
+                await bot._idlewatch_tick(watcher, monitor)
         watcher.tick.assert_called_once()  # the check still samples, reports to its files and acts
         monitor.tick.assert_awaited_once()
-        return channel
+        channel.send.assert_not_called()  # never a post
+        return "\n".join(cm.output) if cm else ""
 
-    async def test_posts_with_echo_off(self):
+    async def test_findings_are_logged_not_posted_with_echo_off(self):
         self.assertFalse(bot.config.WORKLOG_CHANNEL_ECHO)
-        channel = await self.tick(False)
-        channel.send.assert_awaited_once()
-        self.assertIn("idle check", channel.send.call_args.args[0])
+        logged = await self.tick(False)
+        self.assertIn("idle check findings", logged)
+        self.assertIn("1 finding(s)", logged)
 
-    async def test_echo_on_posts_the_findings(self):
-        channel = await self.tick(True)
-        channel.send.assert_awaited_once()
+    async def test_echo_on_does_not_post_the_findings(self):
+        logged = await self.tick(True)
+        self.assertIn("idle check findings", logged)
 
-    async def test_monitor_alerts_are_posted(self):
-        channel = await self.tick(False, message=None, alerts=["#5 released from a@m/sub-1: no progress for 95m."])
-        text = channel.send.call_args.args[0]
-        self.assertIn("idle monitor", text)
-        self.assertIn("#5 released", text)
+    async def test_monitor_alerts_are_logged_not_posted(self):
+        logged = await self.tick(False, message=None, alerts=["#5 released from a@m/sub-1: no progress for 95m."])
+        self.assertIn("idle monitor alert", logged)
+        self.assertIn("#5 released", logged)
 
     async def test_nothing_to_say_posts_nothing(self):
-        channel = await self.tick(False, message=None)
-        channel.send.assert_not_called()
+        self.assertEqual(await self.tick(False, message=None), "")
 
 
 class IdlemonStaleTests(unittest.IsolatedAsyncioTestCase):

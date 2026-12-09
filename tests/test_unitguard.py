@@ -20,8 +20,13 @@ BOT_PID = 514315
 PIDS = {BOT_PID: "discord-agent.service", 514316: "discord-agent-watchdog.service"}
 
 
+COMMS = {BOT_PID: "python", 514316: "python"}  # the harness units run as `python` (comm of their main process)
+
+
 def check(cmd):
-    return unitguard.check(cmd, UNITS, PIDS)
+    # The fake pids are not in /proc: give their comm, so `killall <name>` is checked as on the host (#1246).
+    with mock.patch.object(unitguard, "_comm", side_effect=lambda pid: COMMS.get(pid, "")):
+        return unitguard.check(cmd, UNITS, PIDS)
 
 
 class RefuseTests(unittest.TestCase):
@@ -71,7 +76,7 @@ class RefuseTests(unittest.TestCase):
             "journalctl --user -u discord-agent.service -n 50",
             "git commit -m 'guard: refuse systemctl --user freeze discord-agent.service'",
             "wl note 1069 \"refuses kill -9 -1 and systemctl --user stop discord-agent\"",
-            "kill 1234", "kill -STOP 1234", "kill -TERM -- -1234", "kill %1",
+            "kill 1234", "kill -STOP 1234", "kill -TERM -- -1234", "kill %1", "killall ffmpeg",
             "ls; echo done",
         ]:
             with self.subTest(cmd=cmd):

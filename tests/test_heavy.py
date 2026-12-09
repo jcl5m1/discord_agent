@@ -19,6 +19,17 @@ from harness import config, heavy
 
 os.environ.pop("HEAVY_RAM_MAX_FRACTION", None)  # the margin rule in these tests; RamFractionTests set it
 
+
+def setUpModule():
+    """Make the tests independent of the host (#1246): config loads .env into os.environ, and its HEAVY_* settings
+    (the GPU build reserve, the #1181 admission, idle-GPU slots) changed what gpu_room and the wait loop do.
+    Each test sets the HEAVY_* settings it needs."""
+    env = mock.patch.dict(os.environ)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    for k in [k for k in os.environ if k.startswith("HEAVY_")]:
+        del os.environ[k]
+
 ROOT = Path(__file__).resolve().parent.parent
 HAS_SYSTEMD = shutil.which("systemd-run") and subprocess.run(
     ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
@@ -454,6 +465,8 @@ class PriorityTests(unittest.TestCase):
                   mock.patch.object(config, "HEAVY_SLOTS", "gpu=1,default=2"),
                   mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]),
                   mock.patch.object(heavy, "gpu_free_gib", return_value=20.0),
+                  mock.patch.object(heavy, "gpu_procs", return_value=[]),  # never the live GPU
+                  mock.patch.object(heavy, "gpu_util", return_value=None),
                   mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1"})):
             p.start()
             self.addCleanup(p.stop)
@@ -692,7 +705,9 @@ class GpuBuildReserveTests(unittest.TestCase):
                   mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]),
                   mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1", "HEAVY_GPU_BUILD_RESERVE_GIB": "5",
                                                "HEAVY_GPU_PROD_CONTAINERS": "placeframe-reconstructor-cuda-1",
-                                               "HEAVY_GPU_MEM_GIB": "4.5", "HEAVY_GPU_MARGIN_GIB": "1"})):
+                                               "HEAVY_GPU_MEM_GIB": "4.5", "HEAVY_GPU_MARGIN_GIB": "1"}),
+                  mock.patch.object(heavy, "gpu_free_gib", return_value=None),  # never the live GPU
+                  mock.patch.object(heavy, "gpu_util", return_value=None)):
             p.start()
             self.addCleanup(p.stop)
         self.other = subprocess.Popen(["sleep", "300"])
