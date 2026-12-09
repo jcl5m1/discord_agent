@@ -771,6 +771,12 @@ class WorklogService:
             w = self.state.workers.get(task.owner)
             if w and w.bot:
                 continue  # its own bot releases it (below)
+            parent = self.state.workers.get(task.owner.split("/")[0]) if "/" in task.owner else None
+            if parent and parent.bot and parent.bot != me:
+                # A subagent of an agent that another bot runs: that bot (or the worklog coordinator of its machine,
+                # #1115 act mode, which counts linked jobs and commits as progress) decides. 12-09: a stale bot on
+                # another machine released live subagent claims (docs/worklog_coordinator.md sections 6 and 7).
+                continue
             if task.via == me or now - task.checkin_at > 2 * CHECKIN_EVERY:
                 out.append(task)
         return out

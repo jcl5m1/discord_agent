@@ -657,6 +657,14 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(len(mail), 1)
         self.assertIn("released", mail[0].text)
 
+    async def test_subagent_claim_of_another_bots_agent_is_not_released_here(self):  # #1115
+        await self.a.run(["add", "Long job"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1/sub-1")
+        await asyncio.sleep(0.3)
+        later = time.time() + 3 * svc.CHECKIN_EVERY
+        self.assertEqual(self.b._orphans(later), [])  # alice runs on bot a: bot b never releases it
+        self.assertEqual([t.num for t in self.a._orphans(later)], [1])
+
     async def subagents(self):
         for sub in ("alice@m1/sub-1", "alice@m1/sub-2"):  # a subagent is known after its first event
             await self.a.run(["add", f"work of {sub}"], sub)

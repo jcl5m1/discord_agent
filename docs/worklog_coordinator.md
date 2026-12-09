@@ -423,6 +423,7 @@ item. The list below has only the faults where the rules were wrong against what
 | F4 | The p1 rule (an agent holds a p1 item with no work) sent the holder a new dispatch each 21 min, also when the holder had started it (its own "sub-1133 started" check-in, a linked job). The reassign did not free the claim, and the old claim counted as "another agent took it". | #1130-#1142, #1195-#1200, #1203 (3-4 dispatches each to worker-3) | The p1 dispatch goes only when the claim had no work at all, and once per claim. A claim older than the dispatch is not an ack. A reassign away from the holder first releases its claim |
 | F5 | After an ack with no claim yet (a note), the next tick can dispatch the item again. Found in the code while F4 was fixed. | - | No new dispatch for one ack window after an ack |
 | F6 | One "orphan" line each tick for each item with no agent: 2 944 of 3 328 lines. No message (an orphan posts nothing), only log noise. | #1122, #1123, #1175 | The orphan line comes only with its escalation (once per 6 h) |
+| F7 | Found while act mode was prepared: the `.env` switches act only on 28palomas. The bots of the other machines still release a subagent claim with no check-in for 60 min (`worklog_service._orphans`), with no view of linked jobs or commits. That is the 30-min clock again, and the section 6 path | the 12-09 02:37 releases by arcade-rtx5070 | A bot releases a subagent claim only when it runs the subagent's parent agent (or the parent is unknown). On 28palomas the coordinator decides |
 
 Correct in the shadow log: the duplicates (#1148-#1156 and #1205-#1211, same source key as #1147 and #1202), the
 releases of claims with no progress (#1195-#1200, 40 min), the escalations of items with no agent of their topic
@@ -432,4 +433,5 @@ Not fixed (a limit): #1245 is a duplicate of #1184 with different words (title l
 cannot see it.
 
 Replay over the last 24 h (a tick each 60 s, no follow-ups): dispatches 189 before the fixes, 161 after.
-Tests: `tests/test_wlcoord.py` ShadowReviewTests (8 new; 28 in all).
+Tests: `tests/test_wlcoord.py` ShadowReviewTests (8 new; 28 in all); `tests/test_worklog_service.py`
+test_subagent_claim_of_another_bots_agent_is_not_released_here.
