@@ -267,6 +267,25 @@ class RunTests(unittest.TestCase):
                 self.assertEqual(rep["dispatched_items"], 1)
             self.assertEqual((data / "worklog.db").read_bytes(), before)
 
+    def test_wl_call_reads_the_api_answer(self):
+        import io
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(run, "DATA", Path(d)), \
+                mock.patch.dict(os.environ, {"WORKLOG_TOKEN": "t"}):
+            with mock.patch.object(run.urllib.request, "urlopen",
+                                   lambda req, timeout: Resp(b'{"ok": true, "text": "sent to x"}')):
+                self.assertEqual(run.wl_call(["send", "x", "hi"], "coordinator@m1"), "sent to x")
+            with mock.patch.object(run.urllib.request, "urlopen",
+                                   lambda req, timeout: Resp(b'{"ok": false, "text": "no work item #9"}')):
+                self.assertEqual(run.wl_call(["show", "9"], "coordinator@m1"), "refused: no work item #9")
+
     def test_act_commands(self):
         h = History().register().add(0, title="Ready work for the coordinator to give out")
         snap = snap_at(h, 1)

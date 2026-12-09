@@ -19,6 +19,7 @@ import os
 import socket
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -108,8 +109,12 @@ def wl_call(argv: list[str], worker: str) -> str:
     req = urllib.request.Request(os.environ.get("WORKLOG_URL", "http://127.0.0.1:8091") + "/wl",
                                  data=json.dumps({"argv": argv, "worker": worker}).encode(),
                                  headers={"Content-Type": "application/json", "X-Worklog-Token": token})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.load(resp).get("out", "")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            out = json.load(resp)
+    except urllib.error.HTTPError as e:  # a refused command answers with an error status and the reason
+        out = json.load(e)
+    return ("" if out.get("ok") else "refused: ") + str(out.get("text", ""))
 
 
 def dispatch_text(nums: list[int], snap: Snapshot, agent: str) -> str:
