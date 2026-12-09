@@ -884,6 +884,8 @@ heavy status          # who holds which slots; is the gate open
 
 - **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,default=3`)
   machine-wide slots per class; a job waits for a free one and says who holds them.
+  `android-emulator` (one slot) is the lock for one Android emulator session; the emulator itself runs on
+  msi-gt72s, never on 28palomas (user 12-08): placeframe `apps/placeframe_mobile/tool/sim_test/emulator/emu.py`.
 - **Gate:** a job waits while memory health is warn/critical or the disk is full
   (`--force` skips the gate, not the slot; `--max-wait`, default 4 h, then exit 75).
 - **Limits:** the job runs in its own systemd scope `heavy-<class>-<pid>` with
@@ -1152,7 +1154,8 @@ PATH). The onboarding tells them the rules:
   ASCII art (it breaks in a Doc's proportional font): keep the SVG source next to
   the report and embed a PNG rendered from it (`![caption](diagram.png)`; Docs
   does not take SVG). Give every image a caption that says what it shows. A
-  screenshot of a phone app comes from the real app (phone or emulator), not from
+  screenshot of a phone app comes from the real app (phone or emulator; the
+  emulator runs on msi-gt72s through placeframe `tool/sim_test/emulator/emu.py`), not from
   the web tool at phone width; label web and app screenshots as such.
 - **Abbreviations:** spell out an abbreviation with two meanings in the
   reader's field at first use, for example "cloud server (virtual private

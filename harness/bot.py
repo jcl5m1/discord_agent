@@ -536,7 +536,8 @@ cause, fix, state, open). Each work-item number in the text links to that
 section: [#N](#anchor). A dashboard link may be added for readers with access.
 Draw diagrams as images, never ASCII art: SVG source next to the report, embed a
 PNG rendered from it, with a caption. Caption every image. App screenshots come
-from the real app (phone or emulator), not the web tool at phone width. Spell out
+from the real app (phone or emulator; the emulator runs on msi-gt72s through
+placeframe tool/sim_test/emulator/emu.py, never on 28palomas), not the web tool at phone width. Spell out
 an ambiguous abbreviation at first use, e.g. "cloud server (virtual private
 server, VPS)" (VPS also means visual positioning system).
 If you change harness/gdoc.py or gdoc_sync.py, run tests/gdoc_render_live.py.
