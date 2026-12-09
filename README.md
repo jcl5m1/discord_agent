@@ -410,6 +410,32 @@ differ, and runs `systemctl --user daemon-reload`. A `git pull` plus restart is
 therefore all a machine needs. Run `python -m harness.service` to sync by hand.
 Started any other way (e.g. `run.sh`), the harness leaves unit files alone.
 
+#### Agent sessions run in their own scopes
+
+Each agent CLI session (claude, kimi, muse) runs in its own transient systemd user
+scope, `agent-<instance>-<8 hex>.scope` (#1069). The harness starts the CLI with
+`systemd-run --user --scope --quiet --collect --expand-environment=no
+--unit=agent-<instance>-<id> -p OOMPolicy=continue -p TimeoutStopSec=10s
+-p PartOf=discord-agent.service -- <cli> ...` (`harness/providers/base.py`,
+`spawn_agent`). `systemd-run --scope` replaces itself with the CLI, so the PID,
+stdin/stdout and signals are the CLI's own. All that a session starts (builds,
+scripts run with plain Bash, `setsid nohup … &`) is in that scope, not in
+`discord-agent.service`'s cgroup. So "the unit of PID X" of an agent's job is
+its session's scope, never the harness. The session sees its scope name in
+`$AGENT_SCOPE`. The memory, health and IO monitors name the scope's processes
+"agent <instance>" (`harness/owners.py`), also detached ones.
+
+- Stop of a turn (stop, timeout, stall): as before, the CLI and its process tree are
+  killed. A finished turn keeps what it left running in the background; the scope goes
+  away when it is empty.
+- Stop, restart or crash of the harness: the bot unit stops all `agent-*.scope` units
+  (`ExecStopPost=-systemctl --user stop agent-*.scope`), as when sessions ran in its
+  cgroup. Detached scripts die with them. For anything that must outlive a harness
+  restart, use `systemd-run --user --unit=<name> --collect <cmd>` or `heavy`.
+- `AGENT_SCOPES=false` in `.env` turns scopes off. Without `systemd-run` or a user
+  manager (checked once with an empty scope, again after 10 min), the harness logs a
+  warning and starts the CLI directly, in its own cgroup, as before.
+
 #### Worklog dashboard
 
 The same sync installs `worklog-dashboard-preview.service`. It runs
@@ -947,8 +973,10 @@ heavy stop <job>... | --class C | --all-nonprod [--why "..."] [--dry-run]
   rerun each job (heavy records the command and the folder; `cd ... && heavy ...`) and logs
   to `data/heavy/stops.jsonl` (`--why` is recorded); `heavy status` lists the stops of the
   last 24 h. The stopped job's heavy logs `"stopped"` and exits with the job's exit code.
-  Never `systemctl freeze`/`stop` a unit found by a pid lookup: a job started from an agent
-  session runs in the harness's cgroup, so that unit is the harness (incident 2026-12-08).
+  Never `systemctl freeze`/`stop` a unit found by a pid lookup: before agent scopes (#1069), a
+  job started from an agent session ran in the harness's cgroup, so that unit was the harness
+  (incident 2026-12-08). Now it is the session's `agent-*.scope`, and stopping that stops the
+  whole agent session.
 
 - **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,default=3`)
   machine-wide slots per class; a job waits for a free one and says who holds them.
@@ -1540,8 +1568,10 @@ disable the harness units (bot, watchdog, uptime, dashboard) or the slices
 that hold them, restart the bot unit, kill their main processes (`kill`,
 `pkill`, `killall`, `kill -1`) or write their `cgroup.freeze`/`cgroup.kill`.
 A unit it can't read (`$(...)`, a variable, xargs) is refused for freeze, stop
-and kill. Jobs started from an agent session run in the bot's cgroup, so
-"freeze the unit of PID X" means the harness: stop only the job (`heavy stop
+and kill. Jobs started from an agent session run in that session's scope
+(`agent-*.scope`, see "Agent sessions run in their own scopes"; with
+`AGENT_SCOPES=false`, in the bot's cgroup), so "freeze the unit of PID X"
+stops a whole agent session or the harness: stop only the job (`heavy stop
 <job>|--class C|--all-nonprod`, or its own process tree), and start long jobs with
 `heavy` or `systemd-run --user --unit=<name>`.
 /restart and `wl update` restart the harness.

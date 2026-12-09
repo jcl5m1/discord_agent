@@ -43,6 +43,15 @@ class OwnerTests(unittest.TestCase):
                          "agent placeframe-compute")
         self.assertEqual(self.owner("/user.slice/user-1000.slice/session-12.scope"), "a terminal or SSH session")
 
+    def test_agent_scope(self):
+        """An agent session's own scope (#1069): its processes are the agent's, also detached ones."""
+        cg = "/user.slice/user-1000.slice/user@1000.service/app.slice/agent-placeframe-compute-0a1b2c3d.scope"
+        self.assertEqual(self.owner(cg, agent="placeframe-compute"), "agent placeframe-compute")
+        self.assertEqual(self.owner(cg), "agent placeframe-compute")  # parent chain gone: the scope's name
+        # Not an agent scope: other units named agent-* stay units.
+        self.assertEqual(self.owner("/user.slice/.../app.slice/agent-mail-poller.service", limit="max"),
+                         "unit agent-mail-poller")
+
     def test_session_regex(self):
         m = owners._SESSION.search("claude --resume f7f3558b-3924-4c0e-a4c6-5c3c6a9a69e8 --model x")
         self.assertEqual(m.group(1), "f7f3558b-3924-4c0e-a4c6-5c3c6a9a69e8")

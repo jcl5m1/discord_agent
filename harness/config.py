@@ -254,6 +254,10 @@ CACHE_WARM_S: float = float(os.environ.get("CACHE_WARM_S", "3300"))
 # Worklog mail that needs no answer (harness/mailbatch.py) waits for the agent's next turn, or a
 # digest turn when the oldest waited this many minutes (0: deliver such mail at once, as before).
 DIGEST_MIN: float = float(os.environ.get("DIGEST_MIN", "30"))
+# Each agent CLI session runs in its own transient systemd user scope (agent-<instance>-<id>.scope), so the
+# builds and scripts it starts are not in discord-agent.service's cgroup: "the unit of PID X" is never the harness
+# (#1069). Off, or without systemd-run: sessions are direct children of the harness, as before.
+AGENT_SCOPES: bool = os.environ.get("AGENT_SCOPES", "1").lower() not in ("0", "false", "no", "off")
 # Memory recorder in the uptime monitor (harness/memmon.py): top processes by memory, each minute.
 MEM_MONITOR: bool = os.environ.get("MEM_MONITOR", "1").lower() not in ("0", "false", "no", "off")
 # System health (harness/health.py): memory levels, the agent told to prevent a crash, the last-resort action.

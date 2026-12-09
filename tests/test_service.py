@@ -27,6 +27,13 @@ class PipInstallCmdTests(unittest.TestCase):
         self.assertEqual(cmd[:4], [sys.executable, "-m", "pip", "install"])
 
 
+class BotUnitTests(unittest.TestCase):
+    def test_bot_unit_stops_agent_scopes(self):
+        """A stop, restart or crash of the bot also stops the agent sessions' scopes (#1069)."""
+        text = service.render()[service.BOT_UNIT]
+        self.assertIn("ExecStopPost=-systemctl --user stop agent-*.scope", text)
+
+
 class DashboardUnitTests(unittest.TestCase):
     def test_render_includes_dashboard_unit(self):
         with mock.patch.object(config, "DASHBOARD_ENABLED", True), mock.patch.object(config, "DASHBOARD_PORT", 8123):

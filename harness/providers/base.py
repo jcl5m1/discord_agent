@@ -9,14 +9,18 @@ own session store does.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import shutil
 import signal
 import subprocess
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import AsyncIterator
+
+log = logging.getLogger("discord_agent.scope")
 
 
 class TurnControl:
@@ -182,6 +186,117 @@ SPAWN_KWARGS: dict = (
     {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
     else {"start_new_session": True}
 )
+
+
+# --------------------------------------------------------------- agent scopes (#1069)
+# Each agent CLI session runs in its own transient systemd user scope, agent-<instance>-<id>.scope. What the
+# session starts (builds, `setsid nohup` scripts) is then in that scope, not in discord-agent.service's cgroup:
+# a `systemctl freeze/stop` of "the unit of PID X" cannot hit the harness. `systemd-run --scope` execs the
+# command in place, so the PID, stdin/stdout and signals are the CLI's own, as with a direct spawn.
+# The harness unit stops all agent-*.scope units when it stops or restarts (ExecStopPost, harness/service.py).
+AGENT_SCOPE_PREFIX = "agent-"
+SCOPE_STOP_TIMEOUT = "10s"  # SIGTERM, then SIGKILL after this, when a scope is stopped
+_UNIT_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
+_scope_probe: tuple[bool, float] | None = None  # (systemd-run --user --scope works, time of the check)
+SCOPE_RECHECK = 600.0  # seconds before a failed check is tried again
+
+
+# --expand-environment=no: systemd-run would otherwise expand $VAR and $$ in the arguments, i.e. in a prompt
+# passed on the command line (kimi, muse). A systemd without the option (< 254) fails the check: no scopes.
+_SCOPE_BASE = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no"]
+
+
+def scope_unit(label: str) -> str:
+    """A new, unique scope name for an agent session: agent-<label>-<8 hex>."""
+    import secrets
+
+    label = _UNIT_CHARS.sub("_", label or "session").strip("._-")[:60] or "session"
+    return f"{AGENT_SCOPE_PREFIX}{label}-{secrets.token_hex(4)}"
+
+
+def scope_label(unit: str) -> str | None:
+    """The label (instance name, escaped) of an agent scope name, or None if it is not one."""
+    unit = unit.removesuffix(".scope")
+    if not unit.startswith(AGENT_SCOPE_PREFIX):
+        return None
+    label, _, rand = unit[len(AGENT_SCOPE_PREFIX):].rpartition("-")
+    return label if label and len(rand) == 8 and all(c in "0123456789abcdef" for c in rand) else None
+
+
+def scope_cmd(cmd: list[str], unit: str, part_of: str | None = None) -> list[str]:
+    """cmd wrapped in `systemd-run --user --scope`, as scope `unit`.
+
+    --quiet: systemd-run writes nothing to the CLI's stderr. --expand-environment=no: arguments stay as given
+    (see _SCOPE_BASE). --collect: the scope goes away once empty,
+    also after a failure. OOMPolicy=continue: when the kernel kills a build for lack of memory, the
+    session stays. PartOf: `systemctl stop` of the harness unit stops the scope too.
+    """
+    props = ["OOMPolicy=continue", f"TimeoutStopSec={SCOPE_STOP_TIMEOUT}"]
+    if part_of:
+        props.append(f"PartOf={part_of}")
+    out = [*_SCOPE_BASE, f"--unit={unit}"]
+    for p in props:
+        out += ["-p", p]
+    return out + ["--", *cmd]
+
+
+def scopes_available() -> bool:
+    """Can this process start agent scopes? Off in config or on Windows: no, silently. Without systemd-run
+    or a working user manager: no, with a warning in the log.
+
+    The check runs a real (empty) scope once; a failure is checked again after SCOPE_RECHECK seconds.
+    """
+    global _scope_probe
+    from .. import config
+
+    if not config.AGENT_SCOPES or os.name == "nt":
+        return False
+    now = time.monotonic()
+    if _scope_probe is not None and (_scope_probe[0] or now - _scope_probe[1] < SCOPE_RECHECK):
+        return _scope_probe[0]
+    if not shutil.which("systemd-run"):
+        ok, why = False, "systemd-run is not on PATH"
+    else:
+        try:
+            r = subprocess.run([*_SCOPE_BASE, "true"],
+                               capture_output=True, text=True, timeout=15)
+            ok, why = r.returncode == 0, (r.stderr or r.stdout).strip()[:200] or f"exit {r.returncode}"
+        except (OSError, subprocess.TimeoutExpired) as e:
+            ok, why = False, str(e)
+    if not ok:
+        log.warning("agent scopes unavailable (%s): agent sessions run in the harness's own cgroup. "
+                    "AGENT_SCOPES=0 in .env turns this check off.", why)
+    _scope_probe = (ok, now)
+    return ok
+
+
+def agent_label(workdir: str, env: dict[str, str] | None = None) -> str:
+    """The name for a session's scope: the instance name the bot passes (HARNESS_AGENT), else the workdir's."""
+    return (env or {}).get("HARNESS_AGENT") or os.path.basename(os.path.normpath(workdir)) or "session"
+
+
+def _harness_unit() -> str | None:
+    from .. import service
+
+    return service.current_unit()
+
+
+async def spawn_agent(cmd: list[str], *, label: str, env: dict[str, str] | None = None,
+                      **kwargs) -> asyncio.subprocess.Process:
+    """Start an agent CLI session: in its own scope when possible (see above), else as a direct child.
+
+    kwargs go to asyncio.create_subprocess_exec (cwd, pipes, limit). The CLI gets its own session
+    (SPAWN_KWARGS) either way, so kill_process_tree and the interrupt signals work as before. The
+    session sees its scope name in AGENT_SCOPE.
+    """
+    full_env = dict(env if env is not None else os.environ)
+    if scopes_available():
+        unit = scope_unit(label)
+        full_env["AGENT_SCOPE"] = unit
+        cmd = scope_cmd(cmd, unit, _harness_unit())
+    else:
+        full_env.pop("AGENT_SCOPE", None)
+    return await asyncio.create_subprocess_exec(*cmd, env=full_env, **kwargs, **SPAWN_KWARGS)
 
 
 def _descendants(pid: int) -> list[int]:

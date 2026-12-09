@@ -855,7 +855,8 @@ async def _guard_context(inst: Instance, provider, session_id: str, model: str |
     try:
         async def run() -> None:
             nonlocal before, after
-            async for ev in provider.run_turn(inst.workdir, _COMPACT_PROMPT, session_id, model):
+            async for ev in provider.run_turn(inst.workdir, _COMPACT_PROMPT, session_id, model,
+                                             env={"HARNESS_AGENT": inst.name}):
                 if ev.kind == "compacted":
                     parts = (ev.text or "").split()
                     before, after = int(parts[0]), int(parts[1])
@@ -1156,9 +1157,11 @@ async def _run_turn(
             if disregard_note := _disregard_notes.pop(inst.channel_id, None):
                 prompt = f"{disregard_note}\n\n{prompt}"
             extra = {"control": turn["control"]} if turn["control"] else {}
+            # HARNESS_AGENT names the session's systemd scope (agent-<name>-<id>.scope, #1069).
+            extra["env"] = {"HARNESS_AGENT": inst.name}
             if worklog and worklog.ready.is_set():
                 worker = _worker(inst)
-                extra["env"] = worklog.env_for(worker)
+                extra["env"].update(worklog.env_for(worker))
                 asyncio.get_running_loop().create_task(worklog.register(
                     worker, inst.channel_id, session_id or "", f"{provider_name} in {inst.workdir}"
                 ))

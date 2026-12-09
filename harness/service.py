@@ -54,9 +54,12 @@ Environment=PATH={path}
 ExecStart={python} -m harness.bot
 Restart=on-failure
 RestartSec=5
-# Agents run builds and tools inside this unit. When the kernel kills one of them for lack of memory, only that
-# process dies; the default (stop) would stop the harness and every agent session with it.
+# Agents run builds and tools inside this unit when agent scopes are off. When the kernel kills one of them for lack
+# of memory, only that process dies; the default (stop) would stop the harness and every agent session with it.
 OOMPolicy=continue
+# Agent sessions run in their own scopes (agent-*.scope, AGENT_SCOPES, #1069). Stop them with the bot, also on a
+# restart or a crash, as when they ran in this unit's cgroup. PartOf= on a scope does not cover a restart.
+ExecStopPost=-systemctl --user stop agent-*.scope
 
 [Install]
 WantedBy=default.target

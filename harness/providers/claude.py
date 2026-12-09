@@ -22,7 +22,7 @@ from typing import AsyncIterator
 
 from .. import config, limits
 from .base import (
-    STREAM_LIMIT, SPAWN_KWARGS, AgentProvider, SessionInfo, StreamEvent, TurnControl, finish_process,
+    STREAM_LIMIT, AgentProvider, agent_label, spawn_agent, SessionInfo, StreamEvent, TurnControl, finish_process,
     kill_process_tree, read_line, register, resolve_bin, run_text,
 )
 
@@ -164,15 +164,15 @@ class ClaudeProvider(AgentProvider):
         cmd = self._build_cmd(session_id, model)
         os.makedirs(workdir, exist_ok=True)  # agent workdirs are created on demand
         started = time.monotonic()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
+        proc = await spawn_agent(
+            cmd,
+            label=agent_label(workdir, env),
             cwd=workdir,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=STREAM_LIMIT,
             env={**os.environ, **self._cache_env(), **(env or {})},
-            **SPAWN_KWARGS,
         )
         relay_task: asyncio.Task | None = None
         hold_task: asyncio.Task | None = None

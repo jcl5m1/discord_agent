@@ -16,7 +16,7 @@ from typing import AsyncIterator
 
 from .. import config
 from .base import (
-    STREAM_LIMIT, SPAWN_KWARGS, AgentProvider, finish_process, kill_process_tree, read_line, register,
+    STREAM_LIMIT, AgentProvider, agent_label, spawn_agent, finish_process, kill_process_tree, read_line, register,
     relay_interrupts, resolve_bin, run_text, StreamEvent, TurnControl,
 )
 
@@ -67,14 +67,14 @@ class MuseProvider(AgentProvider):
         cmd = self._build_cmd(prompt, session_id, model)
         os.makedirs(workdir, exist_ok=True)  # agent workdirs are created on demand
         started = time.monotonic()
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
+        proc = await spawn_agent(
+            cmd,
+            label=agent_label(workdir, env),
             cwd=workdir,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             limit=STREAM_LIMIT,
             env={**os.environ, **env} if env else None,
-            **SPAWN_KWARGS,
         )
         interrupt_state: dict = {}
         relay_task = (

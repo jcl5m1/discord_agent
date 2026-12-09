@@ -1,5 +1,9 @@
 """Who owns a process: its systemd unit, cron, a Docker container, a heavy job, or a harness agent.
 
+An agent's CLI session runs in its own scope, agent-<instance>-<id>.scope (#1069), so all it started is the
+agent's, also a detached script whose parent chain is gone. Without scopes (AGENT_SCOPES=0) the agent is found
+by walking up to the CLI process (its session id names the instance).
+
 The health monitor uses this, so a warning names the owner of each top process,
 and the health agent can message that owner at once instead of tracing parent
 processes and cgroups by hand.
@@ -22,6 +26,8 @@ from . import config
 _SESSION = re.compile(r"(?:--resume|--session-id|--session)[ =]([0-9a-f-]{8,})")
 _DOCKER = re.compile(r"docker-([0-9a-f]{64})\.scope")
 _UNIT = re.compile(r"/([^/]+)\.(service|scope)$")
+# An agent session's scope (harness/providers/base.py scope_unit): agent-<instance>-<8 hex>.scope
+_AGENT_SCOPE = re.compile(r"/agent-(.+)-[0-9a-f]{8}\.scope$")
 _AGENT_CLIS = {"claude", "kimi", "muse"}
 _last_containers: dict[str, str] = {}  # the last answer of docker ps
 
@@ -122,6 +128,9 @@ def owner(pid: int, ctx: Context, cg: str | None = None) -> str:
         cls = unit[len("heavy-"):].rsplit("-", 1)[0] or "?"  # heavy-<class>-<pid>; a class may have hyphens
         return f"heavy {cls} job of {ctx.heavy.get(unit, '?')}"
     agent = _agent_of(pid, ctx) if pid > 0 else None
+    scope = _AGENT_SCOPE.search(cg)
+    if scope:  # an agent session's own scope (agent-<instance>-<id>.scope, #1069): all it started, also detached
+        return f"agent {agent or scope.group(1)}"
     if unit and unit != "discord-agent" and not unit.startswith(("session-", "user@", "init")):
         limit = ""
         try:
