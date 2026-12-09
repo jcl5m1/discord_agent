@@ -711,7 +711,7 @@ provides it, so sessions don't each build their own.
   and every work item it waits on (`--after`, `wl depends N --on 42,43`) is done or
   dropped, and it has no "not before" time in the future (see below). `wl next` shows the best
   ready work item. Each minute, the harness looks for
-  its agents that are idle for 10 minutes, hold no claim, and had a user message
+  its agents that are idle for 10 minutes, hold no claim, and had a user message or a turn
   in the last 2 days (`WORKLOG_OFFER_ACTIVE_DAYS`). It offers each one the best
   ready work item, preferring one whose topic matches the agent's name or folder: at
   most one offer per agent per hour, and one agent per work item for 30 minutes. The

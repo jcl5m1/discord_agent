@@ -163,7 +163,7 @@ WORKLOG_LEASE_FLAG_DIR: Path = Path(os.path.expanduser(
 WORKLOG_CHANNEL_ECHO: bool = os.environ.get("WORKLOG_CHANNEL_ECHO", "false").lower() not in {
     "0", "false", "no", "off", ""}
 # Offer the best open, unblocked task to an agent that is idle with no claim (worklog_service._offer_work).
-# Only agents with user activity in the last WORKLOG_OFFER_ACTIVE_DAYS days are offered work.
+# Only agents with a user message or a turn in the last WORKLOG_OFFER_ACTIVE_DAYS days are offered work.
 WORKLOG_OFFERS: bool = os.environ.get("WORKLOG_OFFERS", "1").lower() not in ("0", "false", "no", "off")
 # Topics that mean the same project, as folder=topic pairs ("discord_agent=harness").
 # WORKLOG_AREA_ALIASES (the old name) is still read.

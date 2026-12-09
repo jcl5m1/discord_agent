@@ -42,6 +42,11 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.state(inst, turn=bg), ("background", 30))
         self.assertEqual(self.state(inst, busy=True), ("busy", None))
         self.assertEqual(self.state(inst, last_user=self.now - 10 * 86400), ("dormant", None))
+        # A turn in the last days keeps it in use, also with no recent user message (#1239).
+        self.assertEqual(self.state(inst, last_user=self.now - 10 * 86400, ended=self.now - 900),
+                         ("idle", 900))
+        self.assertEqual(self.state(inst, last_user=self.now - 10 * 86400, ended=self.now - 3 * 86400),
+                         ("dormant", None))
         self.assertEqual(self.state(self.inst(stopped=True)), ("stopped", None))
 
     def test_limit_with_and_without_secondary(self):

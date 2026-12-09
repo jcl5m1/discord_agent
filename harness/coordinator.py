@@ -141,7 +141,8 @@ def agent_state(inst, turn: dict | None, channel_busy: bool, last_user: float | 
 
     turn: its active turn (bot._active_turns) or None. channel_busy: its channel lock is
     held (a turn is queued or starting). last_user: when the user last wrote in its
-    channel. last_turn_end: when its last turn ended (0 = none since boot)."""
+    channel (its last processed message; None = none). last_turn_end: when its last turn
+    ended (0 = none since boot)."""
     now = time.time() if now is None else now
     if inst.stopped:
         return "stopped", None
@@ -154,9 +155,13 @@ def agent_state(inst, turn: dict | None, channel_busy: bool, last_user: float | 
         return "busy", None
     if waits_for_limit(inst, now):
         return "limit", None
-    if last_user is None or now - last_user > config.WORKLOG_OFFER_ACTIVE_DAYS * 86400:
-        return "dormant", None  # nobody has used this channel lately: don't wake it
-    return "idle", now - max(last_user, last_turn_end, boot)
+    # Dormant: no user message and no turn in the channel lately (nobody uses it: don't wake it).
+    # A turn counts: an agent that only works on dispatched items, or whose user only writes into
+    # running turns (steered messages don't move last_user), is in use (#1239).
+    recent = max(last_user or 0, last_turn_end or 0)
+    if not recent or now - recent > config.WORKLOG_OFFER_ACTIVE_DAYS * 86400:
+        return "dormant", None
+    return "idle", now - max(recent, boot)
 
 
 # ------------------------------------------------------------------ assignment
