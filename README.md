@@ -937,6 +937,8 @@ heavy status          # who holds which slots; is the gate open
 
 - **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,default=3`)
   machine-wide slots per class; a job waits for a free one and says who holds them.
+  `gpu-short` (1 slot unless `HEAVY_SLOTS` names it; placeframe #1035) is the lane for GPU jobs of minutes (person
+  masks) next to the long jobs and build holds of `gpu`; the GPU memory rules apply to both classes.
   `android-emulator` (one slot) is the lock for one Android emulator session; the emulator itself runs on
   msi-gt72s, never on 28palomas (user 12-08): placeframe `apps/placeframe_mobile/tool/sim_test/emulator/emu.py`.
 - **Gate:** a job waits while memory health is warn/critical or the disk is full

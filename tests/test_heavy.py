@@ -476,6 +476,22 @@ class PriorityTests(unittest.TestCase):
         with mock.patch.object(heavy, "gpu_free_gib", return_value=None):
             self.assertIsNone(heavy.gpu_room("gpu", 40.0))  # no nvidia-smi: not blocked
 
+    def test_short_gpu_lane(self):
+        """placeframe #1035: person masks (gpu-short) start while long gpu jobs hold every gpu slot; 1 slot by default;
+        the GPU memory rule applies to the lane as to gpu."""
+        self.assertEqual(heavy.slots()["gpu-short"], 1)  # HEAVY_SLOTS of this test does not name it
+        with mock.patch.object(config, "HEAVY_SLOTS", "gpu=1,gpu-short=2"):
+            self.assertEqual(heavy.slots()["gpu-short"], 2)
+        long_job = heavy.take_slot("gpu", {"pid": 11, "prio": "low", "name": "research build"})
+        self.addCleanup(long_job.release)
+        self.assertIsNone(heavy.take_slot("gpu", {"pid": 12, "prio": "normal"}))  # the gpu class is full
+        mask = heavy.take_slot("gpu-short", {"pid": 13, "prio": "normal", "name": "person masks x"})
+        self.assertIsNotNone(mask)
+        self.addCleanup(mask.release)
+        self.assertIsNone(heavy.take_slot("gpu-short", {"pid": 14, "prio": "normal"}))  # 1 slot
+        with mock.patch.object(heavy, "gpu_free_gib", return_value=3.5):
+            self.assertIn("GPU memory: 3.5 GiB free", heavy.gpu_room("gpu-short", 3.0))  # 3 + 1 margin > 3.5
+
     def test_running_job_yields_and_runs_again(self):
         started, polls = [], [0]
 

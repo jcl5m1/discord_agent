@@ -58,7 +58,10 @@ Every agent on the machine shares it, so jobs stop colliding:
   class yields); it waits again (max_wait again) and then runs its command again from the start (the log line has
   "yielded": n). A signal while it waits again stops heavy, as usual. A build hold that waits for its gpu slots
   (placeframe reconstruct_ram.HeavyHold) writes a prod wait file too.
-- GPU memory (class gpu): a job starts only if the GPU has --gpu-mem (GiB, default HEAVY_GPU_MEM_GIB 4.5) plus
+- Short GPU lane (class gpu-short, placeframe #1035): its own slot (1 unless HEAVY_SLOTS names it) for GPU jobs of
+  minutes (person masks), so they do not wait hours behind the long jobs and build holds of class gpu. The GPU memory
+  rules below apply to it as to gpu; build holds do not take its slot.
+- GPU memory (classes gpu and gpu-short): a job starts only if the GPU has --gpu-mem (GiB, default HEAVY_GPU_MEM_GIB 4.5) plus
   HEAVY_GPU_MARGIN_GIB (default 1) free now (nvidia-smi). So the gpu class can have more than 1 slot on a big card.
 - GPU memory for production builds (placeframe #897): HEAVY_GPU_BUILD_RESERVE_GIB (a number, or "<toml>:<key>"; default
   0: off) is GPU memory kept for the production builds at all times, also when no build runs (a build can start at
@@ -95,12 +98,15 @@ from . import config
 
 DIR: Path = config.DATA_DIR / "heavy"
 LOG: Path = DIR / "jobs.jsonl"
+# placeframe #1035: a lane for short GPU jobs (person masks: run p50 21 s, p95 202 s) next to the long ones of the gpu
+# class (builds, floor plan, research: 20 to 80 min). Its own slots (1 by default), the same GPU memory rules as gpu.
+SHORT_GPU_CLASS = "gpu-short"
 POLL = 5.0
 GATE_FRESH = 300  # health/disk state older than this is ignored (the monitor isn't running)
 
 
 def slots() -> dict[str, int]:
-    out = {"default": 3}
+    out = {"default": 3, SHORT_GPU_CLASS: 1}  # the short gpu lane has 1 slot unless HEAVY_SLOTS names it
     for pair in config.HEAVY_SLOTS.split(","):
         name, _, n = pair.partition("=")
         if name.strip() and n.strip().isdigit():
@@ -461,7 +467,7 @@ def paging_room(mem: str, rate: float | None = None) -> str | None:
 
 # ------------------------------------------------------------- priority and GPU memory (placeframe #786)
 PRIOS = {"low": 0, "normal": 1, "prod": 2}
-GPU_CLASSES = ("gpu",)
+GPU_CLASSES = ("gpu", SHORT_GPU_CLASS)
 
 
 def prio_name(p: str | None) -> str:
