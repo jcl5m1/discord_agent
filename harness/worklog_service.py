@@ -43,8 +43,8 @@ from aiohttp import web
 
 from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
 from .worklog import (CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
-                      Worklog, decode, encode, fmt_time, no_progress, prio_name, run_command, split_event,
-                      topic_keys, topic_matches)
+                      Worklog, decode, encode, fmt_time, harness_release, no_progress, prio_name, run_command,
+                      split_event, topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -56,6 +56,7 @@ EVENTS_PING = 25  # seconds between keep-alive lines on the dashboard's live-upd
 EVENTS_GATHER = 0.3  # wait this long after a change, so a burst of events sends one notice
 SETTLE = 2.5  # seconds after posting before a change is confirmed
 REMIND_AT = CHECKIN_EVERY - 5 * 60  # remind this long after the last check-in
+SLEEP_GAP = 300  # seconds between two duty-loop turns (60 s apart) that mean the machine slept: resync first
 WAKE_LIMIT = 12  # deliveries that start a turn, per worker per hour
 # A message about a priority-1 work item is never left in the inbox by WAKE_LIMIT (placeframe #1114: the
 # "Work item #N (p1) is yours" messages of two web issue reports came when the main agent had used its 12
@@ -287,13 +288,23 @@ class WorklogService:
                         "Manage Roles): %s", channel.name, e)
 
     async def resync(self) -> None:
-        """Pick up events posted while this bot was disconnected."""
+        """Pick up events posted while this bot was disconnected. While it runs, the view is stale: the harness
+        releases nothing (#1115: a bot that woke from sleep released 16 claims from a 30-hour-old view)."""
         if not self.ready.is_set() or self.channel is None:
             return
-        async for msg in self.channel.history(
-            limit=None, after=discord.Object(id=self.state.last_id), oldest_first=True
-        ):
-            await self.ingest(msg)
+        self.syncing = True
+        try:
+            async for msg in self.channel.history(
+                limit=None, after=discord.Object(id=self.state.last_id), oldest_first=True
+            ):
+                await self.ingest(msg)
+        finally:
+            self.syncing = False
+
+    def view_stale(self, now: float | None = None) -> bool:
+        """This bot's worklog view may miss events: a resync runs, or the machine slept (the duty loop saw a time jump)
+        and the resync after it has not finished. Duties that release claims wait then."""
+        return bool(getattr(self, "syncing", False))
 
     def _store(self, msg: discord.Message) -> dict | None:
         if not msg.author.bot:
@@ -542,8 +553,18 @@ class WorklogService:
                 "so a restart does not stop them."))
 
     async def _duty_loop(self) -> None:
+        last = time.monotonic()
         while True:
             await asyncio.sleep(60)
+            gap, last = time.monotonic() - last, time.monotonic()
+            wall = time.time()
+            if gap > SLEEP_GAP or wall - getattr(self, "_duty_wall", wall) > SLEEP_GAP:
+                # The machine slept (or the loop was frozen): events came while it was away. Read them before any
+                # duty acts on the old view (#1115).
+                log.warning("worklog: duty loop was away %.0f s: resync before duties",
+                            max(gap, wall - getattr(self, "_duty_wall", wall)))
+                await self.resync()
+            self._duty_wall = wall
             try:
                 await self._duty_once()
             except Exception:
@@ -757,9 +778,11 @@ class WorklogService:
     async def _release(self, task, worker: str, now: float) -> bool:
         age = now - task.checkin_at
         log.info("worklog: releasing #%d from %s (no check-in for %dm)", task.num, worker, age // 60)
-        ok, _ = await self.post({"op": "release", "by": f"harness@{self.machine}", "task": task.num,
-                                 "harness": True, "text": f"no check-in from {worker} for "
-                                                          f"{CHECKIN_EVERY // 60} min"})
+        if self.view_stale(now):
+            log.warning("worklog: not releasing #%d: this bot's worklog view is not current (resync)", task.num)
+            return False
+        ok, _ = await self.post(harness_release(self.machine, task, f"no check-in from {worker} for "
+                                                                    f"{CHECKIN_EVERY // 60} min"))
         return ok
 
     async def _check_claims(self) -> None:
@@ -856,8 +879,10 @@ class WorklogService:
                 await self._tell_creator(task, owner, f"#{task.num} '{task.title[:80]}' has no progress for {hours} "
                                                f"({what}). {owner} was asked to continue it or release it.")
             elif now - prompted >= grace:
-                ok, _ = await self.post({"op": "release", "by": f"harness@{self.machine}", "task": task.num,
-                                         "harness": True, "text": f"stalled: no progress for {hours}; {what}"})
+                if self.view_stale(now):
+                    continue
+                ok, _ = await self.post(harness_release(self.machine, task,
+                                                        f"stalled: no progress for {hours}; {what}"))
                 if not ok:
                     continue
                 self._stall_prompted.pop(key, None)

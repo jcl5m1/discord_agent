@@ -85,7 +85,7 @@ import time
 from pathlib import Path
 
 from . import config, linkjobs
-from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, no_progress,  # noqa: F401
+from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, harness_release, no_progress,  # noqa: F401
                       topic_keys, topic_matches)
 from .worklog_dashboard import _blocked_at, user_ask
 
@@ -143,6 +143,12 @@ def fmt_s(seconds: float | None) -> str:
     if s < 2 * 86400:
         return f"{s // 3600}h{(s % 3600) // 60:02d}m"
     return f"{s // 86400}d"
+
+
+def _stale(service, now: float) -> bool:
+    """The bot's worklog view may miss events (worklog_service.view_stale): release nothing now (#1115)."""
+    check = getattr(service, "view_stale", None)
+    return bool(check and check(now))
 
 
 def unclaimed_limit(prio: int) -> float:
@@ -543,9 +549,10 @@ class Monitor:
                     urgent.add(c["agent"])
             elif now - self.prompted[key] >= grace:
                 task = service.state.tasks.get(c["n"])
-                ok, _ = await service.post({"op": "release", "by": f"harness@{service.machine}", "task": c["n"],
-                                            "harness": True,
-                                            "text": f"idle claim: no progress for {fmt_s(c['idle_s'])}"})
+                if task is None or _stale(service, now):
+                    continue
+                ok, _ = await service.post(harness_release(service.machine, task,
+                                                           f"idle claim: no progress for {fmt_s(c['idle_s'])}"))
                 if not ok:
                     continue
                 self.prompted.pop(key, None)
@@ -849,11 +856,12 @@ class Monitor:
             why = ("its block text has no ask for the user" + (", and it waits for something else (use wl depends, "
                    "wl defer or wl link for that)" if r["kind"] == "wait" else ", and no wait"))
             gone = f"; the subagent {r['owner']} that blocked it is gone" if r["gone"] else ""
-            ok, _ = await service.post({"op": "release", "by": f"harness@{service.machine}", "task": r["n"],
-                                        "harness": True,
-                                        "text": f"[idle monitor] stale block: blocked {fmt_s(r['age_s'])} by "
-                                                f"{r['owner']}{gone}; {why}. A block is for the user only, so it "
-                                                "is open again."})
+            task = service.state.tasks.get(r["n"])
+            if task is None or _stale(service, now):
+                continue
+            ok, _ = await service.post(harness_release(
+                service.machine, task, f"[idle monitor] stale block: blocked {fmt_s(r['age_s'])} by "
+                                       f"{r['owner']}{gone}; {why}. A block is for the user only, so it is open again."))
             if not ok:
                 continue
             log.warning("idle monitor: #%d moved back to open from a stale block (%s, %s)", r["n"], who, r["kind"])

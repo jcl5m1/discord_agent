@@ -116,6 +116,24 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
 
 
 class TwoBotTests(TwoBotBase):
+    async def test_no_release_while_the_view_is_stale(self):
+        """#1115: a bot that woke from sleep released claims from a 30-hour-old view. While it resyncs it releases
+        nothing; after the resync it releases only what is still lapsed."""
+        await self.a.run(["add", "Long job"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await asyncio.sleep(0.5)
+        later = time.time() + 3 * 3600
+        self.a.syncing = True
+        with mock.patch.object(svc.time, "time", lambda: later):
+            await self.a._check_claims()
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.a.state.tasks[1].status, "claimed")
+        self.a.syncing = False
+        with mock.patch.object(svc.time, "time", lambda: later):
+            await self.a._check_claims()
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.a.state.tasks[1].status, "open")
+
     async def test_claim_clock_off_keeps_lapsed_claims(self):
         """#1115 act mode: WORKLOG_CLAIM_CLOCK=0, the coordinator releases claims, not the harness."""
         await self.a.run(["add", "Long job"], "alice@m1")

@@ -8,7 +8,8 @@ import unittest.mock
 
 from harness.worklog import (
     CHECKIN_EVERY, LEASE_CHECK_LOST, LEASE_CHECK_YIELD, LEASE_RESEARCH_MAX, LEASE_RESERVE, LEASE_YIELD_GRACE, OPS,
-    TEXT_MAX, CommandError, Worklog, decode, encode, event_time, run_command, split_event, summary,
+    RELEASE_DONE_FROM, TEXT_MAX, CommandError, Worklog, decode, encode, event_time, harness_release, run_command,
+    split_event, summary,
 )
 
 EPOCH_MS = 1420070400000
@@ -88,6 +89,53 @@ class ClaimTests(unittest.TestCase):
                                                  "text": "no check-in for 30 min", "harness": True})
         self.assertTrue(ok)
         self.assertEqual((self.log.state.tasks[1].status, self.log.state.tasks[1].owner), ("open", ""))
+
+
+class ReleaseDoneTests(unittest.TestCase):
+    """#1115 (12-09): a bot that woke with a 30-hour-old view released 16 claims; 13 items were done and opened again."""
+
+    def setUp(self):
+        self.log = Log()
+        self.log.wl(0, "a", 'add "Fix it"')
+        self.log.wl(1, "a/sub-1", "claim 1")
+
+    def test_release_never_reopens_a_done_item(self):
+        self.log.wl(2, "a", 'done 1 "fixed"')
+        ok, text = self.log.post(3, {"op": "release", "by": "harness@m2", "task": 1, "harness": True,
+                                     "text": "no check-in from a/sub-1 for 30 min"})
+        self.assertFalse(ok)
+        self.assertIn("does not reopen", text)
+        self.assertEqual(self.log.state.tasks[1].status, "done")
+        ok, _ = self.log.wl(4, "b", "release 1 --force")
+        self.assertFalse(ok)
+        self.assertTrue(self.log.wl(5, "a", "reopen 1")[0])  # only reopen reopens
+        self.assertEqual(self.log.state.tasks[1].status, "open")
+
+    def test_old_events_keep_the_old_rule(self):
+        log = Log()
+        t = RELEASE_DONE_FROM - T0 - 100  # before the rule
+        log.wl(t, "a", 'add "Fix it"')
+        log.wl(t + 1, "a", 'done 1 "fixed"')
+        self.assertTrue(log.post(t + 2, {"op": "release", "by": "harness@m2", "task": 1, "harness": True})[0])
+        self.assertEqual(log.state.tasks[1].status, "open")
+
+    def test_harness_release_from_a_stale_view_is_refused(self):
+        stale = harness_release("m2", self.log.state.tasks[1], "no check-in")  # the view: claimed by a/sub-1
+        self.log.wl(2, "a", "release 1")
+        self.log.wl(3, "a/sub-2", "claim 1")
+        ok, text = self.log.post(4, stale)
+        self.assertFalse(ok)
+        self.assertIn("stale release", text)
+        self.assertEqual(self.log.state.tasks[1].owner, "a/sub-2")
+        ok, _ = self.log.post(5, harness_release("m2", self.log.state.tasks[1], "no check-in"))
+        self.assertTrue(ok)  # a current view releases
+        self.assertEqual(self.log.state.tasks[1].status, "open")
+
+    def test_stale_block_release_still_works(self):
+        self.log.wl(2, "a/sub-1", 'block 1 "waits"')
+        ok, _ = self.log.post(3, harness_release("m1", self.log.state.tasks[1], "stale block"))
+        self.assertTrue(ok)
+        self.assertEqual(self.log.state.tasks[1].status, "open")
 
 
 class StaleTests(unittest.TestCase):

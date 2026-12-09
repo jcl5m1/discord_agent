@@ -92,6 +92,19 @@ LEASE_CHECK_YIELD = 3  # `wl lease-check` exit code: a yield is requested; stop 
 LEASE_CHECK_LOST = 4  # `wl lease-check --as W` exit code: W does not hold the lease (ended or taken)
 
 
+# A release never reopens a finished work item (#1115, 12-09: harness@arcade-rtx5070 woke from sleep with a 30-hour-old
+# view, released 16 claims it thought lapsed, and so reopened 13 done items). Only `wl reopen` reopens. For events from
+# this time on; older events replay with the old rule, so the history does not change.
+RELEASE_DONE_FROM = 1797508800.0  # 2026-12-09 16:00 UTC
+
+
+def harness_release(machine: str, task, text: str) -> dict:
+    """A release event that a harness duty posts. It names the claim it releases (owner and status as this bot sees
+    them): a bot with a stale view (asleep, disconnected) posts a release that every bot refuses."""
+    return {"op": "release", "by": f"harness@{machine}", "task": task.num, "harness": True, "text": text,
+            "owner": task.owner, "expect": task.status}
+
+
 def event_time(event_id: int) -> float:
     """Unix time of a Discord message id (a snowflake)."""
     return ((event_id >> 22) + DISCORD_EPOCH_MS) / 1000
@@ -427,6 +440,14 @@ class Worklog:
         return self._status(by, t, ev, "blocked", "blocked")
 
     def _op_release(self, by, t, ev):
+        task = self._task(ev)
+        if task is not None and task.status in ("done", "dropped") and t >= RELEASE_DONE_FROM:
+            return False, f"#{task.num} is {task.status}: a release does not reopen it (wl reopen does)"
+        if task is not None and "expect" in ev and (task.status != ev.get("expect")
+                                                    or task.owner != str(ev.get("owner", ""))):
+            return False, (f"#{task.num} stale release: it is {task.status}"
+                           + (f" by {task.owner}" if task.owner else "")
+                           + f", not {ev.get('expect')} by {ev.get('owner') or '-'}")
         return self._status(by, t, ev, "open", "released")
 
     def _op_drop(self, by, t, ev):
