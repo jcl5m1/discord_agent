@@ -24,6 +24,11 @@ Every agent on the machine shares it, so jobs stop colliding:
   --mem + sum(declared peak - used now) of the active holds <= MemAvailable - margin.
   "Used now" is the memory.current of the hold's "cgroup" (slot info), else 0: the whole peak is kept free.
   A hold with "big" in its name and no declared peak stops all big jobs. Small jobs are not checked.
+- Pass and block lists of a hold (placeframe #1119, demo mode): a hold started with --pass-kinds K1,K2 and/or
+  --pass-prio P lets a job of such a kind (--kind, or HEAVY_KIND) or priority start as if the hold were not there.
+  --block-prio P1,P2: a job of such a priority waits while the hold is on, also a small job (unless it passes).
+  Example (ops/demo_mode.py): heavy --class demo-hold --mem 64M --force --pass-kinds phone,demo --block-prio low
+  --name "hold: big demo mode (#1119)" -- sleep infinity
   The margin is HEAVY_MEM_MARGIN_GIB (default 2). Running jobs are never stopped by this rule; --force does
   not skip it (as with the slot). heavy status and the waiting job say why it waits.
 - Room next to running big jobs: the sum also keeps (--mem - used now) of each running heavy job with
@@ -292,7 +297,9 @@ def holds(held: list[dict] | None = None) -> list[dict]:
             except (OSError, ValueError):
                 used = 0
         out[key] = {"reason": name.removeprefix("hold:").strip(),
-                    "peak": None if peak is None else int(float(peak) * GIB), "used": used}
+                    "peak": None if peak is None else int(float(peak) * GIB), "used": used,
+                    "pass_kinds": list(h.get("pass_kinds") or []), "pass_prio": list(h.get("pass_prio") or []),
+                    "block_prio": list(h.get("block_prio") or [])}
     return list(out.values())
 
 
@@ -351,13 +358,23 @@ def reserve() -> dict[str, int]:
     return out
 
 
-def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None = None) -> str | None:
-    """Why a big job of --mem cannot start now next to the active holds and the running big jobs (None: it fits)."""
+def passes(h: dict, kind: str | None, prio: str | None) -> bool:
+    """A job of this kind and priority passes the hold h (its --pass-kinds or --pass-prio; placeframe #1119)."""
+    return bool((kind and kind in h.get("pass_kinds", [])) or (prio and prio in h.get("pass_prio", [])))
+
+
+def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None = None,
+         kind: str | None = None, prio: str | None = None) -> str | None:
+    """Why a job of --mem cannot start now next to the active holds and the running big jobs (None: it fits).
+    A small job waits only for a hold whose --block-prio has its priority."""
     need = parse_mem(mem)
+    held = holders() if held is None else held
+    hs = [h for h in holds(held) if not passes(h, kind, prio)]
+    for h in hs:
+        if prio and prio in h.get("block_prio", []):
+            return f"{h['reason']} holds the machine; {prio} jobs wait (pass: kinds {h['pass_kinds'] or '-'}, prio {h['pass_prio'] or '-'})"
     if not (cls in BIG_CLASSES or need is None or need >= BIG_MEM):
         return None  # a small job: the health gate is enough
-    held = holders() if held is None else held
-    hs = holds(held)
     declared = [h for h in hs if h["peak"] is not None]
     for h in hs:
         if h["peak"] is None and "big" in h["reason"].lower():
@@ -1013,7 +1030,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         blocked = None
         why = None if force else gate()
         if why is None:
-            why = room(cls, mem)  # checked before the slot, so a waiting job does not keep a slot
+            why = room(cls, mem, kind=info.get("kind"), prio=prio)  # checked before the slot, so a waiting job does not keep a slot
         if why is None:
             why = ahead(cls, prio, info["pid"])
         if why is None:
@@ -1045,18 +1062,25 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
 
 def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_wait: float,
         force: bool, name: str = "", given_inputs: list[str] | None = None, prio: str | None = None,
-        gpu_mem: float | None = None) -> int:
+        gpu_mem: float | None = None, kind: str | None = None, pass_kinds: str = "", pass_prio: str = "",
+        block_prio: str = "") -> int:
     cls = _cls(cls)
+    kind = kind or os.environ.get("HEAVY_KIND") or None
+    lists = {k: [x.strip() for x in v.split(",") if x.strip()]
+             for k, v in (("pass_kinds", pass_kinds), ("pass_prio", pass_prio), ("block_prio", block_prio))}
     prio = prio_name(prio)
     who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
     unit = f"heavy-{cls}-{os.getpid()}"
     rerun = (["heavy", "--class", cls, "--mem", mem] + (["--swap", swap] if swap != "1G" else [])
              + (["--cpus", f"{cpus:g}"] if cpus else []) + (["--name", name] if name else [])
              + (["--prio", prio] if prio != "normal" else []) + (["--gpu-mem", f"{gpu_mem:g}"] if gpu_mem is not None else [])
+             + (["--kind", kind] if kind else [])
+             + [x for k, v in lists.items() if v for x in (f"--{k.replace('_', '-')}", ",".join(v))]
              + ["--", *cmd])
     info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
             "mem": mem, "prio": prio, "since": time.time(), "cwd": os.getcwd(), "rerun": shlex.join(rerun),
-            **({"gpu_mem": gpu_mem} if gpu_mem is not None else {})}
+            **({"gpu_mem": gpu_mem} if gpu_mem is not None else {}), **({"kind": kind} if kind else {}),
+            **{k: v for k, v in lists.items() if v}}
     sweep()
     props = ["-p", f"MemoryMax={mem}", "-p", f"MemorySwapMax={swap}"]
     if cpus:
@@ -1351,7 +1375,10 @@ def status() -> str:
     lines.append(f"gate: {'closed: ' + why if why else 'open'}")
     for h in holds():
         peak = f"up to {h['peak'] / GIB:.0f} GiB" if h["peak"] is not None else "no declared peak"
-        lines.append(f"hold: {h['reason']}: {peak}; jobs start only if they fit next to it")
+        lines.append(f"hold: {h['reason']}: {peak}; jobs start only if they fit next to it"
+                     + (f"; passes kinds {','.join(h['pass_kinds'])}" if h["pass_kinds"] else "")
+                     + (f"; passes prio {','.join(h['pass_prio'])}" if h["pass_prio"] else "")
+                     + (f"; blocks prio {','.join(h['block_prio'])} (also small jobs)" if h["block_prio"] else ""))
     for w in waiting():
         age = int((time.time() - w.get("since", time.time())) / 60)
         lines.append(f"waiting: {w.get('who')} ({w.get('class')}, {w.get('prio') or 'normal'}, {w.get('mem', '?')}, {age} min) "
@@ -1391,12 +1418,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--prio", choices=sorted(PRIOS), help="prod, normal or low (default: $HEAVY_PRIO, else normal)")
     ap.add_argument("--gpu-mem", type=float, help="GPU memory bound of the job in GiB (class gpu; default "
                     "$HEAVY_GPU_MEM_GIB, else 4.5)")
+    ap.add_argument("--kind", help="the job's kind, for holds with --pass-kinds (default: $HEAVY_KIND)")
+    ap.add_argument("--pass-kinds", default="", help="hold only: comma list of job kinds that pass this hold")
+    ap.add_argument("--pass-prio", default="", help="hold only: comma list of priorities that pass this hold")
+    ap.add_argument("--block-prio", default="", help="hold only: comma list of priorities that wait, small jobs too")
     a = ap.parse_args(argv[:i])
     if not argv[i + 1:]:
         print("heavy: no command after --", file=sys.stderr)
         return 2
     return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input, a.prio,
-               a.gpu_mem)
+               a.gpu_mem, a.kind, a.pass_kinds, a.pass_prio, a.block_prio)
 
 
 if __name__ == "__main__":
