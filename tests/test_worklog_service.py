@@ -116,6 +116,18 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
 
 
 class TwoBotTests(TwoBotBase):
+    async def test_claim_clock_off_keeps_lapsed_claims(self):
+        """#1115 act mode: WORKLOG_CLAIM_CLOCK=0, the coordinator releases claims, not the harness."""
+        await self.a.run(["add", "Long job"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await asyncio.sleep(0.5)
+        later = time.time() + 3 * 3600
+        with mock.patch.object(config, "WORKLOG_CLAIM_CLOCK", False), mock.patch.object(svc.time, "time",
+                                                                                         lambda: later):
+            await self.a._check_claims()
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.a.state.tasks[1].status, "claimed")
+
     async def test_coordinator_messages_pass_wake_limit(self):
         """#1115: WAKE_LIMIT left 427 messages unread on 12-08; the coordinator's dispatches always go out."""
         with mock.patch.object(svc, "WAKE_LIMIT", 1):

@@ -754,6 +754,10 @@ class WorklogService:
 
     async def _check_claims(self) -> None:
         now = time.time()
+        if not config.WORKLOG_CLAIM_CLOCK:
+            # The worklog coordinator (harness/wlcoord, #1115) owns claim progress, prompts and releases.
+            await self._check_stalls(now)
+            return
         for task in self._orphans(now):
             worker = task.owner
             if not await self._release(task, worker, now) or self.state.tasks[task.num].owner:

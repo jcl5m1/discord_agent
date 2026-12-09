@@ -191,6 +191,9 @@ WORKLOG_DISPATCH_MAX: int = int(os.environ.get("WORKLOG_DISPATCH_MAX", "0"))
 # heartbeats, or check-ins that only say it waits) for WORKLOG_STALL_HOURS gets one prompt to its agent and a
 # note to the health agent and the work item's creator. After WORKLOG_STALL_GRACE_MIN more with no progress,
 # the harness releases the claim, so another agent can take the work item. 0 turns it off.
+# The harness claim clock (worklog_service._check_claims: heartbeats, the check-in reminder, the 30-min release).
+# 0: off, when the worklog coordinator (harness/wlcoord, #1115, act mode) owns claim progress and release.
+WORKLOG_CLAIM_CLOCK: bool = os.environ.get("WORKLOG_CLAIM_CLOCK", "1").lower() not in ("0", "false", "no", "off")
 WORKLOG_STALL_HOURS: float = float(os.environ.get("WORKLOG_STALL_HOURS", "3"))
 WORKLOG_STALL_GRACE_MIN: float = float(os.environ.get("WORKLOG_STALL_GRACE_MIN", "60"))
 WORKLOG_DISPATCH_RETRIES: int = int(os.environ.get("WORKLOG_DISPATCH_RETRIES", "3"))
