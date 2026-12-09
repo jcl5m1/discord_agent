@@ -6,19 +6,19 @@ Code: discord_agent branch `wl-coordinator-1115` (`harness/wlcoord/`, `tools/wl_
 
 ## Decisions for you
 
-Reply "ok" to take all recommendations, or give the number and your choice.
+All decided by the user on 2026-12-09: D1-D9 as recommended; D6 with the user's own rule.
 
-| # | Decision | Options | Recommendation |
+| # | Decision | Options | Decided 2026-12-09 |
 |---|---|---|---|
-| D1 | Where the coordinator runs | (a) its own systemd user timer, each minute, outside `discord-agent.service`; (b) inside the harness duty loop | **(a)**. A frozen or restarting harness does not stop it, and it has no LLM. |
-| D2 | What keeps a claim alive | (a) progress only: a note, a new check-in line, a commit that names #N, a linked job that changes, a working subagent; never a heartbeat; (b) as now: heartbeats renew the claims of a running agent | **(a)**, with one clock per priority: prompt at 20/45/90 min (p1/p2/p3), release and re-dispatch at 40/90/180 min. |
-| D3 | Who assigns intake items (app/web reports, dashboard problems, waste, GitHub) | (a) the coordinator: the scripts only file the item; (b) as now: each script assigns with `--owner` and its own "is yours" message and resends | **(a)**: set `[worklog] coordinator = 1` with act mode (migration step 3). |
-| D4 | WAKE_LIMIT (12 deliveries per agent per hour) | (a) coordinator messages pass it; (b) as now | **(a)**. On 12-08 it left 428 messages unread with no signal to the sender. |
-| D5 | Agent capacity | (a) one machine cap of 20 busy subagents, shared; each agent gets ready items while it has free slots, the least busy agent first; (b) as now: 1 dispatch in flight per agent | **(a)**. The per-agent limit of 1 kept agents idle for 121 agent-hours with ready work. |
-| D6 | Dormant agents (no user message for 2 days) | (a) they get dispatches; (b) as now: no dispatch | **(b) for now, and you choose the agents**: name the agents that may get work with no user message (for example placeframe-compute). It was idle 64.6 h with ready work. |
-| D7 | Duplicates | (a) the same source key, or titles 80% alike in one topic with both unclaimed: the newer item is dropped with a note on the older one; 60-80%: a note only; (b) a note only | **(a)**. |
-| D8 | Blocks without a user ask | (a) the coordinator changes them: a date becomes `wl defer`, an open #N becomes `wl depends`, else the item opens again; (b) a note only | **(a)**. A block is only for a user action. |
-| D9 | When to switch from shadow to act mode | (a) after 24 h of shadow logs, after the 12-09 demo, at a time that main picks (harness restart); (b) at once | **(a)**. |
+| D1 | Where the coordinator runs | (a) its own systemd user timer, each minute, outside `discord-agent.service`; (b) inside the harness duty loop | **(a)** |
+| D2 | What keeps a claim alive | (a) progress only: a note, a new check-in line, a commit that names #N, a linked job that changes, a working subagent; never a heartbeat; (b) as now: heartbeats renew the claims of a running agent | **(a)**: prompt at 20/45/90 min (p1/p2/p3), release and re-dispatch at 40/90/180 min |
+| D3 | Who assigns intake items (app/web reports, dashboard problems, waste, GitHub) | (a) the coordinator: the scripts only file the item; (b) as now: each script assigns with `--owner` and its own "is yours" message and resends | **(a)**: `[worklog] coordinator = 1` with act mode |
+| D4 | WAKE_LIMIT (12 deliveries per agent per hour) | (a) coordinator messages pass it; (b) as now | **(a)** |
+| D5 | Agent capacity | (a) one machine cap of 20 busy subagents, shared; the least busy agent first; (b) as now: 1 dispatch in flight per agent | **(a)** |
+| D6 | Dormant agents and other projects | (a) dormant agents get dispatches; (b) no dispatch | **User rule**: every agent and subagent whose name starts with "placeframe" (placeframe@, placeframe-worker-*, placeframe-compute, and their /sub-*) takes Placeframe items, also when dormant. A dormant agent's items may go to an active placeframe* agent. Other agents keep their own items and get no new Placeframe work. |
+| D7 | Duplicates | (a) same source key, or titles 80% alike in one topic with both unclaimed: drop the newer item with a note on the older one; 60-80%: a note only; (b) a note only | **(a)** |
+| D8 | Blocks without a user ask | (a) the coordinator changes them (`wl defer`, `wl depends`, `wl link`, or open again); (b) a note only | **(a)** |
+| D9 | When to switch from shadow to act mode | (a) after the shadow logs, after the 12-09 demo, at a time that main picks (one harness restart); (b) at once | **(a)**: after 14:15 PST on 12-09 |
 
 ## Summary
 
@@ -173,9 +173,12 @@ numbers>` (the attention_watch key), `waste:<pattern>`, `idlemon:<pattern>`, `gi
 ### 2.5 Assignment and dispatch, with an ack and a retry
 
 - Ready items (open, no open dependency, not deferred, not for a person), best first (priority, then number).
-- Candidates: the agents of the item's topic that are not stopped, not at their limit, not dormant (D6), whose CLI
-  runs background subagents, and that did not pass on it.
-- Pick the candidate with the fewest busy subagents plus dispatches in flight. One message per agent per tick lists
+- Candidates: the agents of the item's topic that are not stopped, not at their limit, whose CLI runs background
+  subagents, and that did not pass on it. D6: an item whose topic path starts with "placeframe" goes only to agents
+  whose name starts with "placeframe", also when they are dormant (`COORD_PROJECT_PREFIXES`,
+  `COORD_WAKE_DORMANT_PREFIXES`). Other dormant agents get no dispatch.
+- Pick the candidate with the fewest busy subagents plus dispatches in flight; on a tie, an active agent before a
+  dormant one. A reassign prefers an active agent. One message per agent per tick lists
   up to 4 items: "start one subagent per item". The file-overlap rule stays: an item whose files a claimed item edits
   waits.
 - **Ack**: real activity on the item by the agent or its subagent (a claim, a note, a real check-in, done or block),
@@ -291,15 +294,78 @@ Replay over the audit window (a tick each 5 min, agents from the idle samples; n
 
 ## 4. Migration steps
 
-1. **Shadow (now).** The timer logs each tick. After 24 h: `compare --hours 24`, and check each action class by
-   hand against what happened (false releases, false duplicates).
-2. **Merge and restart (main picks the time, after the 12-09 demo).** Merge `wl-coordinator-1115` into discord_agent
-   main; remove the drop-in `shadow-branch.conf`; `wl update`. The WAKE_LIMIT bypass is live from then.
-3. **Act mode, intake.** `COORD_MODE=act` and `COORD_ACT=1` in the unit; `[worklog] coordinator = 1` in
-   placeframe-insta360; in the harness, `WORKLOG_DISPATCH=0`, `WORKLOG_OFFERS=0`, idlemon actions 1, 2 and 5 off,
-   `_check_claims` releases and `_check_stalls` off (new settings, one commit). Watch the metrics for 24 h.
+1. **Shadow (running since 12-08 22:55 PST).** The timer logs each tick. Before the switch:
+   `.venv/bin/python -m harness.wlcoord compare --hours 12` in the branch worktree.
+2. **Switch to act mode: one harness restart, after 14:15 PST on 12-09 (main runs it).** The branch
+   `wl-coordinator-1115` already holds origin/main (add26ad) and the #1114 branch `p1-report-dispatch-1114` (merged,
+   conflict resolved: coordinator messages and p1 messages both pass WAKE_LIMIT), so one merge and one restart
+   cover both. Steps:
+
+   ```
+   # a. harness code (discord_agent)
+   cd ~/github/jcl5m1/discord_agent
+   git pull --ff-only
+   git merge --no-ff origin/wl-coordinator-1115 -m "Merge wl-coordinator-1115 (#1115, #1114)"
+   .venv/bin/python -m unittest tests.test_wlcoord tests.test_coordinator tests.test_idlemon   # ~5 s
+   git push
+   # b. act-mode settings: append to ~/github/jcl5m1/discord_agent/.env (the harness reads it at start)
+   cat >> .env <<'X'
+   # #1115 act mode: the worklog coordinator owns dispatch, claim progress, release and blocks
+   WORKLOG_DISPATCH=0
+   WORKLOG_OFFERS=0
+   WORKLOG_CLAIM_CLOCK=0
+   WORKLOG_STALL_HOURS=0
+   IDLEMON_CLAIM_IDLE_MIN=0
+   IDLEMON_P1_UNCLAIMED_MIN=0
+   IDLEMON_P2_UNCLAIMED_MIN=0
+   IDLEMON_P3_UNCLAIMED_MIN=0
+   WORKLOG_BLOCK_DRY=1
+   X
+   # c. the coordinator unit: run from the harness checkout, in act mode
+   rm ~/.config/systemd/user/wlcoord.service.d/shadow-branch.conf
+   mkdir -p ~/.config/systemd/user/wlcoord.service.d
+   printf '[Service]\nEnvironment=COORD_MODE=act\nEnvironment=COORD_ACT=1\n' \
+     > ~/.config/systemd/user/wlcoord.service.d/act.conf
+   systemctl --user daemon-reload
+   # d. intake scripts (placeframe-insta360): merge the switch and turn it on
+   cd ~/github/placeframe-insta360
+   git pull --ff-only
+   git merge --no-ff origin/wl-coordinator-1115 -m "Merge wl-coordinator-1115 (#1115)"
+   sed -i 's/^coordinator = 0 /coordinator = 1 /' config/placeframe.toml
+   .venv/bin/python -m unittest tests.test_report_watch tests.test_pf_config_central
+   git commit -qam "#1115 [worklog] coordinator = 1: the worklog coordinator assigns intake items" && git push
+   # e. the one restart (main picks the minute; this is the `wl update` of #1115 and #1005)
+   wl update
+   # f. after the restart: watch the first ticks
+   journalctl --user -u wlcoord.service -n 40 --no-pager
+   tail -5 ~/github/jcl5m1/discord_agent/data/wlcoord/shadow.jsonl
+   ```
+
+   Roll back: `rm ~/.config/systemd/user/wlcoord.service.d/act.conf`, `systemctl --user daemon-reload` (the
+   coordinator is back in shadow mode), delete the 9 lines in `.env`, set `coordinator = 0`, restart the harness.
+   The gdoc registry key of this Doc is the worktree path: after the merge, move the entry to
+   `~/github/jcl5m1/discord_agent/docs/worklog_coordinator.md` so that a new publish updates this Doc.
+3. **Watch for 24 h**: `compare`, `metrics.jsonl` (ready and unassigned, ack time, stall hours), false releases.
 4. **Dashboard card** for the metrics and the capacity table (2.9).
 5. **Remove** the replaced code (2.10) after a week with no regression, and update the agent brief (claims live on
    progress; `wl link` long jobs; a block is for the user only).
 6. **Other machines**: each machine's idle monitor publishes its agent file; the coordinator reads them all, and one
    lease (`wlcoord`) keeps one coordinator active.
+
+## 5. Cleanup done on 12-09 (no restart)
+
+The live worklog on 12-09 07:30 UTC had no missing dependencies and no duplicates (title likeness 45% or more, or
+the same source key). Most of the audit's dependency and block cases had been closed or answered since 12-08. Six
+blocked items had no user action; each went back to open with a note, and a dependency or a `wl defer` keeps it out
+of the ready pool:
+
+| Item | Before | After |
+|---|---|---|
+| #26 | blocked: waits for a large map | open, depends on #492 |
+| #31 | blocked: waits for user data, revisit later | open, deferred to 2027-01-14 |
+| #44 | blocked: waits for a large venue map | open, depends on #492 |
+| #82 | blocked: waits for #80 (done) | open for its human owner |
+| #279 | blocked: tabled by the user | open, deferred to 2027-01-14 |
+| #1005 | blocked: waits for the harness restart | open, deferred to 2026-12-09 22:15 UTC |
+
+The demo items (#1117, #1119, #1121, #1124, #1125, #1127) were not touched.
