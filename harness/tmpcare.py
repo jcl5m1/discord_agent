@@ -243,12 +243,21 @@ def remove_entry(p: Path, worktrees: list[str]) -> str:
                            timeout=120)
     try:
         if p.is_dir() and not p.is_symlink():
-            shutil.rmtree(p)
+            shutil.rmtree(p, onexc=_writable_and_retry)
         elif p.exists():
             p.unlink()
     except OSError as e:
         return f"failed: {e}"
     return "removed"
+
+
+def _writable_and_retry(func, path, _exc) -> None:
+    """rmtree: a read-only folder (pip and pytest make some) gets write permission, then the step runs again."""
+    parent = os.path.dirname(path)
+    os.chmod(parent, os.stat(parent).st_mode | 0o700)
+    if os.path.isdir(path) and not os.path.islink(path):
+        os.chmod(path, os.stat(path).st_mode | 0o700)
+    func(path)
 
 
 def _git(repo: Path, *args: str) -> str | None:

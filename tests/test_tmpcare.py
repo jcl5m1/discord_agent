@@ -80,6 +80,15 @@ class DecideTests(unittest.TestCase):
         self.assertEqual([(e["name"], e["action"]) for e in plan], [("old", "keep")])
 
 
+    def test_read_only_folders_are_removed(self):
+        d = self.root / "ro"
+        (d / "sub").mkdir(parents=True)
+        (d / "sub" / "f").write_text("x")
+        os.chmod(d / "sub", 0o500)
+        self.assertEqual(tmpcare.remove_entry(d, []), "removed")
+        self.assertFalse(d.exists())
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("git"), "needs Linux and git")
 class GitTests(unittest.TestCase):
     def setUp(self):
