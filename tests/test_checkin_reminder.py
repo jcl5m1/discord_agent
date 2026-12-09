@@ -391,5 +391,79 @@ class IdleCheckPostTests(unittest.IsolatedAsyncioTestCase):
         channel.send.assert_not_called()
 
 
+class IdlemonStaleTests(unittest.IsolatedAsyncioTestCase):
+    """Idle monitor prompts about claims that waited in the turn queue must not run once the claims
+    are gone (12-09: main got "no progress" and "linked job ended" turns for items done hours before)."""
+
+    NO_PROGRESS = ("[Worklog reminder] [Idle monitor: claims with no progress] These claims show no real "
+                   "progress (no note, ...):\n- #1028 (placeframe@m): no progress for 20m (heartbeat only)\n"
+                   "For each one: ...")
+    ENDED = ("[Worklog reminder] [Idle monitor: linked job ended] #1129 (placeframe@m/sub-1129): linked job "
+             "unit sub-1129 ended.\nEvidence: unit sub-1129 inactive")
+    RELEASED = ("[Worklog reminder] [Idle monitor: claims released] These claims had no progress after the "
+                "prompt; they are open again:\n- #1109 (placeframe@m/sub-1109): no progress for 30m")
+
+    def stale(self, text, tasks):
+        with mock.patch.object(bot, "worklog", fake_worklog(tasks)):
+            return bot._idlemon_stale(text)
+
+    def test_done_claim_is_stale(self):
+        tasks = {1028: Task(num=1028, title="x", status="done", owner="placeframe-worker-3@m")}
+        self.assertIn("no longer claimed", self.stale(self.NO_PROGRESS, tasks))
+
+    def test_claim_of_other_owner_is_stale(self):
+        tasks = {1028: Task(num=1028, title="x", status="claimed", owner="other@m")}
+        self.assertIsNotNone(self.stale(self.NO_PROGRESS, tasks))
+
+    def test_held_claim_is_not_stale(self):
+        tasks = {1028: Task(num=1028, title="x", status="claimed", owner="placeframe@m")}
+        self.assertIsNone(self.stale(self.NO_PROGRESS, tasks))
+
+    def test_one_live_claim_of_several_keeps_the_prompt(self):
+        text = self.NO_PROGRESS.replace("For each", "- #5 (placeframe@m): no progress for 40m\nFor each")
+        tasks = {1028: Task(num=1028, title="x", status="done", owner="placeframe@m"),
+                 5: Task(num=5, title="y", status="claimed", owner="placeframe@m")}
+        self.assertIsNone(self.stale(text, tasks))
+
+    def test_linked_job_ended_of_done_item_is_stale(self):
+        tasks = {1129: Task(num=1129, title="x", status="done", owner="placeframe@m/sub-1129")}
+        self.assertIn("linked job ended", self.stale(self.ENDED, tasks))
+        tasks[1129].status = "claimed"
+        self.assertIsNone(self.stale(self.ENDED, tasks))
+
+    def test_released_prompt_is_stale_once_not_open(self):
+        tasks = {1109: Task(num=1109, title="x", status="open", owner="")}
+        self.assertIsNone(self.stale(self.RELEASED, tasks))
+        tasks[1109].status = "done"
+        self.assertIn("no longer open", self.stale(self.RELEASED, tasks))
+
+    def test_other_prompts_and_no_worklog_are_not_stale(self):
+        self.assertIsNone(self.stale("[Worklog reminder] #7 needs a check-in", {}))
+        self.assertIsNone(self.stale("[Worklog reminder] [Idle monitor: start a subagent] #7 (p1, x)", {}))
+        with mock.patch.object(bot, "worklog", fake_worklog({}, ready=False)):
+            self.assertIsNone(bot._idlemon_stale(self.NO_PROGRESS))
+
+    async def test_queued_idlemon_turn_is_skipped_when_stale(self):
+        anchor = NS(content="⏰ …", edit=mock.AsyncMock())
+        channel = mock.MagicMock(spec=discord.TextChannel)
+        channel.send = mock.AsyncMock(return_value=anchor)
+        inst = NS(channel_id=17, stopped=False, name="agent")
+        simple = mock.AsyncMock()
+        tasks = {1028: Task(num=1028, title="x", status="done", owner="placeframe-worker-3@m")}
+        with mock.patch.object(bot, "_instance_for_worker", return_value=inst), \
+             mock.patch.object(bot.client, "get_channel", return_value=channel), \
+             mock.patch.object(bot, "_steer", return_value=False), \
+             mock.patch.object(bot, "worklog", fake_worklog(tasks)), \
+             mock.patch.object(bot, "_focus", return_value=None), \
+             mock.patch.object(bot, "on_message_simple", simple):
+            await bot._worklog_deliver("placeframe@m", "harness", self.NO_PROGRESS.split("] ", 1)[1])
+            await asyncio.sleep(0)
+            simple.assert_called_once()
+            skip_if = simple.call_args.kwargs["skip_if"]
+            self.assertIn("no longer claimed", skip_if())
+            tasks[1028].status, tasks[1028].owner = "claimed", "placeframe@m"
+            self.assertIsNone(skip_if())
+
+
 if __name__ == "__main__":
     unittest.main()
