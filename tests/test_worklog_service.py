@@ -116,6 +116,46 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
 
 
 class TwoBotTests(TwoBotBase):
+    async def test_no_release_while_the_view_is_stale(self):
+        """#1115: a bot that woke from sleep released claims from a 30-hour-old view. While it resyncs it releases
+        nothing; after the resync it releases only what is still lapsed."""
+        await self.a.run(["add", "Long job"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await asyncio.sleep(0.5)
+        later = time.time() + 3 * 3600
+        self.a.syncing = True
+        with mock.patch.object(svc.time, "time", lambda: later):
+            await self.a._check_claims()
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.a.state.tasks[1].status, "claimed")
+        self.a.syncing = False
+        with mock.patch.object(svc.time, "time", lambda: later):
+            await self.a._check_claims()
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.a.state.tasks[1].status, "open")
+
+    async def test_claim_clock_off_keeps_lapsed_claims(self):
+        """#1115 act mode: WORKLOG_CLAIM_CLOCK=0, the coordinator releases claims, not the harness."""
+        await self.a.run(["add", "Long job"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        await asyncio.sleep(0.5)
+        later = time.time() + 3 * 3600
+        with mock.patch.object(config, "WORKLOG_CLAIM_CLOCK", False), mock.patch.object(svc.time, "time",
+                                                                                         lambda: later):
+            await self.a._check_claims()
+        await asyncio.sleep(0.5)
+        self.assertEqual(self.a.state.tasks[1].status, "claimed")
+
+    async def test_coordinator_messages_pass_wake_limit(self):
+        """#1115: WAKE_LIMIT left 427 messages unread on 12-08; the coordinator's dispatches always go out."""
+        with mock.patch.object(svc, "WAKE_LIMIT", 1):
+            await self.a.run(["send", "alice@m1", "one"], "bob@m2")
+            await self.a.run(["send", "alice@m1", "two"], "bob@m2")
+            await self.a.run(["send", "alice@m1", "dispatch"], "coordinator@m1")
+            await asyncio.sleep(0.5)
+        got = [(w, s, t) for _, w, s, t in self.delivered if w == "alice@m1"]
+        self.assertEqual([t for _, _, t in got], ["one", "dispatch"])  # "two" stays in the inbox
+
     async def test_simultaneous_claims_one_winner_everywhere(self):
         await self.a.run(["add", "Speed up reconstructor", "--files", "r.py"], "alice@m1")
         (oa, _), (ob, tb) = await asyncio.gather(self.a.run(["claim", "1"], "alice@m1"),
@@ -1254,3 +1294,24 @@ class LockTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UrgentWakeTests(unittest.TestCase):
+    """placeframe #1114: a message about a p1 work item is not left in the inbox by WAKE_LIMIT."""
+
+    def setUp(self):
+        from harness.worklog import Worklog
+        self.s = object.__new__(svc.WorklogService)
+        self.s._wakes = {}
+        self.s.state = Worklog()
+        self.s.state.apply(1 << 22, {"op": "add", "by": "a@m", "title": "Report", "prio": 1, "owner": "a@m"})
+        self.s.state.apply(2 << 22, {"op": "add", "by": "a@m", "title": "Other", "prio": 2})
+
+    def test_p1_message_passes_the_limit(self):
+        for _ in range(svc.WAKE_LIMIT):
+            self.assertTrue(self.s._may_wake("a@m"))
+        self.assertFalse(self.s._may_wake("a@m"))
+        self.assertFalse(self.s._may_wake("a@m", urgent=self.s.urgent_task(2)))
+        self.assertTrue(self.s._may_wake("a@m", urgent=self.s.urgent_task(1)))
+        self.assertFalse(self.s.urgent_task(None))
+        self.assertFalse(self.s.urgent_task(99))

@@ -191,6 +191,9 @@ WORKLOG_DISPATCH_MAX: int = int(os.environ.get("WORKLOG_DISPATCH_MAX", "0"))
 # heartbeats, or check-ins that only say it waits) for WORKLOG_STALL_HOURS gets one prompt to its agent and a
 # note to the health agent and the work item's creator. After WORKLOG_STALL_GRACE_MIN more with no progress,
 # the harness releases the claim, so another agent can take the work item. 0 turns it off.
+# The harness claim clock (worklog_service._check_claims: heartbeats, the check-in reminder, the 30-min release).
+# 0: off, when the worklog coordinator (harness/wlcoord, #1115, act mode) owns claim progress and release.
+WORKLOG_CLAIM_CLOCK: bool = os.environ.get("WORKLOG_CLAIM_CLOCK", "1").lower() not in ("0", "false", "no", "off")
 WORKLOG_STALL_HOURS: float = float(os.environ.get("WORKLOG_STALL_HOURS", "3"))
 WORKLOG_STALL_GRACE_MIN: float = float(os.environ.get("WORKLOG_STALL_GRACE_MIN", "60"))
 WORKLOG_DISPATCH_RETRIES: int = int(os.environ.get("WORKLOG_DISPATCH_RETRIES", "3"))
@@ -354,6 +357,10 @@ IDLEMON: bool = os.environ.get("IDLEMON", "1").lower() not in ("0", "false", "no
 IDLEMON_WORKING_S: int = int(os.environ.get("IDLEMON_WORKING_S", "600"))
 IDLEMON_CLAIM_IDLE_MIN: float = float(os.environ.get("IDLEMON_CLAIM_IDLE_MIN", "20"))
 IDLEMON_CLAIM_GRACE_MIN: float = float(os.environ.get("IDLEMON_CLAIM_GRACE_MIN", "10"))
+# A priority-1 claim held by an agent itself (not a subagent), e.g. a reported issue given to the main agent
+# (`wl add --owner`): its prompt comes after this many minutes with no note or real check-in on the item, the
+# agent's work on other things does not count, and the prompt is not held by WAKE_LIMIT (placeframe #1114).
+IDLEMON_P1_AGENT_CLAIM_IDLE_MIN: float = float(os.environ.get("IDLEMON_P1_AGENT_CLAIM_IDLE_MIN", "10"))
 IDLEMON_P1_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P1_UNCLAIMED_MIN", "5"))
 IDLEMON_P2_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P2_UNCLAIMED_MIN", "15"))
 IDLEMON_P3_UNCLAIMED_MIN: float = float(os.environ.get("IDLEMON_P3_UNCLAIMED_MIN", "60"))

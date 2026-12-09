@@ -36,6 +36,7 @@ class FakeService:
         self.delivered: list[tuple[str, str]] = []
         self.reports: list[str] = []
         self.wake_ok = True
+        self.wake_calls: list[tuple[str, bool]] = []
         self.findings: list = []
         self.assign: list = []
         self.created: list[tuple[int, str]] = []
@@ -57,8 +58,9 @@ class FakeService:
     def focus_of(self, worker, now=None):
         return None
 
-    def _may_wake(self, worker):
-        return self.wake_ok
+    def _may_wake(self, worker, urgent=False):
+        self.wake_calls.append((worker, urgent))
+        return self.wake_ok or urgent
 
     async def deliver(self, worker, sender, text):
         self.delivered.append((worker, text))
@@ -215,6 +217,42 @@ class MeasureTests(Base):
         self.assertEqual(snap["agents"][0]["name"], A)
         (d / idlemon.SNAPSHOT).write_text(json.dumps({"t": now - 10, "agents": [], "marker": 1}))
         self.assertEqual(idlemon.view(self.svc.state, now, d, self.root)["marker"], 1)  # the bot's fresh one
+
+
+class P1AgentClaimTests(Base):
+    """placeframe #1114: a p1 report item given to the main agent (`wl add --owner`) kept only by heartbeats."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(config, "IDLEMON_P1_AGENT_CLAIM_IDLE_MIN", 10)
+        p.start()
+        self.addCleanup(p.stop)
+        self.svc.at(0).apply({"op": "add", "by": A, "title": "Web report", "topic": "app", "prio": 1, "owner": A})
+        self.svc.at(5 * MIN).apply({"op": "checkin", "by": A, "task": 1, "text": HEARTBEAT_TEXT})
+
+    def test_own_activity_is_not_progress_on_a_p1_claim(self):
+        now = T0 + 9 * MIN
+        snap = idlemon.measure(self.svc.state, [agent_row(A, "busy", last_event=now - 5)], now, self.root)
+        c = snap["claims"][0]
+        self.assertTrue(c["p1_agent"])
+        self.assertEqual(round(c["idle_s"] / MIN), 9)  # its only claim, A is busy: still idle
+        self.assertEqual(c["kind"], "heartbeat")
+
+    async def test_prompt_after_ten_minutes_past_the_wake_limit(self):
+        self.svc.wake_ok = False
+        busy = [agent_row(A, "busy", last_event=T0 + 9 * MIN), agent_row(B, "idle", 0)]
+        self.assertEqual(await self.tick(9 * MIN, busy), [])
+        await self.tick(11 * MIN, [agent_row(A, "busy", last_event=T0 + 11 * MIN), agent_row(B, "idle", 0)])
+        self.assertEqual(len(self.svc.delivered), 1)
+        self.assertIn("#1", self.svc.delivered[0][1])
+        self.assertIn((A, True), self.svc.wake_calls)
+
+    async def test_a_subagent_note_is_progress(self):
+        self.svc.at(8 * MIN).apply({"op": "note", "by": f"{A}/sub-1", "task": 1, "text": "cause found"})
+        await self.tick(11 * MIN)
+        self.assertEqual(self.svc.delivered, [])
+        await self.tick(19 * MIN)
+        self.assertEqual(len(self.svc.delivered), 1)  # 10 min after the subagent's note
 
 
 class ClaimActionTests(Base):

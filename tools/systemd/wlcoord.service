@@ -1,0 +1,13 @@
+[Unit]
+Description=Worklog coordinator tick (#1115; shadow mode: logs only)
+
+[Service]
+Type=oneshot
+# The checkout to run from (shadow: the branch worktree; after the merge: the harness checkout).
+Environment=COORD_CODE=%h/github/jcl5m1/discord_agent
+Environment=COORD_DATA=%h/github/jcl5m1/discord_agent/data
+Environment=COORD_MODE=shadow
+WorkingDirectory=%h/github/jcl5m1/discord_agent
+ExecStart=/bin/sh -c 'cd "$COORD_CODE" && exec %h/github/jcl5m1/discord_agent/.venv/bin/python -m harness.wlcoord tick --mode "$COORD_MODE"'
+Nice=10
+TimeoutStartSec=90

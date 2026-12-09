@@ -1468,7 +1468,8 @@ async def _run_turn(
                     log.info("[%s] update drain prompt not read before the turn ended; dropped", inst.name)
                 elif isinstance(msg, _QuietAnchor) and store.get(inst.channel_id) is inst:
                     log.info("[%s] worklog prompt wasn't read before the turn ended; queued", inst.name)
-                    asyncio.get_running_loop().create_task(on_message_simple(msg.channel, msg.content))
+                    asyncio.get_running_loop().create_task(on_message_simple(
+                        msg.channel, msg.content, skip_if=lambda text=msg.content: _idlemon_stale(text)))
                 elif store.get(inst.channel_id) is inst:
                     log.info("[%s] message %s wasn't read before the turn ended; queued", inst.name, msg.id)
                     asyncio.get_running_loop().create_task(_process_user_message(inst, msg))
@@ -1924,6 +1925,45 @@ def _checkin_reminder_stale(worker: str, num: int, now: float | None = None) -> 
     return None
 
 
+# An idle monitor prompt (harness/idlemon.py) about claims is re-checked when its queued turn
+# starts. While the agent's turn runs and the prompt cannot be steered in (a long turn, a
+# provider with no steering), the prompt waits for the channel lock; on 12-09 such prompts
+# waited 2-6 h and then ran for items that were done or released long before.
+_IDLEMON_KIND = re.compile(r"^(?:\[Worklog reminder\] )?\[Idle monitor: ([^\]]+)\]")
+_IDLEMON_CLAIM = re.compile(r"#(\d+) \(([^()\s]+)\)")
+# Prompts about live claims: obsolete when no named claim is still held by its owner.
+_IDLEMON_CLAIM_KINDS = ("claims with no progress", "linked job stalled", "linked job not found",
+                        "linked job ended")
+
+
+def _idlemon_stale(text: str) -> str | None:
+    """Why a queued idle monitor prompt no longer needs a turn; None if it still does (or is no
+    claim prompt). "#N (owner)" names each claim. A claim prompt is obsolete when none of its
+    claims is still held by the owner it names; a "claims released" prompt is obsolete when none
+    of its work items is still open."""
+    kind = _IDLEMON_KIND.match(text)
+    if kind is None or worklog is None or not worklog.ready.is_set():
+        return None
+    kind = kind.group(1)
+    named = [(int(n), owner) for n, owner in _IDLEMON_CLAIM.findall(text)]
+    if not named:
+        return None
+    tasks = worklog.state.tasks
+    if kind in _IDLEMON_CLAIM_KINDS:
+        for num, owner in named:
+            task = tasks.get(num)
+            if task is not None and task.status == "claimed" and task.owner == owner:
+                return None
+        return f"idle monitor ({kind}): {', '.join(f'#{n}' for n, _ in named)} no longer claimed as named"
+    if kind == "claims released":
+        for num, _ in named:
+            task = tasks.get(num)
+            if task is not None and task.status == "open":
+                return None
+        return f"idle monitor ({kind}): {', '.join(f'#{n}' for n, _ in named)} no longer open"
+    return None
+
+
 async def _reminder_turn(
     worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
 ) -> None:
@@ -2091,7 +2131,8 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
             _offer_turn(worker, int(match.group(1)), channel, prompt, anchor, held))
     else:
         asyncio.get_running_loop().create_task(
-            on_message_simple(channel, prompt, skip_if=lambda: _held_for_update(*held)))
+            on_message_simple(channel, prompt,
+                              skip_if=lambda: _held_for_update(*held) or _idlemon_stale(prompt)))
 
 
 def _reply_line(text: str) -> str:

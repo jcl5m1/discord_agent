@@ -88,7 +88,7 @@ import time
 from pathlib import Path
 
 from . import config, linkjobs
-from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, no_progress,  # noqa: F401
+from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, harness_release, no_progress,  # noqa: F401
                       topic_keys, topic_matches)
 from .worklog_dashboard import _blocked_at, user_ask
 
@@ -146,6 +146,12 @@ def fmt_s(seconds: float | None) -> str:
     if s < 2 * 86400:
         return f"{s // 3600}h{(s % 3600) // 60:02d}m"
     return f"{s // 86400}d"
+
+
+def _stale(service, now: float) -> bool:
+    """The bot's worklog view may miss events (worklog_service.view_stale): release nothing now (#1115)."""
+    check = getattr(service, "view_stale", None)
+    return bool(check and check(now))
 
 
 def unclaimed_limit(prio: int) -> float:
@@ -277,7 +283,10 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
             since, kind = job_progress[t.num], ""
         holder = t.owner
         base = holder.split("/")[0]
-        if len(owned.get(holder, [])) == 1:  # the holder's own activity is progress on its only claim
+        # The holder's own activity is progress on its only claim. Not for a priority-1 claim of an agent itself
+        # (placeframe #1114): a busy main agent works on other things; only a note or check-in on the item counts.
+        p1_agent = t.prio == 1 and "/" not in holder
+        if len(owned.get(holder, [])) == 1 and not p1_agent:
             if "/" in holder:
                 sub = next((s for s in subs if s["name"] == holder), None)
                 if sub and sub["idle_s"] is not None:
@@ -287,6 +296,7 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
                 if row and row["idle_s"] is not None and row["raw"] == "busy":
                     since = max(since, now - row["idle_s"])
         claims.append({"n": t.num, "owner": holder, "agent": base, "mine": base in mine, "prio": t.prio,
+                       "p1_agent": p1_agent,
                        "idle_s": now - since, "since": int(since), "kind": kind, "title": t.title[:80],
                        "jobs": job_rows.get(t.num, [])})
 
@@ -528,8 +538,11 @@ class Monitor:
         released: dict[str, list[str]] = {}
         waits: dict[str, list[tuple[str, str]]] = {}
         live = set()
+        p1_limit = config.IDLEMON_P1_AGENT_CLAIM_IDLE_MIN * 60
+        urgent: set[str] = set()
         for c in snap["claims"]:
-            if c["agent"] not in mine or c["idle_s"] < limit or service.focus_of(c["agent"], now):
+            own = p1_limit if c.get("p1_agent") and p1_limit > 0 else limit
+            if c["agent"] not in mine or c["idle_s"] < own or service.focus_of(c["agent"], now):
                 continue
             key = f"{c['n']}|{c['owner']}|{c['since']}"
             live.add(key)
@@ -537,18 +550,21 @@ class Monitor:
                 f" ({c['kind']} only)" if c["kind"] else "")
             if key not in self.prompted:
                 prompts.setdefault(c["agent"], []).append((key, what))
+                if c.get("p1_agent"):
+                    urgent.add(c["agent"])
             elif now - self.prompted[key] >= grace:
                 task = service.state.tasks.get(c["n"])
-                if c["kind"] == "waits" and task is not None and not task.lapsed(now):
+                if task is None or _stale(service, now):
+                    continue
+                if c["kind"] == "waits" and not task.lapsed(now):
                     # The holder checks in that it waits (a window, a dependency): alive and
                     # deliberate. Keep the claim; tell the agent once (#1188). When the check-ins
                     # stop, the claim lapses and the release below proceeds.
                     if key not in self.waited:
                         waits.setdefault(c["agent"], []).append((key, what))
                     continue
-                ok, _ = await service.post({"op": "release", "by": f"harness@{service.machine}", "task": c["n"],
-                                            "harness": True,
-                                            "text": f"idle claim: no progress for {fmt_s(c['idle_s'])}"})
+                ok, _ = await service.post(harness_release(service.machine, task,
+                                                           f"idle claim: no progress for {fmt_s(c['idle_s'])}"))
                 if not ok:
                     continue
                 self.prompted.pop(key, None)
@@ -564,8 +580,8 @@ class Monitor:
                         f"#{c['n']} '{task.title[:80]}' was released from {c['owner']}: no progress for "
                         f"{fmt_s(c['idle_s'])}. It is open again."))
         for agent, items in sorted(prompts.items()):
-            if not service._may_wake(agent):
-                continue  # WAKE_LIMIT: try again next minute
+            if not service._may_wake(agent, urgent=agent in urgent):
+                continue  # WAKE_LIMIT: try again next minute (a priority-1 claim of the agent itself: not held)
             for key, _ in items:
                 self.prompted[key] = now
             log.warning("idle monitor: %d idle claim(s) of %s: agent prompted", len(items), agent)
@@ -870,11 +886,12 @@ class Monitor:
             why = ("its block text has no ask for the user" + (", and it waits for something else (use wl depends, "
                    "wl defer or wl link for that)" if r["kind"] == "wait" else ", and no wait"))
             gone = f"; the subagent {r['owner']} that blocked it is gone" if r["gone"] else ""
-            ok, _ = await service.post({"op": "release", "by": f"harness@{service.machine}", "task": r["n"],
-                                        "harness": True,
-                                        "text": f"[idle monitor] stale block: blocked {fmt_s(r['age_s'])} by "
-                                                f"{r['owner']}{gone}; {why}. A block is for the user only, so it "
-                                                "is open again."})
+            task = service.state.tasks.get(r["n"])
+            if task is None or _stale(service, now):
+                continue
+            ok, _ = await service.post(harness_release(
+                service.machine, task, f"[idle monitor] stale block: blocked {fmt_s(r['age_s'])} by "
+                                       f"{r['owner']}{gone}; {why}. A block is for the user only, so it is open again."))
             if not ok:
                 continue
             log.warning("idle monitor: #%d moved back to open from a stale block (%s, %s)", r["n"], who, r["kind"])
