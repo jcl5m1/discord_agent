@@ -326,6 +326,7 @@ Replay over the audit window (a tick each 5 min, agents from the idle samples; n
    mkdir -p ~/.config/systemd/user/wlcoord.service.d
    printf '[Service]\nEnvironment=COORD_MODE=act\nEnvironment=COORD_ACT=1\n' \
      > ~/.config/systemd/user/wlcoord.service.d/act.conf
+   rm -f ~/github/jcl5m1/discord_agent/data/wlcoord/state.json   # shadow memory: no resends of shadow dispatches
    systemctl --user daemon-reload
    # d. intake scripts (placeframe-insta360): merge the switch and turn it on
    cd ~/github/placeframe-insta360
