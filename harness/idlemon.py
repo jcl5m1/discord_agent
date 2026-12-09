@@ -27,7 +27,10 @@ MEASURE (each minute, from the bot's health loop; the result is data/idle/idlemo
 ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
 1. A claim of this bot's agent (or its subagent) idle for IDLEMON_CLAIM_IDLE_MIN: one prompt to the
    agent (one message for all its idle claims). After IDLEMON_CLAIM_GRACE_MIN more with no progress:
-   the claim is released, and the agent and the work item's creator get a note.
+   the claim is released, and the agent and the work item's creator get a note. Except: a claim whose
+   holder keeps checking in that it waits (kind "waits", the claim not lapsed) is kept, not released —
+   the hold is deliberate (a window, a dependency). The agent gets one message per such claim; the
+   release happens when the holder stops checking in and the claim lapses (#1188).
 2. A ready work item in a topic of this bot's agents, unclaimed for longer than the limit of its
    priority (IDLEMON_P1/P2/P3_UNCLAIMED_MIN), that the dispatcher (coordinator.plan) did not give
    out: when an agent of its topic can run subagents and has a free subagent slot (fewer than
@@ -455,6 +458,7 @@ class Monitor:
         self.root = root
         s = self._load()
         self.prompted: dict[str, float] = s.get("prompted", {})  # "num|owner|since" -> prompt time
+        self.waited: dict[str, float] = s.get("waited", {})  # "num|owner|since" -> "only waits" message time
         self.acted: dict[str, float] = s.get("acted", {})  # "num|since" -> "start a subagent" time
         self.escalated: dict[str, float] = s.get("escalated", {})  # "num|since" -> escalation time
         self.asked: dict[str, str] = s.get("asked", {})  # "num|since" -> the agent asked to start a subagent
@@ -476,7 +480,7 @@ class Monitor:
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = self.dir / (STATE + ".tmp")
         tmp.write_text(json.dumps({"prompted": self.prompted, "acted": self.acted, "escalated": self.escalated,
-                                   "asked": self.asked, "reminded": self.reminded,
+                                   "asked": self.asked, "reminded": self.reminded, "waited": self.waited,
                                    "updates": self.updates, "reviews": self.reviews,
                                    "held": self.held, "blocks": self.blocks}))
         tmp.replace(self.dir / STATE)
@@ -532,6 +536,7 @@ class Monitor:
         mine = service.my_workers()
         prompts: dict[str, list[str]] = {}
         released: dict[str, list[str]] = {}
+        waits: dict[str, list[tuple[str, str]]] = {}
         live = set()
         p1_limit = config.IDLEMON_P1_AGENT_CLAIM_IDLE_MIN * 60
         urgent: set[str] = set()
@@ -550,6 +555,13 @@ class Monitor:
             elif now - self.prompted[key] >= grace:
                 task = service.state.tasks.get(c["n"])
                 if task is None or _stale(service, now):
+                    continue
+                if c["kind"] == "waits" and not task.lapsed(now):
+                    # The holder checks in that it waits (a window, a dependency): alive and
+                    # deliberate. Keep the claim; tell the agent once (#1188). When the check-ins
+                    # stop, the claim lapses and the release below proceeds.
+                    if key not in self.waited:
+                        waits.setdefault(c["agent"], []).append((key, what))
                     continue
                 ok, _ = await service.post(harness_release(service.machine, task,
                                                            f"idle claim: no progress for {fmt_s(c['idle_s'])}"))
@@ -579,15 +591,33 @@ class Monitor:
                 "check-in that is not a heartbeat or a \"waits\" line):\n" + "\n".join(f"- {w}" for _, w in items)
                 + "\nFor each one: if a subagent holds it, check that the subagent still runs; if it does not, "
                 "start a new one on it or release it. Write a note when you work on it (wl note N \"...\"), "
-                "release it when you do not (wl release N), or block it on what it waits for (wl block N "
-                f"\"waits for ...\"). In {grace / 60:.0f} min the harness releases each claim that still shows "
-                "no progress."))
+                "release it when you do not (wl release N), and when it waits for other work, a time or a job, "
+                "use wl depends / wl defer / wl link and release it. "
+                f"In {grace / 60:.0f} min the harness releases each claim that still shows no progress — except a "
+                "claim whose holder keeps checking in that it waits: that one is kept and gets one more message, "
+                "and is released only when the check-ins stop."))
         for agent, items in sorted(released.items()):
             await service.deliver(agent, "harness", (
                 "[Idle monitor: claims released] These claims had no progress after the prompt; they are open "
                 "again:\n" + "\n".join(f"- {w}" for w in items)
                 + "\nClaim one again only when you (or a subagent) work on it now."))
+        for agent, items in sorted(waits.items()):
+            if not service._may_wake(agent):
+                continue  # WAKE_LIMIT: try again next minute
+            for key, _ in items:
+                self.waited[key] = now
+            log.warning("idle monitor: %d claim(s) of %s only wait (live check-ins); kept, agent told",
+                        len(items), agent)
+            alerts.append(f"{agent}: {len(items)} claim(s) only wait (live check-ins); kept, not released.")
+            await service.deliver(agent, "harness", (
+                "[Idle monitor: claims that only wait] These claims show no progress, but the holder keeps "
+                "checking in that it waits, so the harness keeps them (it releases a claim only when the "
+                "check-ins stop):\n" + "\n".join(f"- {w}" for _, w in items)
+                + "\nFor each one: when it waits for other work items, a time or a job, use `wl depends N --on M` "
+                "/ `wl defer N --until DATE` / `wl link N ...` and `wl release N` — the dispatcher gives it out "
+                "again when it is ready. When the wait ends, do the work or release the claim yourself."))
         self.prompted = {k: v for k, v in self.prompted.items() if k in live}
+        self.waited = {k: v for k, v in self.waited.items() if k in live}
 
     # 4. Linked jobs that stall or end
     async def _linked(self, service, events: list[dict], now: float, alerts: list[str]) -> None:

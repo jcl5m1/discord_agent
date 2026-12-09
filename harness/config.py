@@ -163,7 +163,7 @@ WORKLOG_LEASE_FLAG_DIR: Path = Path(os.path.expanduser(
 WORKLOG_CHANNEL_ECHO: bool = os.environ.get("WORKLOG_CHANNEL_ECHO", "false").lower() not in {
     "0", "false", "no", "off", ""}
 # Offer the best open, unblocked task to an agent that is idle with no claim (worklog_service._offer_work).
-# Only agents with user activity in the last WORKLOG_OFFER_ACTIVE_DAYS days are offered work.
+# Only agents with a user message or a turn in the last WORKLOG_OFFER_ACTIVE_DAYS days are offered work.
 WORKLOG_OFFERS: bool = os.environ.get("WORKLOG_OFFERS", "1").lower() not in ("0", "false", "no", "off")
 # Topics that mean the same project, as folder=topic pairs ("discord_agent=harness").
 # WORKLOG_AREA_ALIASES (the old name) is still read.
@@ -337,7 +337,9 @@ UPDATE_DRAIN_MAX_MIN: float = float(os.environ.get("UPDATE_DRAIN_MAX_MIN", "60")
 # and subagent (since its last real activity), the unclaimed time of each open work item, and the time
 # with no progress of each claim. It acts when a limit is passed (each value 0 turns that action off):
 # - a claim with no progress for IDLEMON_CLAIM_IDLE_MIN: one prompt to its agent; after
-#   IDLEMON_CLAIM_GRACE_MIN more with no progress, the harness releases it;
+#   IDLEMON_CLAIM_GRACE_MIN more with no progress, the harness releases it. Except (#1188): a claim
+#   whose holder keeps checking in that it waits (kind "waits", the claim not lapsed) is kept — the
+#   hold is deliberate; the agent gets one message. The release happens when the check-ins stop;
 # - a ready work item unclaimed longer than the limit of its priority (P1/P2/P3) that no dispatch gives
 #   out: an agent of its topic with a free subagent slot (fewer than IDLEMON_SUBAGENT_CAP working) gets
 #   "start a subagent for #N"; IDLEMON_ESCALATE_MIN later (or at once, when no agent can take it)

@@ -86,6 +86,16 @@ Every agent on the machine shares it, so jobs stop colliding:
   the start when there is room (as a yield for a slot; the log line has "yielded"). Not paused: a paused (SIGSTOP)
   CUDA process keeps its GPU memory. So a low job must be safe to run again from the start (research and test jobs).
   heavy status lists the GPU memory of every process (heavy jobs, containers, others).
+- Placeframe #1181 (on from the Unix time HEAVY_ADMISSION_1181_FROM, a number or "<toml>:<key>": central config
+  home.heavy_admission_1181_from; unset: off). On 12-08 gpu jobs waited 23,824 s with the GPU idle.
+  * Holds of one container count once: two build holds with the same "cgroup" (one reconstructor container builds one
+    build at a time) keep the larger declared peak, not the sum, in the RAM and margin rules.
+  * Idle-GPU slots: a job of a GPU class that waits only for a slot (the GPU memory fits) takes one of
+    HEAVY_GPU_IDLE_SLOTS extra slots (<class>.<n>.lock after the normal ones) when the GPU was idle (utilization
+    <= HEAVY_GPU_IDLE_PCT %) for HEAVY_GPU_IDLE_S. Build holds never take these slots, and a job in one does not
+    yield its slot to a prod waiter (that would not free a normal slot).
+  * Wait reasons: the job log line has "waits" {reason: s} (health, hold, ram, paging, prio, gpu-mem, slot) and, for
+    GPU classes, "waits_gpu_idle" {reason: s with the GPU idle}; ops/job_report.py sums them.
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 2 for a usage error.
 """
@@ -266,6 +276,47 @@ def setting(name: str) -> float | None:
         return None
 
 
+def fix_1181(now: float | None = None) -> bool:
+    """placeframe #1181: the admission changes are on from the Unix time HEAVY_ADMISSION_1181_FROM (0: always)."""
+    t = setting("HEAVY_ADMISSION_1181_FROM")
+    return t is not None and (time.time() if now is None else now) >= t
+
+
+GPU_IDLE_PCT = 5.0  # utilization at or below this is idle (ops/job_report.py GPU_IDLE_PCT)
+
+
+def gpu_idle_slots() -> int:
+    """HEAVY_GPU_IDLE_SLOTS (#1181): extra slots of each GPU class, taken only while the GPU is idle (0: none)."""
+    v = setting("HEAVY_GPU_IDLE_SLOTS")
+    return max(0, int(v)) if v is not None else 0
+
+
+def gpu_idle_s() -> float:
+    """HEAVY_GPU_IDLE_S (#1181): how long the GPU must be idle before a waiting job takes an idle-GPU slot."""
+    v = setting("HEAVY_GPU_IDLE_S")
+    return max(0.0, v) if v is not None else 60.0
+
+
+def gpu_util() -> float | None:
+    """Utilization of the first GPU now (%); None without nvidia-smi."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout.split()
+        return float(out[0]) if out else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def take_idle_slot(cls: str, info: dict) -> "Slot | None":
+    """An idle-GPU slot of a GPU class (#1181): <cls>.<n>.lock with n after the class's normal slots."""
+    n0 = slots().get(cls, slots()["default"])
+    for n in range(n0, n0 + gpu_idle_slots()):
+        s = Slot(cls, n)
+        if s.try_take({**info, "idle_slot": True}):
+            return s
+    return None
+
+
 def mem_available() -> int | None:
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -296,7 +347,7 @@ def holds(held: list[dict] | None = None) -> list[dict]:
                 used = int((CGROUP_ROOT / str(h["cgroup"]).lstrip("/") / "memory.current").read_text())
             except (OSError, ValueError):
                 used = 0
-        out[key] = {"reason": name.removeprefix("hold:").strip(),
+        out[key] = {"reason": name.removeprefix("hold:").strip(), "cgroup": str(h.get("cgroup") or ""),
                     "peak": None if peak is None else int(float(peak) * GIB), "used": used,
                     "pass_kinds": list(h.get("pass_kinds") or []), "pass_prio": list(h.get("pass_prio") or []),
                     "block_prio": list(h.get("block_prio") or [])}
@@ -358,6 +409,23 @@ def reserve() -> dict[str, int]:
     return out
 
 
+def one_per_cgroup(hs: list[dict]) -> list[dict]:
+    """#1181: holds of the same container (cgroup) count once: the one with the largest declared peak (a hold with no
+    declared peak wins: it is the strictest). One reconstructor container builds one build at a time; on 12-08 two
+    holds of one container (e3d69129 9 GiB, 47683ac6 12 GiB) kept 21 GiB of RAM."""
+    best: dict = {}
+    out = []
+    for h in hs:
+        cg = h.get("cgroup")
+        if not cg:
+            out.append(h)
+            continue
+        b = best.get(cg)
+        if b is None or (b["peak"] is not None and (h["peak"] is None or h["peak"] > b["peak"])):
+            best[cg] = h
+    return out + list(best.values())
+
+
 def passes(h: dict, kind: str | None, prio: str | None) -> bool:
     """A job of this kind and priority passes the hold h (its --pass-kinds or --pass-prio; placeframe #1119)."""
     return bool((kind and kind in h.get("pass_kinds", [])) or (prio and prio in h.get("pass_prio", [])))
@@ -370,6 +438,8 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
     need = parse_mem(mem)
     held = holders() if held is None else held
     hs = [h for h in holds(held) if not passes(h, kind, prio)]
+    if fix_1181():
+        hs = one_per_cgroup(hs)
     for h in hs:
         if prio and prio in h.get("block_prio", []):
             return f"{h['reason']} holds the machine; {prio} jobs wait (pass: kinds {h['pass_kinds'] or '-'}, prio {h['pass_prio'] or '-'})"
@@ -522,7 +592,7 @@ def yield_to(cls: str, prio: str, pid: int | None = None) -> dict | None:
     for w in waiting():
         if (w.get("class") == cls and w.get("prio") == "prod" and w.get("blocked") == "slot"
                 and now - float(w.get("waits_since") or now) >= after):
-            others = [h for h in holders(cls) if h.get("prio") in ("low", "normal")]
+            others = [h for h in holders(cls) if h.get("prio") in ("low", "normal") and not h.get("idle_slot")]
             newest = max(others, key=lambda h: (PRIOS[h["prio"]] * -1, h.get("since") or 0), default=None)
             if pid is None or newest is None or newest.get("pid") == pid:
                 return w
@@ -1022,10 +1092,26 @@ def _unit_gone(unit: str, timeout: float = 30.0) -> None:
         time.sleep(0.5)
 
 
+def wait_reason(why: str, blocked: str | None) -> str:
+    """The reason class of a wait (#1181): health, hold, ram, paging, prio, gpu-mem, slot."""
+    if blocked in ("gpu-mem", "slot"):
+        return blocked
+    if why.startswith("system health"):
+        return "health"
+    if "job waits for the" in why and "class first" in why:
+        return "prio"
+    if "swap" in why or "pages" in why:
+        return "paging"
+    if "holds the machine" in why:
+        return "hold"
+    return "ram"
+
+
 def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, prio: str,
-               gpu_mem: float | None) -> "Slot | None":
-    """Wait for the gate, the room, a higher-priority waiter, GPU memory and a slot; None after max_wait."""
-    started_wait, said, slot_since = time.time(), "", None
+               gpu_mem: float | None, waits: dict | None = None) -> "Slot | None":
+    """Wait for the gate, the room, a higher-priority waiter, GPU memory and a slot; None after max_wait.
+    waits (#1181): {"waits": {reason: s}, "waits_gpu_idle": {reason: s}} is added to while the job waits."""
+    started_wait, said, slot_since, idle_since, last = time.time(), "", None, None, None
     while True:
         blocked = None
         why = None if force else gate()
@@ -1036,15 +1122,28 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         if why is None:
             why = gpu_room(cls, gpu_mem, prio)
             blocked = "gpu-mem" if why else None
+        on = fix_1181()
+        util = gpu_util() if on and cls in GPU_CLASSES else None
+        idle_since = (idle_since or time.time()) if util is not None and util <= GPU_IDLE_PCT else None
         if why is None:
             slot = take_slot(cls, info)
+            if slot is None and on and cls in GPU_CLASSES and gpu_idle_slots() > 0:
+                if idle_since is not None and time.time() - idle_since >= gpu_idle_s():
+                    slot = take_idle_slot(cls, info)
+                    if slot is not None:
+                        print(f"heavy: the GPU is idle ({util:g} %) for {time.time() - idle_since:.0f} s: this job "
+                              f"takes an idle-GPU slot of {cls} (#1181)", file=sys.stderr, flush=True)
             if slot is not None:
                 _say_wait(info, cls, None)
+                _count_wait(waits, last)
                 return slot
             busy = ", ".join(f"{h.get('who')} ({h.get('name') or h.get('cmd', '')[:60]})"
                              for h in holders(cls)) or "?"
             why = f"all {slots().get(cls, slots()['default'])} {cls} slots are in use: {busy}"
             blocked = "slot"
+        if on:
+            _count_wait(waits, last)
+            last = (time.time(), wait_reason(why, blocked), util)
         if why.split(";")[0] != said.split(";")[0]:  # not again for each change of the free memory
             print(f"heavy: waiting: {why}", file=sys.stderr, flush=True)
         said = why
@@ -1052,12 +1151,26 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         _say_wait({**info, "blocked": blocked, "waits_since": slot_since}, cls, why)
         if time.time() - started_wait > max_wait:
             _say_wait(info, cls, None)
+            _count_wait(waits, last)
             return None
         try:
             time.sleep(POLL)
         except KeyboardInterrupt:
             _say_wait(info, cls, None)
             raise
+
+
+def _count_wait(waits: dict | None, last: tuple | None) -> None:
+    """Add the time since the last check to its reason (and, when the GPU was idle then, to waits_gpu_idle)."""
+    if waits is None or last is None:
+        return
+    t, reason, util = last
+    dt = max(0.0, time.time() - t)
+    w = waits.setdefault("waits", {})
+    w[reason] = w.get(reason, 0.0) + dt
+    if util is not None and util <= GPU_IDLE_PCT:
+        g = waits.setdefault("waits_gpu_idle", {})
+        g[reason] = g.get(reason, 0.0) + dt
 
 
 def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_wait: float,
@@ -1100,10 +1213,10 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     rc, use, ctrs = 1, {}, {}
     ins = inputs(cmd, given_inputs or [])
     cmd = gradle_cmd(cmd, env)
-    t_start, waited, yields = time.time(), 0.0, 0
+    t_start, waited, yields, waits = time.time(), 0.0, 0, {}
     while True:
         w0 = time.time()
-        slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem)  # each wait (also after a yield): max_wait
+        slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem, waits)  # each wait (also after a yield): max_wait
         waited += time.time() - w0
         if slot is None:
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
@@ -1164,6 +1277,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
           "cpu_s": use.get("cpu_s"), "read_mib": use.get("read", 0) // 1048576,
           "written_mib": use.get("written", 0) // 1048576, "inputs": ins,
           **({"yielded": yields} if yields else {}),
+          **{k: {r: round(v) for r, v in d.items() if round(v)} for k, d in waits.items() if any(round(v) for v in d.values())},
           **({"ctr_cpu_s": round(sum(c.get("cpu_s", 0) for c in ctrs.values()), 1),
               "ctr_peak_mib": max(c.get("peak", 0) for c in ctrs.values()) // 1048576,
               "ctr_read_mib": sum(c.get("read", 0) for c in ctrs.values()) // 1048576,
@@ -1369,6 +1483,7 @@ def status() -> str:
             age = int((time.time() - h.get("since", time.time())) / 60)
             lines.append(f"  {h.get('who')} for {age} min, {h.get('unit')}"
                          + (f" [{h['prio']}]" if h.get("prio") not in (None, "normal") else "")
+                         + (" [idle-GPU slot, #1181]" if h.get("idle_slot") else "")
                          + f": {h.get('name') or h.get('cmd', '')[:100]}")
     lines += gpu_status()
     why = gate()

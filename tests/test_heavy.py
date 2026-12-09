@@ -976,5 +976,128 @@ class RealStopTests(unittest.TestCase):
         self.assertNotEqual(state.stdout.strip(), "active")
 
 
+class Fix1181Tests(unittest.TestCase):
+    """placeframe #1181: on 12-08 gpu jobs waited 23,824 s with the GPU idle. Behind HEAVY_ADMISSION_1181_FROM."""
+    G = 1024 ** 3
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(heavy, "LOG", self.data / "heavy" / "jobs.jsonl"),
+                  mock.patch.object(config, "DATA_DIR", self.data),
+                  mock.patch.object(config, "HEAVY_SLOTS", "gpu=1,default=2"),
+                  mock.patch.object(heavy, "POLL", 0.02), mock.patch.object(heavy, "sweep", return_value=[]),
+                  mock.patch.object(heavy, "gpu_free_gib", return_value=20.0),
+                  mock.patch.dict(os.environ, {"HEAVY_ADMISSION_1181_FROM": "0", "HEAVY_GPU_IDLE_SLOTS": "1",
+                                               "HEAVY_GPU_IDLE_S": "0", "HEAVY_YIELD_S": "0.01"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_flag_is_a_start_time(self):
+        self.assertTrue(heavy.fix_1181())
+        with mock.patch.dict(os.environ, {"HEAVY_ADMISSION_1181_FROM": str(time.time() + 3600)}):
+            self.assertFalse(heavy.fix_1181())  # before the start time (the 12-09 demo): off
+            self.assertTrue(heavy.fix_1181(now=time.time() + 7200))
+        with mock.patch.dict(os.environ, {"HEAVY_ADMISSION_1181_FROM": ""}):
+            self.assertFalse(heavy.fix_1181())  # unset: off
+        f = self.data / "c.toml"
+        f.write_text("[home]\nheavy_admission_1181_from = 1796854500\n")  # 12-09 14:15 PST
+        with mock.patch.dict(os.environ, {"HEAVY_ADMISSION_1181_FROM": f"{f}:home.heavy_admission_1181_from"}):
+            self.assertFalse(heavy.fix_1181(now=1796854499))
+            self.assertTrue(heavy.fix_1181(now=1796854500))
+
+    def test_holds_of_one_container_count_once(self):
+        a = {"reason": "big reconstruction e3d69129", "cgroup": "/docker-7e35", "peak": 9 * self.G, "used": 0}
+        b = {"reason": "big reconstruction 47683ac6", "cgroup": "/docker-7e35", "peak": 12 * self.G, "used": 0}
+        c = {"reason": "other container", "cgroup": "/docker-c972", "peak": 4 * self.G, "used": 0}
+        d = {"reason": "big demo mode", "cgroup": "", "peak": None, "used": 0}
+        out = heavy.one_per_cgroup([a, b, c, d])
+        self.assertEqual(sorted(h["reason"] for h in out),
+                         ["big demo mode", "big reconstruction 47683ac6", "other container"])
+        e = {**a, "peak": None}
+        self.assertEqual(heavy.one_per_cgroup([b, e]), [e])  # no declared peak: the strictest wins
+
+    def test_ram_rule_with_two_holds_of_one_container(self):
+        """12-08 02:46-04:28: holds e3d69129 (9 GiB) and 47683ac6 (12 GiB) on one container; newmap A5 (13G) waited."""
+        held = [{"slot": "hold.0", "pid": 1, "name": "hold: big reconstruction e3d69129 (6018 images, up to 9 GiB)",
+                 "cgroup": "/system.slice/docker-7e35.scope"},
+                {"slot": "hold.1", "pid": 2, "name": "hold: big reconstruction 47683ac6 (9294 images, up to 12 GiB)",
+                 "cgroup": "/system.slice/docker-7e35.scope"}]
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": "0.9"}), \
+                mock.patch.object(heavy, "swap_rate", return_value=0.0), \
+                mock.patch.object(heavy, "mem_total", return_value=int(30.4 * self.G)):
+            self.assertIsNone(heavy.room("gpu", "13G", held=held, avail=int(18 * self.G)))  # 13 + 12 <= 27.4
+            with mock.patch.dict(os.environ, {"HEAVY_ADMISSION_1181_FROM": str(time.time() + 3600)}):
+                self.assertIn("RAM rule", heavy.room("gpu", "13G", held=held, avail=int(18 * self.G)))  # 13 + 21
+
+    def test_idle_gpu_slot_when_the_slots_are_full_and_the_gpu_idles(self):
+        other = heavy.take_slot("gpu", {"pid": 11, "prio": "low", "name": "newmap A5 (research, low)"})
+        self.addCleanup(other.release)
+        info = {"pid": os.getpid(), "who": "t", "name": "floorplan-x-segment", "prio": "normal"}
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0):
+            waits = {}
+            slot = heavy._wait_slot("gpu", info, "3.5G", 5.0, False, "normal", None, waits)
+            self.assertIsNotNone(slot)
+            self.addCleanup(slot.release)
+            self.assertEqual(slot.path.name, "gpu.1.lock")  # after the 1 normal slot
+            self.assertTrue([h for h in heavy.holders("gpu") if h.get("idle_slot")])
+            self.assertIn("idle-GPU slot", heavy.status())
+            # 1 idle slot: the next job waits
+            self.assertIsNone(heavy._wait_slot("gpu", {**info, "pid": 99}, "3.5G", 0.1, False, "normal", None))
+        slot.release()
+        with mock.patch.object(heavy, "gpu_util", return_value=60.0):  # the GPU works: no idle slot
+            self.assertIsNone(heavy._wait_slot("gpu", info, "3.5G", 0.1, False, "normal", None))
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_S": "30"}):  # not idle long enough yet
+            self.assertIsNone(heavy._wait_slot("gpu", info, "3.5G", 0.1, False, "normal", None))
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.dict(os.environ, {"HEAVY_ADMISSION_1181_FROM": str(time.time() + 3600)}):  # off
+            self.assertIsNone(heavy._wait_slot("gpu", info, "3.5G", 0.1, False, "normal", None))
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.object(heavy, "gpu_free_gib", return_value=3.0):  # GPU memory does not fit: no slot
+            self.assertIsNone(heavy._wait_slot("gpu", info, "3.5G", 0.1, False, "normal", None))
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0):  # not a GPU class: no idle slot
+            d1 = heavy.take_slot("default", {"pid": 1}); d2 = heavy.take_slot("default", {"pid": 2})
+            self.addCleanup(d1.release); self.addCleanup(d2.release)
+            self.assertIsNone(heavy._wait_slot("default", info, "1G", 0.1, False, "normal", None))
+
+    def test_an_idle_slot_job_does_not_yield(self):
+        normal = heavy.take_slot("gpu", {"pid": 11, "prio": "normal", "since": time.time() - 100})
+        idle = heavy.take_idle_slot("gpu", {"pid": 12, "prio": "normal", "since": time.time() - 10})
+        self.addCleanup(normal.release)
+        self.addCleanup(idle.release)
+        other = subprocess.Popen(["sleep", "300"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        heavy._say_wait({"pid": other.pid, "who": "hold", "name": "hold: big reconstruction x", "prio": "prod",
+                         "blocked": "slot", "waits_since": time.time() - 10, "since": time.time() - 10}, "gpu", "w")
+        time.sleep(0.02)
+        self.assertIsNone(heavy.yield_to("gpu", "normal", pid=12))  # the idle-slot job: its slot does not help
+        self.assertIsNotNone(heavy.yield_to("gpu", "normal", pid=11))
+
+    def test_wait_reasons(self):
+        self.assertEqual(heavy.wait_reason("system health: memory warn (x)", None), "health")
+        self.assertEqual(heavy.wait_reason("RAM rule: this job needs 6G + ...", None), "ram")
+        self.assertEqual(heavy.wait_reason("big demo mode holds the machine (no declared peak); big", None), "hold")
+        self.assertEqual(heavy.wait_reason("a prod job waits for the gpu class first: x (y)", None), "prio")
+        self.assertEqual(heavy.wait_reason("the machine pages: swap in + out 40 MB/s", None), "paging")
+        self.assertEqual(heavy.wait_reason("GPU memory: 3 GiB free", "gpu-mem"), "gpu-mem")
+        self.assertEqual(heavy.wait_reason("all 2 gpu slots are in use", "slot"), "slot")
+
+    def test_the_log_line_has_the_wait_reasons(self):
+        held = heavy.take_slot("gpu", {"pid": 11, "prio": "normal"})
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_SLOTS": "0"}):
+            waits = {}
+            self.assertIsNone(heavy._wait_slot("gpu", {"pid": os.getpid(), "prio": "normal"}, "1G", 0.15, False,
+                                               "normal", None, waits))
+        held.release()
+        self.assertGreater(waits["waits"]["slot"], 0.1)
+        self.assertGreater(waits["waits_gpu_idle"]["slot"], 0.1)
+        self.assertEqual(set(waits["waits"]), {"slot"})
+
+
 if __name__ == "__main__":
     unittest.main()

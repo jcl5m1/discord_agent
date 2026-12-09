@@ -263,6 +263,51 @@ class ClaimActionTests(Base):
         self.svc.at(0).apply({"op": "add", "by": B, "title": "Two", "topic": "app"})
         self.svc.at(0).apply({"op": "claim", "by": f"{A}/sub-2", "task": 2, "text": "start"})
 
+    async def test_a_waits_claim_with_live_checkins_is_kept_not_released(self):
+        # #1188: the holder of #1 checks in every <30 min that it waits (a window set by its agent).
+        for t in (30, 59, 89, 118, 147):
+            self.svc.at(t * MIN).apply({"op": "checkin", "by": f"{A}/sub-1", "task": 1,
+                                        "text": "waiting for the prod window"})
+        alerts = await self.tick(61 * MIN)  # the prompt, as for any idle claim
+        self.assertEqual(len(self.svc.delivered), 1)
+        self.assertIn("keeps checking in that it waits", self.svc.delivered[0][1])
+        alerts = await self.tick(92 * MIN)  # the grace time is over
+        self.assertEqual(self.svc.state.tasks[1].status, "claimed")  # kept: the hold is deliberate
+        self.assertEqual(self.svc.state.tasks[2].status, "open")  # the quiet claim is released
+        worker, text = self.svc.delivered[-1]
+        self.assertEqual(worker, A)
+        self.assertIn("claims that only wait", text)
+        self.assertIn("#1", text)
+        self.assertIn("wl defer", text)
+        self.assertTrue(any("only wait" in a and "kept, not released" in a for a in alerts))
+        await self.tick(120 * MIN)
+        await self.tick(149 * MIN)
+        self.assertEqual(sum("claims that only wait" in x for _, x in self.svc.delivered), 1)  # once per claim
+        self.assertEqual(self.svc.state.tasks[1].status, "claimed")
+
+    async def test_a_waits_claim_is_released_when_the_checkins_stop(self):
+        for t in (30, 59, 89, 118):
+            self.svc.at(t * MIN).apply({"op": "checkin", "by": f"{A}/sub-1", "task": 1,
+                                        "text": "waiting for the prod window"})
+        await self.tick(61 * MIN)
+        await self.tick(92 * MIN)
+        self.assertEqual(self.svc.state.tasks[1].status, "claimed")  # live check-ins: kept
+        await self.tick(160 * MIN)  # no check-in for 42 min: the claim lapsed, the holder is gone
+        self.assertEqual(self.svc.state.tasks[1].status, "open")
+        self.assertIn("released", self.svc.state.tasks[1].notes[-1][2])
+
+    async def test_waited_state_survives_a_restart(self):
+        for t in (30, 59, 89, 118, 147):
+            self.svc.at(t * MIN).apply({"op": "checkin", "by": f"{A}/sub-1", "task": 1,
+                                        "text": "waiting for the prod window"})
+        await self.tick(61 * MIN)
+        await self.tick(92 * MIN)
+        self.assertEqual(sum("claims that only wait" in x for _, x in self.svc.delivered), 1)
+        self.monitor = idlemon.Monitor(self.dir / "idle", self.root)  # a harness restart
+        await self.tick(120 * MIN)
+        await self.tick(150 * MIN)
+        self.assertEqual(sum("claims that only wait" in x for _, x in self.svc.delivered), 1)  # not again
+
     async def test_prompt_then_release_then_review(self):
         self.assertEqual(await self.tick(59 * MIN), [])  # under the limit
         alerts = await self.tick(61 * MIN)
