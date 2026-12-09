@@ -342,6 +342,8 @@ Replay over the audit window (a tick each 5 min, agents from the idle samples; n
    tail -5 ~/github/jcl5m1/discord_agent/data/wlcoord/shadow.jsonl
    ```
 
+   The restart must also reach arcade-rtx5070: it did not answer the 12-08 update and runs old code. Check
+   `wl update --status`; until it runs the new rule, its bot can again release claims from an old view (section 6).
    Roll back: `rm ~/.config/systemd/user/wlcoord.service.d/act.conf`, `systemctl --user daemon-reload` (the
    coordinator is back in shadow mode), delete the 9 lines in `.env`, set `coordinator = 0`, restart the harness.
    The gdoc registry key of this Doc is the worktree path: after the merge, move the entry to
@@ -370,3 +372,37 @@ of the ready pool:
 | #1005 | blocked: waits for the harness restart | open, deferred to 2026-12-09 22:15 UTC |
 
 The demo items (#1117, #1119, #1121, #1124, #1125, #1127) were not touched.
+
+## 6. Bug of 12-09: a release reopened done items
+
+At 02:37-02:39 PST on 12-09, harness@arcade-rtx5070 released 16 claims ("no check-in from .../sub-N for 30 min"). 13
+of the items were done (#636, #830, #871, #883, #909, #924, #965, #1006, #1007, #1052, #1061, #1067, #1073) and one
+was blocked (#971); all became open.
+
+Cause:
+
+1. The arcade bot's last event before was on 12-07 20:27; it re-registered its agent at 02:36:42 on 12-09. The
+   machine slept, and its process kept a 30-hour-old view. Its duty loop ran 60 s after the wake, before the
+   resync had read the missed events. In that old view the subagents' claims of 12-08 had no check-in for 30 h. The
+   claims named subagents that no bot runs, so any bot may release them after 60 min (`_orphans`). The release text
+   names sub-636, whose claim had been replaced by sub-636b 16 h before: the view was stale.
+2. The worklog rule accepted a release of a done item and set it open. Each bot applies the events in the same
+   order, so the stale bot's releases reopened the items on every machine.
+
+The "done" itself was correct: done keeps the owner name for the record, but a done item is not a claim
+(`owned_by` and `lapsed` read only claimed items). The stale claim existed only in the old view.
+
+Fix (discord_agent 8509820, on this branch):
+
+- A release of a done or dropped item is refused (events from 2026-12-09 16:00 UTC on; older events replay with the
+  old rule, so the history does not change). Only `wl reopen` reopens. The coordinator's act-mode releases use the
+  same rule.
+- Each harness release (claim clock, stall check, idle monitor) names the claim it releases: the owner and the status
+  that the bot sees. When the item has another owner or status, every bot refuses the release as stale.
+- The duty loop detects a sleep (a gap of more than 5 min between its 60-s turns) and resyncs before any duty. No
+  release while a resync runs.
+- Tests: `tests/test_worklog.py` ReleaseDoneTests (4), `tests/test_worklog_service.py`
+  test_no_release_while_the_view_is_stale.
+
+State repair: the agents and main closed #830, #871, #909, #924, #965, #1006, #1007, #1052, #1061, #1067 again;
+sub-1115 closed #883 and #1073 again; #971 is blocked again; #636 stays open and deferred to 12-15 (main).
