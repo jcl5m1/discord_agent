@@ -933,7 +933,22 @@ Agents run heavy work through one shared runner, so jobs don't collide
 ```
 heavy --class video-decode --mem 8G [--swap 1G] [--cpus 4] [--name ...] -- <command>
 heavy status          # who holds which slots; is the gate open
+heavy stop <job>... | --class C | --all-nonprod [--why "..."] [--dry-run]
 ```
+
+- **Stop (pause big jobs, e.g. for a demo; #1071):** `heavy stop` stops jobs by unit
+  (`heavy-<class>-<pid>`), heavy pid, name or part of the name; `--class C` stops every
+  job of a class; `--all-nonprod` stops every job that is not `[prod]`. Prod jobs and holds
+  (`hold: ...`) are stopped only when named; build holds of other programs (the map updater)
+  and the `[production builds]` containers are never stopped. It stops only the job's own
+  scope, the containers labelled with it, or the heavy process of a job that still waits:
+  never a parent unit and never `discord-agent*.service`. Jobs are stopped, not paused: a
+  stopped GPU job frees its GPU memory (a paused CUDA process keeps it). It prints how to
+  rerun each job (heavy records the command and the folder; `cd ... && heavy ...`) and logs
+  to `data/heavy/stops.jsonl` (`--why` is recorded); `heavy status` lists the stops of the
+  last 24 h. The stopped job's heavy logs `"stopped"` and exits with the job's exit code.
+  Never `systemctl freeze`/`stop` a unit found by a pid lookup: a job started from an agent
+  session runs in the harness's cgroup, so that unit is the harness (incident 2026-12-08).
 
 - **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,default=3`)
   machine-wide slots per class; a job waits for a free one and says who holds them.
@@ -1526,8 +1541,9 @@ that hold them, restart the bot unit, kill their main processes (`kill`,
 `pkill`, `killall`, `kill -1`) or write their `cgroup.freeze`/`cgroup.kill`.
 A unit it can't read (`$(...)`, a variable, xargs) is refused for freeze, stop
 and kill. Jobs started from an agent session run in the bot's cgroup, so
-"freeze the unit of PID X" means the harness: stop only the job's own process
-tree, or start long jobs with `heavy` or `systemd-run --user --unit=<name>`.
+"freeze the unit of PID X" means the harness: stop only the job (`heavy stop
+<job>|--class C|--all-nonprod`, or its own process tree), and start long jobs with
+`heavy` or `systemd-run --user --unit=<name>`.
 /restart and `wl update` restart the harness.
 
 ## Repository layout

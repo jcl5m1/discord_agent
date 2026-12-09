@@ -373,6 +373,12 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("names a commit only after `git show --stat <hash>` "
                       "lists its files", brief)
 
+    def test_brief_says_heavy_stop_for_big_jobs(self):
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 26)
+        brief = " ".join(bot._HARNESS_BRIEF.split())
+        self.assertIn("To pause big jobs (e.g. for a demo), use `heavy stop <job>|--class C|--all-nonprod`; "
+                      "never freeze or stop a systemd unit found by a pid lookup.", brief)
+
     def test_brief_says_link_long_jobs_instead_of_blocking(self):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 24)
         brief = " ".join(bot._HARNESS_BRIEF.split())

@@ -564,6 +564,8 @@ through `heavy` (on your PATH), e.g. `heavy --class video-decode --mem 8G -- ffm
 the job a memory limit and a machine-wide slot per class, waits while the machine is short of
 memory, and stops the job if you stop. Give Docker containers `--memory` and
 `--label heavy.unit=$HEAVY_UNIT`. `heavy status` shows who holds the slots.
+To pause big jobs (e.g. for a demo), use `heavy stop <job>|--class C|--all-nonprod`; never freeze or
+stop a systemd unit found by a pid lookup.
 Scratch space: /tmp is a RAM disk on Linux (tmpfs: each GB in it takes a GB of RAM or swap).
 Put git worktrees, clones, builds, APKs and other large output on the SSD: a worktree in
 `~/github/<repo>-wt-<name>`, other scratch in a folder under your home folder (the project may name
@@ -696,7 +698,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 25
+BRIEF_VERSION = 26
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

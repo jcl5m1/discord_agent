@@ -49,8 +49,8 @@ _PREFIXES = {"sudo", "env", "nohup", "timeout", "xargs", "nice", "ionice", "exec
              "else", "if", "while", "until", "!", "time", "setsid", "stdbuf", "chrt", "taskset", "{", "}"}
 
 ALTERNATIVES = (
-    "Stop or pause only the job you started, never the harness unit: "
-    "a `heavy` job: `systemctl --user stop heavy-<class>-<pid>.scope` (or stop its `heavy` process); "
+    "Stop only the job you started, never the harness unit: "
+    "a `heavy` job (or big jobs for a demo): `heavy stop <job>|--class C|--all-nonprod` (`heavy status` lists them); "
     "a job in its own unit: `systemctl --user stop|freeze <that unit>`; "
     "another job: `kill -TERM|-STOP <job pid>` on its own process tree (`pstree -p <pid>`, `pkill -P <pid>`). "
     "A job that shows discord-agent.service as its unit runs in the harness's cgroup: never stop that unit. "

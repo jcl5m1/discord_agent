@@ -5,7 +5,14 @@ Every agent on the machine shares it, so jobs stop colliding:
     heavy --class video-decode --mem 8G -- ffmpeg -i in.insv ...
     heavy --class ml-cpu --mem 6G --cpus 4 -- python person_masks.py detect /data
     heavy status
+    heavy stop <job>... | --class C | --all-nonprod  [--why TEXT] [--dry-run]
 
+- Stop (#1071): to free the machine (e.g. for a demo), `heavy stop` stops jobs by unit, pid or name, every job of a
+  class, or every job that is not prod. It stops only the job's own scope heavy-<class>-<pid>, the containers labelled
+  with it, or (a job that waits) its heavy process: never a parent unit, never the harness (discord-agent*.service).
+  Prod jobs and holds are stopped only when named. Not paused: a stopped GPU job frees its GPU memory. It prints how
+  to rerun each job (heavy records the command and folder), logs to data/heavy/stops.jsonl, and heavy status lists
+  the stops of the last 24 h. The stopped job's heavy logs "stopped" and exits with the job's code.
 - Slots: each class has HEAVY_SLOTS slots on the machine (default video-decode=1, gpu=1, ml-cpu=2, android-emulator=1,
   default=3). A job waits for a free slot of its class and says who holds them.
 - Health gate: a job waits while system health (memory) is warn or critical, or the disk is full
@@ -1043,8 +1050,12 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     prio = prio_name(prio)
     who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
     unit = f"heavy-{cls}-{os.getpid()}"
+    rerun = (["heavy", "--class", cls, "--mem", mem] + (["--swap", swap] if swap != "1G" else [])
+             + (["--cpus", f"{cpus:g}"] if cpus else []) + (["--name", name] if name else [])
+             + (["--prio", prio] if prio != "normal" else []) + (["--gpu-mem", f"{gpu_mem:g}"] if gpu_mem is not None else [])
+             + ["--", *cmd])
     info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
-            "mem": mem, "prio": prio, "since": time.time(),
+            "mem": mem, "prio": prio, "since": time.time(), "cwd": os.getcwd(), "rerun": shlex.join(rerun),
             **({"gpu_mem": gpu_mem} if gpu_mem is not None else {})}
     sweep()
     props = ["-p", f"MemoryMax={mem}", "-p", f"MemorySwapMax={swap}"]
@@ -1118,7 +1129,12 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         if not yielded:
             break
         yields += 1
-    _log({**info, "class": cls, "end": time.time(), "wall_s": round(time.time() - t_start - waited),
+    stopped = _take_stop_mark(info["pid"])
+    if stopped:
+        print(f"heavy: stopped by `heavy stop` ({stopped.get('by')}"
+              + (f": {stopped['why']}" if stopped.get("why") else "") + "); rerun it when the machine is free",
+              file=sys.stderr, flush=True)
+    _log({**info, "class": cls, **({"stopped": stopped} if stopped else {}), "end": time.time(), "wall_s": round(time.time() - t_start - waited),
           "waited_s": round(waited), "rc": rc, "mem": mem, "peak_mib": use.get("peak", 0) // 1048576,
           "anon_peak_mib": use.get("anon", 0) // 1048576,
           "cpu_s": use.get("cpu_s"), "read_mib": use.get("read", 0) // 1048576,
@@ -1130,6 +1146,194 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
               "ctr_written_mib": sum(c.get("written", 0) for c in ctrs.values()) // 1048576,
               "containers": len(ctrs)} if ctrs else {})})
     return rc
+
+
+# ------------------------------------------------------------- heavy stop (#1071)
+# "Pause big jobs (e.g. for a demo)": stop the jobs that agents run through heavy, by job, class or all that are not
+# prod. Only the job's own scope (heavy-<class>-<pid>.scope), its labelled containers, or (a job that still waits) its
+# heavy process. Never a parent unit, never a unit found by a pid lookup, never discord-agent*.service: on 2026-12-08
+# `systemctl --user freeze <unit of pid X>` froze the harness for 40 min (the job ran in the bot's cgroup). Stopped,
+# not paused: a paused (SIGSTOP) CUDA process keeps its GPU memory.
+_JOB_UNIT = re.compile(r"heavy-[a-z0-9-]+-\d+")
+
+
+def _stops() -> Path:
+    return DIR / "stops.jsonl"
+
+
+def _stop_mark(pid: int) -> Path:
+    return DIR / "stop" / f"{pid}.json"
+
+
+def _take_stop_mark(pid: int) -> dict | None:
+    """The `heavy stop` record of this heavy process (and remove it); None if nobody stopped it."""
+    p = _stop_mark(pid)
+    try:
+        rec = json.loads(p.read_text())
+        p.unlink(missing_ok=True)
+        return rec
+    except (OSError, ValueError):
+        return None
+
+
+def _is_heavy(pid) -> bool:
+    """Is pid a heavy process (not this one)? A reused pid of another program is not."""
+    try:
+        return int(pid) != os.getpid() and b"heavy" in Path(f"/proc/{int(pid)}/cmdline").read_bytes()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def jobs() -> list[dict]:
+    """The heavy jobs that run or wait now: {state: running|waiting, class, unit, pid, prio, who, name, ...}.
+    Holds (name "hold: ...", e.g. the map updater's build holds) are listed with hold=True."""
+    out = []
+    for h in holders():
+        out.append({**h, "state": "running", "class": str(h.get("slot", "")).split(".")[0],
+                    "hold": (h.get("name") or "").startswith("hold:")})
+    running = {j.get("pid") for j in out}
+    for w in waiting():
+        if w.get("pid") not in running:
+            out.append({**w, "state": "waiting", "hold": (w.get("name") or "").startswith("hold:")})
+    return out
+
+
+def _label(j: dict) -> str:
+    age = int((time.time() - float(j.get("since") or time.time())) / 60)
+    return (f"{j.get('unit') or 'pid ' + str(j.get('pid'))} ({j['state']}, {j.get('class')}, "
+            f"{j.get('prio') or 'normal'}, {j.get('who')}, {age} min): {j.get('name') or j.get('cmd', '')[:80]}")
+
+
+def _matches(j: dict, sel: str) -> bool:
+    sel = sel.removesuffix(".scope")
+    return sel in (j.get("unit"), str(j.get("pid")), j.get("name")) or (
+        len(sel) >= 3 and sel.lower() in (j.get("name") or "").lower())
+
+
+def select(names: list[str], cls: str | None, all_nonprod: bool) -> tuple[list[dict], list[str], list[str]]:
+    """(jobs to stop, skip lines, selectors that match no job). A job named explicitly is stopped also when it is
+    prod or a hold run by heavy; --class and --all-nonprod skip prod jobs and holds."""
+    chosen, skipped, unknown = [], [], []
+    js = jobs()
+    for n in names:
+        hit = [j for j in js if _matches(j, n)]
+        if not hit:
+            unknown.append(n)
+        chosen += [j for j in hit if j not in chosen]
+    if cls or all_nonprod:
+        for j in js:
+            if j in chosen or (cls and j.get("class") != _cls(cls)):
+                continue
+            if j.get("hold"):
+                skipped.append(f"skipped (a hold, not a job; name it to stop it): {_label(j)}")
+            elif j.get("prio") == "prod":
+                skipped.append(f"skipped ([prod]: name it to stop it): {_label(j)}")
+            else:
+                chosen.append(j)
+    out = []
+    for j in chosen:
+        unit = str(j.get("unit") or "")
+        if not _JOB_UNIT.fullmatch(unit):  # e.g. a build hold of the map updater: its own program
+            skipped.append(f"skipped (not a heavy job: {unit or 'no unit'}; its owner {j.get('who')} stops it): "
+                           f"{_label(j)}")
+        else:
+            out.append(j)
+    return out, skipped, unknown
+
+
+def _rerun(j: dict) -> str:
+    if j.get("rerun"):
+        return (f"cd {shlex.quote(j['cwd'])} && " if j.get("cwd") else "") + j["rerun"]
+    return f"unknown (started before heavy recorded it); the command was: {j.get('cmd', '?')}"
+
+
+def stop_job(j: dict, by: str, why: str) -> str:
+    """Stop one job: its own scope and labelled containers (running), or its heavy process (waiting). Returns
+    what was done. Only units named heavy-<class>-<pid>: never a parent unit, never the harness."""
+    rec = {"ts": time.time(), "by": by, "why": why, "unit": j.get("unit"), "pid": j.get("pid"),
+           "class": j.get("class"), "prio": j.get("prio"), "who": j.get("who"), "name": j.get("name"),
+           "cmd": j.get("cmd"), "state": j["state"], "rerun": _rerun(j)}
+    if j["state"] == "running":
+        unit = str(j.get("unit"))
+        if not _JOB_UNIT.fullmatch(unit):  # select() checks this; a second check, as it stops processes
+            return f"not stopped: {unit} is not a heavy job's scope"
+        if _is_heavy(j.get("pid")):
+            try:  # heavy logs the job as stopped by `heavy stop`
+                _stop_mark(int(j["pid"])).parent.mkdir(parents=True, exist_ok=True)
+                _stop_mark(int(j["pid"])).write_text(json.dumps({k: rec[k] for k in ("ts", "by", "why")}))
+            except (OSError, ValueError):
+                pass
+        _stop_unit(unit)  # systemctl --user stop <unit>.scope; docker stop of label heavy.unit=<unit>
+        done = f"stopped {unit}.scope and its labelled containers"
+    else:
+        pid = j.get("pid")
+        if not _JOB_UNIT.fullmatch(str(j.get("unit"))) or str(j.get("unit")).rsplit("-", 1)[-1] != str(pid):
+            return f"not stopped: pid {pid} is not the heavy process of a job"
+        if not _is_heavy(pid):
+            return f"not stopped: pid {pid} is not a heavy process (it ended?)"
+        try:
+            os.kill(int(pid), signal.SIGTERM)  # it only waits: no scope yet
+        except OSError as e:
+            return f"not stopped: kill {pid}: {e}"
+        done = f"stopped the waiting heavy process {pid}"
+    try:
+        DIR.mkdir(parents=True, exist_ok=True)
+        with _stops().open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+    return done
+
+
+def stop_main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="heavy stop", description="Stop heavy jobs (e.g. to free the machine for a demo): only each job's own "
+        "scope, its labelled containers or its waiting heavy process. Never a systemd unit found by a pid lookup.")
+    ap.add_argument("jobs", nargs="*", help="a job's unit (heavy-<class>-<pid>), heavy pid, name, or part of its name")
+    ap.add_argument("--class", dest="cls", help="every job of this class (prod jobs and holds only when named)")
+    ap.add_argument("--all-nonprod", action="store_true", help="every job that is not [prod] and not a hold")
+    ap.add_argument("--why", default="", help="why, for the log and the job's owner (e.g. 'demo 12-09 10:00')")
+    ap.add_argument("--dry-run", action="store_true", help="only list what would be stopped")
+    a = ap.parse_args(argv)
+    if not (a.jobs or a.cls or a.all_nonprod):
+        ap.print_usage(sys.stderr)
+        print("heavy stop: name a job, --class C or --all-nonprod (see `heavy status`)", file=sys.stderr)
+        return 2
+    chosen, skipped, unknown = select(a.jobs, a.cls, a.all_nonprod)
+    by = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
+    gpu = False
+    for j in chosen:
+        if a.dry_run:
+            print(f"would stop: {_label(j)}\n  rerun: {_rerun(j)}")
+            continue
+        done = stop_job(j, by, a.why)
+        gpu = gpu or j.get("class") in GPU_CLASSES
+        print(f"{_label(j)}\n  {done}\n  rerun: {_rerun(j)}")
+    for line in skipped:
+        print(line)
+    for n in unknown:
+        print(f"heavy stop: no running or waiting job matches {n!r} (see `heavy status`)", file=sys.stderr)
+    if not chosen and not unknown:
+        print("nothing to stop")
+    if gpu and (free := gpu_free_gib()) is not None:
+        print(f"gpu memory now: {free:.1f} GiB free")
+    return 1 if unknown else 0
+
+
+def recent_stops(hours: float = 24) -> list[dict]:
+    try:
+        lines = _stops().read_text().splitlines()[-200:]
+    except OSError:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if time.time() - float(r.get("ts") or 0) < hours * 3600:
+            out.append(r)
+    return out
 
 
 def status() -> str:
@@ -1152,6 +1356,11 @@ def status() -> str:
         age = int((time.time() - w.get("since", time.time())) / 60)
         lines.append(f"waiting: {w.get('who')} ({w.get('class')}, {w.get('prio') or 'normal'}, {w.get('mem', '?')}, {age} min) "
                      f"{w.get('name') or w.get('cmd', '')[:60]}: waits: {w.get('why')}")
+    for r in recent_stops()[-10:]:
+        lines.append(f"stopped {time.strftime('%m-%d %H:%M', time.localtime(r['ts']))} by {r.get('by')}"
+                     + (f" ({r['why']})" if r.get("why") else "") + f": {r.get('unit') or r.get('pid')} "
+                     f"{r.get('name') or (r.get('cmd') or '')[:60]}; rerun: {r.get('rerun')}")
+    lines.append("stop jobs (e.g. for a demo): heavy stop <job>|--class C|--all-nonprod [--why ...] [--dry-run]")
     return "\n".join(lines)
 
 
@@ -1160,6 +1369,8 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["status"]:
         print(status())
         return 0
+    if argv[:1] == ["stop"]:
+        return stop_main(argv[1:])
     if argv[:1] == ["sweep"]:
         print("\n".join(sweep()) or "nothing to stop")
         return 0

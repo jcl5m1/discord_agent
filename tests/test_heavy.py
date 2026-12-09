@@ -812,5 +812,130 @@ class GpuBuildReserveTests(unittest.TestCase):
         self.assertIn("pid 99 python3 (outside heavy)", text)
 
 
+class StopTests(unittest.TestCase):
+    """heavy stop (#1071): only the job's own scope, containers or waiting heavy process; never the harness."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(config, "DATA_DIR", self.data),
+                  mock.patch.object(config, "HEAVY_SLOTS", "gpu=2,default=4"),
+                  mock.patch.object(heavy, "gpu_free_gib", return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.stopped, self.killed = [], []
+        for p in (mock.patch.object(heavy, "_stop_unit", side_effect=self.stopped.append),
+                  mock.patch.object(heavy.os, "kill", side_effect=lambda pid, sig: self.killed.append((pid, sig))),
+                  mock.patch.object(heavy, "_is_heavy", return_value=True)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def hold_slot(self, cls, **info):
+        s = heavy.take_slot(cls, {"who": "agent", "since": time.time(), **info})
+        self.assertIsNotNone(s)
+        self.addCleanup(s.release)
+
+    def setup_jobs(self):
+        self.hold_slot("gpu", pid=111, unit="heavy-gpu-111", name="research build", prio="low",
+                       cmd="python build_job.py", cwd="/w", rerun="heavy --class gpu --prio low -- python build_job.py")
+        self.hold_slot("gpu", pid=222, unit="heavy-gpu-222", name="prod masks", prio="prod", cmd="masks")
+        self.hold_slot("default", pid=333, unit="heavy-default-333", name="export", prio="normal", cmd="export.py")
+        self.hold_slot("default", pid=444, unit="heavy-default-444", name="hold: no local emulator", cmd="sleep inf")
+        self.hold_slot("default", pid=555, unit="pf-build-hold-af00", name="hold: big reconstruction af00")
+        self.hold_slot("default", pid=666, unit="discord-agent.service", name="sneaky", cmd="x")
+        waiter = os.getppid()  # waiting() keeps only files of live pids
+        heavy._say_wait({"pid": waiter, "unit": f"heavy-gpu-{waiter}", "who": "agent", "name": "waits",
+                         "prio": "normal", "since": time.time()}, "gpu", "a slot")
+        return waiter
+
+    def run_stop(self, *argv):
+        with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out, \
+                mock.patch("sys.stderr", new_callable=__import__("io").StringIO) as err:
+            rc = heavy.main(["stop", *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_all_nonprod_skips_prod_and_holds_and_never_the_harness(self):
+        waiter = self.setup_jobs()
+        rc, out, _ = self.run_stop("--all-nonprod", "--why", "demo")
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(self.stopped), ["heavy-default-333", "heavy-gpu-111"])
+        self.assertEqual(self.killed, [(waiter, signal.SIGTERM)])  # the waiting job: its heavy process only
+        self.assertIn("[prod]: name it", out)
+        self.assertIn("a hold, not a job", out)
+        self.assertIn("not a heavy job: discord-agent.service", out)
+        self.assertIn("rerun: cd /w && heavy --class gpu --prio low -- python build_job.py", out)
+        self.assertIn("rerun: unknown (started before heavy recorded it); the command was: export.py", out)
+        recs = [json.loads(ln) for ln in (heavy.DIR / "stops.jsonl").read_text().splitlines()]
+        self.assertEqual({r["why"] for r in recs}, {"demo"})
+        self.assertEqual(len(recs), 3)
+        self.assertIn("(demo)", heavy.status())
+        mark = heavy._take_stop_mark(111)  # the running job's heavy logs that it was stopped
+        self.assertEqual(mark["why"], "demo")
+        self.assertIsNone(heavy._take_stop_mark(111))
+
+    def test_class_and_names(self):
+        self.setup_jobs()
+        self.run_stop("--class", "gpu", "--dry-run")
+        self.assertEqual((self.stopped, self.killed), ([], []))  # dry run
+        rc, out, _ = self.run_stop("--class", "gpu")
+        self.assertEqual(sorted(self.stopped), ["heavy-gpu-111"])
+        self.stopped.clear()
+        rc, out, _ = self.run_stop("heavy-gpu-222.scope", "333", "no local emulator")  # named: prod, hold too
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(self.stopped), ["heavy-default-333", "heavy-default-444", "heavy-gpu-222"])
+        self.stopped.clear()
+        rc, out, _ = self.run_stop("big reconstruction", "sneaky")  # not heavy's own scopes: refused
+        self.assertEqual(self.stopped, [])
+        self.assertIn("not a heavy job: pf-build-hold-af00", out)
+        rc, _, err = self.run_stop("nosuchjob")
+        self.assertEqual(rc, 1)
+        self.assertIn("no running or waiting job matches", err)
+        self.assertEqual(self.run_stop()[0], 2)
+
+    def test_waiting_pid_must_be_the_jobs_heavy(self):
+        j = {"state": "waiting", "pid": 4242, "unit": "heavy-gpu-1", "class": "gpu"}
+        self.assertIn("not stopped", heavy.stop_job(j, "a", ""))
+        self.assertEqual(self.killed, [])
+
+    def test_run_records_the_rerun_command(self):
+        seen = {}
+
+        def fake_wait(cls, info, *a):
+            seen.update(info)
+            return None
+        with mock.patch.object(heavy, "_wait_slot", side_effect=fake_wait), \
+                mock.patch.object(heavy, "sweep", return_value=[]):
+            heavy.run("gpu", ["python", "a b.py"], "8G", "1G", None, 1, False, name="n", prio="low", gpu_mem=3.0)
+        self.assertEqual(seen["rerun"], "heavy --class gpu --mem 8G --name n --prio low --gpu-mem 3 -- python 'a b.py'")
+        self.assertEqual(seen["cwd"], os.getcwd())
+
+
+@unittest.skipUnless(HAS_SYSTEMD, "needs a systemd user manager")
+class RealStopTests(unittest.TestCase):
+    def test_stop_frees_the_jobs_scope_and_heavy_exits(self):
+        """A real test job of its own (class test-heavy): heavy stop ends its scope; heavy exits."""
+        p = subprocess.Popen([sys.executable, str(ROOT / "bin" / "heavy"), "--class", "test-heavy", "--mem", "100M",
+                              "--", "sh", "-c", "sleep 300 & sleep 300; wait"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        unit = f"heavy-test-heavy-{p.pid}"
+        for _ in range(50):
+            time.sleep(0.1)
+            if subprocess.run(["systemctl", "--user", "is-active", f"{unit}.scope"], capture_output=True,
+                              text=True).stdout.strip() == "active":
+                break
+        else:
+            self.fail("the job's scope did not start")
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)):
+            done = heavy.stop_job({"state": "running", "unit": unit, "pid": p.pid, "class": "test-heavy"}, "t", "")
+        self.assertIn("stopped", done)
+        p.communicate(timeout=60)
+        self.assertNotEqual(p.returncode, 0)
+        state = subprocess.run(["systemctl", "--user", "is-active", f"{unit}.scope"], capture_output=True, text=True)
+        self.assertNotEqual(state.stdout.strip(), "active")
+
+
 if __name__ == "__main__":
     unittest.main()
