@@ -90,6 +90,15 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
         p = mock.patch.object(config, "WORKLOG_LEASE_FLAG_DIR", Path(self.tmp.name) / "lease_yield")
         p.start()
         self.addCleanup(p.stop)
+        # The code defaults, not the live .env: in the coordinator's act mode (#1115) the .env sets
+        # WORKLOG_CLAIM_CLOCK=0 and WORKLOG_STALL_HOURS=0, which turn off the claim clock and stall notes
+        # that these tests check (#1271). A test of act mode patches the flag itself.
+        for key, value in {"WORKLOG_CLAIM_CLOCK": True, "WORKLOG_STALL_HOURS": 3.0,
+                           "WORKLOG_STALL_GRACE_MIN": 60.0, "WORKLOG_CHANNEL_ECHO": False,
+                           "WORKLOG_OFFERS": True, "WORKLOG_DISPATCH": True}.items():
+            p = mock.patch.object(config, key, value)
+            p.start()
+            self.addCleanup(p.stop)
         self.channel = Channel()
         self.delivered, self.notified = [], []
         self.a = await self.bot(1)
