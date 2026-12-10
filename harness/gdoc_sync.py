@@ -701,6 +701,7 @@ def _list_items(doc: dict, paras: list[tuple[dict, dict]]) -> dict[int, tuple[in
     out: dict[int, tuple[int, int, bool]] = {}
     group, groups, numbered, prev = -1, 0, False, None
     seen: dict[str, tuple[int, bool]] = {}  # list id -> (its group, the group's type)
+    last: dict[str, int] = {}  # list id -> its last item so far
     for i, (_, p) in enumerate(paras):
         b = p.get("bullet")
         if not b:
@@ -711,8 +712,14 @@ def _list_items(doc: dict, paras: list[tuple[dict, dict]]) -> dict[int, tuple[in
         # new group. A list seen before continues its group also after paragraphs that are not list items (the text
         # of a numbered item after its nested bullets). A new list after such a paragraph is a new group: a list
         # split there differs from one list, so the list pass joins it.
+        # A table between two items of one list ends the group: createParagraphBullets cannot span a table, so
+        # _rebuild makes two Doc lists there, and the source must want two groups too.
         lid = b["listId"]
-        if lid != prev:
+        if lid in seen and not _no_table_between(paras, last[lid], i):
+            group, groups, numbered = groups, groups + 1, seen[lid][1]
+            seen[lid] = (group, numbered)
+            prev = lid
+        elif lid != prev:
             if lid in seen:
                 group, numbered = seen[lid]
             elif prev is None or b.get("nestingLevel", 0) == 0:
@@ -722,6 +729,7 @@ def _list_items(doc: dict, paras: list[tuple[dict, dict]]) -> dict[int, tuple[in
                 numbered = top.get("glyphType", "GLYPH_TYPE_UNSPECIFIED") not in ("GLYPH_TYPE_UNSPECIFIED", "NONE")
             seen.setdefault(lid, (group, numbered))
             prev = lid
+        last[lid] = i
         out[i] = (group, b.get("nestingLevel", 0), numbered)  # the group's type: one preset per rebuilt list
     return out
 
@@ -775,7 +783,7 @@ def _rebuild(paras: list[tuple[dict, dict]], want: dict[int, tuple[int, int, boo
 
 def _no_table_between(paras: list[tuple[dict, dict]], a: int, b: int) -> bool:
     # A table between two paragraphs leaves a gap in their indices; createParagraphBullets must not span a table.
-    return all(paras[k][0]["endIndex"] == paras[k + 1][0]["startIndex"] for k in range(a, b))
+    return all(paras[k][0].get("endIndex") == paras[k + 1][0].get("startIndex") for k in range(a, b))
 
 
 def _delete_blocks(old: list, dels: list, seg_end: int) -> list[dict]:

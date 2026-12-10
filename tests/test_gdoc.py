@@ -730,3 +730,16 @@ class NestedListTests(unittest.TestCase):
         paras = gdoc_sync._body_paras(doc)
         reqs = gdoc_sync._rebuild(paras, {0: (0, 0, True), 1: (0, 0, True)}, gdoc_sync._body_end(doc))
         self.assertEqual(sum("createParagraphBullets" in r for r in reqs), 2)
+
+    def test_table_inside_an_item_wants_two_groups(self):
+        # A table inside a numbered item (one Markdown list): the source wants two groups, as _rebuild can only make
+        # two Doc lists there; else the list pass never ends (#1229 report, 12-09).
+        src = shifted(list_doc(("Step one", ("n", 0), 36, 18), ("text after the table", ("n", 0), 36, 18),
+                               ("Step two", ("n", 0), 36, 18)), 0, 5)
+        want = gdoc_sync._list_items(src, gdoc_sync._body_paras(src))
+        self.assertEqual([want[i][0] for i in range(3)], [0, 1, 1])
+        tgt = shifted(list_doc(("Step one", ("n", 0), 36, 18), ("text after the table", ("m", 0), 36, 18),
+                               ("Step two", ("m", 0), 36, 18)), 0, 5)
+        tgt["lists"]["m"] = tgt["lists"]["n"]
+        self.assertEqual(gdoc_sync._list_items(tgt, gdoc_sync._body_paras(tgt)), want)
+        self.assertEqual(gdoc_sync.list_plan(tgt, src), [])
