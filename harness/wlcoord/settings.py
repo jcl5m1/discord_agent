@@ -50,6 +50,9 @@ class Settings:
     dup_drop: float = _f("COORD_DUP_DROP", 0.8)
     dup_flag: float = _f("COORD_DUP_FLAG", 0.6)
     dup_window_h: float = _f("COORD_DUP_WINDOW_H", 48)
+    # An item whose topic only an agent on another machine takes (seen in the last REMOTE_SEEN_H hours) is that
+    # machine's: no dispatch here, no orphan escalation, not in ready_unassigned (12-10: #1175 simlauncher@arcade).
+    remote_seen_h: float = _f("COORD_REMOTE_SEEN_H", 14 * 24)
     # Escalations go to this agent (the main session), at most once per item and reason per REPEAT minutes.
     escalate_to: str = os.environ.get("COORD_ESCALATE_TO", "placeframe@28palomas-rtx3090")
     repeat_min: float = _f("COORD_REPEAT_MIN", 360)

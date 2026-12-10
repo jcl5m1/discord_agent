@@ -52,6 +52,8 @@ class Snapshot:
     working: dict[int, float] = field(default_factory=dict)  # item -> a subagent works on it now (idle monitor)
     last_worker: dict[int, tuple[float, str]] = field(default_factory=dict)  # item -> (time, who) of the last agent
     #                                                                         work on it (no pass, no source script)
+    remote: dict[str, AgentView] = field(default_factory=dict)  # agents on other machines (worklog registry): their
+    #                                       items are not orphans here (12-10 act mode: #1175 of simlauncher@arcade)
 
     def agent_of(self, worker: str) -> str:
         return worker.split("/")[0]
@@ -171,6 +173,20 @@ def agents_from_sample(sample: dict, wl: Worklog, worker_real: dict[str, float],
     return out
 
 
+def agents_elsewhere(wl: Worklog, local: dict[str, AgentView], machine: str, now: float, seen_s: float,
+                     aliases: dict | None = None) -> dict[str, AgentView]:
+    """The top-level agents that registered on another machine and were seen in the last seen_s seconds. The
+    coordinator does not assign their items (the bot of their machine does), and it does not call such an item an
+    orphan."""
+    out: dict[str, AgentView] = {}
+    for name, w in wl.workers.items():
+        if ("/" in name or "@" not in name or name in local or not w.machine or w.machine == machine
+                or name.startswith(("harness@", COORD_PREFIX, "human:")) or now - w.seen > seen_s):
+            continue
+        out[name] = AgentView(name, "remote", topic_keys(w, aliases), machine=w.machine)
+    return out
+
+
 def project_of(task, wl: Worklog, prefixes: tuple[str, ...]) -> str:
     """The project prefix the item belongs to (its topic path starts with it), or ""."""
     path = wl.topic_path(task.topic).lower() if task.topic else ""
@@ -232,6 +248,6 @@ def heartbeat_or_wait(text: str) -> bool:
     return text == HEARTBEAT_TEXT or bool(WAIT_RE.search(text))
 
 
-__all__ = ["AgentView", "Snapshot", "Feed", "load_events", "agents_from_idlemon", "agents_from_sample", "matches",
+__all__ = ["AgentView", "Snapshot", "Feed", "load_events", "agents_from_idlemon", "agents_elsewhere", "agents_from_sample", "matches",
            "linked_job_changes", "working_items", "commit_refs", "real_activity", "same_agent", "DISPATCHED_TEXT",
            "time"]

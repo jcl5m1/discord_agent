@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness.wlcoord import rules, run
+from harness.wlcoord import rules, run, snapshot
 from harness.wlcoord.settings import Settings
 from harness.wlcoord.snapshot import AgentView, Feed, Snapshot, real_activity
 from harness.worklog import DISCORD_EPOCH_MS, DISPATCHED_TEXT, HEARTBEAT_TEXT
@@ -168,6 +168,26 @@ class AssignTests(unittest.TestCase):
         acts, _ = rules.decide(snap_at(h, 30, {other: agents[other]}), rules.CoordState(), S)
         self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
         self.assertIn("no agent takes its topic", acts[0].why)
+
+    def test_item_of_an_agent_on_another_machine_is_not_an_orphan(self):  # 12-10 act mode: #1175 simlauncher@arcade
+        h = History().register().add(0, by="sim@m2", topic="sim")
+        h.ev(-90, op="register", by="sim@m2", machine="m2", bot=2, channel=2, session="s", desc="kimi in C:/sim")
+        f = h.feed(60)
+        remote = snapshot.agents_elsewhere(f.wl, {MAIN: AgentView(MAIN, "idle", {"placeframe"})}, "m1",
+                                           T0 + 3600, S.remote_seen_h * 3600)
+        self.assertEqual(list(remote), ["sim@m2"])
+        st = rules.CoordState()
+        snap = snap_at(h, 60, remote=remote)
+        acts, cap = rules.decide(snap, st, S)
+        self.assertEqual(acts, [])  # no dispatch here, no orphan line, no escalation to main
+        m = rules.metrics(snap, st, S, cap)
+        self.assertEqual((m["ready"], m["ready_elsewhere"], m["ready_unassigned"], m["oldest_ready_min"]),
+                         (0, 1, 0, 0))
+        # Not seen for longer than remote_seen_h: no agent takes it anywhere, so it escalates as before.
+        stale = snapshot.agents_elsewhere(f.wl, {}, "m1", T0 + S.remote_seen_h * 3600 + 7200, S.remote_seen_h * 3600)
+        self.assertEqual(stale, {})
+        acts, _ = rules.decide(snap_at(h, 60), rules.CoordState(), S)
+        self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
 
     def test_dormant_stopped_and_passed(self):
         h = History().register().add(0)

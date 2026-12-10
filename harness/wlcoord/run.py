@@ -27,8 +27,8 @@ from .. import config
 from ..worklog import DISPATCHED_TEXT, event_time
 from . import rules
 from .settings import SETTINGS, Settings
-from .snapshot import (Feed, Snapshot, agents_from_idlemon, agents_from_sample, commit_refs, linked_job_changes,
-                       load_events, working_items)
+from .snapshot import (Feed, Snapshot, agents_elsewhere, agents_from_idlemon, agents_from_sample, commit_refs,
+                       linked_job_changes, load_events, working_items)
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("COORD_DATA", ROOT / "data"))
@@ -70,10 +70,13 @@ def live_snapshot(now: float | None = None) -> Snapshot:
         idle = {}
     if now - idle.get("t", 0) > FRESH:
         idle = {}  # stale: no agents (the coordinator dispatches nothing on old facts)
-    return Snapshot(now, feed.wl, agents_from_idlemon(idle, feed.wl, config.WORKLOG_TOPIC_ALIASES),
+    agents = agents_from_idlemon(idle, feed.wl, config.WORKLOG_TOPIC_ALIASES)
+    return Snapshot(now, feed.wl, agents,
                     feed.last_real, feed.first_real, feed.worker_real, feed.releases,
                     jobs=linked_job_changes(str(DATA / "idle" / "linkjobs.json")),
-                    commits=commit_refs(REPOS), working=working_items(idle, now), last_worker=feed.last_worker)
+                    commits=commit_refs(REPOS), working=working_items(idle, now), last_worker=feed.last_worker,
+                    remote=agents_elsewhere(feed.wl, agents, MACHINE, now, SETTINGS.remote_seen_h * 3600,
+                                            config.WORKLOG_TOPIC_ALIASES))
 
 
 # ------------------------------------------------------------------ what the current logic did

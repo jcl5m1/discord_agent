@@ -435,3 +435,82 @@ cannot see it.
 Replay over the last 24 h (a tick each 60 s, no follow-ups): dispatches 189 before the fixes, 161 after.
 Tests: `tests/test_wlcoord.py` ShadowReviewTests (8 new; 28 in all); `tests/test_worklog_service.py`
 test_subagent_claim_of_another_bots_agent_is_not_released_here.
+
+## 8. Act mode check of 12-10
+
+Reviewer: placeframe@28palomas-rtx3090/sub-1115. Window: 12-10 04:41 to 09:05 PST (4 h 24 min), the first hours in
+act mode. Data: `data/wlcoord/switch.log`, `shadow.jsonl` (act lines), `metrics.jsonl`, the worklog events, and
+`data/logs/bot.log` since the restart at 04:40.
+
+### 8.1 Result
+
+Act mode is live and correct. The coordinator (`coordinator@28palomas-rtx3090`) is the only part that dispatches on
+28palomas. No item got two dispatches, and no agent got a double message from an old watcher.
+
+- The switch ran at 04:41 (`switch.log` ends in `done` and `publish`): `act.conf` written, shadow `state.json`
+  deleted, placeframe-insta360 `coordinator = 1` pushed (b19019f). The harness restarted at 04:40 with the 9 `.env`
+  lines.
+
+| Action | Count | Result |
+|---|---|---|
+| Dispatch messages | 11 (13 items: #1122+#1123 and #1308+#1309 in one message each) | All 13 acked: the claim came 3 to 25 s after the message. 0 resends, 0 reassigns |
+| Intake items (dashboard problems #1311 #1312, waste #1310) | 3 | Dispatched 1 to 3 s after the add, with no `--owner` and no "is yours" message |
+| Agent-filed items (#1308 #1309 #1313 #1315 #1316 #1317) | 6 | Dispatched 3 to 4 min after the add (the 3-min grace of F3), then claimed at once |
+| Deferral end (#1115) and dependency end (#26 after #1301) | 2 | Dispatched to the agent that did the work before (affinity, F2) |
+| Escalations "no agent takes its topic" | 3 (#1122, #1123, #1175) | #1122 and #1123 correct: no topic. Main set the topic, the next tick dispatched them, both done by 05:01. #1175 was a false alarm (8.2) |
+| Prompts on claims with no progress (nudge) | 1 (#1316, 46 min after its last real check-in) | Correct by the p2 rule (45 min). The item was done 47 s later |
+| Releases, parks, block changes, duplicate drops | 0 | No claim reached its release time. No duplicates were filed |
+
+- Misses: 0. Each ready item in this machine's topics was dispatched in the next tick, or after the 3-min grace.
+  `stall_hours` stayed at 0.00 to 0.01. `ack_median_min` is 1.0.
+- False alarms: 1 (#1175, 8.2). The 1 nudge was correct.
+
+### 8.2 Defect found and fixed: an item of another machine was an orphan
+
+#1175 is a simlauncher item. Its agent `simlauncher@arcade-rtx5070` runs on another machine. The coordinator sees only
+the agents of 28palomas, so it called #1175 an orphan and escalated it to main at 04:42. Main passed it. The
+escalation repeats each 6 h, and the item stayed in the metrics: `ready_unassigned` was 1 and `oldest_ready_min`
+was 1 815 min (30 h) all morning, from this one item.
+
+Fix (discord_agent, branch `coord-remote-1115`): the snapshot also reads the agents that registered on other
+machines and were seen in the last 14 days (`COORD_REMOTE_SEEN_H`). An item that only such an agent takes is not
+dispatched here, not an orphan, and not in `ready_unassigned` or `oldest_ready_min`. The new metric
+`ready_elsewhere` counts it. When no agent anywhere takes the topic, it escalates as before. A test covers both
+cases. A shadow tick on the live data gives `ready_elsewhere` 1, `ready_unassigned` 0.
+
+The coordinator runs from its own timer, not in the harness process, so the fix is live at the next tick after the
+merge. It needs no harness restart.
+
+### 8.3 Old watchers: off and still on
+
+Off on 28palomas (the `.env` switches; checked in the worklog events and `bot.log` since 04:40: no event or message
+from them):
+
+- `worklog_service`: `_dispatch_work`, `_offer_work`, the 30-min claim clock and its check-in reminder, `_check_stalls`.
+- `idlemon` action 1 (claims with no progress) and action 2 ("start a subagent"). Action 5 (stale blocks) runs dry: it
+  only logs.
+- `report_watch` and `gh_watch` assignment (`[worklog] coordinator = 1`): they file the item only.
+
+Still on, by the design (2.10); they do not dispatch:
+
+- `idlemon` action 4 (linked jobs): 2 "stalled" notes (#1298, #1301 at 05:10) and about 20 "linked job ended"
+  messages to placeframe-worker-3 (its #1301 and #1315 units). Action 3 (pending update, held mail) had nothing to do.
+- `idlewatch` 30-min report: log only. At 08:11 it wrote "#1316 no real check-in for 59 min (lapsed)" in the log; it
+  was 46 min. It sends nothing, so it is only a wrong log line.
+- `pf-attention-watch`, `pf-waste-monitor`, `pf-gh-watch`, `pf-report-watch` timers: they file items with no owner.
+- The restart message about cut-off subagent claims, and the wake message after a harness update.
+
+Other machines:
+
+- acerhelios300 and gx10-645d run df2605e without the act `.env` lines. Their old dispatch logic is on for their own
+  agents only. They posted no worklog event in the window.
+- arcade-rtx5070 still runs code from before 153e515 (its update was dropped on 12-09 00:01 by the 60-min drain
+  limit). Until it updates, its bot can release 28palomas subagent claims after 60 min with no check-in (F7). It
+  posted no event in the window (last seen 01:08). Its update stays queued for a quiet time; it must not be forced
+  (simlauncher turns).
+
+### 8.4 Still open (not part of #1115)
+
+- Remove the replaced code (2.10, step 5) after one week with no regression: earliest 2026-12-16.
+- Dashboard card for the metrics (step 4).
+- The other machines' agents (step 6, 2.11).

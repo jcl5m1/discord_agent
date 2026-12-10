@@ -424,6 +424,8 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
         files = {f.strip() for f in t.files.split(",") if f.strip()} if t.files else set()
         if files & claimed_files:
             continue  # protects the work: another claim edits these files
+        if not cands and not topical and elsewhere(t, snap, s):
+            continue  # an agent on another machine takes it: its bot assigns it (not an orphan here)
         if not cands:
             reason = ("no agent takes its topic" if not topical else "every agent of its topic passed"
                       if not open_to else "its agents are stopped, dormant or at their limit")
@@ -457,6 +459,13 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
     return out, cap
 
 
+def elsewhere(t, snap: Snapshot, s: Settings) -> bool:
+    """No agent of this machine takes the item's topic, but an agent on another machine does."""
+    if any(matches(t, g, snap.wl, s.project_prefixes) for g in snap.agents.values()):
+        return False
+    return any(matches(t, g, snap.wl, s.project_prefixes) for g in snap.remote.values())
+
+
 # ------------------------------------------------------------------ one tick
 
 def decide(snap: Snapshot, st: CoordState, s: Settings, followups: bool = True) -> tuple[list[Action], dict]:
@@ -486,7 +495,8 @@ def metrics(snap: Snapshot, st: CoordState, s: Settings, cap: dict) -> dict:
     """The numbers of one tick (data/wlcoord/metrics.jsonl and the dashboard)."""
     now = snap.now
     tasks = snap.wl.tasks.values()
-    ready = snap.wl.ready(now=now)
+    ready_all = snap.wl.ready(now=now)
+    ready = [t for t in ready_all if not elsewhere(t, snap, s)]  # other machines' items are not this one's backlog
     stall_h = 0.0
     for t in tasks:
         if t.status == "claimed":
@@ -499,7 +509,7 @@ def metrics(snap: Snapshot, st: CoordState, s: Settings, cap: dict) -> dict:
     return {
         "t": round(now), "open": sum(t.status == "open" for t in tasks),
         "claimed": sum(t.status == "claimed" for t in tasks), "blocked": sum(t.status == "blocked" for t in tasks),
-        "ready": len(ready), "ready_unassigned": sum(t.num not in st.assigned for t in ready),
+        "ready": len(ready), "ready_elsewhere": len(ready_all) - len(ready), "ready_unassigned": sum(t.num not in st.assigned for t in ready),
         "oldest_ready_min": round(max((now - (t.open_since or t.created) for t in ready), default=0) / 60),
         "assigned_unacked": len(st.assigned),
         "busy_subagents": sum(c["busy"] for c in cap.values()),
