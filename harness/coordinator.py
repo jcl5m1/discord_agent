@@ -18,7 +18,7 @@ See docs/coordination-review.md for the design.
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import config, limits
 
@@ -207,6 +207,28 @@ class Plan:
     assign: list[tuple[AgentStatus, object]]  # (agent, task)
     findings: list[Finding]
     blocks: dict[str, str]  # worker -> why it got nothing (for the idle checker)
+    fallback: dict[int, str] = field(default_factory=dict)  # task -> the agent that last worked it (#1263)
+
+
+# An agent that is not stopped or dormant can get its own work back (last_worker).
+ALIVE = ("limit", "busy", "background", "idle")
+
+
+def last_worker(task, agents: dict[str, AgentStatus]) -> str | None:
+    """The live agent of this bot that last worked on the item: its last claimant, else the latest
+    author of a note or check-in, else its creator. A subagent ("x@host/sub-N") counts as its parent
+    agent. An agent that passed on the item is skipped. When every agent of the item's topic passed,
+    this agent gets the item (#1263: placeframe's subagents did the harness-topic #1115; only
+    harness-2 has that topic, it passed, and the item had no agent)."""
+    names = [task.last_owner] + [by for _, by, _ in reversed(task.notes)] + [task.created_by]
+    for by in names:
+        base = (by or "").split("/")[0]
+        if not base or base in task.passes or by in task.passes:
+            continue
+        a = agents.get(base)
+        if a is not None:
+            return base if a.state in ALIVE else None
+    return None
 
 
 def candidate(agent: AgentStatus, after: float) -> bool:
@@ -225,7 +247,8 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
     first, then the longest idle. An agent's own claims do not hold it back; only its
     dispatches in flight count (WORKLOG_DISPATCH_MAX_PER_AGENT). The rules that protect
     the work stay: file overlap with claimed work, OFFER_NEW_AFTER, OFFER_WAIT, and the
-    dispatch backoff."""
+    dispatch backoff. When every agent of its topic passed on an item, the live agent that
+    last worked on it gets it (last_worker; Plan.fallback), else it is a "passed" finding."""
     from .worklog import topic_keys, topic_matches
     from .worklog_service import OFFER_NEW_AFTER, OFFER_WAIT
 
@@ -250,6 +273,7 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
     assign: list[tuple[AgentStatus, object]] = []
     findings: list[Finding] = []
     blocks: dict[str, str] = {}
+    fallback: dict[int, str] = {}
     for t in state.ready(now=now):  # a deferred work item (`wl defer`) is not ready
         if now - t.created < OFFER_NEW_AFTER:
             continue
@@ -260,8 +284,14 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
         open_to = [w for w in topical if w not in base_passed]
         idle = [a.worker for a in order if a.worker in open_to]
         if not open_to:
-            findings.append(Finding(t.num, "passed", [a.worker for a in order if a.worker in topical]))
-            continue
+            prev = last_worker(t, mine)
+            if prev is None:
+                findings.append(Finding(t.num, "passed", [a.worker for a in order if a.worker in topical]))
+                continue
+            # Every agent of its topic passed: the agent that last worked on it gets it, also outside its topics.
+            fallback[t.num] = prev
+            open_to = [prev]
+            idle = [a.worker for a in order if a.worker == prev]
         files = service._file_set(t.files)
         reason = None
         if files & busy_files:
@@ -295,7 +325,7 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
         findings.append(Finding(t.num, reason, [w for w in idle if w not in used]))
         for w in idle:
             blocks.setdefault(w, reason)
-    return Plan(assign, findings, blocks)
+    return Plan(assign, findings, blocks, fallback)
 
 
 def dispatch_text(task, worker: str, background: bool, topic_path: str = "") -> str:

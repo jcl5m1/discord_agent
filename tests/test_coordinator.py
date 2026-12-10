@@ -185,6 +185,42 @@ class PlanTests(unittest.TestCase):
         f = next(f for f in p.findings if f.task == other)
         self.assertEqual((f.reason, f.violation), ("busy", False))
 
+    def test_all_topic_agents_passed_goes_to_the_agent_that_last_worked_it(self):
+        # #1263: only cl@m has the topic "infra"; pf@m's subagent did the work and released it.
+        self.svc.event({"op": "register", "by": "cl@m", "bot": 1, "desc": "claude in /p/proj",
+                        "topics": ["infra"]}, self.now - 3600)
+        self.svc.event({"op": "register", "by": "pf@m", "bot": 1, "desc": "claude in /r/pf"}, self.now - 3600)
+        num = self.add("coordinator", topic="infra")
+        self.svc.event({"op": "claim", "by": "pf@m/sub-1", "task": num}, self.now - 500)
+        self.svc.event({"op": "release", "by": "pf@m/sub-1", "task": num}, self.now - 400)
+        self.svc.event({"op": "pass", "by": "cl@m", "task": num, "text": "pf owns it"}, self.now - 300)
+        p = self.plan(agent("cl@m"), agent("pf@m"))
+        self.assertEqual([(a.worker, t.num) for a, t in p.assign], [("pf@m", num)])
+        self.assertEqual(p.fallback, {num: "pf@m"})
+        # Busy: a "busy" wait (back-pressure), not "every agent passed".
+        p = self.plan(agent("cl@m"), agent("pf@m", state="busy", idle=None))
+        (f,) = [f for f in p.findings if f.task == num]
+        self.assertEqual((f.reason, f.violation, p.fallback), ("busy", False, {num: "pf@m"}))
+        # Stopped, or it passed too: no agent, as before.
+        (f,) = self.plan(agent("cl@m"), agent("pf@m", state="stopped", idle=None)).findings
+        self.assertEqual(f.reason, "passed")
+        self.svc.event({"op": "pass", "by": "pf@m", "task": num, "text": "done with it"}, self.now - 200)
+        (f,) = self.plan(agent("cl@m"), agent("pf@m")).findings
+        self.assertEqual(f.reason, "passed")
+
+    def test_last_worker_order_note_author_then_creator(self):
+        self.svc.event({"op": "register", "by": "pf@m", "bot": 1, "desc": "claude in /r/pf"}, self.now - 3600)
+        num = self.add("x")
+        t = self.svc.state.tasks[num]
+        agents = {"cl@m": agent("cl@m"), "ki@m": agent("ki@m", provider="kimi"), "pf@m": agent("pf@m")}
+        self.assertIsNone(coordinator.last_worker(t, agents))  # creator "user" is no agent
+        t.created_by = "ki@m"
+        self.assertEqual(coordinator.last_worker(t, agents), "ki@m")
+        self.svc.event({"op": "note", "by": "pf@m/sub-2", "task": num, "text": "found it"}, self.now - 100)
+        self.assertEqual(coordinator.last_worker(t, agents), "pf@m")
+        t.last_owner = "cl@m"
+        self.assertEqual(coordinator.last_worker(t, agents), "cl@m")
+
     def test_an_agent_that_ended_a_turn_just_now_is_settling_not_dormant(self):
         num = self.add("work")
         (f,) = self.plan(agent("cl@m", idle=20)).findings  # idle under WORKLOG_DISPATCH_AFTER (#806)

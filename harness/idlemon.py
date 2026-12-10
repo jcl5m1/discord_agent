@@ -665,8 +665,9 @@ class Monitor:
             self.poller.mark(e)
 
     # 2. Open work items that stay unclaimed
-    def _targets(self, service, snap: dict, task, now: float) -> list[dict]:
-        """This bot's agents of the work item's topic that can start a subagent now, best first."""
+    def _targets(self, service, snap: dict, task, now: float, prev: str | None = None) -> list[dict]:
+        """This bot's agents of the work item's topic that can start a subagent now, best first. `prev`:
+        every agent of its topic passed, and this agent last worked on it (coordinator.last_worker)."""
         state = service.state
         out = []
         for r in snap["agents"]:
@@ -674,22 +675,25 @@ class Monitor:
             if (rec is None or r["raw"] in ("stopped", "dormant", "limit") or not r["bg_ok"] or r["slots_free"] <= 0
                     or service.focus_of(r["name"], now)):
                 continue
-            if task.topic and topic_matches(task.topic, topic_keys(rec, config.WORKLOG_TOPIC_ALIASES),
-                                            state.topic_parents) and r["name"] not in task.passes:
+            if r["name"] == prev or (task.topic and topic_matches(
+                    task.topic, topic_keys(rec, config.WORKLOG_TOPIC_ALIASES), state.topic_parents)
+                    and r["name"] not in task.passes):
                 out.append(r)
         return sorted(out, key=lambda r: (r["raw"] == "busy", -r["slots_free"], r["name"]))
 
-    def _owners(self, service, snap: dict, task, first: str | None) -> list[str]:
+    def _owners(self, service, snap: dict, task, first: str | None, prev: str | None = None) -> list[str]:
         """This bot's agents of the work item's topic that did not pass on it and are not stopped
-        (the agent asked to start a subagent first)."""
+        (the agent asked to start a subagent first); `prev` too (see _targets)."""
         state = service.state
         out = []
         for r in snap["agents"]:
             rec = state.workers.get(r["name"])
-            if rec is None or r["raw"] == "stopped" or r["name"] in task.passes:
+            if rec is None or r["raw"] == "stopped":
                 continue
-            if task.topic and topic_matches(task.topic, topic_keys(rec, config.WORKLOG_TOPIC_ALIASES),
-                                            state.topic_parents):
+            if r["name"] == prev:
+                out.append(r["name"])
+            elif r["name"] not in task.passes and task.topic and topic_matches(
+                    task.topic, topic_keys(rec, config.WORKLOG_TOPIC_ALIASES), state.topic_parents):
                 out.append(r["name"])
         return sorted(out, key=lambda w: (w != first, w))
 
@@ -755,7 +759,7 @@ class Monitor:
                                                f"agent was reminded {fmt_s(now - self.reminded[key])} ago")
                             self.events.append((f"unclaimed:{reason}", line))
                         continue
-                    owners = self._owners(service, snap, task, self.asked.get(key))
+                    owners = self._owners(service, snap, task, self.asked.get(key), plan.fallback.get(task.num))
                     progress = self._progress(service, snap, owners, now, wait)
                     remind_x = config.IDLEMON_CAPACITY_REMIND_X
                     if progress and (remind_x <= 0 or over < remind_x):
@@ -765,7 +769,7 @@ class Monitor:
                         continue
                     reminders.setdefault(owners[0], []).append((key, o, progress))
                     continue
-                targets = self._targets(service, snap, task, now)
+                targets = self._targets(service, snap, task, now, plan.fallback.get(task.num))
                 if not targets:
                     continue  # no free subagent slot: the agents are full; it ends by itself
                 asks.setdefault(targets[0]["name"], []).append((key, o, task))

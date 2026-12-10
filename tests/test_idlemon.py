@@ -39,6 +39,7 @@ class FakeService:
         self.wake_calls: list[tuple[str, bool]] = []
         self.findings: list = []
         self.assign: list = []
+        self.fallback: dict = {}
         self.created: list[tuple[int, str]] = []
 
     def at(self, t: float) -> "FakeService":
@@ -69,7 +70,7 @@ class FakeService:
         self.reports.append(text)
 
     def _plan(self, now):
-        return coordinator.Plan(self.assign, self.findings, {})
+        return coordinator.Plan(self.assign, self.findings, {}, self.fallback)
 
     async def _tell_creator(self, task, owner, text):
         self.created.append((task.num, text))
@@ -443,6 +444,18 @@ class UnclaimedTests(Base):
         self.assertEqual((len(self.svc.delivered), self.svc.reports), (1, []))
         await self.tick(141 * MIN)  # the claim is older than IDLEMON_ESCALATE_MIN (and 4x the limit passed)
         self.assertEqual(sum("wait for a free slot" in x for _, x in self.svc.delivered), 1)
+
+    async def test_passed_item_asks_the_agent_that_last_worked_it(self):
+        # #1263: A (topic "app") passed; B worked on it. The plan's fallback names B: B is asked, not escalated.
+        n = self.add(1)
+        self.svc.apply({"op": "pass", "by": A, "task": n, "text": "B owns it"})
+        self.svc.findings = [coordinator.Finding(n, "busy", [])]
+        self.svc.fallback = {n: B}
+        busy = [agent_row(A, "idle", 0), agent_row(B, "busy", last_event=None)]
+        await self.tick(31 * MIN, busy)
+        self.assertEqual([w for w, _ in self.svc.delivered], [B])
+        self.assertIn("start a subagent", self.svc.delivered[0][1])
+        self.assertEqual(self.svc.reports, [])
 
     async def test_capacity_reminder_waits_for_the_wake_limit(self):
         n = self.add(1)

@@ -214,6 +214,7 @@ class Task:
     prio: int = 2
     status: str = "open"  # open | claimed | blocked | done | dropped
     owner: str = ""
+    last_owner: str = ""  # the latest claimant; kept after a release (coordinator.last_worker, #1263)
     created_by: str = ""
     created: float = 0.0
     updated: float = 0.0
@@ -384,6 +385,7 @@ class Worklog:
         if task.owner != by or task.status != "claimed":
             task.claimed_at = t
         task.owner, task.status, task.checkin_at, task.updated = by, "claimed", t, t
+        task.last_owner = by
         task.progress = str(ev.get("text", "")).strip()
         task.via = int(ev.get("via") or 0)
         return True, f"claimed #{task.num} {task.title}"
