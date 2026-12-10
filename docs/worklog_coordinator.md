@@ -22,6 +22,8 @@ All decided by the user on 2026-12-09: D1-D9 as recommended; D6 with the user's 
 
 ## Summary
 
+- Status 2026-12-10: act mode is live on 28palomas since 04:41 PST. The first 4.4 h: 13 items dispatched and all
+  acked in under 30 s, 0 misses, 1 false alarm (fixed). See [section 8](#8-act-mode-check-of-12-10).
 - The audit covers 4 days (12-04 23:00 to 12-08 23:00 PST). It counts 15 failure patterns from the worklog
   history, the harness log, the idle-monitor samples and the report and incident logs. The script is
   `tools/wl_audit.py`; it reproduces each number.
