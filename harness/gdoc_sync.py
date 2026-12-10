@@ -699,7 +699,8 @@ def _list_items(doc: dict, paras: list[tuple[dict, dict]]) -> dict[int, tuple[in
     """Paragraph number -> (list group, nesting level, numbered) for the list items. A list group is a run of items of
     one list; the type is that of the list's top level, as createParagraphBullets gives one preset to a whole list."""
     out: dict[int, tuple[int, int, bool]] = {}
-    group, prev, members = -1, None, set()
+    group, groups, numbered, prev = -1, 0, False, None
+    seen: dict[str, tuple[int, bool]] = {}  # list id -> (its group, the group's type)
     for i, (_, p) in enumerate(paras):
         b = p.get("bullet")
         if not b:
@@ -707,16 +708,20 @@ def _list_items(doc: dict, paras: list[tuple[dict, dict]]) -> dict[int, tuple[in
             continue
         # Drive's import makes each run of nested items a list of its own: a new list continues the group when its
         # first item is nested, and the parent list continues it after the run; only another top-level list starts a
-        # new group.
-        if b["listId"] != prev:
-            if prev is None or (b.get("nestingLevel", 0) == 0 and b["listId"] not in members):
-                group += 1
-                members = set()
-                levels = doc.get("lists", {}).get(b["listId"], {}).get("listProperties", {}).get("nestingLevels", [{}])
+        # new group. A list seen before continues its group also after paragraphs that are not list items (the text
+        # of a numbered item after its nested bullets). A new list after such a paragraph is a new group: a list
+        # split there differs from one list, so the list pass joins it.
+        lid = b["listId"]
+        if lid != prev:
+            if lid in seen:
+                group, numbered = seen[lid]
+            elif prev is None or b.get("nestingLevel", 0) == 0:
+                group, groups = groups, groups + 1
+                levels = doc.get("lists", {}).get(lid, {}).get("listProperties", {}).get("nestingLevels", [{}])
                 top = levels[0] if levels else {}
                 numbered = top.get("glyphType", "GLYPH_TYPE_UNSPECIFIED") not in ("GLYPH_TYPE_UNSPECIFIED", "NONE")
-            prev = b["listId"]
-            members.add(prev)
+            seen.setdefault(lid, (group, numbered))
+            prev = lid
         out[i] = (group, b.get("nestingLevel", 0), numbered)  # the group's type: one preset per rebuilt list
     return out
 
@@ -725,7 +730,7 @@ def _rebuild(paras: list[tuple[dict, dict]], want: dict[int, tuple[int, int, boo
     """Requests that make exactly the paragraphs in want list items, list by list, back to front."""
     blocks: list[list[int]] = []
     for i in sorted(want):
-        if blocks and blocks[-1][-1] == i - 1 and want[blocks[-1][-1]][0] == want[i][0]:
+        if blocks and want[blocks[-1][-1]][0] == want[i][0] and _no_table_between(paras, blocks[-1][-1], i):
             blocks[-1].append(i)
         else:
             blocks.append([i])
@@ -733,6 +738,10 @@ def _rebuild(paras: list[tuple[dict, dict]], want: dict[int, tuple[int, int, boo
     for blk in blocks:
         s = paras[blk[0]][0]["startIndex"]
         e = min(paras[blk[-1]][0]["endIndex"], body_end - 1)
+        # Paragraphs inside the block that are not list items (the text of an item after its nested list): one
+        # createParagraphBullets over the whole block keeps one list, so the numbering goes on after them (a list
+        # made per run of items restarts at 1). They lose the bullet again and get back their indents.
+        gaps = [k for k in range(blk[0], blk[-1] + 1) if k not in want]
         # Without its bullets an item keeps the list's indent, which createParagraphBullets would count as more
         # nesting levels on top of the tabs: clear the indent first.
         reqs = [{"deleteParagraphBullets": {"range": {"startIndex": s, "endIndex": e}}},
@@ -748,6 +757,11 @@ def _rebuild(paras: list[tuple[dict, dict]], want: dict[int, tuple[int, int, boo
                 tabs += level
         reqs.append({"createParagraphBullets": {"range": {"startIndex": s, "endIndex": e + tabs},
                                                 "bulletPreset": PRESET[want[blk[0]][2]]}})
+        for k in reversed(gaps):
+            gap = {"startIndex": paras[k][0]["startIndex"], "endIndex": paras[k][0]["endIndex"]}
+            reqs += [{"deleteParagraphBullets": {"range": gap}},
+                     {"updateParagraphStyle": {"range": gap, "paragraphStyle": _indents(paras[k][1]),
+                                               "fields": ",".join(LIST_INDENTS)}}]
         ops.append((s, reqs))
     for i, (el, p) in enumerate(paras):  # paragraphs that are list items now but should not be
         if "bullet" in p and i not in want:
@@ -757,6 +771,11 @@ def _rebuild(paras: list[tuple[dict, dict]], want: dict[int, tuple[int, int, boo
     for _, r in sorted(ops, key=lambda x: -x[0]):
         reqs += r
     return reqs
+
+
+def _no_table_between(paras: list[tuple[dict, dict]], a: int, b: int) -> bool:
+    # A table between two paragraphs leaves a gap in their indices; createParagraphBullets must not span a table.
+    return all(paras[k][0]["endIndex"] == paras[k + 1][0]["startIndex"] for k in range(a, b))
 
 
 def _delete_blocks(old: list, dels: list, seg_end: int) -> list[dict]:

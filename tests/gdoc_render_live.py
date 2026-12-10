@@ -39,6 +39,14 @@ A list right after a paragraph line:
 2. step two
    - a bullet inside a numbered item
 3. step three
+   - sub a
+   - sub b
+     - sub b deeper
+
+   text of step three after its bullets
+
+   - sub c
+4. step four
 
 ### Code, quote and table
 
@@ -70,7 +78,9 @@ EXPECT_A = [("h1", "Render test"), ("p", "A paragraph with"),
             ("ul0", "third bullet"), ("h2", "Numbered"), ("ol0", "step one"), ("ol0", "step two"),
             # One preset per Doc list: a bullet nested in a numbered list is numbered too (a., b.); splitting the list
             # would restart its numbering.
-            ("ol1", "a bullet inside"), ("ol0", "step three"), ("h3", "Code, quote and table"), ("code", "code line 1"),
+            ("ol1", "a bullet inside"), ("ol0", "step three"), ("ol1", "sub a"), ("ol1", "sub b"),
+            ("ol2", "sub b deeper"), ("quote", "text of step three"), ("ol1", "sub c"), ("ol0", "step four"),
+            ("h3", "Code, quote and table"), ("code", "code line 1"),
             ("quote", "a quoted line"), ("table", "Name"), ("ul0", "Bold start:"), ("ul0", "last item"),
             ("p", "Prices: $0.20 and $0.40/h, as x=$A y=$B and x=$A y=$B.")]
 
@@ -89,7 +99,9 @@ EXPECT_B = [("h1", "Render test"), ("p", "A paragraph with"),
             ("ul0", "first bullet"), ("ul0", "second bullet, changed"), ("ul1", "nested bullet"),
             ("ul1", "a new nested bullet"), ("ul2", "nested twice"), ("ul0", "third bullet"),
             ("ul0", "a new fourth bullet"), ("h2", "Numbered"), ("ol0", "step one"), ("ol0", "step two"),
-            ("ol0", "step three"), ("h3", "Code, quote and table"), ("code", "code line 1"), ("quote", "a quoted line"),
+            ("ol0", "step three"), ("ol1", "sub a"), ("ol1", "sub b"), ("ol2", "sub b deeper"),
+            ("quote", "text of step three"), ("ol1", "sub c"), ("ol0", "step four"),
+            ("h3", "Code, quote and table"), ("code", "code line 1"), ("quote", "a quoted line"),
             ("table", "Name"), ("ul0", "Bold start:"), ("quote", "last item"),
             ("p", "Prices: $0.20 and $0.40/h, as x=$A y=$B and x=$A y=$B.")]
 
@@ -112,6 +124,11 @@ SAMPLE_T = "# Tables\n\n" + "\n".join(
 EXPECT_T = [("h1", "Tables")] + [x for i in range(N_TABLES) for x in
                                  (("h2", f"Part {i}"), ("p", f"Text {i} before"), ("table", "File"))] + [("p", "The end.")]
 LINKS_T = ["docs"] * N_TABLES
+
+
+# Items that must be in one Doc list (numbering goes on: 1, 2, 3, 4), also after a paragraph inside an item
+# (task #1276: the list was split there and step four was numbered 1).
+ONE_LIST = ["step one", "step two", "step three", "sub a", "sub c", "step four"]
 
 
 EQ = "<equation>"  # the import makes "$x ... y=$" an equation unless prevented
@@ -205,6 +222,16 @@ def compare_sections(doc: dict, want: list[tuple[str, str]], label: str) -> int:
     return 0
 
 
+def compare_one_list(doc: dict, texts: list[str], label: str) -> int:
+    ids = {gdoc.gdoc_sync._para_text(p).strip(): p["bullet"]["listId"]
+           for _, p in gdoc.gdoc_sync._body_paras(doc) if "bullet" in p}
+    got = {ids.get(t) for t in texts}
+    if len(got) != 1 or None in got:
+        print(f"  [{label}] ONE LIST: items {texts} are in lists {[ids.get(t) for t in texts]}")
+        return 1
+    return 0
+
+
 def compare_links(doc: dict, want: list[str], label: str) -> int:
     got = links(doc)
     if got != want:
@@ -253,11 +280,11 @@ def main() -> int:
     try:
         get = lambda: gdoc._docs_api("GET", f"https://docs.googleapis.com/v1/documents/{doc}", None)  # noqa: E731
         n_a = compare(blocks(get()), EXPECT_A, "new Doc") + compare_links(get(), LINKS_A, "new Doc")
-        n_a += compare_sections(get(), SECTIONS_A, "new Doc")
+        n_a += compare_sections(get(), SECTIONS_A, "new Doc") + compare_one_list(get(), ONE_LIST, "new Doc")
         edits = gdoc._update_in_place(doc, title, page(SAMPLE_B, title), gdoc.list_kinds(SAMPLE_B))
         label = f"in-place update, {edits} edits"
         n_b = compare(blocks(get()), EXPECT_B, label) + compare_links(get(), LINKS_B, label)
-        n_b += compare_sections(get(), SECTIONS_B, label)
+        n_b += compare_sections(get(), SECTIONS_B, label) + compare_one_list(get(), ONE_LIST, label)
         # The same version again changes nothing: unchanged text (and comments on it) is not touched.
         again = gdoc._update_in_place(doc, title, page(SAMPLE_B, title), gdoc.list_kinds(SAMPLE_B))
         if again:

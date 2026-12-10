@@ -13,7 +13,7 @@ from unittest import mock
 
 from PIL import Image
 
-from harness import gdoc
+from harness import gdoc, gdoc_sync
 
 DOC = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"
 
@@ -655,3 +655,78 @@ class SyncBulletTests(unittest.TestCase):
         self.assertIn("indent at 3", self.gs.differences(tgt, src)[0])
         self.assertEqual(self.gs.list_plan(src, src), [])
         self.assertEqual(self.gs.differences(src, src), [])
+
+
+def shifted(doc: dict, after: int, by: int) -> dict:
+    # The paragraphs after paragraph number `after` move by `by` indices, as a table between them would make them.
+    for el in doc["body"]["content"][after + 1:]:
+        el["startIndex"] += by
+        el["endIndex"] += by
+    return doc
+
+
+class NestedListTests(unittest.TestCase):
+    """Task #1276: numbered items with nested bullet lists, and text of an item after its nested list. One
+    createParagraphBullets per run of items split the list at such text: the numbering restarted at 1."""
+
+    MD = "1. Step one\n   - sub a\n   - sub b\n2. Step two\n   - sub c\n     - deeper\n"
+
+    def test_list_kinds_of_bullets_nested_in_numbered_items(self):
+        self.assertEqual(gdoc.list_kinds(self.MD),
+                         [(0, 0, True), (0, 1, True), (0, 1, True), (0, 0, True), (0, 1, True), (0, 2, True)])
+        md = "- top\n  1. num\n     - deep a\n     - deep b\n  2. num two\n- top two\n\npara\n\n1. new list\n"
+        self.assertEqual(gdoc.list_kinds(md), [(0, 0, False), (0, 1, False), (0, 2, False), (0, 2, False),
+                                               (0, 1, False), (0, 0, False), (1, 0, True)])
+
+    def test_text_inside_an_item_does_not_split_its_list(self):
+        doc = list_doc(("Step one", ("n", 0), 36, 18), ("sub a", ("n", 1), 72, 54), ("text of step one", None, 36, 36),
+                       ("sub b", ("n", 1), 72, 54), ("Step two", ("n", 0), 36, 18))
+        got = gdoc_sync._list_items(doc, gdoc_sync._body_paras(doc))
+        self.assertEqual(got, {0: (0, 0, True), 1: (0, 1, True), 3: (0, 1, True), 4: (0, 0, True)})
+
+    def test_new_list_after_text_is_a_new_group(self):
+        # Drive's import: the parent list "n", each nested run a list of its own ("x", "y"). "y" after the text is
+        # a group of its own, so the Doc's lists differ from one list and the list pass rebuilds them.
+        doc = list_doc(("Step one", ("n", 0), 36, 18), ("sub a", ("x", 1), 72, 54), ("text", None, 36, 36),
+                       ("sub b", ("y", 1), 72, 54), ("Step two", ("n", 0), 36, 18), ("end", None, 0, 0),
+                       ("other list", ("b", 0), 36, 18))
+        doc["lists"] |= {"x": doc["lists"]["b"], "y": doc["lists"]["b"]}
+        got = gdoc_sync._list_items(doc, gdoc_sync._body_paras(doc))
+        self.assertEqual([got[i][0] for i in (0, 1, 3, 4, 6)], [0, 0, 1, 0, 2])
+
+    def test_rebuild_makes_one_list_over_text_inside_an_item(self):
+        doc = list_doc(("Step one", ("n", 0), 36, 18), ("sub a", ("n", 1), 72, 54), ("text", None, 36, 36),
+                       ("sub b", ("n", 1), 72, 54), ("Step two", ("n", 0), 36, 18), ("end", None, 0, 0))
+        paras = gdoc_sync._body_paras(doc)
+        want = {0: (0, 0, True), 1: (0, 1, True), 3: (0, 1, True), 4: (0, 0, True)}
+        reqs = gdoc_sync._rebuild(paras, want, gdoc_sync._body_end(doc))
+        creates = [r["createParagraphBullets"] for r in reqs if "createParagraphBullets" in r]
+        self.assertEqual(creates, [{"range": {"startIndex": 1, "endIndex": 36 + 2},
+                                    "bulletPreset": "NUMBERED_DECIMAL_ALPHA_ROMAN"}])
+        text = {"startIndex": 16, "endIndex": 21}
+        after = reqs[reqs.index({"createParagraphBullets": creates[0]}) + 1:]
+        self.assertEqual(after, [{"deleteParagraphBullets": {"range": text}},
+                                 {"updateParagraphStyle": {"range": text,
+                                                           "paragraphStyle": {"indentFirstLine": pt(36),
+                                                                              "indentStart": pt(36)},
+                                                           "fields": "indentFirstLine,indentStart"}}])
+        tabs = [r["insertText"] for r in reqs if "insertText" in r]
+        self.assertEqual(tabs, [{"location": {"index": 21}, "text": "\t"}, {"location": {"index": 10}, "text": "\t"}])
+
+    def test_split_list_in_the_doc_is_rebuilt_as_one(self):
+        # A Doc published before the fix: the list restarts after the text (a second list "m").
+        src = list_doc(("Step one", ("n", 0), 36, 18), ("sub a", ("n", 1), 72, 54), ("text", None, 36, 36),
+                       ("sub b", ("n", 1), 72, 54), ("Step two", ("n", 0), 36, 18))
+        tgt = list_doc(("Step one", ("n", 0), 36, 18), ("sub a", ("n", 1), 72, 54), ("text", None, 36, 36),
+                       ("sub b", ("m", 1), 72, 54), ("Step two", ("m", 0), 36, 18))
+        tgt["lists"]["m"] = tgt["lists"]["n"]
+        reqs = gdoc_sync.list_plan(tgt, src)
+        self.assertEqual(sum("createParagraphBullets" in r for r in reqs), 1)
+        self.assertEqual(gdoc_sync.list_plan(src, src), [])
+
+    def test_table_between_items_keeps_two_lists(self):
+        doc = shifted(list_doc(("Step one", ("n", 0), 36, 18), ("Step two", ("n", 0), 36, 18), ("end", None, 0, 0)),
+                      0, 5)
+        paras = gdoc_sync._body_paras(doc)
+        reqs = gdoc_sync._rebuild(paras, {0: (0, 0, True), 1: (0, 0, True)}, gdoc_sync._body_end(doc))
+        self.assertEqual(sum("createParagraphBullets" in r for r in reqs), 2)
