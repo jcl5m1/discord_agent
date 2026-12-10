@@ -8,9 +8,12 @@ DATA_DIR = BASE_DIR / "data"
 
 
 def _load_dotenv() -> None:
-    """Minimal .env loader (key=value lines); real environment wins."""
+    """Minimal .env loader (key=value lines); real environment wins.
+
+    HARNESS_NO_DOTENV=1 skips it: the tests set it (tests/__init__.py), so they use the code
+    defaults and not the settings of the live host (#1274)."""
     env_file = BASE_DIR / ".env"
-    if not env_file.exists():
+    if os.environ.get("HARNESS_NO_DOTENV") or not env_file.exists():
         return
     for line in env_file.read_text().splitlines():
         line = line.strip()
