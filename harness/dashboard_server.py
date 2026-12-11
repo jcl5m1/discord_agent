@@ -10,17 +10,27 @@ and makes changes with `bin/wl`, so it runs without the bot.
 work items from the worklog events; agents from the idle checker's samples in data/idle/; subagents
 from the worklog events and the Claude task output files (their times only).
 
+Access (#1422, audit S2): each request must name the token as the first path part, compared in
+constant time. A wrong or missing token gets 404 with no data, on every route (page, state, events,
+file, history and the POST routes). "/" does not give the token: it goes to the token page only when
+the caller shows the token (old link form /?token=...) or the dashboard cookie, which a page under the
+token path sets. The access log does not write the token. `python -m harness.dashboard_server --link`
+prints the link.
+
 It also serves the read-only topic feed (harness/feed.py, GET /api/feed with a key from
 `wl feed-key add`) on its own port, FEED_HOST:FEED_PORT (default 127.0.0.1:8092), and at
-/api/feed on the dashboard port. The feed port serves nothing else, so it can be published
-(Tailscale Funnel) without the dashboard.
+/api/feed on the dashboard port (the feed key is the access check there). The feed port serves
+nothing else. Publish it only on the tailnet (Tailscale Serve), not with Tailscale Funnel (audit S1).
 
     python -m harness.dashboard_server
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import hashlib
+import hmac
 import logging
 import json
 import re
@@ -37,6 +47,7 @@ from pathlib import Path
 from aiohttp import web
 
 from . import config, dashboard_history, feed as feed_mod, idlemon
+from .access_log import RedactingAccessLogger
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
 
@@ -381,26 +392,71 @@ def make_feed_app() -> web.Application:
     return app
 
 
-def make_app(token: str) -> web.Application:
-    async def to_current(request):
-        # "/" and a link with an old token (from before a restart) go to the current page.
-        raise web.HTTPFound(f"/{token}/")
+COOKIE = "worklog_dashboard"
+COOKIE_MAX_AGE = 400 * 86400  # the longest age browsers keep
 
-    app = web.Application(middlewares=[_json_errors])
-    app.router.add_get("/", to_current)
+
+def cookie_value(token: str) -> str:
+    """The dashboard cookie: derived from the token, not the token itself."""
+    return hmac.new(token.encode(), b"worklog-dashboard-cookie", hashlib.sha256).hexdigest()
+
+
+def _same(given: str, secret: str) -> bool:
+    """Constant-time compare; any text (also non-ASCII) is a safe input."""
+    return hmac.compare_digest(given.encode("utf-8", "surrogateescape"), secret.encode())
+
+
+def _not_found() -> web.Response:
+    return web.Response(status=404, text="Not found", headers=NO_STORE)
+
+
+def make_app(token: str) -> web.Application:
+    """The dashboard: every route is under /<token>/, checked in the middleware for every request."""
+    if not token:
+        raise ValueError("the dashboard needs a token")
+    cookie = cookie_value(token)
+
+    @web.middleware
+    async def check_token(request, handler):
+        path = request.path
+        if path == "/api/feed":  # the feed checks its own key
+            return await handler(request)
+        if path == "/":
+            # The old link form (/?token=...) and a browser that opened the token page before (cookie).
+            if _same(request.query.get("token", ""), token) or _same(request.cookies.get(COOKIE, ""), cookie):
+                raise web.HTTPFound(f"/{token}/", headers=NO_STORE)
+            return _not_found()
+        if not _same(path[1:].split("/", 1)[0], token):
+            return _not_found()
+        response = await handler(request)
+        if isinstance(response, web.StreamResponse) and not response.prepared:
+            response.set_cookie(COOKIE, cookie, max_age=COOKIE_MAX_AGE, path="/", secure=True, httponly=True,
+                                samesite="Lax")
+        return response
+
+    app = web.Application(middlewares=[check_token, _json_errors])
     app.router.add_get("/api/feed", feed)
-    for prefix in (token, "{old}"):
-        if prefix == token:
-            app.router.add_get(f"/{prefix}/", dashboard)
-        else:
-            app.router.add_get(f"/{prefix}/", to_current)
-        app.router.add_get(f"/{prefix}/state", state)
-        app.router.add_get(f"/{prefix}/events", events)
-        app.router.add_get(f"/{prefix}/file", file)
-        app.router.add_get(f"/{prefix}/history", history)
-        for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
-            app.router.add_post(f"/{prefix}/{name}", handler)
+    app.router.add_get(f"/{token}/", dashboard)
+    app.router.add_get(f"/{token}/state", state)
+    app.router.add_get(f"/{token}/events", events)
+    app.router.add_get(f"/{token}/file", file)
+    app.router.add_get(f"/{token}/history", history)
+    for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
+        app.router.add_post(f"/{token}/{name}", handler)
     return app
+
+
+def dashboard_links(token: str) -> list[str]:
+    """The local link and, if Tailscale runs, the tailnet link (Tailscale Serve on the same port)."""
+    links = [f"http://127.0.0.1:{config.DASHBOARD_PORT}/{token}/"]
+    try:
+        out = subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=10).stdout
+        name = json.loads(out)["Self"]["DNSName"].rstrip(".")
+        if name:
+            links.append(f"https://{name}:{config.DASHBOARD_PORT}/{token}/")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        pass
+    return links
 
 
 async def serve() -> None:
@@ -408,7 +464,7 @@ async def serve() -> None:
     if config.FEED_PORT:
         sites.append((make_feed_app(), config.FEED_HOST, config.FEED_PORT))
     for app, host, port in sites:
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, access_log_class=RedactingAccessLogger)
         await runner.setup()
         await web.TCPSite(runner, host, port).start()
         print(f"serving on http://{host}:{port}", flush=True)
@@ -416,6 +472,11 @@ async def serve() -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Worklog dashboard server")
+    parser.add_argument("--link", action="store_true", help="print the dashboard link (it holds the secret token) and stop")
+    if parser.parse_args().link:
+        print("\n".join(dashboard_links(load_token())))
+        return
     asyncio.run(serve())
 
 

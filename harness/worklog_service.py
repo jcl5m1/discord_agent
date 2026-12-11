@@ -42,6 +42,7 @@ import discord
 from aiohttp import web
 
 from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
+from .access_log import RedactingAccessLogger
 from .worklog import (CANON, CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
                       Worklog, decode, encode, fmt_time, harness_release, no_progress, prio_name, run_command,
                       split_event, topic_keys, topic_matches)
@@ -1292,7 +1293,7 @@ class WorklogService:
         app.router.add_post("/area", self._dashboard_topic)  # the old endpoint
         app.router.add_post("/add", self._dashboard_add)
         app.router.add_post("/wl", self._handle)
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, access_log_class=RedactingAccessLogger)  # no ?token= in bot.log (#1422)
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", config.WORKLOG_PORT).start()
         log.info("worklog API on %s", self.url)

@@ -44,6 +44,26 @@ class SenderTests(unittest.TestCase):
             self.assertEqual(dashboard_server.sender(request(headers)), "human:dashboard")
 
 
+class AccessLogTests(unittest.TestCase):
+    def test_redact(self):
+        from harness.access_log import redact
+        token = "A" * 16 + "b-_" * 6
+        self.assertEqual(redact(f"/{token}/state"), "/<redacted>/state")
+        self.assertEqual(redact(f"/?token={token}"), "/")
+        self.assertEqual(redact("/api/feed"), "/api/feed")
+
+    def test_logger_writes_no_token(self):
+        from harness.access_log import RedactingAccessLogger
+        token = "Zz9_-" * 6
+        logger = mock.Mock()
+        RedactingAccessLogger(logger, "").log(
+            SimpleNamespace(remote="127.0.0.1", method="GET", path=f"/{token}/file", path_qs=f"/{token}/file?x={token}"),
+            SimpleNamespace(status=200), 0.01)
+        text = logger.info.call_args.args[0] % logger.info.call_args.args[1:]
+        self.assertNotIn(token, text)
+        self.assertIn("/<redacted>/file", text)
+
+
 class TokenTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -79,17 +99,66 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.close)
 
     async def test_routes(self):
-        response = await self.client.get("/", allow_redirects=False)
-        self.assertEqual((response.status, response.headers["Location"]), (302, "/tok/"))
-        response = await self.client.get("/old/", allow_redirects=False)
-        self.assertEqual((response.status, response.headers["Location"]), (302, "/tok/"))
         response = await self.client.get("/tok/")
         self.assertEqual(response.status, 200)
         self.assertIn("text/html", response.headers["Content-Type"])
-        for path in ("/tok/state", "/old/state"):
-            response = await self.client.get(path)
-            self.assertEqual(response.status, 200)
-            self.assertIn("tasks", json.loads(await response.text()))
+        response = await self.client.get("/tok/state")
+        self.assertEqual(response.status, 200)
+        self.assertIn("tasks", json.loads(await response.text()))
+
+    async def test_wrong_or_missing_token_gets_no_data(self):
+        """#1422 (audit S2): no route answers without the token; "/" does not give it."""
+        response = await self.client.get("/", allow_redirects=False)
+        self.assertEqual(response.status, 404)
+        self.assertNotIn("Location", response.headers)
+        self.assertNotIn("tok", await response.text())
+        gets = ("/", "/old/", "/old/state", "/old/events", "/old/file?path=/etc/passwd", "/old/history",
+                "/toke/state", "/to/state", "/tokx/state", "/TOK/state", "/state", "/events", "/x/tok/state",
+                "/%74ok/state/../../x/state", "/\u00e9/state", "/?token=wrong", "/?token=")
+        for path in gets:
+            response = await self.client.get(path, allow_redirects=False)
+            self.assertEqual(response.status, 404, path)
+            self.assertEqual(await response.text(), "Not found", path)
+            self.assertNotIn("Set-Cookie", response.headers, path)
+        with mock.patch.object(dashboard_server.subprocess, "run") as run:
+            for name in ("reply", "focus", "drop", "topic", "area", "add"):
+                for prefix in ("old", "toke", "x/tok"):
+                    response = await self.client.post(f"/{prefix}/{name}", json={"title": "x", "topic": "a"})
+                    self.assertEqual(response.status, 404, (prefix, name))
+        run.assert_not_called()
+
+    async def test_old_link_and_cookie_go_to_the_page(self):
+        response = await self.client.get("/?token=tok", allow_redirects=False)
+        self.assertEqual((response.status, response.headers["Location"]), (302, "/tok/"))
+        response = await self.client.get("/tok/state")
+        morsel = response.cookies[dashboard_server.COOKIE]
+        self.assertEqual(morsel.value, dashboard_server.cookie_value("tok"))
+        self.assertNotIn("tok", morsel.value.replace(dashboard_server.cookie_value("tok"), ""))
+        self.assertTrue(morsel["httponly"] and morsel["secure"])
+        self.assertEqual(morsel["samesite"], "Lax")
+        self.client.session.cookie_jar.clear()
+        response = await self.client.get("/", allow_redirects=False,
+                                         headers={"Cookie": f"{dashboard_server.COOKIE}={dashboard_server.cookie_value('tok')}"})
+        self.assertEqual((response.status, response.headers["Location"]), (302, "/tok/"))
+        self.client.session.cookie_jar.clear()
+        response = await self.client.get("/", allow_redirects=False,
+                                         headers={"Cookie": f"{dashboard_server.COOKIE}=wrong"})
+        self.assertEqual(response.status, 404)
+        self.assertNotEqual(dashboard_server.cookie_value("tok"), dashboard_server.cookie_value("other"))
+
+    async def test_feed_route_keeps_its_own_key_check(self):
+        response = await self.client.get("/api/feed")
+        self.assertEqual(response.status, 401)
+
+    def test_compare_is_constant_time(self):
+        with mock.patch.object(dashboard_server.hmac, "compare_digest", wraps=dashboard_server.hmac.compare_digest) as cmp:
+            self.assertTrue(dashboard_server._same("tok", "tok"))
+            self.assertFalse(dashboard_server._same("\udcff", "tok"))
+        self.assertEqual(cmp.call_count, 2)
+
+    def test_empty_token_is_refused(self):
+        with self.assertRaises(ValueError):
+            dashboard_server.make_app("")
 
     async def test_history(self):
         with sqlite3.connect(dashboard_server.WORKLOG_DB) as db:

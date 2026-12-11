@@ -230,7 +230,7 @@ DASHBOARD_TOKEN_FILE: Path = Path(os.path.expanduser(
 DASHBOARD_LEGACY_TOKEN_FILE: Path = DATA_DIR / "files" / "harness-2" / "worklog" / ".preview_token"
 # Read-only topic feed (harness/feed.py) for a trusted outside computer: the dashboard server
 # also listens here and serves only GET /api/feed (Bearer key from `wl feed-key add`). Port 0: off.
-# It is a separate port so that it can be published (Tailscale Funnel) without the dashboard.
+# It is a separate port so that it can be published without the dashboard (tailnet only: no Funnel, #1422).
 FEED_HOST: str = os.environ.get("FEED_HOST", "127.0.0.1")
 FEED_PORT: int = int(os.environ.get("FEED_PORT", "8092"))
 # Hashes of the feed keys (never the keys).

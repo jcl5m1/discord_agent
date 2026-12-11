@@ -442,9 +442,14 @@ The same sync installs `worklog-dashboard-preview.service`. It runs
 `python -m harness.dashboard_server`, the worklog dashboard without the bot: it reads
 `data/worklog.db` and makes changes with `bin/wl`, so it also works while the harness
 is down. It listens on `127.0.0.1:8100` (`DASHBOARD_HOST`, `DASHBOARD_PORT`) and
-restarts always. Open `http://127.0.0.1:8100/`; it sends you to the page under the
-secret token in `data/dashboard_token`. The token stays the same across restarts (on first
-start it is copied from the old preview server's `.preview_token`, so old links work).
+restarts always. The page is under the secret token in `data/dashboard_token`:
+`.venv/bin/python -m harness.dashboard_server --link` prints the local and tailnet links.
+Each request must start with the token (constant-time check); a wrong or missing token gets
+404 with no data on every route, also the POST routes (#1422, audit S2). `/` does not give
+the token: it goes to the page only with the old link form `/?token=...` or the dashboard
+cookie (a page under the token path sets it, HttpOnly). The access log writes no token or
+query string. The token stays the same across restarts (on first start it is copied from the
+old preview server's `.preview_token`, so old links work).
 To open it from other devices, map the port with Tailscale Serve
 (`tailscale serve --bg --https=8100 http://127.0.0.1:8100`). Tailscale Serve adds the
 `Tailscale-User-Login` header; replies, drops, notes and new work items are sent as that
@@ -473,10 +478,11 @@ It cannot write, and it cannot read other topics, messages, notes, leases or fil
   (`?days=N`, at most 90). Each response has an `ETag`; send it back in `If-None-Match`
   and an unchanged feed costs a 304. A missing, wrong or revoked key gets 401;
   `?topic=` of another topic gets 403.
-- To reach it from the internet, publish the feed port with Tailscale Funnel (a person
-  runs this once): `tailscale funnel --bg --https=8443 http://127.0.0.1:8092`. The URL is
-  then `https://<machine>.<tailnet>.ts.net:8443/api/feed`. Set `FEED_PUBLIC_URL` to that
-  base (without `/api/feed`) and `wl feed-key add` prints the full curl line.
+- Do not publish the feed port with Tailscale Funnel (audit S1, #1422: Funnel is off on
+  28palomas). For a computer on the tailnet: `tailscale serve --bg --https=8443 http://127.0.0.1:8092`;
+  the URL is then `https://<machine>.<tailnet>.ts.net:8443/api/feed`. A computer outside the
+  tailnet needs a path behind Cloudflare Access. Set `FEED_PUBLIC_URL` to that base (without
+  `/api/feed`) and `wl feed-key add` prints the full curl line.
 - On the outside computer: `curl -H "Authorization: Bearer $FEED_KEY" <url>/api/feed`, or
   copy `tools/feed_client.py` (stdlib only) and run it from cron:
   `FEED_URL=<url>/api/feed FEED_KEY=wlf_... python3 feed_client.py --html /var/www/html/worklog.html`.
