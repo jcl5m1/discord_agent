@@ -97,6 +97,73 @@ LEASE_CHECK_LOST = 4  # `wl lease-check --as W` exit code: W does not hold the l
 # this time on; older events replay with the old rule, so the history does not change.
 RELEASE_DONE_FROM = 1797508800.0  # 2026-12-09 16:00 UTC
 
+# The worklog canon (#1340): fixes to the event history, the same on every machine. Item numbers count the "add"
+# events in id order, so a bot that lost an event, or had one more, gave other numbers to all later items. In
+# 12-07..12-11 28palomas-rtx3090 lacked 3 add events (it re-posted them) and acerhelios300 lacked 1; their agents
+# used their own numbers. The canon makes every machine count like 28palomas-rtx3090:
+# - "skip": ids of events that are not applied (the 3 add events that 28palomas-rtx3090 never had, and 2 releases
+#   by another machine of 28palomas-rtx3090 claims that 28palomas-rtx3090 never had: they would reopen done items);
+# - "renumber": per bot ("via"), item number ranges [first, last, delta]: an item number in an event from that bot
+#   becomes number + delta. It applies only to events posted with an older canon ("canon" field < version):
+#   bots with this code put "canon": CANON.version in each event they post.
+#   A harness release of another machine's agent's claim (and its "was released" message) is about the item that
+#   agent claimed, so the rules of that agent's machine apply (28palomas-rtx3090: none).
+CANON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "worklog_canon.json")
+
+
+@dataclass(frozen=True)
+class Canon:
+    version: int = 0
+    skip: frozenset = frozenset()
+    renumber: dict = field(default_factory=dict)  # via (bot id) -> [(first, last, delta)]
+    machines: dict = field(default_factory=dict)  # machine name -> via (bot id), for the bots in renumber
+
+    @classmethod
+    def load(cls, path: str = CANON_FILE) -> Canon:
+        try:
+            with open(path) as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            return cls()
+        rules = data.get("renumber", [])
+        return cls(int(data.get("version", 0)), frozenset(int(i) for i in data.get("skip", {})),
+                   {int(r["via"]): [tuple(int(x) for x in span) for span in r["ranges"]] for r in rules},
+                   {str(r["machine"]): int(r["via"]) for r in rules if r.get("machine")})
+
+    def num(self, via, n: int) -> int:
+        for first, last, delta in self.renumber.get(via, ()):
+            if first <= n <= last:
+                return n + delta
+        return n
+
+    def fix(self, ev: dict) -> dict:
+        """The event with its item numbers in the canon numbering."""
+        if _int(ev.get("canon")) >= self.version:
+            return ev
+        via = _int(ev.get("via"))
+        by = str(ev.get("by", ""))
+        if by.startswith("harness@"):
+            subject = ""
+            if ev.get("op") == "release":
+                m = re.match(r"no check-in from (\S+)", str(ev.get("text", "")))
+                subject = str(ev.get("owner") or (m.group(1) if m else ""))
+            elif ev.get("op") == "send" and "was released" in str(ev.get("text", "")):
+                subject = str(ev.get("to", ""))
+            machine = subject.split("/")[0].partition("@")[2]
+            if machine and machine != by.partition("@")[2]:
+                via = self.machines.get(machine, 0)
+        if via not in self.renumber:
+            return ev
+        out = dict(ev)
+        if _int(ev.get("task")):
+            out["task"] = self.num(via, _int(ev["task"]))
+        if ev.get("after"):
+            out["after"] = [self.num(via, n) for n in _nums(ev["after"])]
+        return out
+
+
+CANON = Canon.load()
+
 
 def harness_release(machine: str, task, text: str) -> dict:
     """A release event that a harness duty posts. It names the claim it releases (owner and status as this bot sees
@@ -286,7 +353,8 @@ class Message:
 class Worklog:
     """State rebuilt by applying events in id order; nothing else changes it."""
 
-    def __init__(self) -> None:
+    def __init__(self, canon: Canon | None = None) -> None:
+        self.canon = CANON if canon is None else canon
         self.workers: dict[str, Worker] = {}
         self.tasks: dict[int, Task] = {}
         self.leases: dict[str, Lease] = {}
@@ -313,6 +381,9 @@ class Worklog:
         """Apply one event; returns (accepted, outcome text) and records it."""
         t = event_time(event_id)
         self.last_id = max(self.last_id, event_id)
+        if event_id in self.canon.skip:
+            return self._done(event_id, False, "left out by the worklog canon (#1340)")
+        ev = self.canon.fix(ev)
         by = str(ev.get("by", ""))
         op = ev.get("op")
         if op not in OPS or not by:

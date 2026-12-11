@@ -859,3 +859,51 @@ class AgentStallRuleTests(unittest.TestCase):
         self.assertEqual(no_progress(t, T0 + 1200), (100, ""))
         self.log.wl(1300, "other@m", 'note 1 "a note from another agent"')
         self.assertEqual(no_progress(t, T0 + 1400), (300, ""))
+
+
+class CanonTests(unittest.TestCase):
+    """#1340: the canon makes every machine number work items the same (skipped events, renumbered bots)."""
+
+    def setUp(self):
+        from harness.worklog import Canon
+        # Bot 7 lacked no event; it had add 2 (skipped here), so its items 3.. are this numbering + 1.
+        self.canon = Canon(version=1, skip=frozenset({sid(T0 + 2)}),
+                           renumber={7: [(2, 2, 1), (3, 1000000, -1)]}, machines={"m7": 7})
+
+    def replay(self, events):
+        s = Worklog(canon=self.canon)
+        for i, ev in sorted(events.items()):
+            s.apply(i, ev)
+        return s
+
+    def test_skip_and_renumber(self):
+        adds = {sid(T0 + k): {"op": "add", "by": "a@m1", "title": f"t{k}", "via": 1} for k in (1, 2, 3, 4)}
+        s = self.replay({**adds,
+                         sid(T0 + 10): {"op": "claim", "by": "b@m7", "task": 4, "via": 7},  # its #4 = #3 here
+                         sid(T0 + 11): {"op": "depends", "by": "b@m7", "task": 4, "after": [3], "via": 7},
+                         sid(T0 + 12): {"op": "claim", "by": "c@m7", "task": 2, "via": 7, "canon": 1}})  # new code: as is
+        self.assertEqual({n: t.title for n, t in s.tasks.items()}, {1: "t1", 2: "t3", 3: "t4"})
+        self.assertEqual(s.tasks[3].owner, "b@m7")
+        self.assertEqual(s.tasks[3].after, [2])
+        self.assertEqual(s.tasks[2].owner, "c@m7")
+        self.assertFalse(s.results[sid(T0 + 2)][0])
+
+    def test_harness_release_of_another_machines_claim_keeps_its_number(self):
+        adds = {sid(T0 + k): {"op": "add", "by": "a@m1", "title": f"t{k}", "via": 1} for k in (1, 3, 4)}
+        claims = {sid(T0 + 5): {"op": "claim", "by": "a@m1/sub-3", "task": 3, "via": 1},
+                  sid(T0 + 6): {"op": "claim", "by": "b@m7", "task": 3, "via": 7}}  # its #3 = #2 here
+        rel = {sid(T0 + 20): {"op": "release", "by": "harness@m7", "task": 3, "harness": True, "via": 7,
+                              "text": "no check-in from a@m1/sub-3 for 30 min"},
+               sid(T0 + 21): {"op": "release", "by": "harness@m7", "task": 3, "harness": True, "via": 7,
+                              "text": "no check-in from b@m7 for 30 min"}}
+        s = self.replay({**adds, **claims, **rel})
+        self.assertEqual(s.tasks[3].status, "open")  # m1's claim, released by number 3
+        self.assertEqual(s.tasks[2].status, "open")  # m7's own claim on its #3 = #2
+
+    def test_the_committed_canon_loads(self):
+        from harness.worklog import CANON
+        self.assertGreaterEqual(CANON.version, 1)
+        self.assertEqual(len(CANON.skip), 5)
+        self.assertEqual(CANON.num(1569835509990035546, 1343), 1341)
+        self.assertEqual(CANON.num(1498562825805889536, 1029), 1026)
+        self.assertEqual(CANON.num(1564122420506525766, 1029), 1029)

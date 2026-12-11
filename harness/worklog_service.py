@@ -42,7 +42,7 @@ import discord
 from aiohttp import web
 
 from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
-from .worklog import (CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
+from .worklog import (CANON, CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
                       Worklog, decode, encode, fmt_time, harness_release, no_progress, prio_name, run_command,
                       split_event, topic_keys, topic_matches)
 
@@ -56,6 +56,9 @@ EVENTS_PING = 25  # seconds between keep-alive lines on the dashboard's live-upd
 EVENTS_GATHER = 0.3  # wait this long after a change, so a burst of events sends one notice
 SETTLE = 2.5  # seconds after posting before a change is confirmed
 REMIND_AT = CHECKIN_EVERY - 5 * 60  # remind this long after the last check-in
+# A resync (after a reconnect, a sleep, or a failed DB write) reads again this much of #worklog before the newest
+# event it has, and adds the events it lacks (#1340: a gap after the newest event was never filled).
+RESYNC_WINDOW = 24 * 3600
 SLEEP_GAP = 300  # seconds between two duty-loop turns (60 s apart) that mean the machine slept: resync first
 WAKE_LIMIT = 12  # deliveries that start a turn, per worker per hour
 # A message about a priority-1 work item is never left in the inbox by WAKE_LIMIT (placeframe #1114: the
@@ -138,6 +141,7 @@ class WorklogService:
         self.channel: discord.TextChannel | None = None
         self.ready = asyncio.Event()
         self.live_from = 0  # side effects only for events newer than the startup sync
+        self._refetch = False  # an event could not be stored: the duty loop resyncs (#1340)
         # When this harness process started. A claim or check-in after this time comes from a process that runs
         # now: the restart did not stop it (#849).
         self.started_at = time.time()
@@ -160,6 +164,7 @@ class WorklogService:
         db.executescript("""
             create table if not exists events(id integer primary key, json text not null);
             create table if not exists reads(worker text, msg integer, primary key(worker, msg));
+            create table if not exists meta(key text primary key, value text not null);
             create table if not exists dispatches(
                 task integer primary key, worker text not null, at real not null,
                 attempts integer not null);
@@ -226,11 +231,18 @@ class WorklogService:
         self.channel = await self._find_channel(guild)
         await self.lock(guild)
         self._rebuild()
-        after = self.state.last_id
+        # With a new canon (#1340) read all of #worklog once: add every event this machine lacks. Else read
+        # from RESYNC_WINDOW before the newest event, for gaps a crash or a failed write left.
+        canon_done = self._meta("canon") == str(CANON.version)
+        after = self._window_start() if canon_done else 0
         async for msg in self.channel.history(
             limit=None, after=discord.Object(id=after) if after else None, oldest_first=True
         ):
-            self._store(msg)
+            self._store(msg, commit=False)
+        self._db.commit()
+        if not canon_done:
+            self._set_meta("canon", str(CANON.version))
+            log.info("worklog: read all of #%s for canon %d", self.channel.name, CANON.version)
         self._rebuild()
         self.live_from = self.state.last_id
         self.ready.set()
@@ -287,26 +299,74 @@ class WorklogService:
             log.warning("left #%s visible: couldn't set its permissions (the bot needs "
                         "Manage Roles): %s", channel.name, e)
 
+    def _meta(self, key: str) -> str | None:
+        row = self._db.execute("select value from meta where key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def _set_meta(self, key: str, value: str) -> None:
+        self._db.execute("insert or replace into meta values(?, ?)", (key, value))
+        self._db.commit()
+
+    def _window_start(self) -> int:
+        """The id to read #worklog after in a resync: RESYNC_WINDOW before the newest event (0: all)."""
+        if not self.state.last_id:
+            return 0
+        return max(0, self.state.last_id - (int(RESYNC_WINDOW * 1000) << 22))
+
     async def resync(self) -> None:
-        """Pick up events posted while this bot was disconnected. While it runs, the view is stale: the harness
-        releases nothing (#1115: a bot that woke from sleep released 16 claims from a 30-hour-old view)."""
+        """Pick up events posted while this bot was disconnected, and events it missed before its newest one
+        (#1340: a failed DB write or a lost gateway event left a gap that a read "after the newest event" never
+        filled). It reads RESYNC_WINDOW back and adds each event it lacks, by message id. While it runs, the view
+        is stale: the harness releases nothing (#1115: a bot that woke from sleep released 16 claims from a
+        30-hour-old view)."""
         if not self.ready.is_set() or self.channel is None:
             return
         self.syncing = True
+        self._refetch = False
+        late = False  # events older than the newest one were added: replay once
         try:
+            newest = self.state.last_id
             async for msg in self.channel.history(
-                limit=None, after=discord.Object(id=self.state.last_id), oldest_first=True
+                limit=None, after=discord.Object(id=self._window_start()), oldest_first=True
             ):
+                if msg.id in self.state.results:
+                    continue
+                if msg.id < newest:
+                    try:
+                        late = self._store(msg) is not None or late
+                    except sqlite3.Error as e:
+                        self._write_failed(msg, e)
+                    continue
+                if late:
+                    await self._replay_late()
+                    late = False
                 await self.ingest(msg)
+            if late:
+                await self._replay_late()
         finally:
             self.syncing = False
+
+    async def _replay_late(self) -> None:
+        """Replay all events after late ones were stored; deliver the messages the replay made."""
+        before = {m.id for m in self.state.messages}
+        n = len(self.state.results)
+        self._rebuild()
+        log.warning("worklog: resync added %d missed event(s)", max(0, len(self.state.results) - n))
+        new = [m for m in self.state.messages if m.id > self.live_from and m.id not in before]
+        if new:
+            await self._side_effects({}, new)
+
+    def _write_failed(self, msg, e: Exception) -> None:
+        """The event could not be stored (#1340: disk full). It stays unseen: the next resync reads it again."""
+        log.error("worklog: could not store event %s (%s); it is read again at the next resync", msg.id, e)
+        self._refetch = True
 
     def view_stale(self, now: float | None = None) -> bool:
         """This bot's worklog view may miss events: a resync runs, or the machine slept (the duty loop saw a time jump)
         and the resync after it has not finished. Duties that release claims wait then."""
         return bool(getattr(self, "syncing", False))
 
-    def _store(self, msg: discord.Message) -> dict | None:
+    def _store(self, msg: discord.Message, commit: bool = True) -> dict | None:
         if not msg.author.bot:
             return None
         ev = decode(msg.content)
@@ -314,7 +374,8 @@ class WorklogService:
             return None
         ev.setdefault("via", msg.author.id)  # which bot posted it
         self._db.execute("insert or ignore into events values(?, ?)", (msg.id, json.dumps(ev)))
-        self._db.commit()
+        if commit:
+            self._db.commit()
         return ev
 
     # ------------------------------------------------------------- events
@@ -322,7 +383,11 @@ class WorklogService:
         """A message in #worklog, from the gateway or our own post."""
         if not self.ready.is_set() or msg.id in self.state.results:
             return
-        ev = self._store(msg)
+        try:
+            ev = self._store(msg)
+        except sqlite3.Error as e:
+            self._write_failed(msg, e)
+            return
         if ev is None:
             return
         if msg.id < self.state.last_id:  # arrived out of order: replay everything
@@ -374,6 +439,8 @@ class WorklogService:
     async def post(self, ev: dict, settle: float = SETTLE) -> tuple[bool, str]:
         """Post an event, wait for it to settle, and report its outcome."""
         assert self.channel is not None
+        if CANON.version:  # the canon rules (renumbering) do not apply to this event (#1340)
+            ev = dict(ev, canon=CANON.version)
         sent = []
         try:
             async with self._post_lock:  # a long event's parts go out together, in order
@@ -387,6 +454,11 @@ class WorklogService:
             await self.ingest(msg)
         await asyncio.sleep(settle)
         msg, last, line = sent[-1]
+        if msg.id not in self.state.results and self._refetch:
+            # Posted, but this bot could not store it: it applies at the next resync. Not "refused": a retry
+            # would add it twice (#1340: 3 work items were added twice so).
+            return False, ("posted, but this bot could not save it (DB write failed); it applies at the next "
+                           "resync. Do not post it again.")
         ok, text = self.state.results.get(msg.id, (False, "not applied"))
         if not ok:
             try:  # so the #worklog line doesn't read as if it happened
@@ -563,6 +635,8 @@ class WorklogService:
                 # duty acts on the old view (#1115).
                 log.warning("worklog: duty loop was away %.0f s: resync before duties",
                             max(gap, wall - getattr(self, "_duty_wall", wall)))
+                await self.resync()
+            elif self._refetch:  # an event could not be stored: read it again
                 await self.resync()
             self._duty_wall = wall
             try:

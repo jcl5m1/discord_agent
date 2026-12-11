@@ -1,0 +1,84 @@
+{
+  "about": "Worklog canon (#1340): every machine numbers work items like 28palomas-rtx3090. See Canon in harness/worklog.py.",
+  "version": 1,
+  "skip": {
+    "1579649036896440363": "add 12-07 16:01, lost on 28palomas-rtx3090 (disk full); re-posted as 1579660481566875789 (#704)",
+    "1579649038540607651": "add 12-07 16:01, lost on 28palomas-rtx3090 (disk full); re-posted as 1579660517348220932 (#705)",
+    "1579649270267650202": "add 12-07 16:02, lost on 28palomas-rtx3090 (disk full); re-posted as 1579649624556175474 (#697)",
+    "1580054910244757545": "release of #1029 by harness@gx10-645d 12-08 18:54 (a 28palomas-rtx3090 agent's claim); 28palomas-rtx3090 never had it (session invalidated); it would reopen the item",
+    "1580054932755718166": "release of #1038 by harness@gx10-645d 12-08 18:54, as above"
+  },
+  "renumber": [
+    {
+      "via": 1569835509990035546,
+      "machine": "acerhelios300",
+      "why": "had the 3 skipped add events; lost add 1579958730533904405 (#939, 12-08 20:32 UTC DNS failure)",
+      "ranges": [
+        [
+          697,
+          698,
+          7
+        ],
+        [
+          699,
+          699,
+          -2
+        ],
+        [
+          700,
+          941,
+          -3
+        ],
+        [
+          942,
+          1000000,
+          -2
+        ]
+      ]
+    },
+    {
+      "via": 1498562825805889536,
+      "machine": "gx10-645d",
+      "why": "had the 3 skipped add events",
+      "ranges": [
+        [
+          697,
+          698,
+          7
+        ],
+        [
+          699,
+          699,
+          -2
+        ],
+        [
+          700,
+          1000000,
+          -3
+        ]
+      ]
+    },
+    {
+      "via": 1570507886449393785,
+      "machine": "arcade-rtx5070",
+      "why": "had the 3 skipped add events",
+      "ranges": [
+        [
+          697,
+          698,
+          7
+        ],
+        [
+          699,
+          699,
+          -2
+        ],
+        [
+          700,
+          1000000,
+          -3
+        ]
+      ]
+    }
+  ]
+}

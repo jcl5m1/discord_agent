@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,7 @@ from aiohttp import ClientSession
 
 from harness import config
 from harness import worklog_service as svc
-from harness.worklog import LEASE_YIELD_GRACE, TEXT_MAX, encode, split_event, summary
+from harness.worklog import LEASE_YIELD_GRACE, TEXT_MAX, decode, encode, split_event, summary
 
 EPOCH_MS = 1420070400000
 ROOT = Path(__file__).resolve().parent.parent
@@ -1332,3 +1333,43 @@ class UrgentWakeTests(unittest.TestCase):
         self.assertTrue(self.s._may_wake("a@m", urgent=self.s.urgent_task(1)))
         self.assertFalse(self.s.urgent_task(None))
         self.assertFalse(self.s.urgent_task(99))
+
+
+class GapTests(TwoBotBase):
+    """#1340: a bot that lost an event (gateway gap, failed DB write) gets it at the next resync."""
+
+    async def test_resync_fills_a_gap_before_the_newest_event(self):
+        self.channel.subs = [(self.a, 0.05)]  # b does not hear the next event
+        await self.a.run(["add", "Lost on b"], "alice@m1")
+        self.channel.subs = [(self.a, 0.05), (self.b, 0.15)]
+        await self.a.run(["add", "Seen by b"], "alice@m1")
+        await asyncio.sleep(0.4)
+        self.assertEqual([t.title for t in self.b.state.tasks.values()], ["Seen by b"])
+        await self.b.resync()
+        self.assertEqual({n: t.title for n, t in self.b.state.tasks.items()},
+                         {n: t.title for n, t in self.a.state.tasks.items()})
+        self.assertEqual(self.b.state.tasks[1].title, "Lost on b")
+
+    async def test_a_failed_write_is_read_again(self):
+        real = self.b._store
+        calls = []
+
+        def failing(msg, commit=True):
+            if not calls:
+                calls.append(msg.id)
+                raise sqlite3.OperationalError("database or disk is full")
+            return real(msg, commit)
+
+        with mock.patch.object(self.b, "_store", failing):
+            await self.a.run(["add", "Written late"], "alice@m1")
+            await asyncio.sleep(0.4)
+            self.assertNotIn(calls[0], self.b.state.results)  # not marked as seen
+            self.assertTrue(self.b._refetch)
+            await self.b.resync()
+        self.assertFalse(self.b._refetch)
+        self.assertEqual(self.b.state.tasks[1].title, "Written late")
+
+    async def test_posted_events_carry_the_canon_version(self):
+        await self.a.run(["add", "New"], "alice@m1")
+        ev = decode(self.channel.msgs[-1].content)
+        self.assertEqual(ev["canon"], svc.CANON.version)
