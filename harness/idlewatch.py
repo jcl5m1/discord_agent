@@ -322,7 +322,7 @@ def analyze(samples: list[dict], now: float | None = None) -> dict:
         for c in s["claims"]:
             if c["lapsed"] or (c["hb"] and c["age"] >= HEARTBEAT_STALE):
                 stale[(c["n"], c["o"])] += 1
-            if c.get("parent") in ("idle", "dormant", "stopped", "limit"):
+            if c.get("parent") in ("idle", "dormant", "stopped", "limit", "login"):
                 orphan[(c["n"], c["o"])] += 1
     current = {(c["n"], c["o"]): c for c in last["claims"]}
     for (num, owner), m in sorted(stale.items()):
@@ -335,7 +335,7 @@ def analyze(samples: list[dict], now: float | None = None) -> dict:
                          "suggest": f'wl send {owner.split("/")[0]} "Check in on #{num} or release it"'})
     for (num, owner), m in sorted(orphan.items()):
         c = current.get((num, owner))
-        if m < SUB_ORPHAN_MIN or c is None or c.get("parent") not in ("idle", "dormant", "stopped", "limit"):
+        if m < SUB_ORPHAN_MIN or c is None or c.get("parent") not in ("idle", "dormant", "stopped", "limit", "login"):
             continue
         parent = owner.split("/")[0]
         findings.append({"kind": "sub-claim", "key": f"sub:{num}", "task": num, "owner": owner,

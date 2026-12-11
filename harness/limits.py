@@ -12,6 +12,12 @@ unknown, it ends RETRY_UNKNOWN seconds after the failure.
 Other providers (kimi) have their own gate per provider (hit_provider). A turn that
 such a limit cut off is recorded with its provider and resumes after that provider's
 reset (due).
+
+An expired provider sign-in is not a limit (#1371): no reset ends it, a person must sign in
+again. hit_auth records it per provider, and signed_out() tells that the provider's turns
+fail now. A successful turn or a /login clears it (clear_auth). It also ends AUTH_RETRY
+after the last failure, so that one turn tries the provider again (a sign-in in a terminal
+on the machine does not tell the harness).
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ PATH = config.DATA_DIR / "usage_limit.json"
 RESUME_AFTER = 60  # seconds after the reset
 RETRY_UNKNOWN = 30 * 60  # wait this long when the reset time is unknown
 PREVIEW = 600
+AUTH_RETRY = 2 * 3600  # an expired sign-in stops dispatches this long; then one turn tries again
 
 _EPOCH = re.compile(r"limit reached\s*\|\s*(\d{10})", re.IGNORECASE)
 _CLOCK = re.compile(r"resets\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)\b", re.IGNORECASE)
@@ -54,6 +61,48 @@ def reset_from_text(text: str, now: float | None = None) -> float | None:
 
 def is_limit_text(text: str) -> bool:
     return bool(_LIMIT_TEXT.search(text or ""))
+
+
+# An error that says the provider CLI is not signed in: each turn fails until a person signs in again.
+# 12-11 arcade-rtx5070 (#1371): "Failed to authenticate: this login reached its time limit and cannot be
+# renewed. Run `claude auth login` to sign in again, ..."
+_AUTH_TEXT = re.compile(r"failed to authenticate|claude auth login|not logged in|please run /login"
+                        r"|invalid api key|oauth token (?:has )?expired|authentication_error"
+                        r"|login (?:has )?expired|cannot be renewed", re.IGNORECASE)
+
+
+def is_auth_text(text: str) -> bool:
+    return bool(_AUTH_TEXT.search(text or ""))
+
+
+def hit_auth(provider: str, text: str, now: float | None = None) -> bool:
+    """Record that the provider's sign-in failed. True if this is a new failure (it was signed in)."""
+    now = now or time.time()
+    data = _load()
+    auth = data.setdefault("auth", {})
+    old = auth.get(provider) or {}
+    new = not old or now - old.get("at", 0) >= AUTH_RETRY
+    auth[provider] = {"since": now if new else old.get("since", now), "at": now, "text": (text or "")[:300]}
+    _save(data)
+    return new
+
+
+def clear_auth(provider: str) -> bool:
+    """A turn of the provider worked, or /login signed it in. True if a sign-in failure was recorded."""
+    data = _load()
+    if provider not in (data.get("auth") or {}):
+        return False
+    data["auth"].pop(provider)
+    _save(data)
+    return True
+
+
+def signed_out(provider: str, now: float | None = None) -> dict | None:
+    """The provider's sign-in failure ({"since", "at", "text"}) while it holds (AUTH_RETRY after the last one)."""
+    rec = (_load().get("auth") or {}).get(provider)
+    if not rec or (now or time.time()) - rec.get("at", 0) >= AUTH_RETRY:
+        return None
+    return rec
 
 
 def _load() -> dict:

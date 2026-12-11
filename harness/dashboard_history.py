@@ -10,7 +10,7 @@ helper that an agent started (`agent/sub-x` in the worklog). Working and idle fo
   events do not tell if an agent's turn runs, so this is the only history of that.
   working = its turn runs in the foreground ("busy").
   idle = its turn only waits for subagents ("background"), idle, waits for the usage limit
-  ("limit"), or not used lately ("dormant"). A stopped agent is not counted.
+  ("limit"), is signed out ("login"), or not used lately ("dormant"). A stopped agent is not counted.
   A point with no sample (the bot was off) is None.
 - Subagents (working, idle): from the same replay of the worklog events. A subagent works when it
   sent a real event (worklog.is_activity: not a heartbeat, not a "waits" check-in) in the last
@@ -38,7 +38,7 @@ WINDOWS = {"24h": (86400, 300), "7d": (7 * 86400, 1800)}
 DEFAULT_WINDOW = "24h"
 ITEM_STATUSES = ("open", "claimed", "blocked")
 WORKING_STATES = frozenset({"busy"})
-IDLE_STATES = frozenset({"background", "idle", "limit", "dormant"})
+IDLE_STATES = frozenset({"background", "idle", "limit", "login", "dormant"})
 SAMPLE_MAX_AGE = 180  # seconds: an agent sample older than this (or than one step) is not used for a point
 SUB_WORKING_MIN = 10  # a subagent with real activity in this many minutes works
 SUB_KNOWN_MIN = 30  # ... else, with real activity in this many minutes (or a claim), it is idle

@@ -36,7 +36,7 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
    out: when an agent of its topic can run subagents and has a free subagent slot (fewer than
    IDLEMON_SUBAGENT_CAP working), that agent gets one message "start a subagent for #N". When the
    item is still unclaimed IDLEMON_ESCALATE_MIN later, or no agent can take it (dispatch retries
-   used up, every agent passed, its agents are dormant), the health agent gets one escalation.
+   used up, every agent passed, its agents are dormant or signed out), the health agent gets one escalation.
    Capacity causes (SLOT_REASONS: its agents are busy or have their dispatches in flight) are normal
    back-pressure, not a failure (#834): after the "start a subagent" message, nothing more is sent while
    the agents of its topic show progress (an agent or subagent works, or a claim was made or finished in
@@ -111,7 +111,7 @@ RELEASE_NOTE_S = 10 * 60
 # Reasons that ask the topic's agent to start a subagent (when it has a free slot).
 SLOT_REASONS = {"busy", "agent-limit"}
 # Reasons that no agent message fixes: the health agent gets an escalation at once.
-ESCALATE_NOW = {"retries", "passed", "dormant", "machine-limit"}
+ESCALATE_NOW = {"retries", "passed", "dormant", "machine-limit", "login"}
 REASON_TEXT = {
     "busy": "the agents of its topic are busy",
     "agent-limit": "its agents have WORKLOG_DISPATCH_MAX_PER_AGENT dispatches in flight",
@@ -120,6 +120,8 @@ REASON_TEXT = {
     "dormant": "the agents of its topic on this machine are dormant, stopped or limited",
     "settling": "its idle agents ended a turn just now or talk with the user",
     "machine-limit": "this machine's dispatches in flight reached WORKLOG_DISPATCH_MAX",
+    "login": "the agents of its topic on this machine are signed out of their provider: a person must sign in "
+             "again (/login, or `claude auth login` on the machine)",
 }
 PATTERN_TEXT = {
     "claim-idle:agent": "an agent kept a claim with no progress until the harness released it",
@@ -672,7 +674,7 @@ class Monitor:
         out = []
         for r in snap["agents"]:
             rec = state.workers.get(r["name"])
-            if (rec is None or r["raw"] in ("stopped", "dormant", "limit") or not r["bg_ok"] or r["slots_free"] <= 0
+            if (rec is None or r["raw"] in ("stopped", "dormant", "limit", "login") or not r["bg_ok"] or r["slots_free"] <= 0
                     or service.focus_of(r["name"], now)):
                 continue
             if r["name"] == prev or (task.topic and topic_matches(

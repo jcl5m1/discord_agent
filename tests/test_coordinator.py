@@ -62,6 +62,17 @@ class StateTests(unittest.TestCase):
         self.assertFalse(coordinator.use_secondary(inst))
         self.assertEqual(coordinator.next_provider(inst), "claude")
 
+    def test_signed_out_agent_gets_no_work(self):
+        # 12-11 arcade-rtx5070 (#1371): the Claude sign-in expired; three dispatches to simlauncher failed.
+        inst = self.inst()
+        limits.hit_auth("claude", "Failed to authenticate: this login reached its time limit", self.now - 60)
+        self.assertEqual(self.state(inst), ("login", None))
+        self.assertEqual(self.state(self.inst(provider="kimi")), ("idle", 60))  # another provider's sign-in
+        self.assertEqual(self.state(self.inst(stopped=True)), ("stopped", None))
+        self.assertEqual(self.state(inst, turn={"waiting_background": False}), ("busy", None))
+        limits.clear_auth("claude")
+        self.assertEqual(self.state(inst), ("idle", 60))
+
     def test_background_capability(self):
         self.assertTrue(coordinator.background_ok("claude"))
         self.assertFalse(coordinator.background_ok("kimi"))
@@ -227,6 +238,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual((f.task, f.reason, f.violation), (num, "settling", False))
         (f,) = self.plan(agent("cl@m", state="dormant", idle=None)).findings
         self.assertEqual(f.reason, "dormant")
+
+    def test_a_signed_out_agent_is_reported_not_dispatched(self):
+        num = self.add("work")
+        p = self.plan(agent("cl@m", state="login", idle=None))
+        self.assertEqual(p.assign, [])
+        (f,) = p.findings
+        self.assertEqual((f.task, f.reason, f.violation), (num, "login", True))
+        self.assertIn("sign in", f.text())
 
     def test_a_work_item_for_a_human_owner_is_not_planned(self):
         self.add("Review cloud migration (owner: arnab, human)")

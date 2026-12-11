@@ -117,6 +117,49 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(limits.gate(now), {"resume_at": now + limits.RETRY_UNKNOWN, "known": False})
 
 
+class AuthTests(unittest.TestCase):
+    """An expired sign-in (#1371): each turn fails until a person signs in again."""
+
+    ARCADE = ("Failed to authenticate: this login reached its time limit and cannot be renewed. Run "
+              "`claude auth login` to sign in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN "
+              "for unattended jobs")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = mock.patch.object(limits, "PATH", Path(tmp.name) / "usage_limit.json")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_auth_text(self):
+        for text in (self.ARCADE, "Invalid API key · Please run /login", "OAuth token has expired",
+                     'API Error: 401 {"type":"error","error":{"type":"authentication_error"}}'):
+            with self.subTest(text=text):
+                self.assertTrue(limits.is_auth_text(text))
+        for text in ("Claude AI usage limit reached|1760000000", "session not found", ""):
+            with self.subTest(text=text):
+                self.assertFalse(limits.is_auth_text(text))
+
+    def test_hit_holds_until_a_turn_works_or_the_retry_time(self):
+        now = time.time()
+        self.assertIsNone(limits.signed_out("claude", now))
+        self.assertTrue(limits.hit_auth("claude", self.ARCADE, now))
+        self.assertFalse(limits.hit_auth("claude", self.ARCADE, now + 60))  # the same failure, not a new one
+        rec = limits.signed_out("claude", now + 120)
+        self.assertEqual((rec["since"], rec["at"]), (now, now + 60))
+        self.assertIsNone(limits.signed_out("kimi", now))
+        # One turn tries again AUTH_RETRY after the last failure (a sign-in in a terminal tells the harness nothing).
+        self.assertIsNone(limits.signed_out("claude", now + 60 + limits.AUTH_RETRY))
+        self.assertTrue(limits.clear_auth("claude"))
+        self.assertFalse(limits.clear_auth("claude"))
+        self.assertIsNone(limits.signed_out("claude", now + 120))
+        # The usage-limit records do not touch it.
+        limits.hit_auth("claude", self.ARCADE, now)
+        limits.hit(now + 600, 1, "a", "x", now=now)
+        limits.take()
+        self.assertIsNotNone(limits.signed_out("claude", now))
+
+
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
     def test_fable_alias_selects_fable_5_2(self):
         provider = ClaudeProvider()

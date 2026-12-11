@@ -12,10 +12,11 @@ Windows task restart (test_setup_ps1, checked live on arcade-rtx5070 in #192).
 """
 
 import asyncio
+import time
 import unittest
 from unittest import mock
 
-from harness import bot
+from harness import bot, limits
 from harness.providers.base import StreamEvent
 from tests.test_fallback import FakeStatus, done
 from tests import test_stall_recovery as stall
@@ -64,6 +65,30 @@ class FaultInjectionTests(unittest.IsolatedAsyncioTestCase):
         help_text = channel.statuses[0].edits[-1]["content"]
         self.assertIn("No more automatic retries", help_text)
         self.assertIn("Session `s1` is preserved", help_text)
+
+    # ------------------------------------------------------ expired sign-in (#1371)
+    async def test_expired_sign_in_is_not_retried_and_stops_dispatches_until_a_turn_works(self):
+        """12-11 arcade-rtx5070: the Claude sign-in expired. Each dispatch turn failed at once and the
+        agent stayed "idle", so the dispatcher used up its retries. Now the failure marks the provider
+        signed out (coordinator state "login": no dispatch), the turn is not retried as a crash, and
+        the notice tells the person how to sign in. A later turn that works clears it."""
+        inst = self.instance(session_id="s1")
+        error = ("Failed to authenticate: this login reached its time limit and cannot be renewed. Run "
+                 "`claude auth login` to sign in again")
+        provider = TurnScriptProvider([StreamEvent("error", text=error)], done("ok", "s1"))
+
+        _, status = await self.recover(inst, {"claude": provider})
+
+        self.assertEqual(len(provider.calls), 1, "no crash retry and no fresh session: only a sign-in helps")
+        self.assertEqual(inst.session_id, "s1")
+        notice = status.edits[-1]["content"]
+        self.assertIn("not signed in", notice)
+        self.assertIn("/login", notice)
+        self.assertIsNotNone(limits.signed_out("claude"))
+        self.assertEqual(bot.coordinator.agent_state(inst, None, False, None, time.time() - 60, 0)[0], "login")
+
+        await self.recover(inst, {"claude": provider})  # a user message: this turn works
+        self.assertIsNone(limits.signed_out("claude"))
 
     # ------------------------------------------------------ session in use
     async def test_session_in_use_is_an_error_with_recovery_buttons_not_a_crash_retry(self):

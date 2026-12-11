@@ -4,7 +4,7 @@
 `worklog_service.py` carries the worklog (events, local API, dashboard). Both ask
 this module for the rules, so each rule exists once:
 
-- Agent state: stopped, dormant, limit, busy, background or idle (agent_state).
+- Agent state: stopped, dormant, limit, login, busy, background or idle (agent_state).
 - Model fallback: does the next provider turn run on the secondary (use_secondary)?
   The primary's limit is Claude's (account gate, model chain) or kimi's (limits.hit_provider).
   `_run_turn_recovering` asks before each provider turn, so every turn path
@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from . import config, limits
 
 # The agent states, in the order the idle checker lists them.
-STATES = ("stopped", "dormant", "limit", "busy", "background", "idle")
+STATES = ("stopped", "dormant", "limit", "login", "busy", "background", "idle")
 
 
 @dataclass
@@ -113,6 +113,12 @@ def use_secondary(inst, now: float | None = None) -> bool:
     return limited(inst, now) and fallback_settings(inst, now) is not None
 
 
+def signed_out(inst, now: float | None = None) -> bool:
+    """The provider of the instance's next turn failed its sign-in (limits.hit_auth): its turns fail
+    until a person signs in again, so it gets no work (#1371)."""
+    return limits.signed_out(next_provider(inst, now), now) is not None
+
+
 def waits_for_limit(inst, now: float | None = None) -> bool:
     """The instance can run no turn until the limit resets (no usable secondary)."""
     return limited(inst, now) and fallback_settings(inst, now) is None
@@ -155,6 +161,8 @@ def agent_state(inst, turn: dict | None, channel_busy: bool, last_user: float | 
         return "busy", None
     if waits_for_limit(inst, now):
         return "limit", None
+    if signed_out(inst, now):
+        return "login", None
     # Dormant: no user message and no turn in the channel lately (nobody uses it: don't wake it).
     # A turn counts: an agent that only works on dispatched items, or whose user only writes into
     # running turns (steered messages don't move last_user), is in use (#1239).
@@ -181,6 +189,8 @@ REASONS = {
     "busy": "the agents of its topic are busy",
     "settling": "its idle agents ended a turn less than WORKLOG_DISPATCH_AFTER ago or talk with the user (focus)",
     "dormant": "the agents of its topic on this machine are dormant, stopped or limited",
+    "login": "the agents of its topic on this machine are signed out of their provider: a person must sign in "
+             "again (/login in Discord, or `claude auth login` on the machine)",
 }
 PROTECTING = {"files", "backoff", "offered", "busy", "settling", "dormant", "agent-limit", "wake-limit"}
 REPORT_REPEAT = 6 * 3600  # the same finding goes to the health agent at most this often
@@ -194,8 +204,9 @@ class Finding:
 
     @property
     def violation(self) -> bool:
-        # A work item every agent of its topic passed on has no agent at all: always reported.
-        return self.reason == "passed" or (bool(self.workers) and self.reason not in PROTECTING)
+        # A work item every agent of its topic passed on has no agent at all, and a signed-out agent
+        # needs a person: always reported.
+        return self.reason in ("passed", "login") or (bool(self.workers) and self.reason not in PROTECTING)
 
     def text(self) -> str:
         who = f" Idle agents of its topic: {', '.join(self.workers)}." if self.workers else ""
@@ -320,6 +331,9 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
                 # Idle, but not a candidate yet: its turn ended less than WORKLOG_DISPATCH_AFTER ago, or it
                 # is in focus. It gets the work in a later loop: it is not dormant (idlemon #806).
                 reason = "settling"
+            elif any(mine[w].state == "login" for w in open_to):
+                # Not dormant: its agent is in use, but each turn fails until a person signs in (#1371).
+                reason = "login"
             else:
                 reason = "dormant"
         findings.append(Finding(t.num, reason, [w for w in idle if w not in used]))

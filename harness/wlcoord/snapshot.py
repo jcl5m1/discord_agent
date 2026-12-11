@@ -26,14 +26,14 @@ COORD_PREFIX = "coordinator@"
 class AgentView:
     """A top-level agent (a harness session: one channel) as the coordinator sees it."""
     name: str
-    state: str  # stopped | dormant | limit | busy | background | idle (coordinator.agent_state names)
+    state: str  # stopped | dormant | limit | login | busy | background | idle (coordinator.agent_state names)
     keys: set[str] = field(default_factory=set)  # topic keys (worklog.topic_keys)
     bg_ok: bool = True  # its CLI runs background subagents
     busy_subs: set[str] = field(default_factory=set)  # its subagents that work now
     machine: str = ""
 
     def eligible(self, wake_dormant: bool, prefixes: tuple[str, ...] = ()) -> bool:
-        if self.state in ("stopped", "limit"):
+        if self.state in ("stopped", "limit", "login"):
             return False
         return self.state != "dormant" or wake_dormant or self.name.startswith(prefixes)
 

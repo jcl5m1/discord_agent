@@ -1382,6 +1382,13 @@ async def _run_turn(
                 "[%s] turn failed after %.0fs: %.300s",
                 inst.name, loop.time() - started, error,
             )
+            if limits.is_auth_text(error):
+                # Each turn fails until a person signs in again: the coordinator stops dispatches (#1371).
+                if limits.hit_auth(provider_name, error):
+                    log.warning("[%s] %s sign-in failed: no work is dispatched to its agents until a sign-in",
+                                inst.name, provider_name)
+                if fallback_context is not None:
+                    fallback_context["auth"] = provider_name
             crashed = (
                 not segmented
                 and not buf.strip()
@@ -1422,6 +1429,8 @@ async def _run_turn(
             return "error"
 
         record_fallback("done")
+        if limits.clear_auth(provider_name):
+            log.info("[%s] %s sign-in works again: its agents get work again", inst.name, provider_name)
         if handoff:
             inst.fallback_handoff = None
             store.put(inst)
@@ -2930,6 +2939,16 @@ class SessionInUseView(discord.ui.View):
         await self._retry(interaction, fresh=False)
 
 
+def _signed_out_text(provider: str, error: str) -> str:
+    """The notice for a turn that failed because the provider CLI is not signed in (#1371)."""
+    label = logins.LABELS.get(provider, provider)
+    how = (f"`/login provider:{provider}` in Discord, or `claude auth login` on {_machine()}"
+           if provider == "claude" else f"`/login provider:{provider}` in Discord")
+    return (f"🔑 **{label}** is not signed in on this machine: {error[:300]}\n"
+            f"Each turn of its agents fails until a person signs in again: {how}. Until then (at most "
+            f"{limits.AUTH_RETRY // 3600} h, then one turn tries again) the harness gives its agents no work items.")
+
+
 async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.Message) -> None:
     """Run a turn with usage-limit failover, stall continuation, and crash recovery."""
     use_fallback = False
@@ -3055,6 +3074,14 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
             )
             return
         if result != "crashed":
+            return
+        if auth := fallback_context.get("auth"):
+            # A retry or a fresh session fails the same way: only a new sign-in helps (#1371).
+            await _discord_cosmetic(
+                status_msg.edit(content=display_crash(_signed_out_text(auth, fallback_context.get("error") or "")),
+                                view=None),
+                f"sign-in notice for {inst.name}",
+            )
             return
         if crash_retries == 0:
             crash_retries = 1
@@ -3778,6 +3805,8 @@ _logins: dict[str, logins.LoginSession] = {}
 
 
 def _login_result(name: str, st: logins.Status, ok: bool, session: logins.LoginSession) -> str:
+    if ok and st.logged_in and limits.clear_auth(name):
+        log.info("%s sign-in renewed by /login: its agents get work again", name)
     if st.logged_in and st.subscription:
         return f"✅ **{logins.LABELS[name]}** is signed in: {st.detail}."
     if st.logged_in:
