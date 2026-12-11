@@ -4,6 +4,7 @@ temporary folder: a live harness update (data/update_queue.json) must not hold t
 
 import atexit
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -14,8 +15,10 @@ def _isolate_from_dotenv() -> None:
 
     harness.config must not load .env, so HARNESS_NO_DOTENV is set before the first harness
     import. A shell that the harness started (an agent's shell) already has some .env values in
-    its environment, so the settings named in .env and .env.example are removed too. Tests that
-    need a setting patch it."""
+    its environment, so the settings named in .env and .env.example are removed too. A git
+    worktree has no .env, and .env.example does not name every setting, so the settings that the
+    harness code reads (os.environ.get / getenv / os.environ[...]) are removed too (#1373).
+    Tests that need a setting patch it."""
     os.environ["HARNESS_NO_DOTENV"] = "1"
     root = Path(__file__).resolve().parent.parent
     for name in (".env", ".env.example"):
@@ -30,7 +33,16 @@ def _isolate_from_dotenv() -> None:
             key = key.strip()
             if sep and key.isidentifier() and key.isupper():
                 os.environ.pop(key, None)
+    read = re.compile(r'(?:environ\.get|getenv)\(\s*"([A-Z][A-Z0-9_]*)"|environ\["([A-Z][A-Z0-9_]*)"\]')
+    for path in (root / "harness").rglob("*.py"):
+        for m in read.finditer(path.read_text()):
+            key = m.group(1) or m.group(2)
+            if key not in _KEEP:
+                os.environ.pop(key, None)
 
+
+# System variables that the harness reads but that are not harness settings.
+_KEEP = {"PATH", "HOME", "USER", "XDG_CONFIG_HOME", "INVOCATION_ID", "HARNESS_NO_DOTENV"}
 
 _isolate_from_dotenv()
 
