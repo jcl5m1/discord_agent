@@ -95,7 +95,7 @@ LEASE_CHECK_LOST = 4  # `wl lease-check --as W` exit code: W does not hold the l
 # A release never reopens a finished work item (#1115, 12-09: harness@arcade-rtx5070 woke from sleep with a 30-hour-old
 # view, released 16 claims it thought lapsed, and so reopened 13 done items). Only `wl reopen` reopens. For events from
 # this time on; older events replay with the old rule, so the history does not change.
-RELEASE_DONE_FROM = 1797508800.0  # 2026-12-09 16:00 UTC
+RELEASE_DONE_FROM = 1796832000.0  # 2026-12-09 16:00 UTC (#1361: was 1797508800, 12-17 12:00 UTC)
 
 # The worklog canon (#1340): fixes to the event history, the same on every machine. Item numbers count the "add"
 # events in id order, so a bot that lost an event, or had one more, gave other numbers to all later items. In

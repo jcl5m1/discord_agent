@@ -119,6 +119,17 @@ class ReleaseDoneTests(unittest.TestCase):
         self.assertTrue(log.post(t + 2, {"op": "release", "by": "harness@m2", "task": 1, "harness": True})[0])
         self.assertEqual(log.state.tasks[1].status, "open")
 
+    def test_rule_starts_2026_12_09_16_00_utc(self):
+        """#1361: the value was 12-17 12:00 UTC, so releases on 12-09..12-11 still reopened done items."""
+        self.assertEqual(RELEASE_DONE_FROM, 1796832000.0)
+        for offset, status in ((-0.001, "open"), (0.0, "done"), (0.001, "done")):
+            log = Log()
+            t = RELEASE_DONE_FROM - T0 + offset
+            log.wl(t - 2, "a", 'add "Fix it"')
+            log.wl(t - 1, "a", 'done 1 "fixed"')
+            log.post(t, {"op": "release", "by": "harness@m2", "task": 1, "harness": True})
+            self.assertEqual(log.state.tasks[1].status, status, offset)
+
     def test_harness_release_from_a_stale_view_is_refused(self):
         stale = harness_release("m2", self.log.state.tasks[1], "no check-in")  # the view: claimed by a/sub-1
         self.log.wl(2, "a", "release 1")
