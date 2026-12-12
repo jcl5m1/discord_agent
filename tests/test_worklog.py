@@ -186,6 +186,22 @@ class ReadyTaskTests(unittest.TestCase):
         self.assertIn("other project", self.log.state.tasks[1].passes["b"])
         self.assertFalse(self.log.post(4, {"op": "pass", "by": "b", "task": 3, "text": ""})[0])
 
+    def test_pass_refuses_a_user_pause(self):
+        # #1479: simlauncher passed on its own #1175 when the user paused it; the item stayed open and the
+        # idle monitor filed a review item. A pause is a block, depends or defer, not a pass.
+        for text in ("User paused Nuclear Option work while another agent fixes telemetry. "
+                     "Resume only when the user says so.",
+                     "User paused Nuclear Option work; resume with answer A (new war) only when the user says so.",
+                     "Paused by user: another agent fixes telemetry",
+                     "the user stopped this work"):
+            with self.assertRaises(CommandError) as cm:
+                run_command(self.log.state, ["pass", "1", text], "b", set())
+            self.assertIn("wl block 1", str(cm.exception))
+            self.assertIn("wl depends 1", str(cm.exception))
+        self.assertEqual(self.log.state.tasks[1].passes, {})
+        for text in ("other project", "needs a GPU this machine does not have", "user-facing docs, not mine"):
+            self.assertTrue(self.log.wl(3, "b", ["pass", "1", text])[0], text)
+
     def test_depends_and_next(self):
         self.assertTrue(self.log.wl(3, "a", "depends 3 --on 1,2")[0])
         self.assertEqual([t.num for t in self.log.state.ready()], [1])

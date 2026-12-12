@@ -185,6 +185,10 @@ HEARTBEAT_TEXT = "provider process active; automatic heartbeat"
 DISPATCHED_TEXT = "dispatched by the harness"  # the text of the claim that a dispatch posts
 # A check-in that says the work waits (for an update, memory, production, ...) is not progress.
 WAIT_RE = re.compile(r"\b(wait|waits|waiting|queued|pending|starts after|resumes after|start after)\b", re.I)
+# A pass reason that says the user paused or stopped the work item (#1479): that is a block, depends or defer.
+PAUSED_RE = re.compile(r"\b(user\b[^.;]*\b(paus\w*|stopp?(ed|s)?|halt\w*)\b"
+                       r"|(paus\w*|stopp(ed)?|halted)\b[^.;]*\bby (the )?user\b"
+                       r"|(only )?(when|until) the user (says|tells|gives|asks|wants))", re.I)
 
 
 def no_progress(task: Task, now: float) -> tuple[float, str]:
@@ -1251,6 +1255,16 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
     if cmd == "depends":
         return "", {"op": "depends", "by": who, "task": a.task, "after": _nums(a.on)}, []
     if cmd == "pass":
+        if PAUSED_RE.search(a.text):
+            # #1479: simlauncher passed on its own #1175 twice when the user paused it. The item stayed open and
+            # ready, every agent of its topic had passed, and the idle monitor filed a review item each time.
+            raise CommandError(
+                f"#{a.task}: a pass leaves the work item open, and the harness gives it out again. "
+                "For a work item the user paused, do one of these: "
+                f"`wl block {a.task} \"Paused by user: <why>. Needs user OK to resume.\"` "
+                f"(only the user says when to go on), `wl depends {a.task} --on <ids>` (it waits for other work), "
+                f"or `wl defer {a.task} --until YYYY-MM-DD[THH:MM]` (it waits for a time). "
+                "If the user did not pause it, say why you do not take it in other words.")
         return "", {"op": "pass", "by": who, "task": a.task, "text": a.text}, []
     if cmd == "link":
         given = [(k, v) for k, v in (("unit", a.unit), ("job", a.job), ("watch", a.watch)) if v.strip()]

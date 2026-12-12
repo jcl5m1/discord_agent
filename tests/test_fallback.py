@@ -373,6 +373,20 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("names a commit only after `git show --stat <hash>` "
                       "lists its files", brief)
 
+    def test_brief_text_change_raises_brief_version(self):
+        # #1479: 7e21ea5 changed the onboarding without a new BRIEF_VERSION, so running sessions did not get
+        # the pause rule. Each version pins its text: when you change the brief, raise BRIEF_VERSION and add
+        # its hash here (do not change an old entry).
+        import hashlib
+        pins = {27: "aa578166be72adf6"}
+        text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
+        self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
+                         "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
+
+    def test_brief_says_a_user_pause_is_not_a_pass(self):
+        brief = " ".join(bot._WORKLOG_BRIEF.format(worker="w").split())
+        self.assertIn("do not only release it or pass on it (`wl pass` refuses that)", brief)
+
     def test_brief_says_heavy_stop_for_big_jobs(self):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 26)
         brief = " ".join(bot._HARNESS_BRIEF.split())

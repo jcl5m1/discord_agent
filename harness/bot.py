@@ -643,8 +643,9 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   the same list, so the dashboard To-do shows the same decisions.
   If nothing is needed from the user, do not use `wl block`; use `wl note`
   (or `wl release`).
-- If the user pauses or stops a work item, do not only release it: a released
-  work item is open, and the harness gives it out again. If it waits for other
+- If the user pauses or stops a work item, do not only release it or pass on
+  it (`wl pass` refuses that): a released work item is open, and the harness
+  gives it out again. If it waits for other
   work, `wl depends <id> --on <ids>`; for a time, `wl defer <id> --until ...`;
   if only the user says when to go on, `wl block <id> "Paused by user: <why>.
   Needs user OK to resume."`.
@@ -703,7 +704,9 @@ def _instance_for_worker(worker: str) -> Instance | None:
 
 # Raise this when the onboarding (_HARNESS_BRIEF / _WORKLOG_BRIEF) changes:
 # existing sessions then get the new version once, on their next turn.
-BRIEF_VERSION = 26
+# tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
+# 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
+BRIEF_VERSION = 27
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
