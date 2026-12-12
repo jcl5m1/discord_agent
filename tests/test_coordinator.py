@@ -247,6 +247,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual((f.task, f.reason, f.violation), (num, "login", True))
         self.assertIn("sign in", f.text())
 
+    def test_a_signed_out_agent_is_the_reason_not_used_up_retries(self):
+        # #1463: the dispatches failed because the agent was signed out; the finding names the sign-in.
+        num = self.add("work")
+        self.svc.attempts[num] = (self.now - 60, config.WORKLOG_DISPATCH_RETRIES)
+        (f,) = self.plan(agent("cl@m", state="login", idle=None)).findings
+        self.assertEqual((f.task, f.reason), (num, "login"))
+        (f,) = self.plan(agent("cl@m")).findings  # signed in again: the retries are the reason
+        self.assertEqual(f.reason, "retries")
+
     def test_a_work_item_for_a_human_owner_is_not_planned(self):
         self.add("Review cloud migration (owner: arnab, human)")
         p = self.plan(agent("cl@m"))

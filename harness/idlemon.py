@@ -37,6 +37,7 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
    IDLEMON_SUBAGENT_CAP working), that agent gets one message "start a subagent for #N". When the
    item is still unclaimed IDLEMON_ESCALATE_MIN later, or no agent can take it (dispatch retries
    used up, every agent passed, its agents are dormant or signed out), the health agent gets one escalation.
+   A signed-out agent (USER_CAUSES) waits for a person: no review work item for it (#1463).
    Capacity causes (SLOT_REASONS: its agents are busy or have their dispatches in flight) are normal
    back-pressure, not a failure (#834): after the "start a subagent" message, nothing more is sent while
    the agents of its topic show progress (an agent or subagent works, or a claim was made or finished in
@@ -112,6 +113,9 @@ RELEASE_NOTE_S = 10 * 60
 SLOT_REASONS = {"busy", "agent-limit"}
 # Reasons that no agent message fixes: the health agent gets an escalation at once.
 ESCALATE_NOW = {"retries", "passed", "dormant", "machine-limit", "login"}
+# Causes that only a person's action ends (a sign-in, #1371): the health agent gets one escalation (it tells the
+# user), and the harness already sent its own notice. No review work item: it is not a harness failure (#1463).
+USER_CAUSES = {"login"}
 REASON_TEXT = {
     "busy": "the agents of its topic are busy",
     "agent-limit": "its agents have WORKLOG_DISPATCH_MAX_PER_AGENT dispatches in flight",
@@ -779,7 +783,8 @@ class Monitor:
             elif reason in ESCALATE_NOW:
                 self.escalated[key] = now
                 escalations.append(line)
-                self.events.append((f"unclaimed:{reason}", line))
+                if reason not in USER_CAUSES:
+                    self.events.append((f"unclaimed:{reason}", line))
         for agent, items in sorted(asks.items()):
             if not service._may_wake(agent):
                 continue

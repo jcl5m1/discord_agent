@@ -494,6 +494,19 @@ class UnclaimedTests(Base):
         self.assertEqual(len(self.svc.reports), 1)
         self.assertIn("retries are used up", self.svc.reports[0])
 
+    async def test_a_signed_out_agent_escalates_once_with_no_review_item(self):
+        # #1463: only a person's sign-in ends it; the health agent tells the user. No review work item.
+        n = self.add(1)
+        self.svc.findings = [coordinator.Finding(n, "login", [])]
+        await self.tick(31 * MIN)
+        await self.tick(40 * MIN)
+        self.assertEqual(len(self.svc.reports), 1)
+        self.assertIn("sign in", self.svc.reports[0])
+        self.assertFalse(any(t.title.startswith("[idlemon:") for t in self.svc.state.tasks.values()))
+        self.svc.findings = [coordinator.Finding(n, "retries", [A])]
+        await self.tick(41 * MIN)  # the same open period: escalated once only
+        self.assertEqual(len(self.svc.reports), 1)
+
     async def test_nothing_while_an_update_is_pending(self):
         n = self.add(1)
         self.svc.findings = [coordinator.Finding(n, "busy", [])]

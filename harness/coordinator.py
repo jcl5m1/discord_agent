@@ -313,6 +313,10 @@ def plan(service, agents: list[AgentStatus], now: float) -> Plan:
         elif not service._dispatch_due(t.num, now):
             at, attempts = service._dispatch_attempts(t.num)
             reason = "retries" if attempts >= config.WORKLOG_DISPATCH_RETRIES else "backoff"
+            if not idle and any(mine[w].state == "login" for w in open_to):
+                # Its agents are signed out: that is why the dispatches failed, and only a person's sign-in
+                # fixes it. Say so, not "retries are used up" (#1463).
+                reason = "login"
         elif cap and machine_flight + len(assign) >= cap:
             reason = "machine-limit"
         if reason is None:

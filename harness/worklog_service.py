@@ -44,8 +44,8 @@ from aiohttp import web
 from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
 from .access_log import RedactingAccessLogger
 from .worklog import (CANON, CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
-                      Worklog, decode, encode, fmt_time, harness_release, no_progress, prio_name, run_command,
-                      split_event, topic_keys, topic_matches)
+                      Worklog, decode, encode, fmt_time, harness_release, is_activity, no_progress, prio_name,
+                      run_command, split_event, topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -394,8 +394,8 @@ class WorklogService:
         if msg.id < self.state.last_id:  # arrived out of order: replay everything
             before = {m.id for m in self.state.messages}
             self._rebuild()
-            if ev.get("op") == "reopen" and type(ev.get("task")) is int and self.state.results.get(msg.id, (False,))[0]:
-                self._forget_dispatch(ev["task"])
+            if self.state.results.get(msg.id, (False,))[0]:
+                self._dispatch_event(ev)
             # Deliver messages the replay made (a long message whose last part came late).
             new = [m for m in self.state.messages if m.id > self.live_from and m.id not in before]
             if new:
@@ -404,8 +404,8 @@ class WorklogService:
         before = len(self.state.messages)
         ok, _ = self.state.apply(msg.id, ev)
         self._mark_changed()
-        if ok and ev.get("op") == "reopen" and type(ev.get("task")) is int:
-            self._forget_dispatch(ev["task"])
+        if ok:
+            self._dispatch_event(ev)
         if not ok and msg.id > self.live_from and len(self.state.messages) > before:
             # A refused event can still send mail: a lease request that asks the holder to yield.
             await self._side_effects(ev, self.state.messages[before:])
@@ -760,6 +760,17 @@ class WorklogService:
                          (num, worker, now, attempts + 1))
         self._db.commit()
         return attempts + 1
+
+    def _dispatch_event(self, ev: dict) -> None:
+        """An applied event that clears a work item's dispatch attempts: a reopen (new work), and real work
+        on it, i.e. an agent's own claim or a real check-in (worklog.is_activity: not the harness's dispatch
+        claim, not a heartbeat). Real work shows that the cause of the failed dispatches is gone (#1463: the
+        agent signed in again and worked on it), so a later release does not find its retries used up."""
+        op, num = ev.get("op"), ev.get("task")
+        if type(num) is not int:
+            return
+        if op == "reopen" or (op in ("claim", "checkin") and is_activity(ev)):
+            self._forget_dispatch(num)
 
     def _forget_dispatch(self, num: int) -> None:
         """A reopened work item is new work: old dispatch attempts and offers do not hold it back."""

@@ -1244,6 +1244,26 @@ class DispatchTests(TwoBotBase):
             with mock.patch.object(svc, "OFFER_NEW_AFTER", 0):
                 self.assertEqual([(w, t.num) for w, t in self.a._dispatch_plan(time.time())], [("alice@m1", 1)])
 
+    async def test_real_work_clears_old_dispatch_attempts(self):
+        # #1463: dispatches failed while the agent was signed out; later the agent claimed the item itself and
+        # worked on it. Its release must not find the retries used up.
+        await self.add("Worked after a sign-in")
+        with mock.patch.object(svc, "OFFER_NEW_AFTER", 0):
+            await self.a._dispatch_work()
+        await self.a.run(["checkin", "1", "provider process active; automatic heartbeat"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.a._dispatch_attempts(1)[1], 1)  # a heartbeat is not work
+        await self.a.run(["release", "1"], "alice@m1")
+        await asyncio.sleep(0.3)
+        ok, text = await self.a.run(["claim", "1", "terrain work"], "alice@m1")
+        self.assertTrue(ok, text)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.a._dispatch_attempts(1), (0.0, 0))
+        self.a._record_dispatch(1, "alice@m1", time.time())  # a dispatched claim that then shows progress
+        await self.a.run(["checkin", "1", "grid extracted, checks pass"], "alice@m1")
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.a._dispatch_attempts(1), (0.0, 0))
+
     async def test_the_dispatch_record_survives_a_restart(self):
         await self.add("Restarted work")
         later = time.time() + svc.OFFER_NEW_AFTER + 1
