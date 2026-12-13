@@ -33,7 +33,7 @@ from .snapshot import (Feed, Snapshot, agents_elsewhere, agents_from_idlemon, ag
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("COORD_DATA", ROOT / "data"))
 OUT = Path(os.environ.get("COORD_OUT", DATA / "wlcoord"))
-REPOS = [r for r in os.environ.get("COORD_REPOS", "~/github/placeframe-insta360,~/github/placeframe,"
+REPOS = [r for r in os.environ.get("COORD_REPOS", "~/github/placeframe-nav,~/github/placeframe,"
                                                     "~/github/jcl5m1/discord_agent").split(",") if r]
 MACHINE = socket.gethostname()
 FRESH = 180  # seconds: the idle monitor's snapshot is used while it is this new

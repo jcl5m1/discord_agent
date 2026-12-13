@@ -274,9 +274,9 @@ class DeferTests(unittest.TestCase):
 class TopicMatchTests(unittest.TestCase):
     def test_keys_and_matching(self):
         from harness.worklog import Worker, topic_keys, topic_matches
-        w = Worker("placeframe-compute@m", desc="claude in /home/u/github/placeframe-insta360", topics=["localizer"])
+        w = Worker("placeframe-compute@m", desc="claude in /home/u/github/placeframe-nav", topics=["localizer"])
         keys = topic_keys(w)
-        self.assertEqual(keys, {"placeframe-compute", "placeframe-insta360", "localizer"})
+        self.assertEqual(keys, {"placeframe-compute", "placeframe-nav", "localizer"})
         self.assertTrue(topic_matches("placeframe", keys))  # extends "placeframe-..."
         self.assertTrue(topic_matches("Localizer", keys))
         self.assertFalse(topic_matches("harness", keys))

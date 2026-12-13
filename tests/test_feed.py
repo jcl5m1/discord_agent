@@ -27,7 +27,7 @@ EVENTS = [
     {"op": "add", "by": "placeframe@m1", "title": "Top item", "topic": "placeframe"},             # 1
     {"op": "add", "by": "placeframe@m1", "title": "Sub item", "topic": "app"},                    # 2
     {"op": "add", "by": "harness@m1", "title": "Other topic item", "topic": "harness"},           # 3
-    {"op": "add", "by": "placeframe@m1", "title": "Prefixed item", "topic": "placeframe-insta360"},  # 4
+    {"op": "add", "by": "placeframe@m1", "title": "Prefixed item", "topic": "placeframe-nav"},  # 4
     {"op": "add", "by": "placeframe@m1", "title": "Blocked item", "topic": "placeframe"},          # 5
     {"op": "claim", "by": "helper@m2", "task": 2, "text": "working on the app"},
     {"op": "claim", "by": "harness@m1", "task": 3, "text": "harness work"},

@@ -460,7 +460,7 @@ unit on the next sync. Windows and macOS do not get the unit.
 
 A trusted outside computer (for example a web server) can read one topic: its work items
 and the agents that work in it. It gets a read-only feed key for that topic. The key reads
-the topic and its subtopics (`wl topic-parent`, and names like `placeframe-insta360`) only.
+the topic and its subtopics (`wl topic-parent`, and names like `placeframe-nav`) only.
 It cannot write, and it cannot read other topics, messages, notes, leases or files.
 
 - Make a key (in a terminal on this machine; `/worklog` in Discord refuses, so the key is
@@ -725,7 +725,7 @@ provides it, so sessions don't each build their own.
   enters its context: its folder's name, its name, the topics it adds with
   `wl topics a,b,c`, and `WORKLOG_TOPIC_ALIASES` (the old name `WORKLOG_AREA_ALIASES`
   also works; default `discord_agent=harness`), and all their subtopics.
-  A topic matches a topic that extends it (`placeframe` ~ `placeframe-insta360`).
+  A topic matches a topic that extends it (`placeframe` ~ `placeframe-nav`).
   A work item with no topic is offered to nobody, so give each work item a `--topic`. The
   agent claims it, or says why not with `wl pass N "<why>"`; a pass hides the work item
   from that agent and its subagents. `WORKLOG_OFFERS=0` turns offers off.

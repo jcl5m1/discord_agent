@@ -1003,7 +1003,7 @@ def topic_keys(worker: Worker, aliases: dict[str, str] | None = None) -> set[str
 
 def topic_matches(topic: str, keys: set[str], parents: dict[str, str] | None = None) -> bool:
     """A work item's topic matches a key that equals it or extends it ("placeframe" ~
-    "placeframe-insta360"), and a key that is one of its parent topics (`parents`:
+    "placeframe-nav"), and a key that is one of its parent topics (`parents`:
     Worklog.topic_parents), so "placeframe" takes "app" when app is below placeframe."""
     a = norm_topic(topic_leaf(topic) if "/" in str(topic) else topic)
     if not a:

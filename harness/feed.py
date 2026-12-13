@@ -126,7 +126,7 @@ def public_url() -> str:
 
 # ---------------------------------------------------------------- the feed
 def in_scope(state: Worklog, topic: str, scope: str) -> bool:
-    """`topic` is `scope`, extends it ("placeframe-insta360"), or is below it (`wl topic-parent`)."""
+    """`topic` is `scope`, extends it ("placeframe-nav"), or is below it (`wl topic-parent`)."""
     key = norm_topic(topic_leaf(topic))
     seen = 0
     while key and seen <= TOPIC_DEPTH:

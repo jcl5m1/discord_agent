@@ -53,7 +53,7 @@ STUCK_AFTER = float(os.environ.get("GPU_REBOOT_STUCK_AFTER", "300"))
 PLAIN_REBOOT = ["/usr/bin/systemctl", "reboot"]
 SCRIPT_GPU_BACK = 3  # exit code of the forced reboot script when nvidia-smi finds the GPU (no reboot)
 INSTALLER = os.environ.get("GPU_REBOOT_INSTALLER",
-                           "/home/jcl5m1/github/placeframe-insta360/ops/install_reboot_dead_gpu.sh")
+                           "/home/jcl5m1/github/placeframe-nav/ops/install_reboot_dead_gpu.sh")
 
 # gpu_status() results
 OK, DEAD, MISMATCH = "ok", "dead", "mismatch"
