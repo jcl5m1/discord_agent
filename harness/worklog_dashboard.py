@@ -22,7 +22,8 @@ def _entry(item: tuple[float, str, str]) -> dict:
 # pattern matches its block reason. Each pattern is matched case-insensitively.
 TODO_GROUPS: list[tuple[str, str, str]] = [
     ("approve", "Give a go-ahead", r"go-ahead|approv|\buser ok\b|needs user ok"),
-    ("run", "Run a command", r"\bsudo\b|administrator|\badmin\b|powershell|\brun this\b|\brun:|authorized_keys"),
+    ("run", "Run a command", r"\bsudo\b|administrator|\badmin\b|powershell|\brun this\b|\brun(?: (?:on|in) [^.:;\n]{1,40})?:"
+     r"|authorized_keys"),
     ("device", "Phone check needed", r"\bphone\b|pixel|\bapk\b|on-device|\bdevice\b|\badb\b"),
     ("hardware", "Turn on or connect hardware", r"\bps5\b|console|awake|powered|plug"),
     ("accounts", "Set up accounts or credentials", r"account|credential|\btoken\b|sign-in|api key|\.env\b"),
@@ -62,8 +63,6 @@ def user_ask(reason: str) -> str:
 # Tasks the user has answered since they were blocked: shown last, without the one-tap buttons.
 ANSWERED_GROUP = ("answered", "You answered: waiting for the agent")
 _TODO_RES = [(key, title, re.compile(pattern, re.I)) for key, title, pattern in TODO_GROUPS]
-# The command a block reason gives to run: the text after the last "run:" or "run this one line:".
-_COMMAND_RE = re.compile(r"\brun(?: this(?: one)?(?: line)?)?:\s*(.+)$", re.I | re.S)
 SUMMARY_LIMIT = 140
 # A block reason that asks only for the user's OK (the dashboard offers "OK")...
 _CONFIRM_RE = re.compile(r"go-ahead|\bapprov|\bconfirm|\buser'?s? (explicit )?ok\b|\byour ok\b|\bneeds? ok\b|\bok to\b",
@@ -126,28 +125,54 @@ def _exchange(state: Worklog, task) -> tuple[dict | None, dict | None]:
     return answered, ack
 
 
+def waits_for_user(state: Worklog) -> list:
+    """The blocked tasks, less those that wait for unfinished tasks they depend on (the To-do rule)."""
+    finished = {"done", "dropped"}
+    return [task for task in state.tasks.values() if task.status == "blocked"
+            and not [n for n in task.after if n in state.tasks and state.tasks[n].status not in finished]]
+
+
+def block_reason(task) -> str:
+    return (task.result or task.progress or "").strip()
+
+
+def blocked_by(task) -> str:
+    """Who blocked the task: the author of its last [blocked] note, else its owner."""
+    return next((by for _, by, text in reversed(task.notes) if text.startswith("[blocked]")), task.owner) or ""
+
+
+def command_backlog(state: Worklog, names, default: str) -> list[dict]:
+    """The commands that blocked tasks ask the user to run (#1576), for the terminal: one entry per
+    command of block_commands(), with "num", "title", "index", "command", "why" and "machine".
+
+    The machine: one of `names` (or of the worklog's agents) named near the command; else the machine of the
+    agent that blocked the task (worker name x@machine); else `default` (this machine)."""
+    names = set(names) | {w.machine for w in state.workers.values()} | {default}
+    entries = []
+    for task in sorted(waits_for_user(state), key=lambda t: (t.prio, t.num)):
+        agent = blocked_by(task).split("/")[0]
+        own = agent.split("@", 1)[1] if "@" in agent else ""
+        for index, item in enumerate(command_details(block_reason(task), task.title, names)):
+            entries.append({"num": task.num, "title": task.title, "index": index, **item,
+                            "machine": item["machine"] or own or default})
+    return entries
+
+
 def todo(state: Worklog) -> list[dict]:
     """Blocked tasks that wait for the user, grouped by the kind of action.
 
     A task that waits only for unfinished tasks it depends on is left out:
     the agents, not the user, must finish those first.
     """
-    finished = {"done", "dropped"}
     items: dict[str, list[dict]] = {key: [] for key, _, _ in TODO_GROUPS}
     items[ANSWERED_GROUP[0]] = []
-    for task in state.tasks.values():
-        if task.status != "blocked":
-            continue
-        waiting = [n for n in task.after if n in state.tasks and state.tasks[n].status not in finished]
-        if waiting:
-            continue
-        reason = (task.result or task.progress or "").strip()
+    for task in waits_for_user(state):
+        reason = block_reason(task)
         key = todo_group(reason)
-        command = ""
-        match = _COMMAND_RE.search(reason) if key == "run" else None
-        if match:
-            command = match.group(1).strip()
-            action = _summary(reason[: match.start()]) or "Run the command"
+        spans = _command_spans(reason)
+        commands = [span[3] for span in spans]
+        if key == "run" and spans:
+            action = _summary(reason[: spans[0][0]]) or "Run the command"
         else:
             action = _summary(reason) or "No block reason given"
         answered, ack = _exchange(state, task)
@@ -159,7 +184,8 @@ def todo(state: Worklog) -> list[dict]:
             "owner": task.owner,
             "prio": task.prio,
             "action": action,
-            "command": command,
+            "command": commands[0] if key == "run" and commands else "",
+            "commands": commands,  # block_commands(): "Run in terminal" names one by its index (#1576)
             "reason": reason,
             "answer": _answer(key, reason),
             "asks": user_ask(reason),  # "ask", "unsure" or "": the idle monitor's rule too (#885)
@@ -175,6 +201,146 @@ def todo(state: Worklog) -> list[dict]:
                 "items": sorted(items[key], key=lambda item: (item["prio"], item["num"])),
             })
     return groups
+
+
+# The command a block reason gives to run: the text after "run:", "run this one line:", "run on <host>:"
+# or "command:". block_commands() (#1576) is the one parser: the To-do, the item view and the terminal's
+# command backlog use it; "Run in terminal" finds a command by its index in its list.
+_COMMAND_RE = re.compile(r"\b(?:run(?: this)?(?: one)?(?: line)?(?: (?:on|in) [^.:;\n`]{1,40})?|command):[ \t]*",
+                         re.I)
+_FENCE_RE = re.compile(r"```[\w-]*\n?(.*?)```", re.S)
+_DOLLAR_RE = re.compile(r"^[ \t]*\$ (\S.*)$", re.M)
+_INLINE_RE = re.compile(r"`([^`\n]*\s[^`\n]*)`")  # inline code with a space in it: a command, not a file name
+_RUN_WORD_RE = re.compile(r"\b(run|execute|paste)\b", re.I)
+# Where the command after "run:" ends: two spaces, a dash, "; then", or a sentence that starts after it.
+_COMMAND_END_RE = re.compile(r"\s{2,}|\s[—–]\s|\s-\s|\s*;\s*then\b|,\s*then\b|\.\s+(?=[A-Z(])|\.$")
+# "run" as a noun ("the practice run: A or B") does not give a command.
+_NOUN_RUN_RE = re.compile(r"(?:^|\s)(?:a|an|the|this|that|each|every|one|first|last|next|practice|test|dry|trial|smoke|"
+                          r"full|ci|e2e|benchmark|training|eval|nightly|daily|weekly|previous)\s+$", re.I)
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+COMMAND_MAX = 2000
+WHY_WORDS = 25
+WHY_MIN = 5  # a shorter rest of the sentence does not say why: the sentence before, else the title
+
+
+def _sentence(text: str, start: int, end: int) -> tuple[int, int]:
+    """The sentence (or line) around text[start:end]: its bounds. A dot in the command is not a bound."""
+    bounds = [m.end() for m in re.finditer(r"[.!?](?=\s)|\n", text)]
+    s = max((b for b in bounds if b <= start), default=0)
+    e = min((b for b in bounds if b >= end), default=len(text))
+    return s, e
+
+
+def _command_spans(reason: str) -> list[tuple[int, int, int, str]]:
+    """(lead start, command start, command end, command) for each command, in text order."""
+    spans = []
+    fences = []
+    for m in _FENCE_RE.finditer(reason):
+        fences.append((m.start(), m.end()))
+        spans.append((m.start(), m.start(1), m.end(1), m.group(1).strip()))
+    outside = lambda pos: not any(a <= pos < b for a, b in fences)
+    for m in _COMMAND_RE.finditer(reason):
+        if not outside(m.start()) or _NOUN_RUN_RE.search(reason[max(0, m.start() - 12):m.start()]):
+            continue
+        start = m.end()
+        tick = re.match(r"`([^`\n]+)`", reason[start:])
+        if tick:
+            spans.append((m.start(), start + 1, start + 1 + len(tick.group(1)), tick.group(1).strip()))
+            continue
+        line_end = reason.find("\n", start)
+        line = reason[start:] if line_end < 0 else reason[start:line_end]
+        cut = _COMMAND_END_RE.search(line)
+        command = (line[: cut.start()] if cut else line).strip()
+        spans.append((m.start(), start, start + len(command), command))
+    for m in _DOLLAR_RE.finditer(reason):
+        if outside(m.start()):
+            spans.append((m.start(), m.start(1), m.end(1), m.group(1).strip()))
+    for m in _INLINE_RE.finditer(reason):
+        s, e = _sentence(reason, m.start(), m.end())
+        if outside(m.start()) and _RUN_WORD_RE.search(reason[s:e]):
+            spans.append((m.start(), m.start(1), m.end(1), m.group(1).strip()))
+    result, taken = [], []
+    for span in sorted(spans, key=lambda x: x[1]):
+        lead, start, end, command = span
+        if any(a < end and start < b for a, b in taken):
+            continue  # inside a command found before (e.g. `code` after "run:")
+        taken.append((start, end))
+        if command and len(command) <= COMMAND_MAX and not CONTROL_RE.search(command) \
+                and command not in [r[3] for r in result]:
+            result.append(span)
+    return result
+
+
+def block_commands(reason: str) -> list[str]:
+    """The one-line commands a block reason asks the user to run, in text order (see _COMMAND_RE).
+
+    Each is the text after "run:" (or "run this one line:", "run on <host>:", "command:") to its end
+    (_COMMAND_END_RE), a one-line ``` fence, a "$ " line, or `inline code` with a space in a sentence that
+    says run. A command of more than one line is not in the list: typed in a terminal, its newline runs it."""
+    return [span[3] for span in _command_spans(reason or "")]
+
+
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]")
+_WHY_PREFIX_RE = re.compile(r"^(?:(?:(?:needs?|waits? for) (?:the )?(?:user|you)|action for you|for you|please|or|and|"
+                            r"then|choose one)\b|[A-Z] \(recommended\))\s*[:,.-]?\s*", re.I)
+_WHY_SUFFIX_RE = re.compile(r"\s*\b(?:and|or|then|on|in|run)$", re.I)
+_WHY_EDGE = " \t\n:;,.-—–`'\""
+
+
+def machine_named(text: str, machines, last: bool = True) -> str:
+    """The machine of `machines` that a word of text names (the last one), or "". A word names a machine
+    when it is its name, or the first part of it before a "-" (28palomas: 28palomas-rtx3090), or the
+    machine is the first part of the word (acerhelios300-linux: acerhelios300); any case. last=False: the first."""
+    names = sorted({m for m in machines if m and len(m) >= 4 and m != "local"}, key=len, reverse=True)
+    found = ""
+    for word in _NAME_RE.findall(text):
+        w = word.lower()
+        for name in names:
+            n = name.lower()
+            if w == n or (len(w) >= 4 and n.startswith(w + "-")) or w.startswith(n + "-"):
+                found = name
+                if not last:
+                    return found
+                break
+    return found
+
+
+def _why_text(text: str, machines=()) -> str:
+    """A sentence without the command: no "Needs user:", no "on <machine>", no unmatched parenthesis."""
+    text = " ".join(text.replace("`", "").split()).strip(_WHY_EDGE)
+    text = re.sub(r"\b(?:on|in) ([\w.-]+)", lambda m: "" if machine_named(m.group(1), machines) else m.group(0), text)
+    if text.count("(") != text.count(")"):
+        text = text.replace("(", "").replace(")", "")
+    text = " ".join(text.split()).strip(_WHY_EDGE)
+    for _ in range(3):
+        text = _WHY_SUFFIX_RE.sub("", _WHY_PREFIX_RE.sub("", text).strip(_WHY_EDGE)).strip(_WHY_EDGE)
+    return text
+
+
+def _short(text: str, limit: int = WHY_WORDS) -> str:
+    words = text.split()
+    text = " ".join(words[:limit]) + ("…" if len(words) > limit else "")
+    return text[:1].upper() + text[1:]
+
+
+def command_details(reason: str, title: str, machines) -> list[dict]:
+    """block_commands() with, for each command, the machine named near it ("" if none) and why it must
+    run: the rest of its sentence, else the sentence before it, else the work item title (≤ WHY_WORDS words)."""
+    reason = reason or ""
+    details = []
+    for lead, start, end, command in _command_spans(reason):
+        s, e = _sentence(reason, lead, end)
+        near = machine_named(reason[s:start], machines)
+        after = machine_named(reason[end:e], machines, last=False)
+        if after and not near:
+            near = after
+        why = _why_text(reason[s:lead] + " " + reason[end:e], machines)
+        if len(why.split()) < WHY_MIN and s > 0:
+            why = _why_text(reason[_sentence(reason, s - 1, s - 1)[0]:s], machines)
+        if len(why.split()) < WHY_MIN:
+            why = title or why
+        details.append({"command": command, "machine": near, "why": _short(why)})
+    return details
 
 
 # Files a work item may link to, by suffix: the dashboard opens these (read-only).
@@ -527,6 +693,14 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .entry-kind.message { border: 1px solid #3d7f73; color: var(--accent-strong); }
 .note-meta { margin-bottom: 4px; }
 .copy { flex: none; padding: 4px 9px; cursor: pointer; font-size: 11px; }
+.copy-block .run-host { flex: none; max-width: 11em; padding: 3px 5px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: #0e1623; font-size: 11px; }
+.copy.run { border-color: #3f6e91; }
+.term-backlog { margin: 0 0 10px; }
+.term-backlog-head { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.term-backlog-list { margin: 0; padding: 0; list-style: none; }
+.term-backlog-item { padding: 6px 0; border-top: 1px solid var(--line); }
+.term-backlog-why { font-size: 13px; overflow-wrap: anywhere; }
+.term-backlog-other { color: var(--muted); font-size: 12px; margin-top: 4px; }
 .preview { margin: 18px 0; scroll-margin-top: 12px; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: rgba(20, 34, 54, .7); box-shadow: 0 14px 40px rgba(0, 0, 0, .16); }
 .todo .preview { margin: 12px 0 0; }
 .preview-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin: 0 0 10px; }
@@ -749,6 +923,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   </div>
   <div id="term-windows" class="term-windows" role="group" aria-label="Open sessions"></div>
   <p id="term-status" class="reply-status" role="status"></p>
+  <div id="term-backlog" class="term-backlog" aria-label="Commands to run on this host"></div>
   <iframe id="term-frame" class="term-frame" title="Terminal"></iframe>
 </section>
 <details id="todo" class="todo" aria-label="Work items for you" hidden>
@@ -1055,25 +1230,74 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return row;
   }
 
+  // "Run in terminal" (#1576). terminal-hosts gives the host list and the backlog: each command of a
+  // blocked work item with the host it is for. The page sends only the work item and the command index.
+  let termEnabled = false;
+  let termHostList = [];
+  let termBacklog = [];
+  let termHostsAt = 0;  // when terminal-hosts was last asked
+
+  function backlogEntry(num, index) {
+    return termBacklog.find(entry => entry.num === num && entry.index === index) || null;
+  }
+
+  function runButton(num, index, hostOf) {
+    const run = node('button', 'copy run', 'Run in terminal');
+    run.type = 'button';
+    run.title = 'Type the command in the terminal of the host. It does not press Enter: check the command, then press Enter.';
+    run.addEventListener('click', event => { event.preventDefault(); void runInTerminal(num, index, hostOf()); });
+    return run;
+  }
+
+  // A command of a blocked work item (commands: block_commands() on the server): Copy, the host
+  // (chosen by the server; the user can change it) and "Run in terminal".
+  function commandBlock(text, num, index) {
+    const row = copyBlock(text);
+    if (!termEnabled) return row;
+    const entry = backlogEntry(num, index);
+    const select = node('select', 'run-host');
+    select.title = 'The computer to run it on' + (entry && entry.machine ? ' (chosen for ' + entry.machine + ')' : '');
+    const none = node('option', '', entry && entry.machine ? entry.machine + ': pick a host' : 'Pick a host');
+    none.value = '';
+    select.append(none, ...termHostList.map(h => {
+      const option = node('option', '', h.label);
+      option.value = h.name;
+      return option;
+    }));
+    select.value = entry && entry.host ? entry.host : '';
+    row.append(select, runButton(num, index, () => select.value));
+    return row;
+  }
+
   // Text from agents, as DOM nodes (never HTML). Copy blocks for: ``` fences,
   // the command after "run:" / "run this one line:" / "command:", and lines that
   // start with "$ ". `inline code` shows as code; tap it to copy.
-  function richText(text, className, task) {
+  // commands (optional): the work item's commands that "Run in terminal" can type. A copy block of one of
+  // them gets the button; with the terminal on, the others follow at the end.
+  function richText(text, className, task, commands) {
     const box = node('div', 'rich ' + (className || ''));
     const source = String(text || '');
+    const used = new Set();
+    const block = text => {
+      const index = (commands || []).indexOf(text.trim());
+      if (index < 0) return copyBlock(text);
+      used.add(index);
+      return commandBlock(commands[index], task, index);
+    };
     const fence = /```[\w-]*\n?([\s\S]*?)```/g;
     let last = 0;
     let match;
     while ((match = fence.exec(source)) !== null) {
-      plainText(box, source.slice(last, match.index), task);
-      if (match[1].trim()) box.append(copyBlock(match[1].replace(/\n$/, '')));
+      plainText(box, source.slice(last, match.index), task, block);
+      if (match[1].trim()) box.append(block(match[1].replace(/\n$/, '')));
       last = fence.lastIndex;
     }
-    plainText(box, source.slice(last), task);
+    plainText(box, source.slice(last), task, block);
+    if (termEnabled) (commands || []).forEach((command, index) => { if (!used.has(index)) box.append(commandBlock(command, task, index)); });
     return box;
   }
 
-  function plainText(box, text, task) {
+  function plainText(box, text, task, block = copyBlock) {
     if (!text.trim()) return;
     const run = /\b(?:run(?: this)?(?: one)?(?: line)?|command):\s*(\S[\s\S]*)$/i.exec(text);
     let body = text;
@@ -1089,11 +1313,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       para = [];
     };
     lines.forEach(line => {
-      if (/^\s*\$ \S/.test(line)) { flush(); box.append(copyBlock(line.replace(/^\s*\$ /, ''))); }
+      if (/^\s*\$ \S/.test(line)) { flush(); box.append(block(line.replace(/^\s*\$ /, ''))); }
       else para.push(line);
     });
     flush();
-    if (command) box.append(copyBlock(command));
+    if (command) box.append(block(command));
   }
 
   function inlineCode(text, task) {
@@ -1548,7 +1772,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const taskEls = new Map();  // task num -> {el, body, sig}: made once, changed only when the task changes
 
   function taskNode(task) {
-    const sig = JSON.stringify([task, todoItem(task.num), replyFeedback.get(task.num) || null,
+    const sig = JSON.stringify([task, todoItem(task.num), termEnabled, termBacklog.filter(entry => entry.num === task.num),
+      termHostList, replyFeedback.get(task.num) || null,
       replyPending.has(task.num), dropPending.has(task.num), focusOf(task.num), activityOf(task.focus_agent)]);
     let t = taskEls.get(task.num);
     if (t && t.sig === sig) return t.el;
@@ -1583,7 +1808,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (task.result) {
       sections.push(section(task, 'result', 'Status report', false,
         node('p', 'section-hint', 'What the owner wrote when it last finished or blocked this work item.'),
-        richText(task.result, 'description', task.num)));
+        richText(task.result, 'description', task.num, (todoItem(task.num) || {}).commands)));
     }
     sections.push(section(task, 'reply',
       isFinished(task) ? 'Reopen with a reply' : (task.owner ? 'Reply' : 'Comment') + ' or drop',
@@ -1695,7 +1920,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function renderTodo(groups) {
     const nums = groups.flatMap(group => (group.items || []).map(item => item.num));
     if (!changed('todo', [groups, nums.map(num => replyFeedback.get(num) || null),
-      nums.map(num => replyPending.has(num))])) return;
+      nums.map(num => replyPending.has(num)), termEnabled, termBacklog, termHostList])) return;
     const section = document.getElementById('todo');
     const container = document.getElementById('todo-groups');
     const panels = [];
@@ -1725,7 +1950,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         linkify(line, ' ' + item.action, item.num);
         li.title = item.reason;
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
-        if (item.command) li.append(copyBlock(item.command));
+        if (item.commands && item.commands.length) item.commands.forEach((text, i) => li.append(commandBlock(text, item.num, i)));
+        else if (item.command) li.append(copyBlock(item.command));
         if (item.answered) {
           // The user acted: show that (and the agent's answer) instead of the buttons again.
           const done = node('div', 'todo-answered');
@@ -2752,6 +2978,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderHistory(Array.isArray(data.history) ? data.history : []);
       renderTopicList(data);
     });
+    refreshTermBacklog();
     if (!hashHandled) {
       hashHandled = true;
       // A #task-N link opens "Work items for you"; a stored preview keeps the stored state of the section.
@@ -2928,6 +3155,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   async function loadTermHosts() {
+    termHostsAt = Date.now();
     let response;
     try {
       response = await fetch('terminal-hosts', {headers: {'Accept': 'application/json'}});
@@ -2942,7 +3170,81 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }));
     if (chosen) termHost.value = chosen;
     renderTermWindows(data.windows);
+    const sig = JSON.stringify([termHostList, termBacklog]);
+    termHostList = (data.hosts || []).map(h => ({name: h.name, label: h.label}));
+    termBacklog = Array.isArray(data.backlog) ? data.backlog : [];
+    termEnabled = true;
+    renderTermBacklog();
+    if (currentState && sig !== JSON.stringify([termHostList, termBacklog])) render(currentState);  // the Run buttons
     return true;
+  }
+
+  // While the terminal is open, a new state gets the backlog again (at most every 15 s): a work item
+  // that is done or no longer blocked drops out.
+  function refreshTermBacklog() {
+    if (!termEnabled || termBox.hidden || Date.now() - termHostsAt < 15000) return;
+    void loadTermHosts();
+  }
+
+  // The commands that wait to run on the selected host: why (one sentence), the work item, Run.
+  function renderTermBacklog() {
+    const host = termHost.value;
+    const label = (termHostList.find(h => h.name === host) || {}).label || host;
+    const rows = termBacklog.filter(entry => entry.host === host);
+    const list = node('ul', 'term-backlog-list');
+    rows.forEach(entry => {
+      const li = node('li', 'term-backlog-item');
+      const line = node('div', 'term-backlog-why');
+      const title = String(entry.title || '');
+      const link = node('a', '', '#' + entry.num + ' ' + (title.length > 80 ? title.slice(0, 79) + '…' : title));
+      link.href = '#task-' + entry.num;
+      link.title = 'Open the work item';
+      link.addEventListener('click', event => { event.preventDefault(); showTask(entry.num); });
+      line.append(link, document.createTextNode(' · ' + (entry.why || '')));
+      const code = copyBlock(entry.command);
+      code.append(runButton(entry.num, entry.index, () => termHost.value));
+      li.append(line, code);
+      list.append(li);
+    });
+    const parts = [node('div', 'term-backlog-head', rows.length
+      ? rows.length + (rows.length === 1 ? ' command waits' : ' commands wait') + ' to run on ' + label + '. Run in terminal types it; you press Enter.'
+      : 'No command of a blocked work item waits to run on ' + label + '.'), list];
+    const other = {};
+    termBacklog.filter(entry => entry.host !== host).forEach(entry => {
+      const name = entry.host || entry.machine + ' (not in the host list)';
+      other[name] = (other[name] || 0) + 1;
+    });
+    const names = Object.keys(other);
+    if (names.length) parts.push(node('div', 'term-backlog-other', 'Other hosts: ' + names.map(n => n + ' ' + other[n]).join(', ')));
+    document.getElementById('term-backlog').replaceChildren(...parts);
+  }
+
+  // Type a command of the backlog on a host (POST terminal-run): the server reads the command from the worklog.
+  async function runInTerminal(num, index, host) {
+    const fresh = !termFrame.getAttribute('src');
+    showTerminal(true);
+    if (!host) { setTermStatus('error', 'Pick the host for the command of #' + num + ', then press Run in terminal again.'); return; }
+    termHost.value = host;
+    renderTermBacklog();
+    termBox.scrollIntoView({block: 'start', behavior: 'smooth'});
+    setTermStatus('', 'Typing the command of #' + num + ' on ' + host + '…');
+    if (fresh) {  // the terminal page starts the tmux session: wait for it
+      await new Promise(resolve => {
+        termFrame.addEventListener('load', () => window.setTimeout(resolve, 1500), {once: true});
+        window.setTimeout(resolve, 8000);
+      });
+    }
+    try {
+      const response = await fetch('terminal-run', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({num: num, index: index, host: host})});
+      const data = await response.json();
+      if (!data.ok) { setTermStatus('error', data.text || 'failed'); return; }
+      renderTermWindows(data.windows);
+      setTermStatus('success', 'Typed the command of #' + num + ' on ' + host + '. Check it, then press Enter in the terminal.');
+      termFrame.focus();
+    } catch (err) {
+      setTermStatus('error', 'The request failed: ' + err);
+    }
   }
 
   async function termPost(path, body) {
@@ -2972,6 +3274,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     termToggle.hidden = false;
     termToggle.addEventListener('click', () => showTerminal(termBox.hidden));
     document.getElementById('term-close').addEventListener('click', () => { showTerminal(false); termToggle.focus(); });
+    termHost.addEventListener('change', renderTermBacklog);
     document.getElementById('term-open').addEventListener('click', () => {
       if (termHost.value) void termPost('terminal-open', {host: termHost.value});
     });

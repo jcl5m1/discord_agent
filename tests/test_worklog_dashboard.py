@@ -276,7 +276,7 @@ class PageTests(unittest.TestCase):
         self.assertIn("latestStatus", self.html)
         self.assertIn("'Activity · '", self.html)
         self.assertIn("'Status report'", self.html)
-        self.assertIn("richText(task.result, 'description', task.num)", self.html)
+        self.assertIn("richText(task.result, 'description', task.num, (todoItem(task.num) || {}).commands)", self.html)
         self.assertIn("'Log · ' + kind", self.html)
         self.assertIn(".sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0))", self.html)
         self.assertIn("section(task, 'information', 'Information', false, fields)", self.html)
@@ -375,6 +375,72 @@ class TodoTests(unittest.TestCase):
         self.assertIn("window.prompt(", html)
         self.assertIn("if (reason === null) return;", html)
 
+
+
+class BlockCommandTests(unittest.TestCase):
+    """block_commands(): the one parser of user-run commands (To-do, item view, terminal backlog, #1576)."""
+
+    def test_forms(self):
+        from harness.worklog_dashboard import block_commands
+        cases = {
+            "Kernel module missing. Run: sudo bash /home/u/fix.sh": ["sudo bash /home/u/fix.sh"],
+            "On host-a run this one line: Add-Content $f $k": ["Add-Content $f $k"],
+            "Run on gx10-645d: ~/sdk/gcloud auth login — then I check logs.": ["~/sdk/gcloud auth login"],
+            "on 28palomas run: sudo bash /x/setup.sh  (add --dry-run first). Then reply 'done'.":
+                ["sudo bash /x/setup.sh"],
+            "run: winget install Rclone.Rclone ; then 'rclone config'": ["winget install Rclone.Rclone"],
+            "Please run `sudo apt install ttyd` on msi-gt72s, see `~/.ssh/config`.": ["sudo apt install ttyd"],
+            "run: `ls -la` now": ["ls -la"],
+            "Steps:\n$ cd /srv\n$ make install\n": ["cd /srv", "make install"],
+            "Run it:\n```\nsystemctl --user restart x\n```": ["systemctl --user restart x"],
+            "Run this:\n```\nline one\nline two\n```": [],  # more than one line: a newline would run it
+            "Q4 rollout gate after the practice run: A enable it / B more data": [],  # "run" as a noun
+            "Needs a decision: A or B.": [],
+            "Run: echo a\x1b[2J": [],
+        }
+        for reason, expected in cases.items():
+            self.assertEqual(block_commands(reason), expected, reason)
+
+    def test_machine_and_why(self):
+        from harness.worklog_dashboard import command_details, machine_named
+        machines = ["28palomas-rtx3090", "acerhelios300", "arcade-rtx5070"]
+        self.assertEqual(machine_named("on 28palomas", machines), "28palomas-rtx3090")
+        self.assertEqual(machine_named("on acerhelios300-linux", machines), "acerhelios300")
+        self.assertEqual(machine_named("on arcade", machines), "arcade-rtx5070")
+        self.assertEqual(machine_named("on arc or rtx5070", machines), "")
+        reason = ("The VM host refuses SSH from arcade-rtx5070. A (recommended): on acerhelios300-linux run: "
+                  "echo 'key arcade-rtx5070' >> ~/.ssh/authorized_keys  - then a subagent here runs the tests.")
+        (item,) = command_details(reason, "Tests", machines)
+        self.assertEqual(item["machine"], "acerhelios300")  # near the command, not in it or before it
+        self.assertEqual(item["why"], "A subagent here runs the tests")
+        (item,) = command_details("Run: ls", "Check the disk of the NAS box now", machines)
+        self.assertEqual((item["machine"], item["why"]), ("", "Check the disk of the NAS box now"))
+        long = command_details("Run: ls", " ".join(["word"] * 40), [])[0]["why"]
+        self.assertEqual(len(long.split()), 25)
+        self.assertTrue(long.endswith("…"))
+
+    def test_backlog_machine_choice_and_open_items_only(self):
+        from harness.worklog_dashboard import command_backlog
+        state = Worklog()
+        state.workers["w@gx10-645d"] = Worker("w@gx10-645d", machine="gx10-645d")
+        state.tasks[1] = Task(1, "One", status="blocked", owner="w@gx10-645d", result="Run on msi-gt72s: ls")
+        state.tasks[2] = Task(2, "Two", status="blocked", owner="w@gx10-645d/sub-1", result="Run: df -h")
+        state.tasks[3] = Task(3, "Three", status="blocked", owner="", result="Run: uptime")
+        state.tasks[4] = Task(4, "Four", status="done", owner="w@gx10-645d", result="Run: whoami")
+        state.tasks[5] = Task(5, "Five", status="open", owner="", result="Run: whoami")
+        state.tasks[6] = Task(6, "Six", status="blocked", owner="w@gx10-645d", result="Run: id", after=[5])
+        rows = command_backlog(state, ["msi-gt72s"], "28palomas-rtx3090")
+        self.assertEqual([(r["num"], r["index"], r["command"], r["machine"]) for r in rows],
+                         [(1, 0, "ls", "msi-gt72s"), (2, 0, "df -h", "gx10-645d"), (3, 0, "uptime", "28palomas-rtx3090")])
+        items = {item["num"]: item for group in todo(state) for item in group["items"]}
+        self.assertEqual((items[1]["commands"], items[1]["command"]), (["ls"], "ls"))
+
+    def test_page_has_run_buttons(self):
+        html = page()
+        self.assertIn("item.commands.forEach((text, i) => li.append(commandBlock(text, item.num, i)))", html)
+        self.assertIn("fetch('terminal-run'", html)
+        self.assertIn("body: JSON.stringify({num: num, index: index, host: host})", html)
+        self.assertIn('id="term-backlog"', html)
 
 
 class AnswerTests(unittest.TestCase):
@@ -538,7 +604,7 @@ class FileLinkTests(unittest.TestCase):
         self.assertIn("function linkify(parent, text, task)", html)
         self.assertIn("link.rel = 'noopener noreferrer';", html)
         self.assertIn("return 'file?' + query.toString();", html)
-        self.assertIn("richText(task.result, 'description', task.num)", html)
+        self.assertIn("richText(task.result, 'description', task.num, (todoItem(task.num) || {}).commands)", html)
 
 
 class TopicTests(unittest.TestCase):

@@ -1,4 +1,5 @@
-"""Web terminal (#1574): owner check, proxy to ttyd, host list and host validation.
+"""Web terminal (#1574): owner check, proxy to ttyd, host list and host validation; command backlog and
+"Run in terminal" (#1576).
 
     .venv/bin/python -m unittest tests.test_web_terminal
 """
@@ -15,6 +16,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from harness import config, dashboard_server, web_terminal
+from harness.worklog import Task, Worker, Worklog
 
 OWNER = {"Tailscale-User-Login": "Owner@Example.com"}
 OTHER = {"Tailscale-User-Login": "other@example.com"}
@@ -67,6 +69,69 @@ class HostTests(unittest.TestCase):
         self.assertEqual([c[3] for c in calls], ["list-windows", "select-window"])
 
 
+def backlog_state() -> Worklog:
+    state = Worklog()
+    state.workers["w@acerhelios300"] = Worker("w@acerhelios300", machine="acerhelios300")
+    state.tasks[7] = Task(7, "Fix keys", status="blocked", owner="w@acerhelios300",
+                          result="SSH is refused. Run: echo k >> ~/.ssh/authorized_keys")
+    state.tasks[8] = Task(8, "Install", status="blocked", owner="w@acerhelios300",
+                          result="On 28palomas run: sudo apt install ttyd")
+    state.tasks[9] = Task(9, "Old", status="done", owner="w@acerhelios300", result="Run: rm -rf ~/old")
+    return state
+
+
+class BacklogTests(unittest.TestCase):
+    HOSTS = web_terminal.host_list("28palomas-rtx3090", ["acerhelios300-linux", "msi-gt72s"], ["pf-mac"])
+
+    def test_host_for(self):
+        for machine, host in (("28palomas-rtx3090", "local"), ("28palomas", "local"), ("acerhelios300", "acerhelios300-linux"),
+                              ("acerhelios300-linux", "acerhelios300-linux"), ("MSI-GT72S", "msi-gt72s"),
+                              ("gx10-645d", ""), ("", "")):
+            self.assertEqual(web_terminal.host_for(machine, self.HOSTS, "28palomas-rtx3090"), host, machine)
+
+    def test_backlog_uses_the_parser_and_maps_hosts(self):
+        rows = web_terminal.backlog(backlog_state(), "28palomas-rtx3090", self.HOSTS)
+        self.assertEqual([(r["num"], r["index"], r["command"], r["host"]) for r in rows],
+                         [(7, 0, "echo k >> ~/.ssh/authorized_keys", "acerhelios300-linux"),
+                          (8, 0, "sudo apt install ttyd", "local")])
+        self.assertEqual(rows[0]["why"], "Fix keys")  # "SSH is refused" is too short: the title
+
+    def test_find_command(self):
+        state = backlog_state()
+        self.assertEqual(web_terminal.find_command(state, 8, 0), "sudo apt install ttyd")
+        for num, index in ((8, 1), (8, -1), (9, 0), (99, 0), ("8", 0), (8, "0"), (8, True), (None, None)):
+            self.assertIsNone(web_terminal.find_command(state, num, index), (num, index))
+
+    def run_tmux(self, pane: str):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            out = {"list-windows": "0\tlocal\t1\t0\n3\tmsi-gt72s\t0\t0\n", "capture-pane": pane}.get(argv[3], "")
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+        return calls, run
+
+    def test_type_command_sends_literal_keys(self):
+        command = "-n sudo rm $(x); `y` C-m Enter"
+        calls, run = self.run_tmux("last login\nuser@msi:~$ \n\n")
+        with mock.patch.object(web_terminal.subprocess, "run", side_effect=run):
+            web_terminal.type_command("msi-gt72s", command)
+        sent = [c for c in calls if "send-keys" in c]
+        self.assertEqual(sent, [["tmux", "-S", str(web_terminal.tmux_socket()), "send-keys", "-t", "=web:3", "-l", "--", command]])
+        self.assertTrue(all(isinstance(c, list) for c in calls))
+
+    def test_type_command_waits_for_a_prompt(self):
+        for pane in ("user@msi's password:", "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+                     "user@msi:~$ ls -la", "top - 10:00:00 up 3 days", ""):
+            calls, run = self.run_tmux(pane)
+            with mock.patch.object(web_terminal.subprocess, "run", side_effect=run), \
+                    mock.patch.object(web_terminal, "PROMPT_WAIT", 0), self.assertRaises(web_terminal.TmuxError):
+                web_terminal.type_command("msi-gt72s", "ls")
+            self.assertFalse([c for c in calls if "send-keys" in c], pane)
+        with self.assertRaises(web_terminal.TmuxError):
+            web_terminal.type_command("local", "ls\nrm -rf ~")
+
+
 class RouteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -111,7 +176,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get(path, allow_redirects=False)).status, 403, path)  # no header
             self.assertEqual((await self.client.get(path, headers=OTHER, allow_redirects=False)).status, 403, path)
             self.assertEqual((await self.client.get("/x" + path[4:], headers=OWNER)).status, 404, path)  # no token
-        for path in ("/tok/terminal-open", "/tok/terminal-select"):
+        for path in ("/tok/terminal-open", "/tok/terminal-select", "/tok/terminal-run"):
             self.assertEqual((await self.client.post(path, json={"host": "local"}, headers=OTHER)).status, 403)
         self.assertEqual((await self.client.get("/tok/terminal/", headers={**OWNER, "Tailscale-Funnel-Request": "?1"})).status, 403)
         with mock.patch.object(config, "DASHBOARD_TERMINAL_USERS", frozenset()):  # empty: off for everyone
@@ -156,6 +221,32 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         for body in ({"window": "1"}, {"window": -1}, {"window": True}):
             response = await self.client.post("/tok/terminal-select", json=body, headers=OWNER)
             self.assertEqual(response.status, 400, body)
+
+    async def test_run_types_only_a_worklog_command(self):
+        hosts = web_terminal.host_list("box", ["msi"], [])
+        with mock.patch.object(web_terminal, "current_hosts", return_value=hosts), \
+                mock.patch.object(dashboard_server, "load_state", side_effect=backlog_state), \
+                mock.patch.object(web_terminal, "windows", return_value=[]), \
+                mock.patch.object(web_terminal, "type_command") as type_command:
+            for headers in ({}, OTHER, {"Tailscale-User-Login": "owner@example.com.evil"}):
+                response = await self.client.post("/tok/terminal-run", json={"num": 8, "index": 0, "host": "msi"},
+                                                  headers=headers)
+                self.assertEqual(response.status, 403, headers)
+            for body in ({"num": 8, "index": 1, "host": "msi"}, {"num": 9, "index": 0, "host": "msi"},
+                         {"num": 99, "index": 0, "host": "msi"}, {"num": "8", "index": 0, "host": "msi"},
+                         {"num": 8, "host": "msi"}, {"command": "rm -rf ~", "host": "msi"}):
+                response = await self.client.post("/tok/terminal-run", json=body, headers=OWNER)
+                self.assertEqual(response.status, 404, body)
+            response = await self.client.post("/tok/terminal-run", json={"num": 8, "index": 0, "host": "x; y"},
+                                              headers=OWNER)
+            self.assertEqual(response.status, 400)
+            type_command.assert_not_called()
+            response = await self.client.post("/tok/terminal-run", headers=OWNER,
+                                              json={"num": 8, "index": 0, "host": "msi", "command": "rm -rf ~"})
+            self.assertEqual(response.status, 200)
+            type_command.assert_called_once_with("msi", "sudo apt install ttyd")
+            response = await self.client.get("/tok/terminal-hosts", headers=OWNER)
+            self.assertEqual([(r["num"], r["host"]) for r in (await response.json())["backlog"]], [(7, ""), (8, "local")])
 
 
 if __name__ == "__main__":

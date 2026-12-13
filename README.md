@@ -569,6 +569,30 @@ opens a shell as this user on this machine, for example to sign in to a CLI from
   terminal). The server accepts only a name of that list and runs tmux and ssh without a shell.
   The buttons under the list switch between the open windows. A failed ssh keeps its window and
   message; open the host again to try again.
+- Commands for you (#1576): an agent that needs you to run a command writes it in its
+  `wl block` message (after "run:", "run on <host>:", "command:", in a one-line ``` fence, on a
+  `$ ` line, or in backticks in a sentence that says "run"). One parser finds these commands
+  (`block_commands` in `harness/worklog_dashboard.py`). A command of more than one line is not
+  in the list, because its newline would run it.
+- **Run in terminal**: in **Work items for you** and in the item view, each such command has a
+  host picker and this button next to **Copy**. The button opens the terminal on that host's
+  window and types the command at the prompt. It does not press Enter: check the command, then
+  press Enter. For sudo, type the password in the terminal.
+- The host of a command: (1) a machine named in the sentence of the command, (2) the machine of
+  the agent that blocked the item (`name@machine`), (3) this machine. A machine name matches a
+  host of the list when the names are equal, or one is the first part of the other before a
+  `-` (`28palomas` = `28palomas-rtx3090`, `acerhelios300` = `acerhelios300-linux`). A machine
+  that is not in the list (offline) gets no host: pick one.
+- The terminal shows the **backlog** of the selected host: each command with one sentence that
+  tells why (from the block message, else the item title; at most 25 words) and a link to the
+  item. "Other hosts" counts the commands for the other hosts. A work item that is done or no
+  longer blocked drops out when the dashboard state changes (at most every 15 s).
+- Safety: the page sends only the item number, the command index and a host of the list
+  (`<token>/terminal-run`). The server reads the command from the worklog. It types only at an
+  empty shell prompt (not at a password or host key question, a running program, or typed
+  text). tmux gets the command as one literal argument (`send-keys -l --`), never through a
+  shell. The same checks as the terminal apply (token, Tailscale login in
+  `DASHBOARD_TERMINAL_USERS`).
 
 #### Topic feed for an outside computer
 
@@ -1824,7 +1848,7 @@ harness/
 ├── gmail.py           # `gmail`: Gmail drafts for the owner (never sends)
 ├── worklog_service.py  # its #worklog transport, local API for `wl`, check-ins, mail delivery
 ├── dashboard_server.py # standalone worklog dashboard (unit worklog-dashboard-preview.service)
-├── web_terminal.py    # web terminal of the dashboard (proxy to ttyd, host picker)
+├── web_terminal.py    # web terminal of the dashboard (proxy to ttyd, host picker, command backlog)
 ├── workdirs.py         # folder-by-folder workdir suggestions for /new
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
 ├── nonraw.py           # kimi/muse as the OS user pfnonraw, through sudo and the launcher (#1431)

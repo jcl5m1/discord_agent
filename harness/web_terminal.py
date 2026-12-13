@@ -11,6 +11,13 @@ The host picker: <token>/terminal-hosts lists this machine, the online Tailscale
 names of ~/.ssh/config. <token>/terminal-open {"host"} opens (or selects) a tmux window for a host
 of that list: `ssh -- <host>` as an argv, never through a shell. <token>/terminal-select {"window"}
 selects an open window.
+
+Command backlog (#1576): terminal-hosts also gives the commands that blocked work items ask the user to
+run (worklog_dashboard.command_backlog: one parser, block_commands), each with the host of the list it
+is for (host_for). <token>/terminal-run {"num", "index", "host"} types one of them at the prompt of that
+host's window and does not press Enter. The browser names a command only by work item and index: the
+server reads the command from the worklog, so a page cannot make it type other text. tmux gets it as
+one literal argument (`send-keys -l -- <command>`), never through a shell.
 """
 
 from __future__ import annotations
@@ -20,13 +27,14 @@ import json
 import logging
 import re
 import subprocess
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
 
-from . import config
+from . import config, worklog_dashboard
 
 log = logging.getLogger("discord_agent.web_terminal")
 SESSION = "web"
@@ -108,6 +116,41 @@ def current_hosts(machine: str) -> list[dict]:
     return host_list(machine, tailscale_hosts(status if isinstance(status, dict) else {}), ssh)
 
 
+def host_for(machine: str, hosts: list[dict], local_machine: str) -> str:
+    """The host of the list for a machine name of the worklog, or "" when it is not in the list.
+
+    The same rule as worklog_dashboard.machine_named: equal names, or one is the first part of the other
+    before a "-" (worker acerhelios300 = Tailscale acerhelios300-linux; 28palomas = 28palomas-rtx3090)."""
+    if not machine:
+        return ""
+    if worklog_dashboard.machine_named(machine, [local_machine]):
+        return LOCAL
+    names = [h["name"] for h in hosts if h["name"] != LOCAL]
+    exact = [n for n in names if n.lower() == machine.lower()]
+    return (exact or [n for n in names if worklog_dashboard.machine_named(n, [machine])
+                      or worklog_dashboard.machine_named(machine, [n])] or [""])[0]
+
+
+def backlog(state, local_machine: str, hosts: list[dict]) -> list[dict]:
+    """command_backlog() of the worklog, each command with "host": its host of the list ("" if none)."""
+    names = [h["name"] for h in hosts if h["name"] != LOCAL]
+    entries = worklog_dashboard.command_backlog(state, names, local_machine)
+    for entry in entries:
+        entry["host"] = host_for(entry["machine"], hosts, local_machine)
+    return entries
+
+
+def find_command(state, num, index) -> str | None:
+    """The command `index` of work item `num` if it is in the backlog (blocked, waits for the user), else None."""
+    if type(num) is not int or type(index) is not int:
+        return None
+    task = state.tasks.get(num)
+    if task is None or num not in {t.num for t in worklog_dashboard.waits_for_user(state)}:
+        return None
+    commands = worklog_dashboard.block_commands(worklog_dashboard.block_reason(task))
+    return commands[index] if 0 <= index < len(commands) else None
+
+
 def valid_host(name, hosts: list[dict]) -> str | None:
     """The name if it is exactly a name of the list (and a plain host name), else None."""
     if not isinstance(name, str) or not HOST_RE.fullmatch(name):
@@ -166,6 +209,40 @@ def open_window(host: str) -> None:
         tmux("set-option", "-w", "-t", f"={SESSION}:{index}", "remain-on-exit", "failed")
 
 
+# A shell prompt at the end of the pane: "$", "#", ">" (PowerShell, cmd) or "%" (zsh), not a question.
+PROMPT_RE = re.compile(r"[$#>%]$")
+QUESTION_RE = re.compile(r"password|passphrase|\(yes/no|continue connecting|verification code", re.I)
+PROMPT_WAIT = 8.0  # seconds: a new ssh window needs time to log in
+
+
+def at_prompt(target: str) -> bool:
+    lines = [line.rstrip() for line in tmux("capture-pane", "-p", "-t", target).splitlines() if line.strip()]
+    return bool(lines) and bool(PROMPT_RE.search(lines[-1])) and not QUESTION_RE.search(lines[-1])
+
+
+def type_command(host: str, command: str) -> None:
+    """Open (or select) the window of `host` and type `command` at its prompt, without Enter.
+
+    `host` must come from valid_host() and `command` from find_command(). The keys go only to an empty
+    shell prompt: a password or host key question, a running program or typed text gets TmuxError.
+    `send-keys -l` types the text as it is (no key names); "--" ends the options, so a command that starts
+    with "-" is text too. find_command() gives no command with a newline (it would run the command)."""
+    if worklog_dashboard.CONTROL_RE.search(command):
+        raise TmuxError("the command has a control character")
+    open_window(host)
+    found = [w for w in windows() if w["name"] == host]
+    if not found:
+        raise TmuxError(f"no window for {host}")
+    target = f"={SESSION}:{found[0]['index']}"
+    deadline = time.monotonic() + PROMPT_WAIT
+    while not at_prompt(target):
+        if time.monotonic() >= deadline:
+            raise TmuxError(f"the {host} window shows no empty shell prompt (a password or host key question, "
+                            "a running program, or typed text). Answer or clear it in the terminal, then try again.")
+        time.sleep(0.25)
+    tmux("send-keys", "-t", target, "-l", "--", command)
+
+
 def select_window(index: int) -> None:
     tmux("select-window", "-t", f"={SESSION}:{index}")
 
@@ -180,9 +257,11 @@ async def hosts_route(request):
     """GET <token>/terminal-hosts: the host list and the open windows."""
     if not allowed(request):
         return _forbidden()
-    from .dashboard_server import MACHINE
+    from .dashboard_server import MACHINE, load_state
     hosts = await asyncio.to_thread(current_hosts, MACHINE)
-    return _json({"ok": True, "hosts": hosts, "windows": await asyncio.to_thread(windows)})
+    state = await asyncio.to_thread(load_state)
+    return _json({"ok": True, "hosts": hosts, "windows": await asyncio.to_thread(windows),
+                  "backlog": backlog(state, MACHINE, hosts)})
 
 
 async def _body(request) -> dict:
@@ -207,6 +286,29 @@ async def open_route(request):
     except TmuxError as e:
         return _json({"ok": False, "text": str(e)}, 409)
     return _json({"ok": True, "windows": await asyncio.to_thread(windows)})
+
+
+async def run_route(request):
+    """POST <token>/terminal-run {"num": <work item>, "index": <its command>, "host": <a name of the host list>}:
+    type that command of the worklog in the host's window (no Enter). No command text comes from the page."""
+    if not allowed(request):
+        return _forbidden()
+    from .dashboard_server import MACHINE, load_state
+    body = await _body(request)
+    state = await asyncio.to_thread(load_state)
+    command = find_command(state, body.get("num"), body.get("index"))
+    if command is None:
+        return _json({"ok": False, "text": "no such command: the work item is not blocked, or it changed"}, 404)
+    hosts = await asyncio.to_thread(current_hosts, MACHINE)
+    host = valid_host(body.get("host"), hosts)
+    if host is None:
+        return _json({"ok": False, "text": "pick a host of the list"}, 400)
+    try:
+        await asyncio.to_thread(type_command, host, command)
+    except TmuxError as e:
+        return _json({"ok": False, "text": str(e)}, 409)
+    log.info("terminal-run: %s typed #%s command %s on %s", login(request), body.get("num"), body.get("index"), host)
+    return _json({"ok": True, "host": host, "windows": await asyncio.to_thread(windows)})
 
 
 async def select_route(request):
@@ -308,5 +410,6 @@ def add_routes(app: web.Application, token: str) -> None:
     app.router.add_get(f"/{token}/terminal-hosts", hosts_route)
     app.router.add_post(f"/{token}/terminal-open", open_route)
     app.router.add_post(f"/{token}/terminal-select", select_route)
+    app.router.add_post(f"/{token}/terminal-run", run_route)
     app.router.add_get(f"/{token}/terminal", redirect_route)
     app.router.add_get(f"/{token}/terminal/{{tail:.*}}", proxy_route)
