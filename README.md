@@ -1478,6 +1478,68 @@ itself (no copy step). For a different OAuth client, use
 `gmail setup --client-file client.json` (a *Desktop app* client JSON from the
 Cloud console).
 
+## Rented GPUs on Vast.ai (`vastio`)
+
+Agents rent Vast.ai GPUs only through `vastio`, from the private repo
+[jcl5m1/vast_manager](https://github.com/jcl5m1/vast_manager) (#1575). It adds
+spend and host caps, labels for the shared account, a secret guard and host
+blocklists. Money is real: the account is prepaid, and each rental costs
+dollars per hour.
+
+Use Vast only when the local GPU and Colab can not do the job (for example
+more VRAM or more GPUs than they have).
+
+```
+vastio status                    # caps, our hosts, spend today; would a 1 USD rental pass?
+vastio ls [--all]                # our instances (--all: the whole account, with owners)
+vastio offers --gpu RTX_4090 --gpu-ram 24 --max-dph 0.6
+vastio destroy ID                # only instances with our label
+```
+
+Projects (`vastio projects`; config `~/.config/vastio/vastio.toml`):
+
+| Project | Type | Label prefix | Caps |
+|---|---|---|---|
+| `agents` (default) | expiring-jobs | `agent:` | 4 hosts, 30 USD/day |
+| `llm` | llm | `llm-` (pool `llm-sls`) | 1 host, 20 USD/day |
+| `placeframe`, `beacon` | external | `pf-`, `beacon:` | never touched |
+
+- **Rent:** there is no `vastio rent` command. Use the Python API with the
+  tool's interpreter, `~/.local/share/uv/tools/vastio/bin/python`. Label each
+  rental `labels.expiring_label(<agent>, <job>, <expiry epoch>)`
+  (`agent:<agent>:<job>:<expiry>`; no `:` in agent or job), then
+  `rent.search(...)`, `rent.rent_first(..., hours=...)`, `rent.wait_running`,
+  `rent.check_instance`. Destroy the instance when the job ends.
+  Recipes: `docs/project-types.md` in vast_manager.
+- **Serverless LLM:** `--project llm` with `tools/llm_serverless.py` or
+  `qwen-vast` (the tool's interpreter has the `vastai` SDK).
+- **Secrets:** no secret goes to a rented host. The guard refuses
+  secret-named env vars, PEM keys, and the values in `secret_files`
+  (this repo's `.env`, `~/.config/placeframe/**/*.env`). Use pre-signed URLs
+  or one-job tokens.
+- **Timer:** `vastio-record.timer` (systemd user unit, every 5 min) runs
+  `vastio record` for `agents` and `llm` (the spend cap uses these samples)
+  and `vastio --project agents reap --yes` (destroys our rentals past the
+  expiry in their label).
+- **Key:** vastio reads `~/.config/vastai/vast_api_key` (the `vastai` CLI's
+  file) when `~/.config/vastio/vast_api_key` is absent. Never print or copy it.
+
+Install on a machine:
+
+```
+gh repo clone jcl5m1/vast_manager ~/github/jcl5m1/vast_manager
+uv tool install -e ~/github/jcl5m1/vast_manager --with vastai   # vastio in ~/.local/bin
+# copy ~/.config/vastio/vastio.toml from 28palomas; fix secret_files paths
+# key: ./set-key.sh in the repo (hidden prompt), or the vastai CLI's key file
+vastio status
+```
+
+Every machine that rents also needs the `vastio-record` timer (copy the two
+unit files from `~/.config/systemd/user/` on 28palomas; Task Scheduler on
+Windows). The spend state is local (`~/.local/state/vastio`) and comes from
+these samples. Each sample sees all `agent:` instances on the account, so the
+caps count rentals from every machine.
+
 ## Shared files (`/files`)
 
 Every instance has a persistent folder for the files its discussion produces:
