@@ -154,6 +154,9 @@ class WorklogService:
         self._stall_prompted: dict[tuple[int, str, int], float] = {}  # (task, owner, progress since) -> prompt time
         self._lease_told: set[tuple[str, float]] = set()  # (resource, yield request time): requester told at the grace end
         self.token = self._load_token()
+        # The wl-only token of the non-raw user's sessions (#1431): made at first use (env_for nonraw=True).
+        self._nonraw_path = config.DATA_DIR / "worklog_token_nonraw"
+        self._nonraw_token: str | None = self._nonraw_path.read_text().strip() if self._nonraw_path.exists() else None
         self._version = 0  # counts state changes, for the dashboard's live updates
         self._changed = asyncio.Event()
         self.url = f"http://127.0.0.1:{config.WORKLOG_PORT}"
@@ -172,14 +175,24 @@ class WorklogService:
         """)
         return db
 
-    def _load_token(self) -> str:
-        path = config.DATA_DIR / "worklog_token"
+    def _load_token(self, path: Path | None = None) -> str:
+        path = path or config.DATA_DIR / "worklog_token"
         if path.exists():
             return path.read_text().strip()
         token = secrets.token_urlsafe(24)
-        path.write_text(token)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(token)
         os.chmod(path, 0o600)
         return token
+
+    @property
+    def nonraw_token(self) -> str:
+        """The token of the non-raw user's sessions (#1431): it works for POST /wl only, never for the
+        dashboard routes (they can serve files of this user, e.g. images)."""
+        if self._nonraw_token is None:
+            self._nonraw_token = self._load_token(self._nonraw_path)
+        return self._nonraw_token
 
     def _rebuild(self) -> None:
         state = Worklog()
@@ -1008,8 +1021,11 @@ class WorklogService:
         await self.post({"op": "send", "by": f"harness@{self.machine}", "to": creator, "task": task.num,
                          "text": text}, settle=0)
 
-    def env_for(self, worker: str) -> dict[str, str]:
-        """Environment for an agent's CLI, so `wl` works and knows who it is."""
+    def env_for(self, worker: str, nonraw: bool = False) -> dict[str, str]:
+        """Environment for an agent's CLI, so `wl` works and knows who it is. nonraw: for a session of the
+        non-raw user (#1431): its own wl-only token; PATH is the launcher's (it has its own copy of wl)."""
+        if nonraw:
+            return {"WORKLOG_WORKER": worker, "WORKLOG_URL": self.url, "WORKLOG_TOKEN": self.nonraw_token}
         return {
             "WORKLOG_WORKER": worker,
             "WORKLOG_URL": self.url,
@@ -1311,7 +1327,9 @@ class WorklogService:
         log.info("worklog API on %s", self.url)
 
     async def _handle(self, request: web.Request) -> web.Response:
-        if not secrets.compare_digest(request.headers.get("X-Worklog-Token", ""), self.token):
+        supplied = request.headers.get("X-Worklog-Token", "")
+        if not (secrets.compare_digest(supplied, self.token) or (
+                self._nonraw_token and secrets.compare_digest(supplied, self._nonraw_token))):
             return web.json_response({"ok": False, "text": "bad worklog token"}, status=403)
         if not self.ready.is_set():
             return web.json_response({"ok": False, "text": "the worklog is still starting; retry"})

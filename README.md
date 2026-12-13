@@ -122,6 +122,81 @@ you'd signed in at the machine. The setup scripts also drop any of those API key
 from `.env` (and its backup), and on Windows offer to delete them from your user
 environment variables.
 
+### Non-raw providers (#1431)
+
+Placeframe's rule (placeframe #1427): raw imagery goes only to trusted
+providers. Kimi (Moonshot) and Muse (Meta) are "non-raw" providers: they may
+work on code and redacted data only. The check in placeframe-nav
+(`image_access/agent_guard.py`) finds the provider from the process tree. It
+stops mistakes, but it is not a wall. This feature makes it a wall: the harness
+starts kimi and muse as a separate Linux user (`pfnonraw`). That user cannot
+read raw data, credentials or the harness's data.
+
+How it works:
+
+- `harness/nonraw.py`: with `NONRAW_USER` set, a turn of a provider in
+  `NONRAW_PROVIDERS` (default `kimi,muse`) runs as
+  `sudo -n -u pfnonraw /usr/local/libexec/pfnonraw-launch run --cwd DIR --run ID --stdin-json -- kimi`.
+  The prompt, the CLI arguments and the allowed environment values
+  (`NONRAW_ENV_KEYS`) go on stdin, not on the command line (so not in sudo's
+  log or in `ps`). Nothing else from the harness environment passes.
+- The launcher (`tools/nonraw/pfnonraw-launch`, installed root-owned) runs only
+  the CLIs in `/etc/pfnonraw/launch.json`. Before each start it checks, as
+  `pfnonraw`, that it cannot read any forbidden path (raw data, credentials,
+  the harness `data/`) and is in no forbidden group. If one check fails, it
+  starts nothing (exit 98).
+- The harness user cannot send signals to `pfnonraw`'s processes. An interrupt
+  or a stop goes through the launcher (`signal ID INT|TERM|KILL`). When sudo
+  stops, the launcher stops the CLI (parent-death signal).
+- `wl` works with a separate token (`data/worklog_token_nonraw`). It opens only
+  `POST /wl`, not the dashboard routes, which can send files of the harness
+  user. Kimi's sessions, models and the muse sign-in state come from the
+  launcher (`kimi-sessions`, `kimi-models`, `muse-auth`: no tokens).
+- Fail-safe: when the user, the launcher or its self check is missing, the turn
+  fails with an error and a log line ("non-raw providers ... refused"). It never
+  runs as the harness user. With `NONRAW_USER` empty (the default), nothing
+  changes, and the placeframe-nav check stays the only layer. With the wall on,
+  that check stays as a second layer.
+
+Setup (once, as root): `sudo bash tools/nonraw/setup_nonraw_user.sh`. Use
+`--dry-run` first to see the steps; a dry run needs no root. The script is
+idempotent. It makes the system user with its own home and no extra groups. It
+puts deny ACLs on the forbidden paths, also on `/mnt` and `/media` (raw data on
+the HDD is world-readable). It copies only the kimi and muse sign-in files
+(mode 600) and the CLIs into that home. It installs the launcher, `wl` and the
+sudoers drop-in, which allows only `jcl5m1 ALL=(pfnonraw) NOPASSWD: <launcher>`
+and is checked with `visudo -c -f`. It adds a firewall: the user can reach no
+loopback or LAN service except DNS and the worklog port. At the end, it checks
+the wall as `pfnonraw`. `--grant DIR` lets the user work in a repo. The script
+refuses a folder that overlaps a forbidden path or holds images or videos
+(unless `--allow-media`). It removes read access to secret-like files and write
+access to git hooks and config.
+
+Turn it on: add `NONRAW_USER=pfnonraw` to `.env`. It takes effect at the next
+harness restart.
+
+Check list after setup (as root):
+
+1. `sudo -u pfnonraw test -r ~jcl5m1/.config/placeframe` fails. The same is
+   true for `~jcl5m1/.ssh`, `~jcl5m1/pf_data`, `~jcl5m1/pf_fleet`,
+   `/mnt/hdd12t` and the harness `data/worklog_token`.
+2. `sudo -u jcl5m1 sudo -n -u pfnonraw /usr/local/libexec/pfnonraw-launch check`
+   prints `ok ...`.
+3. `id pfnonraw` shows only the group `pfnonraw`.
+4. `sudo -u pfnonraw curl -m3 http://127.0.0.1:8160/` (or another local
+   service) fails. `sudo -u pfnonraw curl -m5 -sI https://api.github.com`
+   works.
+5. In Discord: `/login` shows kimi and muse signed in. A kimi turn in a
+   granted workdir answers. A kimi turn in a folder that is not granted fails
+   with "cannot use the workdir". `ps -o user,comm -C kimi` shows `pfnonraw`.
+
+Limits: a session of `pfnonraw` cannot push to git (it has no SSH key), cannot
+publish Google Docs and cannot use `heavy`. Files that other users can read in
+`/tmp` stay readable (agents keep raw frames out of `/tmp`). Code that
+`pfnonraw` writes in a granted repo runs later as the harness user (tests,
+builds). The wall stops the provider from reading raw data. It does not make
+the code that it writes safe.
+
 ## Setup
 
 The [one-line install](#install-in-one-line) does all of this automatically;
@@ -1602,6 +1677,7 @@ harness/
 ├── dashboard_server.py # standalone worklog dashboard (unit worklog-dashboard-preview.service)
 ├── workdirs.py         # folder-by-folder workdir suggestions for /new
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
+├── nonraw.py           # kimi/muse as the OS user pfnonraw, through sudo and the launcher (#1431)
 ├── uptime.py           # separate unit: internet/system up-down event log + /uptime stats
 └── providers/
     ├── base.py         # AgentProvider ABC + registry
@@ -1615,6 +1691,7 @@ bin/wl, bin/wl.cmd      # the `wl` command agents use (stdlib Python)
 bin/gdoc, bin/gmail     # the `gdoc` and `gmail` commands agents use
 run.sh                  # starts the harness and the watchdog on Linux
 run.ps1                 # starts the harness and the watchdog on Windows
+tools/nonraw/           # pfnonraw-launch and setup_nonraw_user.sh (non-raw provider user, #1431)
 ```
 
 ## License

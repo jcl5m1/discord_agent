@@ -29,7 +29,7 @@ import discord
 
 from . import focus as focus_mod
 from . import mailbatch, tokenuse
-from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, resume, service, triggers, update_queue, uptime, usage, workdirs
+from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, nonraw, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
 from .instances import Instance, InstanceManager, normalize_workdir
@@ -1169,7 +1169,7 @@ async def _run_turn(
             extra["env"] = {"HARNESS_AGENT": inst.name}
             if worklog and worklog.ready.is_set():
                 worker = _worker(inst)
-                extra["env"].update(worklog.env_for(worker))
+                extra["env"].update(worklog.env_for(worker, nonraw=nonraw.applies(provider_name)))
                 asyncio.get_running_loop().create_task(worklog.register(
                     worker, inst.channel_id, session_id or "", f"{provider_name} in {inst.workdir}"
                 ))

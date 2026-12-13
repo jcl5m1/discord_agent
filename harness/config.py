@@ -118,7 +118,18 @@ MUSE_MODEL: str | None = os.environ.get("MUSE_MODEL") or None
 # Passed as --reasoning-effort (empty = muse's default for the model).
 MUSE_EFFORT: str | None = os.environ.get("MUSE_EFFORT") or None
 
-CLAUDE_BIN: str = os.path.expanduser(os.environ.get("CLAUDE_BIN", "claude"))
+# Non-raw AI providers as their own OS user (#1431, harness/nonraw.py). NONRAW_USER empty (default) = off.
+# Set (e.g. pfnonraw, made by tools/nonraw/setup_nonraw_user.sh): the CLIs in NONRAW_PROVIDERS run only as
+# that user, through NONRAW_LAUNCHER with sudo; when that is not possible, their turns fail (never as us).
+NONRAW_USER: str = os.environ.get("NONRAW_USER", "").strip()
+NONRAW_PROVIDERS: tuple[str, ...] = tuple(
+    p.strip() for p in os.environ.get("NONRAW_PROVIDERS", "kimi,muse").split(",") if p.strip())
+NONRAW_LAUNCHER: str = os.environ.get("NONRAW_LAUNCHER", "/usr/local/libexec/pfnonraw-launch")
+# The environment values a non-raw session gets (the launcher has the same list).
+NONRAW_ENV_KEYS: frozenset[str] = frozenset(
+    {"HARNESS_AGENT", "AGENT_SCOPE", "WORKLOG_WORKER", "WORKLOG_URL", "WORKLOG_TOKEN"})
+
+CLAUDE_BIN: str =os.path.expanduser(os.environ.get("CLAUDE_BIN", "claude"))
 # Default model for new Claude instances (alias like "opus" or a full model ID).
 CLAUDE_MODEL: str = os.environ.get("CLAUDE_MODEL") or "claude-opus-5-5"
 # Claude models, best first. When the model a turn uses hits its usage limit, the turn

@@ -14,10 +14,10 @@ import os
 import time
 from typing import AsyncIterator
 
-from .. import config
+from .. import config, nonraw
 from .base import (
     STREAM_LIMIT, AgentProvider, agent_label, spawn_agent, finish_process, kill_process_tree, read_line, register,
-    relay_interrupts, resolve_bin, run_text, StreamEvent, TurnControl,
+    relay_interrupts, cli_cmd, cli_path, run_text, StreamEvent, TurnControl,
 )
 
 log = logging.getLogger("discord_agent.muse")
@@ -39,10 +39,10 @@ class MuseProvider(AgentProvider):
     default_model = config.MUSE_MODEL
 
     async def usage(self) -> str:
-        return await run_text(resolve_bin("muse"), "usage")
+        return await run_text(*cli_cmd("muse", "usage"))
 
     def _build_cmd(self, prompt: str, session_id: str | None, model: str | None) -> list[str]:
-        cmd = [resolve_bin("muse"), "exec", "--json"]
+        cmd = [cli_path("muse"), "exec", "--json"]
         if session_id:
             cmd += ["--session-id", session_id]
         model = self.resolve_model(model)
@@ -67,15 +67,20 @@ class MuseProvider(AgentProvider):
         cmd = self._build_cmd(prompt, session_id, model)
         os.makedirs(workdir, exist_ok=True)  # agent workdirs are created on demand
         started = time.monotonic()
-        proc = await spawn_agent(
-            cmd,
-            label=agent_label(workdir, env),
-            cwd=workdir,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=STREAM_LIMIT,
-            env={**os.environ, **env} if env else None,
-        )
+        try:
+            proc = await spawn_agent(
+                cmd,
+                label=agent_label(workdir, env),
+                cli="muse",
+                cwd=workdir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=STREAM_LIMIT,
+                env={**os.environ, **env} if env else None,
+            )
+        except nonraw.NonrawRefused as e:  # #1431: never as this user
+            yield StreamEvent(kind="error", text=str(e))
+            return
         interrupt_state: dict = {}
         relay_task = (
             asyncio.get_running_loop().create_task(relay_interrupts(control, proc, interrupt_state))

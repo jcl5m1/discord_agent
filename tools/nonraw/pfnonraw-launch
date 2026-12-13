@@ -1,0 +1,343 @@
+#!/usr/bin/python3 -I
+"""pfnonraw-launch: start a non-raw AI provider CLI (kimi, muse) as the OS user pfnonraw (#1431).
+
+The harness runs this script only through sudo, as the non-raw user:
+
+    sudo -n -u pfnonraw /usr/local/libexec/pfnonraw-launch <command> ...
+
+The sudoers rule (tools/nonraw/setup_nonraw_user.sh) allows only this one file, owned by root. The script
+refuses to start a CLI when this user can read one of the forbidden paths (raw data, credentials): the
+wall must hold before a non-raw provider runs, else nothing runs (exit 98).
+
+Commands:
+  check                                   self check: prints "ok ..." (exit 0) or "refused: ..." (exit 98)
+  run --cwd DIR|- [--run ID] [--stdin-json] -- CLI [ARGS...]
+                                          run kimi or muse in DIR ("-": this user's home). --stdin-json: stdin
+                                          starts with a byte count line and JSON {"env": {..}, "args": [..]}:
+                                          environment values (only the keys in ENV_KEYS) and more CLI args
+                                          (the prompt: not on the command line, so not in sudo's log or ps).
+                                          --run ID: the run id for `signal`.
+  signal ID INT|TERM|KILL                 INT to the CLI of run ID (graceful stop); TERM/KILL to the CLI and
+                                          all processes below it
+  kimi-sessions                           kimi's sessions (id, cwd, title, updatedAt, archived) as JSON
+  kimi-models                             the model keys in kimi's config.toml as JSON (no other values)
+  muse-auth                               the sign-in mechanisms in muse's auth.json as JSON (no tokens)
+
+Stdlib only. Runs with `python3 -I`: no user site, no PYTHON* variables, no script folder on sys.path.
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import pwd
+import re
+import signal
+import sys
+import time
+from pathlib import Path
+
+CONF = Path("/etc/pfnonraw/launch.json")
+EXIT_USAGE = 2
+EXIT_WORKDIR = 97
+EXIT_REFUSED = 98
+# The environment values the harness may pass (all else is dropped).
+ENV_KEYS = frozenset({"HARNESS_AGENT", "AGENT_SCOPE", "WORKLOG_WORKER", "WORKLOG_URL", "WORKLOG_TOKEN"})
+RUN_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+MAX_STDIN_JSON = 64 * 1024 * 1024
+SIGNALS = {"INT": signal.SIGINT, "TERM": signal.SIGTERM, "KILL": signal.SIGKILL}
+STOP_GRACE = 3.0
+
+
+def die(code: int, text: str) -> None:
+    sys.stderr.write(f"pfnonraw-launch: {text}\n")
+    sys.exit(code)
+
+
+def load_conf(path: Path | None = None) -> dict:
+    """{"user": str, "forbidden": [paths], "forbidden_gids": [int], "clis": {name: path}} (root-owned file)."""
+    path = path or CONF
+    try:
+        conf = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        die(EXIT_REFUSED, f"refused: no valid config {path}: {e}")
+    if not isinstance(conf.get("user"), str) or not isinstance(conf.get("forbidden"), list) \
+            or not isinstance(conf.get("clis"), dict) or not conf["forbidden"]:
+        die(EXIT_REFUSED, f"refused: config {path} needs user, forbidden (not empty) and clis")
+    return conf
+
+
+def problems(conf: dict) -> list[str]:
+    """Why this process must not start a non-raw provider ([] = it may)."""
+    out = []
+    uid = os.geteuid()
+    name = pwd.getpwuid(uid).pw_name
+    if uid == 0 or name != conf["user"]:
+        out.append(f"runs as {name} (uid {uid}), not as {conf['user']}")
+    bad = sorted(set(os.getgroups()) & {int(g) for g in conf.get("forbidden_gids", [])})
+    if bad:
+        out.append(f"member of forbidden groups {bad}")
+    for p in conf["forbidden"]:
+        if os.access(p, os.R_OK) or (os.path.isdir(p) and os.access(p, os.X_OK)):
+            out.append(f"can read {p}")
+    return out
+
+
+def home() -> Path:
+    return Path(pwd.getpwuid(os.geteuid()).pw_dir)
+
+
+def runs_dir() -> Path:
+    d = home() / ".cache" / "pfnonraw-runs"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d
+
+
+def read_stdin_json(fd: int = 0) -> tuple[dict[str, str], list[str]]:
+    """--stdin-json: a decimal byte count and a newline, then that many bytes of JSON {"env": {..}, "args": [..]}.
+    Read exactly so, so the rest of stdin stays for the CLI. Returns (allowed env values, CLI args)."""
+    head = bytearray()
+    while len(head) < 12:
+        b = os.read(fd, 1)
+        if not b or b == b"\n":
+            break
+        head += b
+    if not head.isdigit() or int(head) > MAX_STDIN_JSON:
+        die(EXIT_USAGE, "--stdin-json: no valid byte count line")
+    need, buf = int(head), bytearray()
+    while len(buf) < need:
+        chunk = os.read(fd, need - len(buf))
+        if not chunk:
+            die(EXIT_USAGE, "--stdin-json: stdin ended early")
+        buf += chunk
+    try:
+        data = json.loads(buf.decode("utf-8"))
+    except ValueError:
+        die(EXIT_USAGE, "--stdin-json: not JSON")
+    env, args = (data.get("env") or {}, data.get("args") or []) if isinstance(data, dict) else (None, None)
+    if not isinstance(env, dict) or not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        die(EXIT_USAGE, "--stdin-json: needs {\"env\": {..}, \"args\": [..]}")
+    env = {k: v for k, v in env.items() if k in ENV_KEYS and isinstance(v, str) and "\0" not in v and len(v) < 4096}
+    return env, args
+
+
+def base_env(user: str, h: Path) -> dict[str, str]:
+    path = os.pathsep.join([str(h / ".local/bin"), str(h / ".kimi-code/bin"), "/usr/local/lib/pfnonraw/bin",
+                            "/usr/local/bin", "/usr/bin", "/bin"])
+    return {
+        "HOME": str(h), "USER": user, "LOGNAME": user, "SHELL": "/bin/bash", "PATH": path,
+        "LANG": "C.UTF-8", "PF_NONRAW": "1", "BROWSER": "true",
+        # The repos it works in belong to another user: git would refuse them ("dubious ownership").
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+    }
+
+
+def descendants(pid: int) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(entry))
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
+def signal_tree(pid: int, sig: int) -> None:
+    for p in [pid, *descendants(pid)]:
+        try:
+            os.kill(p, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def stop_tree(pid: int) -> None:
+    signal_tree(pid, signal.SIGTERM)
+    end = time.monotonic() + STOP_GRACE
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    signal_tree(pid, signal.SIGKILL)
+
+
+def set_parent_death_signal(sig: int = signal.SIGTERM) -> None:
+    """When sudo (our parent) dies, also from a SIGKILL, this process gets sig and stops the CLI."""
+    try:
+        ctypes.CDLL(None, use_errno=True).prctl(1, int(sig), 0, 0, 0)  # PR_SET_PDEATHSIG = 1
+    except (OSError, AttributeError):
+        pass
+
+
+def cmd_run(conf: dict, argv: list[str]) -> int:
+    cwd, run_id, stdin_json = None, None, False
+    while argv and argv[0] != "--":
+        opt = argv.pop(0)
+        if opt == "--cwd" and argv:
+            cwd = argv.pop(0)
+        elif opt == "--run" and argv:
+            run_id = argv.pop(0)
+        elif opt == "--stdin-json":
+            stdin_json = True
+        else:
+            die(EXIT_USAGE, f"run: unknown option {opt}")
+    argv = argv[1:]
+    if not argv or cwd is None:
+        die(EXIT_USAGE, "run: needs --cwd DIR -- CLI ARGS")
+    if run_id is not None and not RUN_RE.fullmatch(run_id):
+        die(EXIT_USAGE, "run: bad --run id")
+    cli, args = argv[0], argv[1:]
+    if cli not in conf["clis"]:
+        die(EXIT_USAGE, f"run: {cli!r} is not an allowed CLI ({sorted(conf['clis'])})")
+    bad = problems(conf)
+    if bad:
+        die(EXIT_REFUSED, "refused: raw access is possible: " + "; ".join(bad))
+    h = home()
+    cwd = str(h) if cwd == "-" else cwd
+    if not os.path.isabs(cwd) or not os.path.isdir(cwd) or not os.access(cwd, os.R_OK | os.W_OK | os.X_OK):
+        die(EXIT_WORKDIR, f"{conf['user']} cannot use the workdir {cwd} (grant it with setup_nonraw_user.sh "
+                          f"--grant, or use a workdir under {h})")
+    env = base_env(conf["user"], h)
+    if stdin_json:
+        more_env, more_args = read_stdin_json()
+        env.update(more_env)
+        args = [*args, *more_args]
+    run_id = run_id or f"r{os.getpid()}"
+    env["PF_NONRAW_RUN"] = run_id
+    exe = conf["clis"][cli]
+    if not os.path.isabs(exe):
+        die(EXIT_REFUSED, f"refused: the path of {cli} in {CONF} is not absolute")
+    set_parent_death_signal()
+    if os.getppid() == 1:  # the parent died before prctl
+        die(EXIT_USAGE, "run: parent gone")
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setsid()
+            os.chdir(cwd)
+            os.execve(exe, [cli, *args], env)
+        except OSError as e:
+            sys.stderr.write(f"pfnonraw-launch: cannot run {cli}: {e}\n")
+        os._exit(127)
+    pidfile = runs_dir() / f"{run_id}.pid"
+    pidfile.write_text(str(pid))
+    state = {"stopping": False}
+
+    def on_int(signum, frame):
+        try:
+            os.kill(pid, signal.SIGINT)
+        except ProcessLookupError:
+            pass
+
+    def on_term(signum, frame):
+        if not state["stopping"]:
+            state["stopping"] = True
+            stop_tree(pid)
+
+    signal.signal(signal.SIGINT, on_int)
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGHUP, on_term)
+    try:
+        _, status = os.waitpid(pid, 0)
+    finally:
+        try:
+            pidfile.unlink()
+        except OSError:
+            pass
+    return os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
+
+
+def cmd_signal(argv: list[str]) -> int:
+    if len(argv) != 2 or not RUN_RE.fullmatch(argv[0]) or argv[1] not in SIGNALS:
+        die(EXIT_USAGE, "signal: needs ID INT|TERM|KILL")
+    run_id, sig = argv[0], SIGNALS[argv[1]]
+    try:
+        pid = int((runs_dir() / f"{run_id}.pid").read_text())
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except (OSError, ValueError):
+        return 1  # the run has ended
+    if f"PF_NONRAW_RUN={run_id}".encode() not in environ:
+        return 1  # the pid is now another process
+    if sig == signal.SIGINT:
+        os.kill(pid, sig)
+    else:
+        signal_tree(pid, sig)
+    return 0
+
+
+def cmd_kimi_sessions() -> int:
+    out = []
+    for state in (home() / ".kimi-code" / "sessions").glob("*/session_*/state.json"):
+        try:
+            data = json.loads(state.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        out.append({"id": data.get("id") or state.parent.name, "cwd": data.get("cwd") or "",
+                    "title": data.get("title") or "", "updatedAt": data.get("updatedAt") or 0,
+                    "archived": bool(data.get("archived"))})
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_kimi_models() -> int:
+    import tomllib
+
+    try:
+        with open(home() / ".kimi-code" / "config.toml", "rb") as f:
+            keys = list(tomllib.load(f).get("models", {}))
+    except (OSError, tomllib.TOMLDecodeError):
+        keys = []
+    print(json.dumps(keys))
+    return 0
+
+
+def cmd_muse_auth() -> int:
+    try:
+        providers = json.loads((home() / ".config" / "muse" / "auth.json").read_text()).get("providers", {})
+        mechanisms = sorted({str(p.get("mechanism")) for p in providers.values() if isinstance(p, dict)})
+    except (OSError, ValueError, AttributeError):
+        mechanisms = None
+    print(json.dumps(mechanisms))
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        die(EXIT_USAGE, "needs a command: check, run, signal, kimi-sessions, kimi-models, muse-auth")
+    conf = load_conf()
+    command, rest = argv[0], argv[1:]
+    if command == "check":
+        bad = problems(conf)
+        if bad:
+            print("refused: " + "; ".join(bad))
+            return EXIT_REFUSED
+        print(f"ok user={conf['user']} forbidden_paths={len(conf['forbidden'])} clis={','.join(sorted(conf['clis']))}")
+        return 0
+    if problems(conf):
+        die(EXIT_REFUSED, "refused: raw access is possible: " + "; ".join(problems(conf)))
+    if command == "run":
+        return cmd_run(conf, rest)
+    if command == "signal":
+        return cmd_signal(rest)
+    if command == "kimi-sessions":
+        return cmd_kimi_sessions()
+    if command == "kimi-models":
+        return cmd_kimi_models()
+    if command == "muse-auth":
+        return cmd_muse_auth()
+    die(EXIT_USAGE, f"unknown command {command}")
+    return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

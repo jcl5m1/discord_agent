@@ -18,8 +18,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config
-from .providers.base import BinaryNotFound, resolve_bin, run_text
+from . import config, nonraw
+from .providers.base import BinaryNotFound, cli_cmd, resolve_bin, run_text
 
 PROVIDERS = ("claude", "kimi", "muse")
 LABELS = {"claude": "Claude Code", "kimi": "Kimi Code", "muse": "Muse"}
@@ -42,7 +42,7 @@ def _bin(name: str) -> str:
 def login_command(name: str) -> list[str]:
     if name == "claude":
         return [_bin(name), "auth", "login", "--claudeai"]
-    return [_bin(name), "login"]
+    return cli_cmd(name, "login")  # as the non-raw user when that applies (#1431)
 
 
 def _muse_auth_path() -> Path:
@@ -78,10 +78,15 @@ class Status:
 
 async def status(name: str) -> Status:
     """Whether the CLI is signed in, and with a subscription rather than an API key."""
-    try:
-        _bin(name)
-    except BinaryNotFound as e:
-        return Status(False, False, False, str(e))
+    if nonraw.applies(name):  # #1431: the CLI and its login are the non-raw user's
+        ok, why = nonraw.check()
+        if not ok:
+            return Status(False, False, False, f"non-raw user not ready: {why}")
+    else:
+        try:
+            _bin(name)
+        except BinaryNotFound as e:
+            return Status(False, False, False, str(e))
     try:
         if name == "claude":
             info = json.loads(await run_text(_bin(name), "auth", "status", "--json", timeout=30))
@@ -94,16 +99,22 @@ async def status(name: str) -> Status:
                 return Status(True, True, False, api_key_detail(source))
             return Status(True, True, False, f"API billing ({info.get('authMethod', 'unknown')})")
         if name == "kimi":
-            providers = await run_text(_bin(name), "provider", "list", timeout=30)
+            providers = await run_text(*cli_cmd(name, "provider", "list"), timeout=30)
             if "source=oauth" in providers:
                 return Status(True, True, True, "subscription")
             if "source=" in providers:
                 return Status(True, True, False, "API key provider")
             return Status(True, False, False, "not logged in")
-        path = _muse_auth_path()
-        if not path.exists():
-            return Status(True, False, False, "not logged in")
-        mechanisms = {p.get("mechanism") for p in json.loads(path.read_text()).get("providers", {}).values()}
+        if nonraw.applies(name):
+            found = nonraw.query("muse-auth", None)
+            if found is None:
+                return Status(True, False, False, "not logged in")
+            mechanisms = set(found)
+        else:
+            path = _muse_auth_path()
+            if not path.exists():
+                return Status(True, False, False, "not logged in")
+            mechanisms = {p.get("mechanism") for p in json.loads(path.read_text()).get("providers", {}).values()}
         if "oauth" in mechanisms:
             return Status(True, True, True, "subscription")
         return Status(True, bool(mechanisms), False, "API key" if mechanisms else "not logged in")
@@ -121,7 +132,7 @@ class LoginSession:
 
     def __init__(self, name: str, command: list[str] | None = None):
         self.name = name
-        self.command = command or login_command(name)
+        self.command = command  # None: login_command(name) at start()
         self.output = ""
         self.url: str | None = None
         self.confirm_code: str | None = None
@@ -138,6 +149,11 @@ class LoginSession:
         env = dict(os.environ)
         if os.name != "nt":
             env["BROWSER"] = "true"  # don't open a browser on this machine
+        if self.command is None:
+            try:
+                self.command = login_command(self.name)
+            except nonraw.NonrawRefused as e:
+                raise LoginError(str(e)) from e
         self.proc = await asyncio.create_subprocess_exec(
             *self.command,
             stdin=asyncio.subprocess.PIPE,

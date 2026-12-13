@@ -281,22 +281,67 @@ def _harness_unit() -> str | None:
     return service.current_unit()
 
 
+def cli_path(name: str) -> str:
+    """cmd[0] for the CLI `name`: its path here, or just the name when it runs as the non-raw user
+    (#1431: spawn_agent then runs the non-raw user's own copy through the launcher)."""
+    from .. import nonraw
+
+    return name if nonraw.applies(name) else resolve_bin(name)
+
+
+def cli_cmd(name: str, *args: str, run_id: str | None = None) -> list[str]:
+    """A short command of the CLI `name` (usage, login, provider list): as the non-raw user through the
+    launcher when that applies (raises nonraw.NonrawRefused when it is not ready), else the CLI here."""
+    from .. import nonraw
+
+    if nonraw.applies(name):
+        nonraw.require(name)
+        return nonraw.command(name, list(args), None, run_id)
+    return [resolve_bin(name), *args]
+
+
 async def spawn_agent(cmd: list[str], *, label: str, env: dict[str, str] | None = None,
-                      **kwargs) -> asyncio.subprocess.Process:
+                      cli: str | None = None, **kwargs) -> asyncio.subprocess.Process:
     """Start an agent CLI session: in its own scope when possible (see above), else as a direct child.
 
     kwargs go to asyncio.create_subprocess_exec (cwd, pipes, limit). The CLI gets its own session
     (SPAWN_KWARGS) either way, so kill_process_tree and the interrupt signals work as before. The
     session sees its scope name in AGENT_SCOPE.
+
+    cli: the CLI's name (kimi, muse). For a non-raw provider with the flag on (harness/nonraw.py) the
+    command runs as the non-raw user through sudo and the launcher; raises nonraw.NonrawRefused when that
+    user is not ready (nothing starts). The process then has `nonraw_run` (its run id), which
+    kill_process_tree and send_interrupt_signal use.
     """
+    from .. import nonraw
+
     full_env = dict(env if env is not None else os.environ)
+    run_id = None
+    if cli and nonraw.applies(cli):
+        await asyncio.to_thread(nonraw.require, cli)  # the check runs sudo: not on the event loop
+        run_id = nonraw.new_run_id()
+        payload = nonraw.stdin_payload(cmd[1:], full_env)
+        cmd = nonraw.command(cli, cmd[1:], kwargs.pop("cwd", None), run_id, stdin_json=True)
+        kwargs["cwd"] = "/"
+        kwargs["stdin"] = asyncio.subprocess.PIPE
     if scopes_available():
         unit = scope_unit(label)
         full_env["AGENT_SCOPE"] = unit
         cmd = scope_cmd(cmd, unit, _harness_unit())
     else:
         full_env.pop("AGENT_SCOPE", None)
-    return await asyncio.create_subprocess_exec(*cmd, env=full_env, **kwargs, **SPAWN_KWARGS)
+    if run_id is None:
+        return await asyncio.create_subprocess_exec(*cmd, env=full_env, **kwargs, **SPAWN_KWARGS)
+    proc = await asyncio.create_subprocess_exec(*cmd, env=nonraw.sudo_env(), **kwargs, **SPAWN_KWARGS)
+    proc.nonraw_run = run_id
+    assert proc.stdin is not None
+    try:
+        proc.stdin.write(payload)
+        await proc.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    proc.stdin.close()
+    return proc
 
 
 def _descendants(pid: int) -> list[int]:
@@ -346,6 +391,11 @@ async def kill_process_tree(proc: asyncio.subprocess.Process, grace: float = 3.0
     """
     if proc.returncode is not None:
         return
+    run_id = getattr(proc, "nonraw_run", None)
+    if run_id:  # a non-raw run (#1431): its processes belong to another user; the launcher stops them
+        from .. import nonraw
+
+        await asyncio.to_thread(nonraw.signal_run, run_id, "TERM")
     try:
         if os.name == "nt":
             killer = await asyncio.create_subprocess_exec(
@@ -369,7 +419,8 @@ async def kill_process_tree(proc: asyncio.subprocess.Process, grace: float = 3.0
             try:
                 await asyncio.wait_for(proc.wait(), grace)
             except asyncio.TimeoutError:
-                pass
+                if run_id:
+                    await asyncio.to_thread(nonraw.signal_run, run_id, "KILL")
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
@@ -440,6 +491,12 @@ def send_interrupt_signal(proc: asyncio.subprocess.Process) -> None:
     process group (it was started in one).
     """
     if proc.returncode is not None:
+        return
+    run_id = getattr(proc, "nonraw_run", None)
+    if run_id:  # a non-raw run (#1431): the launcher sends the SIGINT as the non-raw user
+        from .. import nonraw
+
+        nonraw.signal_run(run_id, "INT", wait=False)
         return
     try:
         if os.name == "nt":

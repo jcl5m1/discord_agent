@@ -19,10 +19,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import AsyncIterator
 
-from .. import config, limits
+from .. import config, limits, nonraw
 from .base import (
     STREAM_LIMIT, AgentProvider, agent_label, spawn_agent, finish_process, kill_process_tree, read_line, register,
-    relay_interrupts, resolve_bin, SessionInfo, StreamEvent, TurnControl,
+    relay_interrupts, cli_cmd, cli_path, SessionInfo, StreamEvent, TurnControl,
 )
 
 log = logging.getLogger("discord_agent.kimi")
@@ -35,8 +35,11 @@ _STALL_WARN_INTERVAL = 300.0  # seconds
 def _load_models() -> dict[str, str]:
     """Short alias -> kimi model key, from the [models.*] tables in config.toml.
 
-    "kimi-code/k3" is offered as "k3"; the full key is what `--model` takes.
+    "kimi-code/k3" is offered as "k3"; the full key is what `--model` takes. With the non-raw user (#1431)
+    the launcher reads that user's config.toml and gives the keys only.
     """
+    if nonraw.applies("kimi"):
+        return {key.rsplit("/", 1)[-1]: key for key in nonraw.query("kimi-models", [], ttl=300)}
     try:
         with open(config.KIMI_CONFIG, "rb") as f:
             keys = tomllib.load(f).get("models", {})
@@ -62,6 +65,17 @@ def list_sessions(root: Path) -> list[SessionInfo]:
             title=data.get("title") or "",
             updated=(data.get("updatedAt") or 0) / 1000,
         ))
+    return sorted(found, key=lambda s: s.updated, reverse=True)
+
+
+def sessions_from(items: list) -> list[SessionInfo]:
+    """SessionInfo from the launcher's kimi-sessions list (the fields of state.json, as list_sessions)."""
+    found = []
+    for d in items if isinstance(items, list) else []:
+        if not isinstance(d, dict) or d.get("archived") or not d.get("cwd") or not d.get("id"):
+            continue
+        found.append(SessionInfo(id=str(d["id"]), workdir=os.path.normpath(str(d["cwd"])),
+                                 title=str(d.get("title") or ""), updated=(d.get("updatedAt") or 0) / 1000))
     return sorted(found, key=lambda s: s.updated, reverse=True)
 
 
@@ -147,6 +161,8 @@ class KimiProvider(AgentProvider):
         return _load_models()
 
     def sessions(self) -> list[SessionInfo]:
+        if nonraw.applies("kimi"):  # #1431: the store is the non-raw user's; the launcher lists it
+            return sessions_from(nonraw.query("kimi-sessions", []))
         return list_sessions(Path(config.KIMI_CONFIG).parent / "sessions")
 
     async def usage(self) -> str:
@@ -178,8 +194,9 @@ class KimiProvider(AgentProvider):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
+        run_id = nonraw.new_run_id() if nonraw.applies("kimi") else None
         proc = await asyncio.create_subprocess_exec(
-            resolve_bin("kimi"), "web", "--no-open", "--port", str(port),
+            *cli_cmd("kimi", "web", "--no-open", "--port", str(port), run_id=run_id),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
         try:
@@ -192,6 +209,8 @@ class KimiProvider(AgentProvider):
                 ) as resp:
                     body = await resp.json(content_type=None)
         finally:
+            if run_id and proc.returncode is None:  # #1431: kimi web runs as the non-raw user
+                await asyncio.to_thread(nonraw.signal_run, run_id, "TERM")
             if proc.returncode is None:
                 proc.terminate()
                 try:
@@ -203,7 +222,7 @@ class KimiProvider(AgentProvider):
         return body.get("data") or {}
 
     def _build_cmd(self, prompt: str, session_id: str | None, model: str | None) -> list[str]:
-        cmd = [resolve_bin("kimi")]
+        cmd = [cli_path("kimi")]
         if session_id:
             cmd += ["--session", session_id]
         model = self.resolve_model(model)
@@ -234,15 +253,20 @@ class KimiProvider(AgentProvider):
         os.makedirs(workdir, exist_ok=True)  # agent workdirs are created on demand
         started = time.monotonic()
         wall_start = time.time()
-        proc = await spawn_agent(
-            cmd,
-            label=agent_label(workdir, env),
-            cwd=workdir,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            limit=STREAM_LIMIT,
-            env={**os.environ, **env} if env else None,
-        )
+        try:
+            proc = await spawn_agent(
+                cmd,
+                label=agent_label(workdir, env),
+                cli="kimi",
+                cwd=workdir,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=STREAM_LIMIT,
+                env={**os.environ, **env} if env else None,
+            )
+        except nonraw.NonrawRefused as e:  # #1431: never as this user
+            yield StreamEvent(kind="error", text=str(e))
+            return
         interrupt_state: dict = {}
         relay_task = (
             asyncio.get_running_loop().create_task(relay_interrupts(control, proc, interrupt_state))
