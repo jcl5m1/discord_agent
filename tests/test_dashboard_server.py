@@ -3,6 +3,7 @@
     .venv/bin/python -m unittest tests.test_dashboard_server
 """
 
+import asyncio
 import json
 import os
 import sqlite3
@@ -17,6 +18,8 @@ from unittest import mock
 from aiohttp.test_utils import TestClient, TestServer
 
 from harness import dashboard_history, dashboard_server
+
+TAILNET = {"Tailscale-User-Login": "me@example.com"}  # as Tailscale Serve adds it
 from harness.worklog import DISCORD_EPOCH_MS
 
 
@@ -94,7 +97,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.object(dashboard_server, "WORKLOG_DB", db)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.client = TestClient(TestServer(dashboard_server.make_app("tok")))
+        self.client = TestClient(TestServer(dashboard_server.make_app("tok")), headers=TAILNET)
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 
@@ -279,6 +282,57 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             self.assertTrue(json.loads(await response.text())["ok"])
             self.assertEqual(run.call_count, 2)
+
+
+class TailnetOnlyTests(unittest.IsolatedAsyncioTestCase):
+    """The dashboard answers only requests through Tailscale Serve (never Funnel), on loopback only."""
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "worklog.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute("create table events(id integer primary key, json text not null)")
+        patcher = mock.patch.object(dashboard_server, "WORKLOG_DB", db)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(TestServer(dashboard_server.make_app("tok")))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def test_no_login_header_is_refused(self):
+        for path in ("/tok/", "/tok/state", "/", "/?token=tok", "/api/feed", "/old/state"):
+            response = await self.client.get(path, allow_redirects=False)
+            self.assertEqual(response.status, 403, path)
+            self.assertNotIn("Set-Cookie", response.headers, path)
+        for headers in ({"Tailscale-User-Login": ""}, {"Tailscale-User-Login": "two words"}):
+            self.assertEqual((await self.client.get("/tok/state", headers=headers)).status, 403)
+        with mock.patch.object(dashboard_server.subprocess, "run") as run:
+            response = await self.client.post("/tok/add", json={"title": "x", "topic": "a"})
+            self.assertEqual(response.status, 403)
+        run.assert_not_called()
+
+    async def test_funnel_request_is_refused(self):
+        response = await self.client.get("/tok/state", headers={**TAILNET, "Tailscale-Funnel-Request": "?1"})
+        self.assertEqual(response.status, 403)
+
+    async def test_right_login_and_token(self):
+        self.assertEqual((await self.client.get("/tok/state", headers=TAILNET)).status, 200)
+        self.assertEqual((await self.client.get("/old/state", headers=TAILNET)).status, 404)
+
+    async def test_allowed_logins(self):
+        with mock.patch.object(dashboard_server.config, "DASHBOARD_ALLOWED_LOGINS", frozenset({"me@example.com"})):
+            self.assertEqual((await self.client.get("/tok/", headers={"Tailscale-User-Login": "Me@Example.com"})).status, 200)
+            self.assertEqual((await self.client.get("/tok/", headers={"Tailscale-User-Login": "other@example.com"})).status, 403)
+
+    def test_loopback_only(self):
+        for host in ("127.0.0.1", "::1", "localhost", "127.0.0.2"):
+            self.assertTrue(dashboard_server.is_loopback(host), host)
+        for host in ("0.0.0.0", "", "::", "100.64.0.1", "192.168.1.5", "example.com"):
+            self.assertFalse(dashboard_server.is_loopback(host), host)
+        with mock.patch.object(dashboard_server.config, "DASHBOARD_HOST", "0.0.0.0"):
+            with self.assertRaises(SystemExit):
+                asyncio.run(dashboard_server.serve())
 
 
 class HistoryTests(unittest.TestCase):

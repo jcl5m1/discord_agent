@@ -1,0 +1,24 @@
+[Unit]
+Description=Web terminal for the worklog dashboard (#1574): ttyd on a private UNIX socket, tmux session "web"
+# Not a TCP port: the socket is in a folder with mode 700, so only this user (the dashboard server,
+# which proxies <token>/terminal/ after its token and Tailscale login checks) can open it.
+# Install: cp tools/systemd/web-terminal.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#          && systemctl --user enable --now web-terminal.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+UMask=0077
+ExecStartPre=/bin/mkdir -p %h/.local/state/web-terminal
+ExecStartPre=/bin/chmod 700 %h/.local/state/web-terminal
+ExecStartPre=/bin/rm -f %h/.local/state/web-terminal/ttyd.sock
+# --auth-header: ttyd refuses a request without this header (the dashboard proxy sets it).
+# Each page attaches to the tmux session "web" (or makes it); a page reload keeps its windows.
+ExecStart=%h/.local/bin/ttyd --interface %h/.local/state/web-terminal/ttyd.sock --writable \
+    --auth-header X-Web-Terminal-User --ping-interval 20 --client-option titleFixed=terminal \
+    /usr/bin/tmux -S %h/.local/state/web-terminal/tmux.sock new-session -A -s web -n local
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

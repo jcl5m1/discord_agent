@@ -212,8 +212,12 @@ class PageTests(unittest.TestCase):
         self.assertNotIn(">Refresh<", self.html)
         self.assertNotIn("refreshButton", self.html)
         self.assertIn('type="search"', self.html)
-        # Status chips, not a status select: the only select is the new work item's priority.
-        self.assertEqual(self.html.count("<select"), 1)
+        # Status chips, not a status select: the only selects are the new work item's priority
+        # and the terminal's host (#1574).
+        self.assertEqual(self.html.count("<select"), 2)
+        self.assertIn('<select id="term-host">', self.html)
+        self.assertIn('id="terminal-toggle" class="new-toggle term-toggle" type="button" aria-expanded="false" '
+                      'aria-controls="terminal-box" hidden>', self.html)
         self.assertIn('<select id="new-prio">', self.html)
         self.assertIn("const DEFAULT_STATUSES = ['open', 'blocked'];", self.html)
         self.assertIn("node('button', 'stat'", self.html)

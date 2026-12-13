@@ -255,7 +255,8 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.object(dashboard_server, "WORKLOG_DB", db)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.client = TestClient(TestServer(dashboard_server.make_app("tok")))
+        self.client = TestClient(TestServer(dashboard_server.make_app("tok")),
+                                 headers={"Tailscale-User-Login": "me@example.com"})
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
 

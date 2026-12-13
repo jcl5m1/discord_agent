@@ -406,3 +406,15 @@ IDLEMON_JOB_DIRS: list[str] = [d.strip() for d in os.environ.get(
 WORKLOG_BLOCK_STALE_HOURS: float = float(os.environ.get("WORKLOG_BLOCK_STALE_HOURS", "2"))
 WORKLOG_BLOCK_GRACE_MIN: float = float(os.environ.get("WORKLOG_BLOCK_GRACE_MIN", "60"))
 WORKLOG_BLOCK_DRY: bool = os.environ.get("WORKLOG_BLOCK_DRY", "0").lower() not in ("0", "false", "no", "off")
+# Web terminal in the worklog dashboard (#1574): ttyd (unit web-terminal.service, tools/systemd/) on a
+# private UNIX socket; the dashboard proxies <token>/terminal/ to it. Only these Tailscale logins
+# (Tailscale-User-Login, comma-separated) may use it. Empty (the default): the terminal is off.
+DASHBOARD_TERMINAL_USERS: frozenset[str] = frozenset(
+    x.strip().lower() for x in os.environ.get("DASHBOARD_TERMINAL_USERS", "").split(",") if x.strip())
+# The ttyd socket and the tmux socket of the terminal session (both in one folder with mode 700).
+DASHBOARD_TERMINAL_DIR: Path = Path(os.path.expanduser(
+    os.environ.get("DASHBOARD_TERMINAL_DIR", "") or "~/.local/state/web-terminal"))
+# The dashboard answers only requests through Tailscale Serve (the Tailscale-User-Login header; never
+# Tailscale Funnel). These logins only (comma-separated); empty (the default): any tailnet user.
+DASHBOARD_ALLOWED_LOGINS: frozenset[str] = frozenset(
+    x.strip().lower() for x in os.environ.get("DASHBOARD_ALLOWED_LOGINS", "").split(",") if x.strip())

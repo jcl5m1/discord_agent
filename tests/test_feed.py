@@ -201,7 +201,8 @@ class DashboardPortTests(Base, unittest.IsolatedAsyncioTestCase):
     async def test_feed_on_dashboard_port(self):
         self.make_files()
         key = feed.add_key("do", "placeframe")
-        client = TestClient(TestServer(dashboard_server.make_app("tok")))
+        client = TestClient(TestServer(dashboard_server.make_app("tok")),
+                            headers={"Tailscale-User-Login": "me@example.com"})
         await client.start_server()
         self.addAsyncCleanup(client.close)
         self.assertEqual((await client.get("/api/feed")).status, 401)

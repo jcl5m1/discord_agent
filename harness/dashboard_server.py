@@ -17,6 +17,11 @@ the caller shows the token (old link form /?token=...) or the dashboard cookie, 
 token path sets. The access log does not write the token. `python -m harness.dashboard_server --link`
 prints the link.
 
+Tailnet only (#1574): every request needs the Tailscale-User-Login header (Tailscale Serve adds it),
+no Tailscale-Funnel-Request header, and a login in DASHBOARD_ALLOWED_LOGINS when that is set; else 403
+(tailnet_refusal). The server does not start on a DASHBOARD_HOST that is not loopback. The web terminal
+(<token>/terminal/, harness/web_terminal.py) also needs a login in DASHBOARD_TERMINAL_USERS.
+
 It also serves the read-only topic feed (harness/feed.py, GET /api/feed with a key from
 `wl feed-key add`) on its own port, FEED_HOST:FEED_PORT (default 127.0.0.1:8092), and at
 /api/feed on the dashboard port (the feed key is the access check there). The feed port serves
@@ -31,6 +36,7 @@ import argparse
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import logging
 import json
 import re
@@ -46,7 +52,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import config, dashboard_history, feed as feed_mod, idlemon
+from . import config, dashboard_history, feed as feed_mod, idlemon, web_terminal
 from .access_log import RedactingAccessLogger
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
@@ -410,14 +416,46 @@ def _not_found() -> web.Response:
     return web.Response(status=404, text="Not found", headers=NO_STORE)
 
 
+def _forbidden(text: str) -> web.Response:
+    return web.Response(status=403, text=text, headers=NO_STORE)
+
+
+def tailnet_refusal(request) -> str | None:
+    """Why a request did not come through Tailscale Serve from an allowed tailnet user; None: it did.
+
+    Tailscale Serve adds Tailscale-User-Login for a user's device; Tailscale Funnel adds
+    Tailscale-Funnel-Request (the public internet). DASHBOARD_ALLOWED_LOGINS (empty: any login)."""
+    if "Tailscale-Funnel-Request" in request.headers:
+        return "The dashboard is not served through Tailscale Funnel."
+    login = request.headers.get("Tailscale-User-Login", "").strip().lower()
+    if not login or " " in login or len(login) > 100:
+        return "The dashboard is only for tailnet users through Tailscale Serve."
+    if config.DASHBOARD_ALLOWED_LOGINS and login not in config.DASHBOARD_ALLOWED_LOGINS:
+        return "Your Tailscale login may not use this dashboard."
+    return None
+
+
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def make_app(token: str) -> web.Application:
-    """The dashboard: every route is under /<token>/, checked in the middleware for every request."""
+    """The dashboard: every request must come through Tailscale Serve (tailnet_refusal: 403), and every
+    route is under /<token>/ (else 404); both are checked in the middleware for every request."""
     if not token:
         raise ValueError("the dashboard needs a token")
     cookie = cookie_value(token)
 
     @web.middleware
     async def check_token(request, handler):
+        refusal = tailnet_refusal(request)
+        if refusal:
+            return _forbidden(refusal)
         path = request.path
         if path == "/api/feed":  # the feed checks its own key
             return await handler(request)
@@ -443,6 +481,7 @@ def make_app(token: str) -> web.Application:
     app.router.add_get(f"/{token}/history", history)
     for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
         app.router.add_post(f"/{token}/{name}", handler)
+    web_terminal.add_routes(app, token)
     return app
 
 
@@ -460,6 +499,9 @@ def dashboard_links(token: str) -> list[str]:
 
 
 async def serve() -> None:
+    if not is_loopback(config.DASHBOARD_HOST):
+        raise SystemExit(f"DASHBOARD_HOST={config.DASHBOARD_HOST!r} is not a loopback address: the dashboard "
+                         "listens on 127.0.0.1 only and is published with Tailscale Serve (tailnet only).")
     sites = [(make_app(load_token()), config.DASHBOARD_HOST, config.DASHBOARD_PORT)]
     if config.FEED_PORT:
         sites.append((make_feed_app(), config.FEED_HOST, config.FEED_PORT))

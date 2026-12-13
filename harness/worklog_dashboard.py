@@ -454,6 +454,16 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .control-label { display: grid; gap: 6px; color: var(--muted); font-size: 12px; }
 .new-toggle { margin-bottom: 10px; min-height: 41px; padding: 9px 17px; border-color: #3d7f73; background: #193b37; cursor: pointer; }
 .new-toggle:hover { background: #225049; }
+.term-toggle { margin-left: 8px; }
+.terminal-box { margin: 14px 0 0; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: var(--panel); }
+.terminal-box .section-head { margin-top: 0; }
+.term-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.term-bar select { min-width: 12em; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
+.term-windows { display: flex; flex-wrap: wrap; gap: 6px; }
+.term-windows button { padding: 4px 10px; cursor: pointer; font-size: 12px; }
+.term-windows button[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .22); }
+.term-windows button.dead { color: var(--red); }
+.term-frame { display: block; width: 100%; height: 70vh; min-height: 320px; border: 1px solid var(--line); border-radius: 9px; background: #000; }
 .auto { display: flex; align-items: center; gap: 8px; min-height: 41px; color: var(--muted); white-space: nowrap; cursor: pointer; font-size: 12px; }
 .auto input { width: 16px; height: 16px; accent-color: var(--accent); }
 .notice { margin: 14px 0 0; padding: 12px 15px; border: 1px solid #70454d; border-radius: 10px; background: rgba(93, 39, 47, .28); color: var(--red); }
@@ -698,7 +708,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <p class="subtitle">Work items, owners, leases and recent activity across projects.</p>
   </div>
   <div class="live-meta">
-    <button id="new-item-toggle" class="new-toggle" type="button" aria-expanded="false" aria-controls="new-item">New work item</button>
+    <button id="new-item-toggle" class="new-toggle" type="button" aria-expanded="false" aria-controls="new-item">New work item</button><button id="terminal-toggle" class="new-toggle term-toggle" type="button" aria-expanded="false" aria-controls="terminal-box" hidden>Terminal</button>
     <div class="machine"><span class="live-dot"></span><span id="machine">Machine: —</span></div>
     <div id="generated">Waiting for state</div>
     <div id="usage-line" class="usage-line"></div>
@@ -728,6 +738,18 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     </div>
     <p id="new-status" class="reply-status" role="status"></p>
   </form>
+</section>
+<section id="terminal-box" class="terminal-box" aria-label="Terminal" hidden>
+  <div class="section-head"><h2>Terminal</h2><span class="section-count">A shell on this machine (tmux session "web"). A page reload keeps the sessions.</span></div>
+  <div class="term-bar">
+    <label class="control-label">Host <select id="term-host"></select></label>
+    <button id="term-open" class="reply-submit" type="button">Open</button>
+    <a href="terminal/" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
+    <button id="term-close" class="new-cancel" type="button">Close ✕</button>
+  </div>
+  <div id="term-windows" class="term-windows" role="group" aria-label="Open sessions"></div>
+  <p id="term-status" class="reply-status" role="status"></p>
+  <iframe id="term-frame" class="term-frame" title="Terminal"></iframe>
 </section>
 <details id="todo" class="todo" aria-label="Work items for you" hidden>
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
@@ -2881,9 +2903,85 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     };
   }
 
+  // The terminal tool (harness/web_terminal.py). The server shows it only to a login in
+  // DASHBOARD_TERMINAL_USERS: terminal-hosts answers 403 to everyone else, and the button stays hidden.
+  const termToggle = document.getElementById('terminal-toggle');
+  const termBox = document.getElementById('terminal-box');
+  const termFrame = document.getElementById('term-frame');
+  const termHost = document.getElementById('term-host');
+  const termStatus = document.getElementById('term-status');
+
+  function setTermStatus(kind, text) {
+    termStatus.className = 'reply-status' + (kind ? ' ' + kind : '');
+    termStatus.textContent = text;
+  }
+
+  function renderTermWindows(windows) {
+    document.getElementById('term-windows').replaceChildren(...(windows || []).map(w => {
+      const button = node('button', w.dead ? 'dead' : '', w.index + ': ' + w.name + (w.dead ? ' (ended)' : ''));
+      button.type = 'button';
+      button.setAttribute('aria-pressed', w.active ? 'true' : 'false');
+      button.title = w.dead ? 'The session ended. Open the host again to start it again.' : 'Show this session';
+      button.addEventListener('click', () => void termPost('terminal-select', {window: w.index}));
+      return button;
+    }));
+  }
+
+  async function loadTermHosts() {
+    let response;
+    try {
+      response = await fetch('terminal-hosts', {headers: {'Accept': 'application/json'}});
+    } catch (err) { return false; }
+    if (!response.ok) return false;
+    const data = await response.json();
+    const chosen = termHost.value;
+    termHost.replaceChildren(...(data.hosts || []).map(h => {
+      const option = node('option', '', h.label);
+      option.value = h.name;
+      return option;
+    }));
+    if (chosen) termHost.value = chosen;
+    renderTermWindows(data.windows);
+    return true;
+  }
+
+  async function termPost(path, body) {
+    setTermStatus('', 'Working…');
+    try {
+      const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      const data = await response.json();
+      if (!data.ok) { setTermStatus('error', data.text || 'failed'); return; }
+      renderTermWindows(data.windows);
+      setTermStatus('', '');
+      termFrame.focus();
+    } catch (err) {
+      setTermStatus('error', 'The request failed: ' + err);
+    }
+  }
+
+  function showTerminal(open, user = true) {
+    termBox.hidden = !open;
+    termToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open && !termFrame.getAttribute('src')) termFrame.setAttribute('src', 'terminal/');
+    if (open) void loadTermHosts();
+    if (user) setOpen('terminal', open);
+  }
+
+  async function initTerminal() {
+    if (!(await loadTermHosts())) return;  // off, or not for this login
+    termToggle.hidden = false;
+    termToggle.addEventListener('click', () => showTerminal(termBox.hidden));
+    document.getElementById('term-close').addEventListener('click', () => { showTerminal(false); termToggle.focus(); });
+    document.getElementById('term-open').addEventListener('click', () => {
+      if (termHost.value) void termPost('terminal-open', {host: termHost.value});
+    });
+    if (isOpen('terminal')) showTerminal(true, false);
+  }
+
   loadDrafts();
   initPanels();
   initNewForm();
+  void initTerminal();
   initCharts();
   window.setInterval(saveDrafts, DRAFT_EVERY);
   window.addEventListener('beforeunload', saveDrafts);

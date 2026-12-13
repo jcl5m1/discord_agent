@@ -528,8 +528,47 @@ old preview server's `.preview_token`, so old links work).
 To open it from other devices, map the port with Tailscale Serve
 (`tailscale serve --bg --https=8100 http://127.0.0.1:8100`). Tailscale Serve adds the
 `Tailscale-User-Login` header; replies, drops, notes and new work items are sent as that
-login (else as `human:dashboard`). Set `DASHBOARD_ENABLED=false` to stop and remove the
+login. Set `DASHBOARD_ENABLED=false` to stop and remove the
 unit on the next sync. Windows and macOS do not get the unit.
+
+The dashboard is for the tailnet only (#1574). The code checks this, so a later config change
+cannot publish it:
+
+- Each request without a `Tailscale-User-Login` header gets 403, before the token check. A
+  local client (curl on 127.0.0.1) must send the header too. Tests send it.
+- Each request with a `Tailscale-Funnel-Request` header (Tailscale Funnel) gets 403.
+- `DASHBOARD_ALLOWED_LOGINS` (comma-separated, any case): only these logins. Empty (the
+  default): any tailnet login.
+- The server does not start when `DASHBOARD_HOST` is not a loopback address.
+- These rules apply to `/api/feed` on the dashboard port too. The feed port (8092) does not
+  change: use it for the feed.
+- The bot's own worklog page on `WORKLOG_PORT` (8091, `/worklog`) is a different server; these
+  rules do not apply to it.
+
+#### Web terminal
+
+The dashboard has a **Terminal** tool (the button next to **New work item**, upper right). It
+opens a shell as this user on this machine, for example to sign in to a CLI from a phone.
+
+- Only the logins in `DASHBOARD_TERMINAL_USERS` (comma-separated, any case) can use it. Empty
+  (the default): the terminal is off, and the button does not show. It also needs the
+  dashboard checks above (token, Tailscale login, no Funnel).
+- ttyd runs in the user unit `web-terminal.service` (`tools/systemd/web-terminal.service`). It
+  listens on a UNIX socket in `~/.local/state/web-terminal/` (mode 700), not on a TCP port, so
+  other local users cannot open it. The dashboard server proxies `<token>/terminal/` (HTTP and
+  WebSocket) to it and refuses a WebSocket from another origin.
+- Install ttyd: the static `ttyd.x86_64` of the ttyd GitHub release, checked with its
+  `SHA256SUMS`, as `~/.local/bin/ttyd`. Install the unit:
+  `cp tools/systemd/web-terminal.service ~/.config/systemd/user/`, then
+  `systemctl --user daemon-reload && systemctl --user enable --now web-terminal.service`.
+- Each page attaches to the tmux session `web` (socket `~/.local/state/web-terminal/tmux.sock`).
+  A page reload keeps its windows; `systemctl --user restart web-terminal` ends them.
+- Hosts: the host list shows this machine, the online Tailscale peers (not phones or TVs) and
+  the fixed `Host` names of `~/.ssh/config`. **Open** selects the host's tmux window, or opens
+  one that runs `ssh -- <host>` (interactive: a host key or password prompt shows in the
+  terminal). The server accepts only a name of that list and runs tmux and ssh without a shell.
+  The buttons under the list switch between the open windows. A failed ssh keeps its window and
+  message; open the host again to try again.
 
 #### Topic feed for an outside computer
 
@@ -546,7 +585,7 @@ It cannot write, and it cannot read other topics, messages, notes, leases or fil
 - The dashboard server serves `GET /api/feed` with `Authorization: Bearer <key>` on its own
   port, `127.0.0.1:8092` (`FEED_HOST`, `FEED_PORT`; `FEED_PORT=0` turns it off). That port
   serves nothing else, so it can be published without the dashboard. `/api/feed` also works
-  on the dashboard port (tailnet). Do not publish the dashboard port itself.
+  on the dashboard port, for a tailnet user only (see above). Do not publish the dashboard port itself.
 - The JSON has `items` (id, title, topic, topic_path, state, prio, owner, status_text,
   last_checkin, updated, waiting_on, blocked_on_user) and `agents` (name, machine, state
   active/idle/stale, claims in the topic, last_seen). Finished items stay 7 days
@@ -1675,6 +1714,7 @@ harness/
 ├── gmail.py           # `gmail`: Gmail drafts for the owner (never sends)
 ├── worklog_service.py  # its #worklog transport, local API for `wl`, check-ins, mail delivery
 ├── dashboard_server.py # standalone worklog dashboard (unit worklog-dashboard-preview.service)
+├── web_terminal.py    # web terminal of the dashboard (proxy to ttyd, host picker)
 ├── workdirs.py         # folder-by-folder workdir suggestions for /new
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
 ├── nonraw.py           # kimi/muse as the OS user pfnonraw, through sudo and the launcher (#1431)
