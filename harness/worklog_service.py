@@ -437,8 +437,9 @@ class WorklogService:
             "ok": ok, "text": text, "old": old, "new": new,
         }, settle=0)
 
-    async def post(self, ev: dict, settle: float = SETTLE) -> tuple[bool, str]:
-        """Post an event, wait for it to settle, and report its outcome."""
+    async def post(self, ev: dict, settle: float | None = None) -> tuple[bool, str]:
+        """Post an event, wait for it to settle (SETTLE seconds if `settle` is None), and report its outcome.
+        SETTLE is read at call time, not bound as a default, so a test can patch it (#1557)."""
         assert self.channel is not None
         if CANON.version:  # the canon rules (renumbering) do not apply to this event (#1340)
             ev = dict(ev, canon=CANON.version)
@@ -453,7 +454,7 @@ class WorklogService:
             return False, f"Discord refused the event: {e}"
         for msg, _, _ in sent:
             await self.ingest(msg)
-        await asyncio.sleep(settle)
+        await asyncio.sleep(SETTLE if settle is None else settle)
         msg, last, line = sent[-1]
         if msg.id not in self.state.results and self._refetch:
             # Posted, but this bot could not store it: it applies at the next resync. Not "refused": a retry

@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import faulthandler
 import json
 import os
 import socket
@@ -25,6 +26,9 @@ from harness.worklog import LEASE_YIELD_GRACE, TEXT_MAX, decode, encode, split_e
 
 EPOCH_MS = 1420070400000
 ROOT = Path(__file__).resolve().parent.parent
+# A test of the two bots takes a few seconds. If one takes this long, it hangs: print every stack and stop
+# the run, so a hang fails fast instead of blocking the run (#1557).
+TEST_TIMEOUT = 120
 
 
 def free_port() -> int:
@@ -83,8 +87,11 @@ class BotView:
 
 class TwoBotBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        faulthandler.dump_traceback_later(TEST_TIMEOUT, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        # post() reads SETTLE at call time (#1557: a default argument kept 2.5 s, and the module took 15 min)
         p = mock.patch.object(svc, "SETTLE", 0.4)
         p.start()
         self.addCleanup(p.stop)
