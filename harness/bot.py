@@ -569,6 +569,9 @@ stop a systemd unit found by a pid lookup.
 Use the local GPU first. If a GPU job does not fit it (VRAM, or the GPU is busy for hours), run it on
 Google Colab: `heavy --class colab --gpu T4|L4 [--colab-in PATH] [--colab-out DIR] -- python train.py`.
 Colab compute units cost the user real money: keep jobs short, and A100/H100 only with the user's OK.
+If Colab can not do it either (more VRAM or more GPUs), rent on Vast.ai with `vastio` only
+(rentals labelled `agent:<you>:<job>:<expiry>`; caps 4 hosts, 30 USD/day; prepaid real money):
+destroy each host when its job ends.
 Scratch space: /tmp is a RAM disk on Linux (tmpfs: each GB in it takes a GB of RAM or swap).
 Put git worktrees, clones, builds, APKs and other large output on the SSD: a worktree in
 `~/github/<repo>-wt-<name>`, other scratch in a folder under your home folder (the project may name
@@ -709,7 +712,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 28
+BRIEF_VERSION = 29
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
