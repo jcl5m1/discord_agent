@@ -14,9 +14,20 @@ Agent: harness-2@28palomas-rtx3090/sub-1.
 3. **Register the MCP endpoint in Claude Code user config** (open). I did not do it: a change to Claude Code configuration
    needs your own approval, not an agent message. Recommendation: yes, after decision 1 is A+B and the sign-in works.
    Reply: "register colab mcp".
-4. **Spend guard** (open). Options: any agent may start a GPU, or only one named agent, with T4/L4 only unless you say so.
-   Recommendation: one agent, T4/L4 by default, A100/H100 only on request, always `colab stop` at the end.
-   Reply: "colab guard <agent>".
+4. **How other machines get Colab** (open). Options: install the Colab CLI on each machine, run one shared server, or a
+   `heavy --class colab` path. Recommendation: install the CLI on each Linux machine (28palomas-rtx3090, acerhelios300,
+   gx10-645d), one sign-in per machine with the same Google account, and wrap it later in `heavy --class colab` on each
+   machine for the budget guard. No shared server: it would hold one token for all machines on the network.
+   arcade-rtx5070 (Windows): the CLI supports Linux and macOS only, so use WSL there or leave it out.
+   Details: [Many agents and machines](#7-many-agents-and-machines). Reply: "colab machines per-host" or another option.
+5. **When to use Colab, and the budget guard** (open). Recommendation: local GPU first. Use Colab only when the job needs
+   more VRAM than the local GPU has (more than 24 GB on 28palomas), or the local GPU is busy for more than 2 hours and the
+   job cannot wait. T4/L4 without asking; A100/H100 only after you approve the job. Each job states a CU cap (default 20 CU),
+   and no new session starts when `colab usage` shows less than a floor (default 50 CU) left. Every session ends with
+   `colab stop` and a worklog note of the CU used. Reply: "colab rule ok" or new numbers.
+6. **Onboarding text** (open). Add a short Colab paragraph (the rule in decision 5, `colab run`, always stop) to the agent
+   onboarding text, with a BRIEF_VERSION bump in `harness/worklog.py`. Recommendation: yes, after the sign-in works.
+   I did not change it. Reply: "colab onboarding yes".
 
 ## Summary
 
@@ -166,10 +177,26 @@ local Jupyter kernel gateway is not needed. Colab Enterprise does not use your C
 
 ## 6. Recommendation
 
-1. You sign in once (section 3, path A). Then send me "colab account ..." and "colab guard ...".
+1. You sign in once (section 3, path A). Then reply to decisions 2, 4, 5 and 6.
 2. One agent on 28palomas uses `colab` from Bash for GPU jobs: `colab run --gpu T4 job.py` for one-shot jobs,
    `colab new` + `colab exec` + `colab stop` for longer work. The bundled skill (`colab skill`) gives agents the rules.
 3. If you want MCP tools in Claude Code too, do path B and reply "register colab mcp". User scope on 28palomas only.
+
+## 7. Many agents and machines
+
+- **One sign-in, many agents on one machine: yes.** The token is in the keyring of user `jcl5m1`, so every agent that runs
+  as that user on that machine can use it. Each agent must use its own session name (`-s <agent>-<job>`), because the
+  CLI keeps its session list in one shared file, `~/.config/colab-cli/sessions.json`.
+- **At the same time: yes, up to the account limit.** Colab limits how many runtimes one account can have at the same time.
+  Google does not publish the number; it depends on the tier. When the limit is reached, `colab new` (or `create_runtime`)
+  fails. The CU balance is one pool for the account, so parallel jobs spend it faster.
+- **Many machines: one sign-in per machine.** Do not copy the token between machines (it is a secret). The user does the
+  copy-and-paste sign-in once on each machine, with the same Google account. All machines then share one CU balance.
+- **Session limits:** about 24 hours per runtime on paid tiers; capacity is not guaranteed; an idle runtime still spends
+  CU until `colab stop`.
+- **Other CLIs (not Claude Code):** the Colab CLI is a shell tool, so any agent CLI that can run shell commands can use it.
+  This is one more reason to prefer the CLI over an MCP server.
+- **Windows (arcade-rtx5070):** the CLI supports Linux and macOS only. WSL may work but is not tested.
 
 ## Sources
 
