@@ -27,6 +27,114 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(health.classify(40, 10, 50, 35)[0], "critical")  # tasks fully stalled
 
 
+HEAVY_CG = "/user.slice/user-1000.slice/user@1000.service/app.slice/heavy-ml-cpu-3524541.scope"
+
+
+def _cg(root: Path, rel: str, some10: float, some300: float = 0.0, current: int | None = None,
+        limit: str | None = None) -> None:
+    d = root / rel.lstrip("/")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "memory.pressure").write_text(f"some avg10={some10} avg60=0 avg300={some300} total=1\n"
+                                       f"full avg10=0 avg60=0 avg300=0 total=1\n")
+    if current is not None:
+        (d / "memory.current").write_text(str(current << 20))
+    (d / "memory.max").write_text(limit if limit is not None else "max")
+    (d / "memory.high").write_text("max")
+
+
+class LocalStallTests(unittest.TestCase):
+    """#1530: a memory WARN from one capped cgroup, or a short stall, with RAM free is a false alarm."""
+
+    def warn(self, avail=76.0, swap=37.0, some=22.0):
+        return health.classify(avail, swap, some, 5.0)
+
+    def test_the_12_12_case_is_quiet(self):
+        level, reasons = self.warn()
+        self.assertEqual(level, "warn")
+        hot = [{"cg": HEAVY_CG, "some": 20.0, "current": 1300, "limit": 5120}]
+        q = health.local_stall(level, reasons, 76.0, 22.0, 15.0, hot)
+        self.assertEqual(q["kind"], "local")
+        self.assertFalse(q["near_cap"])
+        self.assertIn("heavy-ml-cpu", q["text"])
+        q = health.local_stall(level, reasons, 76.0, 22.0, 3.0, hot)  # avg300 3: brief
+        self.assertEqual(q["kind"], "brief")
+
+    def test_brief_does_not_walk_cgroups(self):
+        level, reasons = self.warn()
+        walk = mock.Mock(return_value=[])
+        self.assertEqual(health.local_stall(level, reasons, 76.0, 22.0, 3.0, walk)["kind"], "brief")
+        walk.assert_not_called()
+
+    def test_real_warnings_stay(self):
+        hot = [{"cg": HEAVY_CG, "some": 20.0, "current": 1300, "limit": 5120}]
+        level, reasons = self.warn(avail=8.0)  # low available RAM
+        self.assertIsNone(health.local_stall(level, reasons, 8.0, 22.0, 3.0, hot))
+        level, reasons = self.warn(avail=15.0)  # pressure only, but RAM under 2 x HEALTH_WARN_PCT
+        self.assertIsNone(health.local_stall(level, reasons, 15.0, 22.0, 3.0, hot))
+        level, reasons = self.warn(avail=25.0, swap=85.0)  # swap nearly full with RAM getting low
+        self.assertIsNone(health.local_stall(level, reasons, 25.0, 22.0, 3.0, hot))
+        level, reasons = health.classify(40, 10, 50, 35)  # critical is never quiet
+        self.assertIsNone(health.local_stall(level, reasons, 40.0, 50.0, 3.0, hot))
+
+    def test_spread_or_uncapped_pressure_stays_a_warn(self):
+        level, reasons = self.warn()
+        two = [{"cg": HEAVY_CG, "some": 20.0, "current": 1300, "limit": 5120},
+               {"cg": "/system.slice/docker-ab.scope", "some": 15.0, "current": 9000, "limit": 22528}]
+        self.assertIsNone(health.local_stall(level, reasons, 76.0, 22.0, 15.0, two))
+        uncapped = [{"cg": "/user.slice", "some": 22.0, "current": 9000, "limit": None}]
+        self.assertIsNone(health.local_stall(level, reasons, 76.0, 22.0, 15.0, uncapped))
+        self.assertIsNone(health.local_stall(level, reasons, 76.0, 22.0, 15.0, []))  # no cgroup explains it
+
+    def test_near_cap(self):
+        level, reasons = self.warn()
+        hot = [{"cg": HEAVY_CG, "some": 20.0, "current": 4900, "limit": 5120}]
+        q = health.local_stall(level, reasons, 76.0, 22.0, 15.0, hot)
+        self.assertTrue(q["near_cap"])
+        self.assertIn("near its cap", q["text"])
+
+    def test_hot_cgroups_finds_the_deepest_hot_cgroup(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as d:
+            root = Path(d)
+            _cg(root, "/user.slice", 21)
+            _cg(root, "/user.slice/user-1000.slice", 21)
+            _cg(root, "/user.slice/user-1000.slice/user@1000.service", 21)
+            _cg(root, "/user.slice/user-1000.slice/user@1000.service/app.slice", 21)
+            _cg(root, HEAVY_CG, 20, current=1300, limit=str(5 << 30))
+            _cg(root, "/user.slice/user-1000.slice/user@1000.service/app.slice/agent-x-0123abcd.scope", 1)
+            _cg(root, "/system.slice", 0.5)
+            _cg(root, "/system.slice/docker-ab.scope", 0.0, current=6000, limit=str(22 << 30))
+            hot = health.hot_cgroups(22.0, root=root)
+            self.assertEqual(hot, [{"cg": HEAVY_CG, "some": 20.0, "current": 1300, "limit": 5120}])
+            _cg(root, "/system.slice", 14)  # a second, independent stall: spread
+            _cg(root, "/system.slice/docker-ab.scope", 14, current=6000, limit=str(22 << 30))
+            self.assertEqual(len(health.hot_cgroups(22.0, root=root)), 2)
+
+    def test_two_children_under_the_cut_leave_the_parent_hot(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as d:
+            root = Path(d)
+            _cg(root, "/user.slice", 22)
+            _cg(root, "/user.slice/a.scope", 9, limit=str(1 << 30))
+            _cg(root, "/user.slice/b.scope", 9, limit=str(1 << 30))
+            hot = health.hot_cgroups(22.0, root=root)
+            self.assertEqual([h["cg"] for h in hot], ["/user.slice"])  # no own limit: a real WARN
+            self.assertIsNone(health.local_stall("warn", ["tasks waited for memory 22% of the time"],
+                                                 76.0, 22.0, 15.0, hot))
+
+    def test_name_owner_finds_the_heavy_job_worker(self):
+        q = {"kind": "local", "cg": HEAVY_CG, "text": f"local memory stall in {HEAVY_CG} (x)"}
+        cache: dict = {}
+        with mock.patch("harness.owners.owner", return_value="heavy ml-cpu job of harness-2@m/sub-1") as own, \
+                mock.patch("harness.owners.Context"):
+            got = health.name_owner(q, cache)
+            health.name_owner(q, cache)
+        own.assert_called_once()  # the cache answers the second time
+        self.assertEqual(got["worker"], "harness-2@m/sub-1")
+        self.assertIn("[heavy ml-cpu job of harness-2@m/sub-1]", got["text"])
+        with mock.patch("harness.owners.owner", return_value="container pf-edge-gpu (MemoryMax 22G)"), \
+                mock.patch("harness.owners.Context"):
+            self.assertIsNone(health.name_owner(q)["worker"])
+
+
 BUILD = "container placeframe-reconstructor-cuda-1 (MemoryMax 22G)"
 
 

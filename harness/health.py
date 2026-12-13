@@ -23,6 +23,12 @@ Cause (cause()): "io" (a disk stall) when IO PSI "some" avg10 >= HEALTH_IO_PSI_P
 while the RAM is plentiful. Then the reasons say "disk stall", the state lists the top IO users
 (iomon.py), and the monitor takes no memory action. Else the cause is "memory".
 
+Quiet stall (local_stall, #1530): a WARN whose only reason is memory PSI, while available >= 2 x
+HEALTH_WARN_PCT, is a false alarm if the stall is brief (PSI some avg300 < BRIEF_AVG300) or local (one
+hot cgroup with its own memory limit: a heavy job's scope or a capped container reclaims at its own
+limit). Then the level stays ok, the state has "quiet" (with the cgroup's owner), and the monitor only
+logs it. If that cgroup is near its cap and is a heavy job, the bot tells the job's owner (worklog send).
+
 Containers (Actor): the monitor restarts a container only if it grows (a capped container that is
 flat is skipped: reclaim at its own limit is not a runaway). After the restart it verifies that the
 container runs, and starts it again if not (in a thread, off the sampler's path); if it cannot, it
@@ -89,6 +95,89 @@ def classify(avail_pct: float, swap_pct: float | None, psi_some: float | None,
     return level, reasons
 
 
+BRIEF_AVG300 = 10.0  # memory PSI "some" avg300 under this: the stall is short (#1530)
+HOT_MIN = 5.0  # a cgroup's own memory PSI "some" avg10 at or above this (and half the system value) is hot
+NEAR_CAP = 0.9  # a cgroup that uses this share of its own limit is near its cap
+
+
+def psi_some(path: Path) -> tuple[float | None, float | None]:
+    """(some avg10, some avg300) of a memory.pressure file, or (None, None)."""
+    for line in _read(path).splitlines():
+        if line.startswith("some"):
+            try:
+                vals = dict(x.split("=", 1) for x in line.split()[1:])
+                return float(vals.get("avg10", 0)), float(vals.get("avg300", 0))
+            except ValueError:
+                break
+    return None, None
+
+
+def _limit(cg: Path) -> int | None:
+    """The cgroup's own memory limit in MiB (the lower of memory.max and memory.high), or None."""
+    vals = [v for v in (_mib(_read(cg / "memory.max")), _mib(_read(cg / "memory.high"))) if v is not None]
+    return min(vals) if vals else None
+
+
+def hot_cgroups(system_some: float, root: Path | None = None, depth: int = 10) -> list[dict]:
+    """The deepest cgroups whose own memory pressure explains the system pressure: own "some" avg10 at
+    least HOT_MIN and half of system_some, and no child that is hot too. A parent's pressure includes its
+    children's, so only hot cgroups are walked. Each: cg (path under root), some, current and limit (MiB)."""
+    root = CG_ROOT if root is None else root
+    floor = max(HOT_MIN, system_some / 2)
+    out: list[dict] = []
+
+    def walk(d: Path, left: int) -> bool:
+        hot = False
+        try:
+            subs = sorted(c for c in d.iterdir() if c.is_dir())
+        except OSError:
+            subs = []
+        for c in subs:
+            some, _ = psi_some(c / "memory.pressure")
+            if some is None or some < floor:
+                continue
+            hot = True
+            if left <= 0 or not walk(c, left - 1):
+                out.append({"cg": "/" + str(c.relative_to(root)), "some": some,
+                            "current": _mib(_read(c / "memory.current")), "limit": _limit(c)})
+        return hot
+
+    walk(root, depth)
+    return out
+
+
+def local_stall(level: str, reasons: list[str], avail_pct: float, psi_some: float | None,
+                psi_some300: float | None, hot) -> dict | None:
+    """A memory WARN that is a false alarm (#1530), as {"kind", "text", ...}, or None for a real WARN.
+
+    Only a WARN whose sole reason is memory pressure (PSI some), while RAM is plentiful (available
+    >= 2 x HEALTH_WARN_PCT), can be quiet:
+      brief  PSI some avg300 < BRIEF_AVG300: a short stall, not a trend.
+      local  exactly one hot cgroup (hot_cgroups) and it has its own memory limit: the stall is its own
+             reclaim at its limit (a heavy job's scope, a container), not a lack of RAM. "near_cap" is
+             True if it uses NEAR_CAP of its limit or more (then its owner may be told).
+    Pressure spread over several cgroups, or in a cgroup without its own limit, stays a WARN.
+    hot: the hot cgroups, or a function that returns them (called only when needed)."""
+    if level != "warn" or psi_some is None or avail_pct < 2 * config.HEALTH_WARN_PCT:
+        return None
+    if [r for r in reasons if not r.startswith("tasks waited for memory")]:
+        return None  # low available RAM or swap: a real WARN
+    if psi_some300 is not None and psi_some300 < BRIEF_AVG300:
+        return {"kind": "brief", "text": (f"brief memory stall: tasks waited for memory {psi_some:.0f}% of the "
+                                          f"last 10 s but {psi_some300:.0f}% of the last 5 min; "
+                                          f"{avail_pct:.1f}% of RAM available")}
+    cgs = hot() if callable(hot) else hot
+    if len(cgs) != 1 or cgs[0].get("limit") is None:
+        return None
+    h = cgs[0]
+    cur, lim = h.get("current"), h["limit"]
+    near = cur is not None and cur >= NEAR_CAP * lim
+    return {"kind": "local", "cg": h["cg"], "some": h["some"], "current": cur, "limit": lim, "near_cap": near,
+            "text": (f"local memory stall: the pressure ({psi_some:.0f}%) is inside one capped cgroup {h['cg']} "
+                     f"(own pressure {h['some']:.0f}%, uses {cur if cur is not None else '?'} of {lim} MiB"
+                     f"{', near its cap' if near else ''}); {avail_pct:.1f}% of RAM available")}
+
+
 def _classify(avail_pct: float, swap_pct: float | None, psi_some: float | None,
               psi_full: float | None) -> tuple[str, list[str]]:
     crit, warn = [], []
@@ -105,6 +194,30 @@ def _classify(avail_pct: float, swap_pct: float | None, psi_some: float | None,
     if psi_some is not None and psi_some >= 20:
         warn.append(f"tasks waited for memory {psi_some:.0f}% of the time")
     return ("warn", warn) if warn else ("ok", [])
+
+
+_HEAVY_OWNER = re.compile(r"^heavy \S+ job of (\S+)$")
+
+
+def name_owner(quiet: dict, cache: dict[str, tuple[str, str | None]] | None = None) -> dict:
+    """The quiet note with the owner of its cgroup (owners.owner) and, for a heavy job, its worker
+    (the agent to tell). cache: cgroup -> (owner, worker), so docker is not asked at each sample."""
+    cg = quiet.get("cg")
+    if not cg:
+        return quiet
+    if cache is None or cg not in cache:
+        from . import owners
+        try:
+            who = owners.owner(0, owners.Context(), cg=cg)
+        except Exception:
+            who = "?"
+        m = _HEAVY_OWNER.match(who)
+        got = (who, m.group(1) if m and m.group(1) != "?" else None)
+        if cache is None:
+            return {**quiet, "owner": got[0], "worker": got[1]}
+        cache[cg] = got
+    who, worker = cache[cg]
+    return {**quiet, "owner": who, "worker": worker, "text": quiet["text"].replace(cg, f"{cg} [{who}]", 1)}
 
 
 def capped(owner: str) -> bool:

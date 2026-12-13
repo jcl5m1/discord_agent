@@ -60,3 +60,47 @@ class MemmonTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc")
+class QuietStallLoopTests(unittest.TestCase):
+    """#1530: the monitor writes ok and a quiet note (not warn) for a stall in one capped cgroup."""
+
+    def run_once(self, avail: float, hot: list[dict], some300: float = 15.0) -> dict:
+        import asyncio
+
+        from harness import config, health, iomon
+        with tempfile.TemporaryDirectory(dir=Path.home()) as d:
+            state = Path(d) / "health.json"
+            cg = "/user.slice/heavy-ml-cpu-1.scope"
+            with mock.patch.object(memmon, "DIR", Path(d)), mock.patch.object(health, "STATE_PATH", state), \
+                    mock.patch.object(config, "MEM_MONITOR", True), \
+                    mock.patch.object(memmon, "_quick", return_value=(avail, 37.0, 22.0, 5.0)), \
+                    mock.patch.object(memmon, "TIGHT_EVERY", 0.01), \
+                    mock.patch.object(iomon, "psi", return_value=(1.0, 0.0)), \
+                    mock.patch.object(health, "psi_some", return_value=(22.0, some300)), \
+                    mock.patch.object(health, "hot_cgroups", return_value=[dict(h, cg=cg) for h in hot]), \
+                    mock.patch("harness.owners.owner", return_value="heavy ml-cpu job of w@m"), \
+                    mock.patch("harness.owners.Context"):
+                async def go():
+                    stop = asyncio.Event()
+                    task = asyncio.create_task(memmon.run(stop))
+                    for _ in range(300):
+                        await asyncio.sleep(0.02)
+                        if state.exists():
+                            break
+                    stop.set()
+                    await task
+                asyncio.run(go())
+                return json.loads(state.read_text())
+
+    def test_capped_cgroup_stall_is_quiet(self):
+        s = self.run_once(76.0, [{"some": 20.0, "current": 1300, "limit": 5120}])
+        self.assertEqual(s["level"], "ok")
+        self.assertEqual(s["quiet"]["kind"], "local")
+        self.assertEqual(s["quiet"]["worker"], "w@m")
+
+    def test_low_ram_still_warns(self):
+        s = self.run_once(8.0, [{"some": 20.0, "current": 1300, "limit": 5120}])
+        self.assertEqual(s["level"], "warn")
+        self.assertIsNone(s["quiet"])

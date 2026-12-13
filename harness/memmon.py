@@ -196,6 +196,8 @@ async def run(stop: asyncio.Event, append_event: Callable[..., dict] | None = No
     last_line, level, cause, actions = 0.0, "ok", "memory", []
     top_mem: list = []
     top_cpu: list = []
+    owner_cache: dict = {}  # cgroup -> (owner, worker) for quiet notes
+    quiet_key, quiet_logged = None, 0.0
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), TIGHT_EVERY if level == "ok" else 2.0)
@@ -209,6 +211,20 @@ async def run(stop: asyncio.Event, append_event: Callable[..., dict] | None = No
             await asyncio.to_thread(io.sample)
             level, reasons = health.classify(avail, swap, some, full, io_some)
             cause = health.cause(avail, io_some)
+            quiet = None
+            if level == "warn" and cause == "memory":
+                _, some300 = health.psi_some(Path("/proc/pressure/memory"))
+                quiet = await asyncio.to_thread(health.local_stall, level, reasons, avail, some, some300,
+                                                lambda: health.hot_cgroups(some or 0.0))
+                if quiet:  # a false alarm (#1530): a quiet log line, no WARN
+                    if len(owner_cache) > 50:
+                        owner_cache.clear()
+                    quiet = await asyncio.to_thread(health.name_owner, quiet, owner_cache)
+                    key = (quiet["kind"], quiet.get("cg"))
+                    if key != quiet_key or time.time() - quiet_logged >= 600:
+                        log.info("memmon: no WARN, %s", quiet["text"])
+                        quiet_key, quiet_logged = key, time.time()
+                    level, reasons = "ok", []
             now = time.time()
             due = now - last_line >= (EVERY if avail >= LOW_PCT else TIGHT_EVERY)
             if due or (level == "critical" and cause == "memory"):  # a disk stall: no extra /proc walks
@@ -233,7 +249,7 @@ async def run(stop: asyncio.Event, append_event: Callable[..., dict] | None = No
                                 "psi_some": some, "psi_full": full, "io_some": io_some, "io_full": io_full,
                                 "top_mem": top_mem[:5], "top_cpu": top_cpu[:5],
                                 "top_io": io_report.get("top_io", []), "disks": io_report.get("disks", []),
-                                "actions": actions})
+                                "actions": actions, "quiet": quiet})
         except Exception:
             log.exception("memmon sample failed")
 

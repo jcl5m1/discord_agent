@@ -1717,6 +1717,7 @@ async def _health_loop() -> None:
     last_level, last_cause, last_sent = "ok", "memory", 0.0
     tmp_level, tmp_sent = "ok", 0.0
     warn_snap, held = None, 0  # what the last WARN turn saw; repeat WARNs held back since then
+    cap_told: dict[str, float] = {}  # cgroup -> when its heavy job's owner was told it stalls at its cap (#1530)
     disk_level, disk_sent = "ok", 0.0
     watcher, idle_next = idlewatch.Watcher(), 0.0
     monitor = idlemon.Monitor()
@@ -1773,6 +1774,20 @@ async def _health_loop() -> None:
             state = health.read_state()
             if not state or time.time() - state.get("ts", 0) > 120:
                 continue
+            quiet = state.get("quiet") or {}
+            if quiet.get("near_cap") and quiet.get("worker") and worklog is not None \
+                    and time.time() - cap_told.get(quiet["cg"], 0) > 3 * 3600:
+                cap_told[quiet["cg"]] = time.time()
+                text = (f"Health monitor: your {quiet.get('owner', 'job')} stalls at its own memory cap "
+                        f"({quiet.get('current')} of {quiet.get('limit')} MiB, own memory pressure "
+                        f"{quiet.get('some', 0):.0f}%). The machine has RAM free, so this is no system warning. "
+                        "The job runs slowly: give it a higher --mem, or use less memory (smaller batches).")
+                try:
+                    await worklog.post({"op": "send", "by": f"harness@{_machine()}", "to": quiet["worker"],
+                                        "text": text}, settle=0)
+                    log.info("system health: told %s that its job stalls at its cap", quiet["worker"])
+                except Exception:
+                    log.exception("could not tell %s about its job at its memory cap", quiet["worker"])
             level, cause = state.get("level", "ok"), state.get("cause") or "memory"
             rose = health.LEVELS.index(level) > health.LEVELS.index(last_level) or (
                 level != "ok" and cause != last_cause)
