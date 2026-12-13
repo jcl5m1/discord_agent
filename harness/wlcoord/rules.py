@@ -312,7 +312,7 @@ def acked(num: int, a: dict, snap: Snapshot) -> bool:
 
 def not_ready(t, snap: Snapshot) -> bool:
     """An open item that left the pool after its dispatch: deferred, waits for open work, or for a person."""
-    return t.status == "open" and (t.deferred(snap.now) or bool(snap.wl.waiting_on(t)) or t.for_person())
+    return t.status == "open" and bool(snap.wl.waits(t, snap.now))
 
 
 def follow_up(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView]) -> list[Action]:
@@ -399,7 +399,7 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
     ready = snap.wl.ready(now=now)
     for n in released:
         t = snap.wl.tasks[n]
-        if not snap.wl.waiting_on(t) and not t.deferred(now) and not t.for_person():
+        if not snap.wl.waits(t, now):
             ready.append(t)
     ready.sort(key=lambda t: (t.prio, t.num))
     for t in ready:

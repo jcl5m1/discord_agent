@@ -310,16 +310,14 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
     for t in state.tasks.values():
         if t.status != "open":
             continue
-        waits = state.waiting_on(t)
         since = t.open_since or t.created
-        if not waits and t.after:
+        if not state.waiting_on(t) and t.after:
             since = max([since] + [state.tasks[n].updated for n in t.after if n in state.tasks])
-        deferred = t.deferred(now)  # `wl defer`: not ready before t.until; the clock starts then
-        if t.until:
+        if t.until:  # `wl defer`: not ready before t.until; the clock starts then
             since = max(since, t.until)
-        # A work item for a human owner (Task.for_person) is not agent work: it is not ready.
+        # Deferred, after open items, or for a human owner: not ready (Worklog.waits).
         open_items.append({"n": t.num, "prio": t.prio, "topic": state.topic_path(t.topic) if t.topic else "",
-                           "title": t.title[:80], "ready": not waits and not deferred and not t.for_person(),
+                           "title": t.title[:80], "ready": not state.waits(t, now),
                            "since": int(since),
                            "unclaimed_s": now - since, "limit_s": unclaimed_limit(t.prio)})
     open_items.sort(key=lambda o: (not o["ready"], -o["unclaimed_s"]))

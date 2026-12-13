@@ -250,6 +250,22 @@ class DeferTests(unittest.TestCase):
         self.assertEqual((self.log.state.tasks[1].until, self.ready(6)), (0, [1, 2]))
         self.assertFalse(self.log.post(7, {"op": "defer", "by": "a", "task": 99, "until": until})[0])
 
+    def test_waits_gives_each_cause_and_ready_uses_it(self):
+        """#1554: Worklog.waits is the one readiness rule (ready, coordinators, dashboard)."""
+        st = self.log.state
+        t1, t2 = st.tasks[1], st.tasks[2]
+        self.assertEqual(st.waits(t1, T0), {})
+        t1.until, t1.after = T0 + 60, [2]
+        t1.title = "Review it (owner: arnab, human)"
+        self.assertEqual(st.waits(t1, T0), {"until": T0 + 60, "after": [2], "for": "arnab"})
+        t2.status = "done"
+        t1.title = "Phone test (owner: human)"
+        self.assertEqual(st.waits(t1, T0 + 60), {"for": "a person"})
+        self.assertNotIn(1, [t.num for t in st.ready(now=T0 + 60)])
+        t1.title = "plain"
+        self.assertEqual((st.waits(t1, T0 + 60), t1.person()), ({}, ""))
+        self.assertIn(1, [t.num for t in st.ready(now=T0 + 60)])
+
     def test_show_list_and_add_until(self):
         self.assertTrue(self.log.wl(1, "a", 'add "later" --until 2027-01-16')[0])
         self.assertEqual(self.log.state.tasks[3].until, 1800057600.0)

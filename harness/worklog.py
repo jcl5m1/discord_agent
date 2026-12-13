@@ -64,6 +64,7 @@ PERSON_RE = re.compile(r"^(human:.+|[^@/\s]+@[^@/\s]+\.[^@/\s]+)$")
 # "Review cloud migration (owner: arnab, human)". It is not ready work for agents (no dispatch,
 # no offer, no idle-monitor clock).
 HUMAN_OWNER_RE = re.compile(r"\bowner:\s*[^)\]\n]*\bhuman\b", re.I)
+OWNER_NAME_RE = re.compile(r"\bowner:\s*([^,)\]\n]+)", re.I)  # the owner's name in such a title
 # Characters in one message or note (`wl send`, `wl note`, a dashboard reply) and in a
 # work item description (`wl add --desc`, the dashboard New work item form).
 TEXT_MAX = 20_000
@@ -308,6 +309,14 @@ class Task:
     def for_person(self) -> bool:
         """The work item is for a human owner (HUMAN_OWNER_RE in its title): agents do not take it."""
         return bool(HUMAN_OWNER_RE.search(self.title))
+
+    def person(self) -> str:
+        """The human owner's name in the title ("owner: arnab, human" -> "arnab"), or "" when none."""
+        if not self.for_person():
+            return ""
+        m = OWNER_NAME_RE.search(self.title)
+        name = m.group(1).strip() if m else ""
+        return "" if name.lower() == "human" else name
 
     def lapsed(self, now: float) -> bool:
         return self.status == "claimed" and now - self.checkin_at > CHECKIN_EVERY
@@ -692,13 +701,37 @@ class Worklog:
         """The tasks this one waits for that aren't done or dropped yet."""
         return [n for n in task.after if n in self.tasks and self.tasks[n].status not in ("done", "dropped")]
 
+    def waits(self, task: Task, now: float) -> dict:
+        """Why an open task is not ready work at `now` ({} when it is ready). The one readiness rule of the
+        worklog: ready(), the coordinators (harness/coordinator.py, wlcoord) and the dashboard use it.
+        Keys: "until" (a future `wl defer` time), "after" (the unfinished items of its `after:` list),
+        "for" (a work item for a human owner: Task.for_person; the owner's name, else "a person")."""
+        out: dict = {}
+        if task.deferred(now):
+            out["until"] = task.until
+        after = self.waiting_on(task)
+        if after:
+            out["after"] = after
+        if task.for_person():
+            out["for"] = task.person() or "a person"
+        return out
+
+    def passed_by_all(self, task: Task, aliases: dict[str, str] | None = None) -> bool:
+        """Every agent of the task's topic (top-level agents, no persons) passed on it (`wl pass`). The
+        coordinator gives such an item to the agent that last worked on it, if one is alive (last_worker)."""
+        if not task.passes:
+            return False
+        topical = [w for w in self.workers.values() if "/" not in w.name and not PERSON_RE.match(w.name)
+                   and topic_matches(task.topic, topic_keys(w, aliases), self.topic_parents)]
+        return bool(topical) and all(w.name in task.passes for w in topical)  # as coordinator.plan (base_passed)
+
     def ready(self, worker: str = "", now: float | None = None) -> list[Task]:
         """Open tasks nobody holds and nothing blocks or defers (at `now`), best first; without those `worker`
-        passed on, and without work items for a human owner (Task.for_person)."""
+        passed on, and without work items for a human owner (Task.for_person). See waits()."""
         base = worker.split("/")[0]
         now = time.time() if now is None else now
         return sorted((t for t in self.tasks.values()
-                       if t.status == "open" and not self.waiting_on(t) and not t.deferred(now) and not t.for_person()
+                       if t.status == "open" and not self.waits(t, now)
                        and not (worker and (worker in t.passes or base in t.passes))),
                       key=lambda t: (t.prio, t.num))
 

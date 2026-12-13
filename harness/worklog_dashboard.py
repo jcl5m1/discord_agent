@@ -279,6 +279,26 @@ def focus_agent(state: Worklog, task) -> str:
     return agent.split("/")[0]
 
 
+def waiting(state: Worklog, task, now: float) -> str:
+    """Why an open work item is not ready work for agents, short: "until 2026-12-17 UTC", "after #1216, #852"
+    (only the unfinished ones), "for arnab" (a human owner), "passed" (every agent of its topic passed);
+    parts joined with "; ". "" when it is ready, and for an item that is not open. The rule is
+    Worklog.waits (also in the coordinators) and Worklog.passed_by_all."""
+    if task.status != "open":
+        return ""
+    why = state.waits(task, now)
+    parts = []
+    if "until" in why:
+        parts.append("until " + fmt_utc(why["until"]))
+    if "after" in why:
+        parts.append("after " + ", ".join(f"#{n}" for n in why["after"]))
+    if "for" in why:
+        parts.append("for " + why["for"])
+    elif state.passed_by_all(task, config.WORKLOG_TOPIC_ALIASES):
+        parts.append("passed")
+    return "; ".join(parts)
+
+
 def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
     generated_at = time.time() if now is None else now
     threads: dict[int, list[dict]] = {}
@@ -293,6 +313,7 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
             })
     tasks = []
     for task in sorted(state.tasks.values(), key=lambda item: item.num):
+        why = waiting(state, task, generated_at)
         tasks.append({
             "num": task.num,
             "title": task.title,
@@ -314,6 +335,8 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
             # "Not before" (`wl defer`), short, while it holds: "2026-12-10 UTC"; "" when none.
             "deferred": fmt_utc(task.until) if task.deferred(generated_at)
             and task.status not in ("done", "dropped") else "",
+            # An open item: why it is not ready work for agents ("" when it is ready). See waiting().
+            "waiting": why,
             "notes": [_entry(note) for note in task.notes],
             "thread": threads.get(task.num, []),
             "focus_agent": focus_agent(state, task),
@@ -441,6 +464,7 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .stat:hover { border-color: #4b5b75; }
 .stat.status-chip[aria-pressed="false"] { opacity: .45; border-style: dashed; }
 .stat.status-chip[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .16); }
+.stat-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
 .stat-label { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
 .todo { margin: 18px 0; padding: 16px; border: 1px solid #3c7d6e; border-radius: var(--radius); background: rgba(22, 48, 44, .45); }
 .todo .section-head { margin: 0; }
@@ -539,6 +563,8 @@ details[open] > summary > .disclosure { transform: rotate(90deg); }
 .status.dropped { color: #8895a8; }
 .priority { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .deferred { color: var(--amber); font-size: 12px; white-space: nowrap; }
+.waiting { color: var(--amber); font-size: 12px; overflow-wrap: anywhere; }
+.ready { color: var(--accent-strong); font-size: 12px; white-space: nowrap; }
 .latest { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .task-body { padding: 2px 16px 16px; border-top: 1px solid rgba(40, 52, 73, .65); }
 .task-body h3, .side-section h3 { margin: 16px 0 7px; color: var(--muted); font-size: 11px; letter-spacing: .09em; text-transform: uppercase; }
@@ -1523,7 +1549,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       node('span', 'status ' + knownStatus, task.status || 'unknown'),
       node('span', 'task-title', '#' + task.num + ' ' + (task.title || '(untitled)'))
     );
-    if (task.deferred) heading.append(node('span', 'deferred', 'deferred until ' + task.deferred));
+    if (task.status === 'open') {
+      heading.append(task.waiting ? node('span', 'waiting', 'waiting: ' + task.waiting) : node('span', 'ready', 'ready'));
+    } else if (task.deferred) heading.append(node('span', 'deferred', 'deferred until ' + task.deferred));
     summary.append(heading, node('span', 'priority', 'Priority ' + task.prio));
     summary.append(node('p', 'latest', latestStatus(task)));
 
@@ -1613,7 +1641,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function renderStats(tasks) {
-    if (!changed('stats', [tasks.map(task => task.status), [...shownStatuses].sort()])) return;
+    if (!changed('stats', [tasks.map(task => [task.status, task.waiting || '']), [...shownStatuses].sort()])) return;
     const stats = document.getElementById('stats');
     const labels = [['total', 'Total'], ['open', 'Open'], ['claimed', 'Claimed'], ['blocked', 'Blocked'], ['done', 'Done'], ['dropped', 'Dropped']];
     stats.replaceChildren();
@@ -1630,6 +1658,13 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         card.title = (shownStatuses.has(key) ? 'Hide ' : 'Show ') + label.toLowerCase() + ' work items';
       }
       card.append(node('span', 'stat-value', count), node('span', 'stat-label', label));
+      if (key === 'open') {
+        // Ready: agents can take it now. Waiting: deferred, after unfinished items, for a person, or passed.
+        const waiting = tasks.filter(task => task.status === 'open' && task.waiting).length;
+        card.append(node('span', 'stat-sub', (count - waiting) + ' ready, ' + waiting + ' waiting'));
+        card.title += '. Ready: agents can take it now. Waiting: deferred, after unfinished work items, ' +
+          'for a person, or every agent passed.';
+      }
       card.addEventListener('click', () => toggleStatus(key));
       stats.append(card);
     });

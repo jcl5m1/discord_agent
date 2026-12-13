@@ -17,7 +17,7 @@ from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo, user_
 TASK_FIELDS = {
     "num", "title", "desc", "topic", "topic_path", "files", "prio", "status", "owner", "created_by",
     "created", "updated", "checkin_at", "progress", "result", "after", "notes", "thread", "focus_agent",
-    "until", "deferred",
+    "until", "deferred", "waiting",
 }
 
 
@@ -84,7 +84,31 @@ class SnapshotTests(unittest.TestCase):
                          ("2027-01-16 UTC", "", ""))
         tasks = {t["num"]: t for t in snapshot(self.state, "a", now=1800057600.0)["tasks"]}
         self.assertEqual(tasks[5]["deferred"], "")
-        self.assertIn("'deferred until ' + task.deferred", page())
+        self.assertIn("'deferred until ' + task.deferred", page())  # a blocked item; an open one: "waiting"
+
+    def test_open_items_show_why_they_wait(self):
+        """#1554: an open item is ready, or waiting with the cause (the rule of Worklog.waits)."""
+        st = self.state
+        st.tasks[1] = Task(1, "Base", topic="project-a", status="open")
+        st.tasks[3] = Task(3, "Base 2", topic="project-a", status="done")
+        st.tasks[6] = Task(6, "Later", topic="project-a", status="open", after=[1, 3], until=1800057600.0)
+        st.tasks[7] = Task(7, "Review migration (owner: arnab, human)", topic="project-a", status="open")
+        st.tasks[8] = Task(8, "Nobody takes it", topic="build", status="open", passes={"alpha@a": "no GPU"})
+        st.tasks[10] = Task(10, "Some passed", topic="alpha", status="open", passes={"alpha@a": "no"})
+        tasks = {t["num"]: t["waiting"] for t in snapshot(st, "a", now=1800000000.0)["tasks"]}
+        self.assertEqual(tasks, {1: "", 2: "", 3: "", 5: "", 6: "until 2027-01-16 UTC; after #1",
+                                 7: "for arnab", 8: "passed", 9: "", 10: ""})
+        # The dashboard and Worklog.ready agree on what is ready.
+        ready = {t.num for t in st.ready(now=1800000000.0)}
+        self.assertEqual(ready, {1, 5, 8, 10})  # 8: the coordinator may give it to its last worker
+        open_ready = {n for n, w in tasks.items() if st.tasks[n].status == "open" and not w}
+        self.assertEqual(open_ready, ready - {8})
+        st.tasks[1].status = "dropped"
+        tasks = {t["num"]: t["waiting"] for t in snapshot(st, "a", now=1800057600.0)["tasks"]}
+        self.assertEqual(tasks[6], "")
+        html = page()
+        self.assertIn("' ready, ' + waiting + ' waiting'", html)
+        self.assertIn("'waiting: ' + task.waiting", html)
 
     def test_snapshot_preserves_all_notes_as_json_objects(self):
         data = snapshot(self.state, "a", now=50.0)
