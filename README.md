@@ -1080,6 +1080,8 @@ Agents run heavy work through one shared runner, so jobs don't collide
 heavy --class video-decode --mem 8G [--swap 1G] [--cpus 4] [--name ...] -- <command>
 heavy status          # who holds which slots; is the gate open
 heavy stop <job>... | --class C | --all-nonprod [--why "..."] [--dry-run]
+heavy --class colab --gpu T4|L4 [--colab-in PATH]... [--colab-out DIR] -- <command>   # on Google Colab
+heavy colab-login     # the user's one-time Colab sign-in on this machine
 ```
 
 - **Stop (pause big jobs, e.g. for a demo; #1071):** `heavy stop` stops jobs by unit
@@ -1098,7 +1100,7 @@ heavy stop <job>... | --class C | --all-nonprod [--why "..."] [--dry-run]
   (incident 2026-12-08). Now it is the session's `agent-*.scope`, and stopping that stops the
   whole agent session.
 
-- **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,default=3`)
+- **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,colab=1,default=3`)
   machine-wide slots per class; a job waits for a free one and says who holds them.
   `gpu-short` (1 slot unless `HEAVY_SLOTS` names it; placeframe #1035) is the lane for GPU jobs of minutes (person
   masks) next to the long jobs and build holds of `gpu`; the GPU memory rules apply to both classes.
@@ -1122,6 +1124,44 @@ heavy stop <job>... | --class C | --all-nonprod [--why "..."] [--dry-run]
   containers labelled `heavy.unit=$HEAVY_UNIT`; the uptime monitor sweeps up what a
   hard-killed heavy left.
 - **Log:** `data/heavy/jobs.jsonl` (who, class, command, wait, peak memory, exit code).
+- **Colab (`--class colab`, #1573):** the job runs on a Google Colab runtime, paid with the user's Colab compute
+  units (CU), not on this machine (`harness/heavy_colab.py`, the `colab` CLI google-colab-cli). Local GPU first: use
+  Colab when the job does not fit the local GPU or the GPU is busy for hours.
+  - **Steps:** `colab new -s heavy-colab-<pid> --gpu G`, upload, `colab exec` (the log streams to heavy's output; the
+    exit code is the job's), download, `colab stop`. The runtime is always stopped: at the end, on failure, on
+    SIGTERM/SIGINT/SIGHUP, and on `heavy stop` (it sends SIGTERM to the colab job's heavy process). Runtimes that heavy
+    started are recorded in `data/heavy/colab-sessions/`; if heavy is killed hard, `heavy sweep` (the uptime monitor,
+    every 5 min) stops the runtimes whose heavy process is gone. Other Colab sessions of the user are not touched.
+  - **Inputs:** `--colab-in PATH` (repeatable; default: the working folder without `.git`, `.venv`, `node_modules`,
+    `__pycache__` and the out folder) is packed into one `.tar.gz` (at most `HEAVY_COLAB_MAX_UPLOAD_MIB`, default 200)
+    and unpacked in `/content/work`, at the path relative to the working folder. The command runs there (one argument:
+    `bash -c`; more: an argv). Big data: let the job download it on the runtime.
+  - **Outputs:** the job writes into `--colab-out DIR` (default `colab-out`; `$HEAVY_COLAB_OUT` on the runtime). After the
+    job, also when it fails, heavy downloads that folder to `DIR` in the local working folder.
+  - **GPU policy:** `--gpu T4` (default) and `L4` run without asking. A100, H100 and G4 need `--colab-allow-big` and
+    `HEAVY_COLAB_BIG_OK=1` in the environment (the user sets it after approving the job); otherwise heavy refuses with
+    the rule (exit 2).
+  - **Budget:** `HEAVY_COLAB_DAILY_CU` (default 20) CU a day, local date. Over it a new job waits (`heavy status` says
+    why; `--max-wait`, then exit 75) and the owner's channel gets one Discord alert a day (`health.post_alert`). A running
+    job that takes the day over the limit is stopped (exit 75). Each job adds a line to `data/heavy/colab-usage.jsonl`:
+    who, GPU, command, exit code, wall time, the account's usage rate, the balance before and after, `cu_est`
+    (rate x time), `cu_balance_delta`, and `cu` (the larger, which the budget counts). `heavy status` shows the CU of
+    today and the running runtimes.
+  - **Slot:** `colab=1` (one runtime at a time; `HEAVY_SLOTS` can raise it). The health and memory gates do not apply.
+  - **Sign-in (headless):** the CLI keeps its OAuth token in the OS keyring, and the GNOME keyring of a headless
+    machine is locked. So heavy runs `colab` with `PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring`: the token
+    is in `~/.local/share/python_keyring/keyring_pass.cfg` (mode 600). Install: `uv tool install --force --with
+    keyrings.alt google-colab-cli`. The user signs in once per machine, in a terminal:
+    `PYTHON_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring ~/.local/bin/colab usage` (or `heavy colab-login`). It
+    prints a URL: open it with the Google account that has the Colab compute units, approve, paste the code.
+  - **Other machines:** only 28palomas-rtx3090 has the sign-in. On another machine set `HEAVY_COLAB_HOST=28palomas-rtx3090`
+    in its `.env`. Then `heavy --class colab` there packs the inputs, sends them over ssh to
+    `~/heavy-colab-remote/<host>-<pid>/` on 28palomas, runs heavy there (one sign-in, one budget, one slot for all
+    machines), streams the log, fetches the out folder and removes the remote folder. A stop of the local heavy closes the
+    ssh session (`-tt`), and the remote heavy then stops the runtime. Rollout per machine (not done yet): key-based ssh
+    to 28palomas without a prompt (`ssh -o BatchMode=yes 28palomas-rtx3090 true`), the harness updated, and the
+    `HEAVY_COLAB_HOST` line in `.env`. `HEAVY_COLAB_REMOTE_HEAVY` is the heavy path on the host (default
+    `github/jcl5m1/discord_agent/bin/heavy`, relative to the home folder).
 - **Gradle:** a `gradle`/`gradlew` command (also a simple `sh -c "./gradlew ..."`) gets
   `--no-daemon -Pkotlin.compiler.execution.strategy=in-process`. Then the build and the Kotlin
   compiler run in the job's scope, not in a Gradle or Kotlin daemon that runs outside the limit and

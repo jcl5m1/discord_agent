@@ -378,7 +378,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         # the pause rule. Each version pins its text: when you change the brief, raise BRIEF_VERSION and add
         # its hash here (do not change an old entry).
         import hashlib
-        pins = {27: "aa578166be72adf6"}
+        pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
                          "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
@@ -392,6 +392,13 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         brief = " ".join(bot._HARNESS_BRIEF.split())
         self.assertIn("To pause big jobs (e.g. for a demo), use `heavy stop <job>|--class C|--all-nonprod`; "
                       "never freeze or stop a systemd unit found by a pid lookup.", brief)
+
+    def test_brief_says_colab_class_local_gpu_first(self):
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 28)
+        brief = " ".join(bot._HARNESS_BRIEF.split())
+        self.assertIn("Use the local GPU first.", brief)
+        self.assertIn("`heavy --class colab --gpu T4|L4", brief)
+        self.assertIn("Colab compute units cost the user real money", brief)
 
     def test_brief_says_link_long_jobs_instead_of_blocking(self):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 24)

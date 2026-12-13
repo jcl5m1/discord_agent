@@ -4,8 +4,10 @@ Every agent on the machine shares it, so jobs stop colliding:
 
     heavy --class video-decode --mem 8G -- ffmpeg -i in.insv ...
     heavy --class ml-cpu --mem 6G --cpus 4 -- python person_masks.py detect /data
+    heavy --class colab --gpu L4 [--colab-in PATH]... [--colab-out DIR] -- python train.py ...
     heavy status
     heavy stop <job>... | --class C | --all-nonprod  [--why TEXT] [--dry-run]
+    heavy colab-login        (the user's one-time Colab sign-in on this machine)
 
 - Stop (#1071): to free the machine (e.g. for a demo), `heavy stop` stops jobs by unit, pid or name, every job of a
   class, or every job that is not prod. It stops only the job's own scope heavy-<class>-<pid>, the containers labelled
@@ -13,8 +15,11 @@ Every agent on the machine shares it, so jobs stop colliding:
   Prod jobs and holds are stopped only when named. Not paused: a stopped GPU job frees its GPU memory. It prints how
   to rerun each job (heavy records the command and folder), logs to data/heavy/stops.jsonl, and heavy status lists
   the stops of the last 24 h. The stopped job's heavy logs "stopped" and exits with the job's code.
+- Colab (#1573): --class colab runs the job on a Google Colab runtime paid with the user's compute units, not on this
+  machine: GPU policy (T4/L4; A100/H100/G4 only with --colab-allow-big and HEAVY_COLAB_BIG_OK=1), a daily CU budget
+  (HEAVY_COLAB_DAILY_CU), upload, log, download and an always-stopped runtime. See harness/heavy_colab.py.
 - Slots: each class has HEAVY_SLOTS slots on the machine (default video-decode=1, gpu=1, ml-cpu=2, android-emulator=1,
-  default=3). A job waits for a free slot of its class and says who holds them.
+  colab=1, default=3). A job waits for a free slot of its class and says who holds them.
 - Health gate: a job waits while system health (memory) is warn or critical, or the disk is full
   (data/health.json, data/disk.json). --force skips the gate, not the slot.
 - Room next to holds: a hold is a slot taken by a program that is not a heavy job (its name starts with
@@ -128,7 +133,7 @@ GATE_FRESH = 300  # health/disk state older than this is ignored (the monitor is
 
 
 def slots() -> dict[str, int]:
-    out = {"default": 3, SHORT_GPU_CLASS: 1}  # the short gpu lane has 1 slot unless HEAVY_SLOTS names it
+    out = {"default": 3, SHORT_GPU_CLASS: 1, "colab": 1}  # these have 1 slot unless HEAVY_SLOTS names them
     for pair in config.HEAVY_SLOTS.split(","):
         name, _, n = pair.partition("=")
         if name.strip() and n.strip().isdigit():
@@ -856,6 +861,9 @@ def sweep() -> list[str]:
         if unit.startswith("heavy-") and not _owner_alive(unit):
             _stop_unit(unit)
             stopped.append(unit)
+    if (DIR / "colab-sessions").exists():  # #1573: Colab runtimes of heavy processes that were killed hard
+        from . import heavy_colab
+        stopped += heavy_colab.sweep()
     return stopped
 
 
@@ -1401,8 +1409,17 @@ def stop_job(j: dict, by: str, why: str) -> str:
                 _stop_mark(int(j["pid"])).write_text(json.dumps({k: rec[k] for k in ("ts", "by", "why")}))
             except (OSError, ValueError):
                 pass
-        _stop_unit(unit)  # systemctl --user stop <unit>.scope; docker stop of label heavy.unit=<unit>
-        done = f"stopped {unit}.scope and its labelled containers"
+        if j.get("class") == "colab":  # #1573: no local scope; its heavy process stops the Colab runtime on SIGTERM
+            if not _is_heavy(j.get("pid")) or not unit.endswith(f"-{j.get('pid')}"):
+                return f"not stopped: pid {j.get('pid')} is not the heavy process of {unit}"
+            try:
+                os.kill(int(j["pid"]), signal.SIGTERM)
+            except OSError as e:
+                return f"not stopped: kill {j.get('pid')}: {e}"
+            done = f"stopped {unit}: its heavy process stops the Colab runtime"
+        else:
+            _stop_unit(unit)  # systemctl --user stop <unit>.scope; docker stop of label heavy.unit=<unit>
+            done = f"stopped {unit}.scope and its labelled containers"
     else:
         pid = j.get("pid")
         if not _JOB_UNIT.fullmatch(str(j.get("unit"))) or str(j.get("unit")).rsplit("-", 1)[-1] != str(pid):
@@ -1486,6 +1503,12 @@ def status() -> str:
                          + (" [idle-GPU slot, #1181]" if h.get("idle_slot") else "")
                          + f": {h.get('name') or h.get('cmd', '')[:100]}")
     lines += gpu_status()
+    if "colab" in slots():
+        try:
+            from . import heavy_colab
+            lines += heavy_colab.status_lines()
+        except Exception as e:  # status must not fail on the Colab part
+            lines.append(f"colab: ? ({e})")
     why = gate()
     lines.append(f"gate: {'closed: ' + why if why else 'open'}")
     for h in holds():
@@ -1513,6 +1536,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if argv[:1] == ["stop"]:
         return stop_main(argv[1:])
+    if argv[:1] == ["colab-login"]:
+        from . import heavy_colab
+        return heavy_colab.login()
     if argv[:1] == ["sweep"]:
         print("\n".join(sweep()) or "nothing to stop")
         return 0
@@ -1537,9 +1563,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pass-kinds", default="", help="hold only: comma list of job kinds that pass this hold")
     ap.add_argument("--pass-prio", default="", help="hold only: comma list of priorities that pass this hold")
     ap.add_argument("--block-prio", default="", help="hold only: comma list of priorities that wait, small jobs too")
+    ap.add_argument("--gpu", help="class colab: the Colab GPU, T4 (default) or L4; A100/H100/G4 need the user's OK")
+    ap.add_argument("--colab-in", action="append", default=[], metavar="PATH",
+                    help="class colab: a file or folder to upload (repeatable; default: the working folder)")
+    ap.add_argument("--colab-out", default="colab-out", metavar="DIR",
+                    help="class colab: the job writes here ($HEAVY_COLAB_OUT); downloaded to DIR after the job")
+    ap.add_argument("--colab-allow-big", action="store_true",
+                    help="class colab: ask for A100/H100/G4 (also needs HEAVY_COLAB_BIG_OK=1, set by the user)")
     a = ap.parse_args(argv[:i])
     if not argv[i + 1:]:
         print("heavy: no command after --", file=sys.stderr)
+        return 2
+    if _cls(a.cls) == "colab":
+        from . import heavy_colab
+        return heavy_colab.run(argv[i + 1:], a.gpu or "T4", a.colab_in, a.colab_out, a.colab_allow_big,
+                               a.max_wait, a.name, a.prio)
+    if a.gpu or a.colab_in or a.colab_allow_big:
+        print("heavy: --gpu, --colab-in and --colab-allow-big are for --class colab", file=sys.stderr)
         return 2
     return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input, a.prio,
                a.gpu_mem, a.kind, a.pass_kinds, a.pass_prio, a.block_prio)

@@ -288,7 +288,7 @@ HEALTH_IO_PSI_PCT: float = float(os.environ.get("HEALTH_IO_PSI_PCT", "50"))
 HEALTH_ACTIONS: bool = os.environ.get("HEALTH_ACTIONS", "1").lower() not in ("0", "false", "no", "off")
 HEALTH_AGENT: str = os.environ.get("HEALTH_AGENT", "")  # instance name; default: the one in the harness repo
 # heavy (bin/heavy): machine-wide slots per job class, and the default memory limit of a job.
-HEAVY_SLOTS: str = os.environ.get("HEAVY_SLOTS", "video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,default=3")
+HEAVY_SLOTS: str = os.environ.get("HEAVY_SLOTS", "video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,colab=1,default=3")
 HEAVY_MEM: str = os.environ.get("HEAVY_MEM", "8G")
 # Memory kept for one class that build holds cannot take (placeframe #728: the ingest part of an upload runs while a
 # big reconstruction holds the machine). "class=GiB,..."; "" for none.
