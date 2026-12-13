@@ -1523,15 +1523,15 @@ Cloud console).
 Agents rent Vast.ai GPUs only through `vastio`, from the private repo
 [jcl5m1/vast_manager](https://github.com/jcl5m1/vast_manager) (#1575). It adds
 spend and host caps, labels for the shared account, a secret guard and host
-blocklists. Money is real: the account is prepaid, and each rental costs
-dollars per hour.
+blocklists. Money is real: the account is prepaid, and a running rental
+costs dollars per hour.
 
 Use Vast only when the local GPU and Colab can not do the job (for example
 more VRAM or more GPUs than they have).
 
 ```
-vastio status                    # caps, our hosts, spend today; would a 1 USD rental pass?
-vastio ls [--all]                # our instances (--all: the whole account, with owners)
+vastio status                    # caps, spend today, burn now (running vs standby), every instance
+vastio ls [--all]                # our instances: $/h now, when running, when stopped (--all: whole account)
 vastio offers --gpu RTX_4090 --gpu-ram 24 --max-dph 0.6
 vastio destroy ID                # only instances with our label
 ```
@@ -1544,6 +1544,13 @@ Projects (`vastio projects`; config `~/.config/vastio/vastio.toml`):
 | `llm` | llm | `llm-` (pool `llm-sls`) | 1 host, 20 USD/day |
 | `placeframe`, `beacon` | external | `pf-`, `beacon:` | never touched |
 
+- **Cost by state** (checked against the account's charges, #1577):
+  running pays GPU + storage (`dph_total`); stopped (`exited`), loading and
+  scheduling pay storage only (`storage_total_cost`, about 0.01-0.03 USD/h);
+  bandwidth is per GB in every state. `dph_total` of a stopped instance is
+  not its cost. A stopped serverless worker is the endpoint's cold worker:
+  if you destroy it, the endpoint makes a new one (model download, minutes
+  of GPU time).
 - **Rent:** there is no `vastio rent` command. Use the Python API with the
   tool's interpreter, `~/.local/share/uv/tools/vastio/bin/python`. Label each
   rental `labels.expiring_label(<agent>, <job>, <expiry epoch>)`
@@ -1558,7 +1565,8 @@ Projects (`vastio projects`; config `~/.config/vastio/vastio.toml`):
   (this repo's `.env`, `~/.config/placeframe/**/*.env`). Use pre-signed URLs
   or one-job tokens.
 - **Timer:** `vastio-record.timer` (systemd user unit, every 5 min) runs
-  `vastio record` for `agents` and `llm` (the spend cap uses these samples)
+  `vastio record` for `agents` and `llm` (state and price samples; spend
+  today is Vast's charges today, with the accrued spend next to it)
   and `vastio --project agents reap --yes` (destroys our rentals past the
   expiry in their label).
 - **Key:** vastio reads `~/.config/vastai/vast_api_key` (the `vastai` CLI's
@@ -1576,8 +1584,8 @@ vastio status
 
 Every machine that rents also needs the `vastio-record` timer (copy the two
 unit files from `~/.config/systemd/user/` on 28palomas; Task Scheduler on
-Windows). The spend state is local (`~/.local/state/vastio`) and comes from
-these samples. Each sample sees all `agent:` instances on the account, so the
+Windows). The samples are local (`~/.local/state/vastio`); spend today comes
+from Vast's charges, which cover the whole account. Each sample sees all `agent:` instances on the account, so the
 caps count rentals from every machine.
 
 ## Shared files (`/files`)
