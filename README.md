@@ -989,7 +989,7 @@ heavy stop <job>... | --class C | --all-nonprod [--why "..."] [--dry-run]
   `gpu-short` (1 slot unless `HEAVY_SLOTS` names it; placeframe #1035) is the lane for GPU jobs of minutes (person
   masks) next to the long jobs and build holds of `gpu`; the GPU memory rules apply to both classes.
   `android-emulator` (one slot) is the lock for one Android emulator session; the emulator itself runs on
-  msi-gt72s, never on 28palomas (user 12-08): placeframe `apps/placeframe_mobile/tool/sim_test/emulator/emu.py`.
+  msi-gt72s, never on 28palomas (user 12-08): the app repo `placeframe-nav-app` (`~/github/placeframe-nav-app`) `tool/sim_test/emulator/emu.py`.
 - **Gate:** a job waits while memory health is warn/critical or the disk is full
   (`--force` skips the gate, not the slot; `--max-wait`, default 4 h, then exit 75).
 - **Limits:** the job runs in its own systemd scope `heavy-<class>-<pid>` with
