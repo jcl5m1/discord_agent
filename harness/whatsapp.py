@@ -16,11 +16,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
+from pathlib import Path
 from typing import Awaitable, Callable
 
 import segno
 from neonize.aioze.client import NewAClient
-from neonize.aioze.events import ConnectedEv, LoggedOutEv, MessageEv, PairStatusEv
+from neonize.aioze.events import ConnectedEv, DisconnectedEv, LoggedOutEv, MessageEv, PairStatusEv
 from neonize.utils import ChatPresence, ChatPresenceMedia, extract_text
 from neonize.utils.jid import build_jid
 
@@ -53,21 +55,28 @@ class WhatsAppBridge:
     def __init__(self, store: InstanceManager, on_message: MessageHandler):
         self.store = store
         self.on_message = on_message
-        self.client = NewAClient(str(config.DATA_DIR / "whatsapp.db"))
+        self.db_path = config.DATA_DIR / "whatsapp.db"
         self.ready = asyncio.Event()  # connected and logged in
         self.latest_qr: bytes | None = None
+        self._qr_event = asyncio.Event()  # set when a QR code arrives
         self._seen: set[str] = set()  # message ids, guards against redelivery
         self._group_lock = asyncio.Lock()
+        self._restart_lock = asyncio.Lock()
         self._owner_lids: set[str] = set()  # LIDs resolved to the owner's number
         # Per-group send locks; asyncio locks are FIFO, so mirrored messages
         # land in the order they were queued even though sends are async tasks.
         self._send_locks: dict[str, asyncio.Lock] = {}
+        self.client = self._new_client()
 
-        self.client.qr(self._on_qr)
-        self.client.event(ConnectedEv)(self._on_connected)
-        self.client.event(PairStatusEv)(self._on_pair_status)
-        self.client.event(LoggedOutEv)(self._on_logged_out)
-        self.client.event(MessageEv)(self._on_message_event)
+    def _new_client(self) -> NewAClient:
+        client = NewAClient(str(self.db_path))
+        client.qr(self._on_qr)
+        client.event(ConnectedEv)(self._on_connected)
+        client.event(PairStatusEv)(self._on_pair_status)
+        client.event(LoggedOutEv)(self._on_logged_out)
+        client.event(DisconnectedEv)(self._on_disconnected)
+        client.event(MessageEv)(self._on_message_event)
+        return client
 
     # --- lifecycle ---
 
@@ -89,14 +98,98 @@ class WhatsAppBridge:
         segno.make_qr(self.latest_qr).save(buf, kind="png", scale=10, border=4)
         return buf.getvalue()
 
+    def _qr_window_open(self) -> bool:
+        """True if the socket is up and offering QR codes.
+
+        whatsmeow offers QR codes for about 160 s ("Ran out of QR codes ...
+        disconnecting client"), then drops the socket. After that PairPhone
+        fails and the stored QR is dead until the bridge reconnects.
+        """
+        try:
+            return bool(self.latest_qr) and self.client.is_connected
+        except Exception:
+            return False
+
+    async def ensure_pairing_window(self, timeout: float = 20.0) -> bool:
+        """Reconnect if the QR window has closed; True once a fresh QR is offered."""
+        if self.linked:
+            return False
+        if self._qr_window_open():
+            return True
+        try:
+            connected = self.client.is_connected
+        except Exception:
+            connected = False
+        log.info("whatsapp: pairing window closed (connected=%s, qr=%s); reconnecting",
+                 connected, bool(self.latest_qr))
+        await self.restart()
+        try:
+            await asyncio.wait_for(self._qr_event.wait(), timeout)
+        except asyncio.TimeoutError:
+            log.warning("whatsapp: no QR code %.0f s after reconnect", timeout)
+            return False
+        log.info("whatsapp: reconnected, QR window open")
+        return True
+
+    async def restart(self) -> None:
+        """Stop the client and connect a new one on the same database."""
+        async with self._restart_lock:
+            old = self.client
+            log.info("whatsapp: restarting the bridge")
+            try:
+                await old.stop()
+            except Exception:
+                log.exception("whatsapp: stop failed (continuing)")
+            # The old client's finalizer calls Go Stop(uuid) on GC. The new
+            # client has the same uuid (the db path), so detach it.
+            finalizer = getattr(old, "_stop_finalizer", None)
+            if finalizer is not None:
+                finalizer.detach()
+            task = getattr(old, "connect_task", None)
+            if isinstance(task, asyncio.Task) and not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), 5)
+                except Exception:  # timeout, or the old connect ended in error
+                    pass
+            self.ready.clear()
+            self.latest_qr = None
+            self._qr_event.clear()
+            self.client = self._new_client()
+            await self.client.connect()
+
+    async def reset(self) -> Path:
+        """Move the session db to a timestamped backup and pair from scratch."""
+        async with self._restart_lock:
+            try:
+                await self.client.stop()
+            except Exception:
+                log.exception("whatsapp: stop failed (continuing)")
+            finalizer = getattr(self.client, "_stop_finalizer", None)
+            if finalizer is not None:
+                finalizer.detach()
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            backup = self.db_path.with_name(f"{self.db_path.name}.bak-{stamp}")
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                src = Path(f"{self.db_path}{suffix}")
+                if src.exists():
+                    src.rename(f"{backup}{suffix}")
+            log.warning("whatsapp: session db moved to %s", backup.name)
+        await self.restart()
+        return backup
+
     async def pair_code(self, phone: str) -> str:
-        """Pairing code for 'Link with phone number' on the bot phone."""
+        """Pairing code for 'Link with phone number' on the bot phone.
+
+        PairPhone works only while the QR window is open, so reopen it first.
+        """
+        await self.ensure_pairing_window()
         return await self.client.PairPhone(re.sub(r"\D", "", phone), show_push_notification=True)
 
     async def _on_qr(self, _client: NewAClient, data: bytes) -> None:
         if self.latest_qr is None:  # QR codes rotate every ~20s; say it once
             log.info("whatsapp: not linked — run /whatsapp in Discord to pair")
         self.latest_qr = data
+        self._qr_event.set()
 
     async def _on_pair_status(self, _client: NewAClient, ev: PairStatusEv) -> None:
         log.info("whatsapp: pair status %s %s", ev.Status, ev.Error or "")
@@ -106,6 +199,11 @@ class WhatsAppBridge:
         self.ready.set()
         log.info("whatsapp: connected")
         await self.ensure_all_groups()
+
+    async def _on_disconnected(self, _client: NewAClient, _ev: DisconnectedEv) -> None:
+        # Also fires when whatsmeow runs out of QR codes (~160 s unpaired) and
+        # drops the socket; it does not reconnect then. /whatsapp reconnects.
+        log.warning("whatsapp: disconnected (linked=%s); /whatsapp reconnects", self.linked)
 
     async def _on_logged_out(self, _client: NewAClient, ev: LoggedOutEv) -> None:
         self.ready.clear()

@@ -3962,12 +3962,30 @@ async def cmd_usage(interaction: discord.Interaction, provider: str | None = Non
         await interaction.followup.send(block)
 
 
+QR_HELP = (
+    "Scan with the **bot** phone (WhatsApp → Linked devices → Link a device). "
+    "QR codes rotate quickly — rerun `/whatsapp qr:True` if it expires."
+)
+
+
+def _wa_qr_file() -> discord.File | None:
+    png = wa.qr_png() if wa is not None else None
+    return discord.File(io.BytesIO(png), filename="whatsapp-qr.png") if png else None
+
+
 @tree.command(name="whatsapp", description="WhatsApp mirror status, or link the bot account")
 @discord.app_commands.describe(
-    phone="Bot account's number (with country code); default WHATSAPP_BOT_NUMBER, else a QR"
+    phone="Bot account's number (with country code); default WHATSAPP_BOT_NUMBER, else a QR",
+    qr="Show the pairing QR code even if WHATSAPP_BOT_NUMBER is set",
+    reset="Move the stored WhatsApp session to a backup and pair from scratch (admin)",
 )
 @discord.app_commands.default_permissions(administrator=True)
-async def cmd_whatsapp(interaction: discord.Interaction, phone: str | None = None) -> None:
+async def cmd_whatsapp(
+    interaction: discord.Interaction,
+    phone: str | None = None,
+    qr: bool = False,
+    reset: bool = False,
+) -> None:
     if not config.WHATSAPP_ENABLED:
         await interaction.response.send_message(
             "WhatsApp mirror is off — set `WHATSAPP_OWNER` in `.env` and restart."
@@ -3976,34 +3994,59 @@ async def cmd_whatsapp(interaction: discord.Interaction, phone: str | None = Non
     if wa is None:
         await interaction.response.send_message("❌ WhatsApp bridge failed to start (see logs).")
         return
+    if reset:
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if not (perms and perms.administrator):
+            await interaction.response.send_message("❌ `reset` is for server admins only.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        log.warning("/whatsapp reset by %s", interaction.user)
+        try:
+            backup = await wa.reset()
+        except Exception as e:
+            log.exception("whatsapp: reset failed")
+            await interaction.followup.send(f"❌ reset failed: {e}")
+            return
+        await wa.ensure_pairing_window()
+        await interaction.followup.send(
+            f"♻️ WhatsApp session moved to `data/{backup.name}`; the bridge restarted. "
+            "Run `/whatsapp` (code) or `/whatsapp qr:True` to pair."
+        )
+        return
     if wa.linked:
         groups = [i for i in store.all() if i.wa_group]
         await interaction.response.send_message(
             f"✅ WhatsApp linked — {len(groups)} group(s) mirrored to owner `{config.WHATSAPP_OWNER}`."
         )
         return
-    phone = phone or config.WHATSAPP_BOT_NUMBER
+    await interaction.response.defer()
+    phone = None if qr else (phone or config.WHATSAPP_BOT_NUMBER)
     if phone:
-        await interaction.response.defer()
         try:
             code = await wa.pair_code(phone)
         except Exception as e:
-            await interaction.followup.send(f"❌ pairing code failed: {e}")
+            log.exception("whatsapp: pairing code failed")
+            file = _wa_qr_file()
+            msg = f"❌ pairing code failed: {e}"
+            if file:
+                await interaction.followup.send(f"{msg}\nScan this QR instead. {QR_HELP}", file=file)
+            else:
+                await interaction.followup.send(f"{msg}\nTry `/whatsapp qr:True` for a QR code.")
             return
         await interaction.followup.send(
             f"On the **bot** phone: WhatsApp → Linked devices → Link a device → "
             f"*Link with phone number instead* → enter **`{code}`**"
         )
         return
-    png = wa.qr_png()
-    if png is None:
-        await interaction.response.send_message("⏳ still connecting to WhatsApp — try again in a few seconds.")
+    try:
+        await wa.ensure_pairing_window()
+    except Exception:
+        log.exception("whatsapp: could not reopen the pairing window")
+    file = _wa_qr_file()
+    if file is None:
+        await interaction.followup.send("⏳ still connecting to WhatsApp — try again in a few seconds.")
         return
-    await interaction.response.send_message(
-        "Scan with the **bot** phone (WhatsApp → Linked devices → Link a device). "
-        "QR codes rotate quickly — rerun `/whatsapp` if it expires, or pass `phone:` for a code.",
-        file=discord.File(io.BytesIO(png), filename="whatsapp-qr.png"),
-    )
+    await interaction.followup.send(QR_HELP, file=file)
 
 
 @tree.command(name="logs", description="Post this machine's recent harness logs as a file (secrets removed)")
