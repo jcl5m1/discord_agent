@@ -683,8 +683,8 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .todo-wait { margin-top: 3px; color: var(--muted); }
 .doc-link { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .doc-link:hover { color: #b3d4ff; }
-.copy-block { display: flex; gap: 6px; align-items: flex-start; margin: 6px 0; }
-.copy-block code { flex: 1; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: #0a111b; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.copy-block { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; margin: 6px 0; }
+.copy-block code { flex: 1 1 20em; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: #0a111b; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .rich-text { margin: 0 0 4px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .inline-code { padding: 1px 5px; border-radius: 5px; background: #0a111b; font-size: .92em; cursor: copy; }
 .section-hint { margin: 0 0 6px; color: var(--muted); font-size: 11px; font-style: italic; }
@@ -868,6 +868,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   .aside { grid-template-columns: 1fr; }
   .side-section:last-child { grid-column: auto; }
   .task-heading { flex-wrap: wrap; }
+  /* A command takes the full width; its buttons (Copy, host, Run in terminal) go on a row below it (#1590). */
+  .copy-block code { flex-basis: 100%; }
   .fields { grid-template-columns: 1fr; }
   .field.wide { grid-column: auto; }
 }
@@ -918,6 +920,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <div class="term-bar">
     <label class="control-label">Host <select id="term-host"></select></label>
     <button id="term-open" class="reply-submit" type="button">Open</button>
+    <button id="term-reply" class="new-cancel" type="button" title="Put the terminal text (the selection, or the screen and its scrollback) into the reply box of the work item. It does not send: check the reply, then send it.">Copy to reply</button>
     <a href="terminal/" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
     <button id="term-close" class="new-cancel" type="button">Close ✕</button>
   </div>
@@ -1236,6 +1239,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   let termHostList = [];
   let termBacklog = [];
   let termHostsAt = 0;  // when terminal-hosts was last asked
+  let termItem = null;  // the work item of the last "Run in terminal": "Copy to reply" puts the text in its reply box
 
   function backlogEntry(num, index) {
     return termBacklog.find(entry => entry.num === num && entry.index === index) || null;
@@ -3225,6 +3229,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     showTerminal(true);
     if (!host) { setTermStatus('error', 'Pick the host for the command of #' + num + ', then press Run in terminal again.'); return; }
     termHost.value = host;
+    termItem = num;
+    showTermReplyTarget();
     renderTermBacklog();
     termBox.scrollIntoView({block: 'start', behavior: 'smooth'});
     setTermStatus('', 'Typing the command of #' + num + ' on ' + host + '…');
@@ -3247,6 +3253,76 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
   }
 
+  // "Copy to reply" (#1590): the terminal text goes into the reply box of a work item: the item of the last
+  // "Run in terminal", else the open work item. It adds to the text in the box and never sends it.
+  const termReply = document.getElementById('term-reply');
+
+  function termReplyTarget() {
+    if (termItem !== null && findTask(termItem)) return termItem;
+    return previewNum !== null && findTask(previewNum) ? previewNum : null;
+  }
+
+  function showTermReplyTarget() {
+    const num = termReplyTarget();
+    termReply.textContent = num === null ? 'Copy to reply' : 'Copy to #' + num + ' reply';
+  }
+
+  // The text the user selected in the terminal (ttyd's page sets window.term, the xterm.js terminal), or ''.
+  function termSelection() {
+    try {
+      const win = termFrame.contentWindow;
+      const text = (win.term && typeof win.term.getSelection === 'function' ? win.term.getSelection() : '') ||
+        String(win.getSelection() || '');
+      return text.replace(/[ \t]+$/gm, '').replace(/^\n+|\n+$/g, '');
+    } catch (err) { return ''; }
+  }
+
+  // Add terminal text to a reply as a ``` block. Over TEXT_MAX: keep the end (the error is usually last).
+  function replyWithOutput(old, output) {
+    const head = old.replace(/\s+$/, '');
+    const before = head ? head + '\n\n' : '';
+    const room = TEXT_MAX - before.length - 10;
+    let text = output.replace(/```/g, "'''");
+    if (text.length > room) text = '…' + text.slice(text.length - Math.max(room - 1, 0));
+    return before + '```\n' + text + '\n```\n';
+  }
+
+  async function copyTermToReply() {
+    const num = termReplyTarget();
+    if (num === null) {
+      setTermStatus('error', 'Open a work item (or use Run in terminal of one), then press Copy to reply again.');
+      return;
+    }
+    let output = termSelection();
+    let what = 'the selection';
+    if (!output) {
+      setTermStatus('', 'Reading the terminal…');
+      try {
+        const response = await fetch('terminal-capture', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+        const data = await response.json();
+        if (!data.ok) { setTermStatus('error', data.text || 'failed'); return; }
+        output = data.output || '';
+        what = 'the terminal text' + (data.window ? ' of ' + data.window : '');
+      } catch (err) {
+        setTermStatus('error', 'The request failed: ' + err);
+        return;
+      }
+    }
+    if (!output.trim()) { setTermStatus('error', 'The terminal shows no text.'); return; }
+    showTask(num, false, true);
+    const f = replyForms.get(num);
+    if (!f) { setTermStatus('error', 'Work item #' + num + ' has no reply box.'); return; }
+    f.textarea.value = replyWithOutput(f.textarea.value, output);
+    const box = f.form.closest('details');
+    if (box) box.open = true;
+    f.textarea.dispatchEvent(new Event('input'));  // the draft and the length check
+    f.textarea.scrollIntoView({block: 'center', behavior: 'smooth'});
+    f.textarea.focus();
+    const lines = output.split('\n').length;
+    setTermStatus('success', 'Added ' + what + ' (' + lines + (lines === 1 ? ' line' : ' lines') + ') to the reply of #' + num +
+      '. It is not sent: check it, then send it.');
+  }
+
   async function termPost(path, body) {
     setTermStatus('', 'Working…');
     try {
@@ -3265,7 +3341,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     termBox.hidden = !open;
     termToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open && !termFrame.getAttribute('src')) termFrame.setAttribute('src', 'terminal/');
-    if (open) void loadTermHosts();
+    if (open) { void loadTermHosts(); showTermReplyTarget(); }
     if (user) setOpen('terminal', open);
   }
 
@@ -3275,6 +3351,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     termToggle.addEventListener('click', () => showTerminal(termBox.hidden));
     document.getElementById('term-close').addEventListener('click', () => { showTerminal(false); termToggle.focus(); });
     termHost.addEventListener('change', renderTermBacklog);
+    termReply.addEventListener('click', () => void copyTermToReply());
+    termReply.addEventListener('mouseenter', showTermReplyTarget);
+    termReply.addEventListener('focus', showTermReplyTarget);
     document.getElementById('term-open').addEventListener('click', () => {
       if (termHost.value) void termPost('terminal-open', {host: termHost.value});
     });

@@ -442,6 +442,25 @@ class BlockCommandTests(unittest.TestCase):
         self.assertIn("body: JSON.stringify({num: num, index: index, host: host})", html)
         self.assertIn('id="term-backlog"', html)
 
+    def test_page_has_copy_to_reply(self):
+        # #1590: the terminal text goes into the reply box of the work item; it adds and never sends.
+        html = page()
+        self.assertIn('<button id="term-reply"', html)
+        self.assertIn("termReply.addEventListener('click', () => void copyTermToReply())", html)
+        self.assertIn("fetch('terminal-capture'", html)
+        self.assertIn("win.term.getSelection()", html)  # a selection in the terminal comes first
+        self.assertIn("f.textarea.value = replyWithOutput(f.textarea.value, output);", html)  # adds to the old text
+        body = html.split("async function copyTermToReply()", 1)[1].split("async function termPost(", 1)[0]
+        self.assertNotIn("sendReply", body)
+        self.assertNotIn("submit", body)
+
+    def test_command_layout_on_a_phone(self):
+        # #1590: on a narrow screen a command takes the full width; Copy, host and Run go on a row below it.
+        html = page()
+        self.assertIn(".copy-block { display: flex; flex-wrap: wrap;", html)
+        phone = html.split("@media (max-width: 560px) {", 1)[1].split("}\n}", 1)[0]
+        self.assertIn(".copy-block code { flex-basis: 100%; }", phone)
+
 
 class AnswerTests(unittest.TestCase):
     def test_one_tap_answers(self):

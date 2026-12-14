@@ -131,6 +131,12 @@ class BacklogTests(unittest.TestCase):
         with self.assertRaises(web_terminal.TmuxError):
             web_terminal.type_command("local", "ls\nrm -rf ~")
 
+    def test_capture_text(self):
+        calls, run = self.run_tmux("make: *** [all] Error 1   \nuser@msi:~$ \n\n\n")
+        with mock.patch.object(web_terminal.subprocess, "run", side_effect=run):
+            self.assertEqual(web_terminal.capture_text(), "make: *** [all] Error 1\nuser@msi:~$")
+        self.assertEqual(calls[0][3:], ["capture-pane", "-p", "-J", "-S", f"-{web_terminal.CAPTURE_LINES}", "-t", "=web:"])
+
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -176,7 +182,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get(path, allow_redirects=False)).status, 403, path)  # no header
             self.assertEqual((await self.client.get(path, headers=OTHER, allow_redirects=False)).status, 403, path)
             self.assertEqual((await self.client.get("/x" + path[4:], headers=OWNER)).status, 404, path)  # no token
-        for path in ("/tok/terminal-open", "/tok/terminal-select", "/tok/terminal-run"):
+        for path in ("/tok/terminal-open", "/tok/terminal-select", "/tok/terminal-run", "/tok/terminal-capture"):
             self.assertEqual((await self.client.post(path, json={"host": "local"}, headers=OTHER)).status, 403)
         self.assertEqual((await self.client.get("/tok/terminal/", headers={**OWNER, "Tailscale-Funnel-Request": "?1"})).status, 403)
         with mock.patch.object(config, "DASHBOARD_TERMINAL_USERS", frozenset()):  # empty: off for everyone
@@ -247,6 +253,18 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             type_command.assert_called_once_with("msi", "sudo apt install ttyd")
             response = await self.client.get("/tok/terminal-hosts", headers=OWNER)
             self.assertEqual([(r["num"], r["host"]) for r in (await response.json())["backlog"]], [(7, ""), (8, "local")])
+
+    async def test_capture(self):
+        with mock.patch.object(web_terminal, "capture_text", return_value="Error 1") as capture, \
+                mock.patch.object(web_terminal, "windows", return_value=[{"index": 2, "name": "msi", "active": True, "dead": False}]):
+            response = await self.client.post("/tok/terminal-capture", json={}, headers=OTHER)
+            self.assertEqual(response.status, 403)
+            capture.assert_not_called()
+            response = await self.client.post("/tok/terminal-capture", json={}, headers=OWNER)
+            self.assertEqual(await response.json(), {"ok": True, "output": "Error 1", "window": "msi"})
+        with mock.patch.object(web_terminal, "capture_text", side_effect=web_terminal.TmuxError("no session")):
+            response = await self.client.post("/tok/terminal-capture", json={}, headers=OWNER)
+            self.assertEqual(response.status, 409)
 
 
 if __name__ == "__main__":

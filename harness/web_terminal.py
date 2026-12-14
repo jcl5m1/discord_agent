@@ -18,6 +18,10 @@ is for (host_for). <token>/terminal-run {"num", "index", "host"} types one of th
 host's window and does not press Enter. The browser names a command only by work item and index: the
 server reads the command from the worklog, so a page cannot make it type other text. tmux gets it as
 one literal argument (`send-keys -l -- <command>`), never through a shell.
+
+Copy to reply (#1590): <token>/terminal-capture gives the text of the active window (the screen and up to
+CAPTURE_LINES lines of its scrollback). The page puts it into the reply box of a work item; the user
+checks it and sends it. Nothing is sent from here.
 """
 
 from __future__ import annotations
@@ -243,6 +247,16 @@ def type_command(host: str, command: str) -> None:
     tmux("send-keys", "-t", target, "-l", "--", command)
 
 
+CAPTURE_LINES = 200  # scrollback lines that terminal-capture gives, above the screen
+
+
+def capture_text(lines: int = CAPTURE_LINES) -> str:
+    """The text of the active window of the session: its screen and up to `lines` lines of scrollback.
+    Wrapped lines are joined (-J); trailing spaces and blank lines at the end are removed."""
+    out = tmux("capture-pane", "-p", "-J", "-S", f"-{lines}", "-t", f"={SESSION}:")
+    return "\n".join(line.rstrip() for line in out.splitlines()).strip("\n")
+
+
 def select_window(index: int) -> None:
     tmux("select-window", "-t", f"={SESSION}:{index}")
 
@@ -323,6 +337,18 @@ async def select_route(request):
     except TmuxError as e:
         return _json({"ok": False, "text": str(e)}, 409)
     return _json({"ok": True, "windows": await asyncio.to_thread(windows)})
+
+
+async def capture_route(request):
+    """POST <token>/terminal-capture: the text of the active window (capture_text), for a work item reply."""
+    if not allowed(request):
+        return _forbidden()
+    try:
+        text = await asyncio.to_thread(capture_text)
+    except TmuxError as e:
+        return _json({"ok": False, "text": str(e)}, 409)
+    active = [w for w in await asyncio.to_thread(windows) if w["active"]]
+    return _json({"ok": True, "output": text, "window": active[0]["name"] if active else ""})
 
 
 async def redirect_route(request):
@@ -411,5 +437,6 @@ def add_routes(app: web.Application, token: str) -> None:
     app.router.add_post(f"/{token}/terminal-open", open_route)
     app.router.add_post(f"/{token}/terminal-select", select_route)
     app.router.add_post(f"/{token}/terminal-run", run_route)
+    app.router.add_post(f"/{token}/terminal-capture", capture_route)
     app.router.add_get(f"/{token}/terminal", redirect_route)
     app.router.add_get(f"/{token}/terminal/{{tail:.*}}", proxy_route)
