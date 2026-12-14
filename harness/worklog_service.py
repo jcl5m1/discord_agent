@@ -104,6 +104,8 @@ class WorklogService:
         on_update_cancel: Callable[[str], Awaitable[str]] | None = None,
         on_focus: Callable[[dict], Awaitable[None]] | None = None,
         on_interrupt: Callable[[str, str], str] | None = None,
+        hub_worker: str = "",
+        on_hub_message: Callable[[str, str, int | None], Awaitable[None]] | None = None,
     ):
         """deliver(worker, sender, text) hands a message to that worker's agent;
         notify(worker, text) posts a line in that worker's Discord channel;
@@ -118,7 +120,11 @@ class WorklogService:
         and no offers then; check-in reminders and releases go on. on_update_cancel(who)
         drops this machine's queued update (`wl update --cancel`) and returns the answer.
         on_focus(event) runs for each new "focus" event (harness/focus.py); on_interrupt(agent,
-        who) stops that agent's running turn (`wl interrupt`, the dashboard) and returns the answer."""
+        who) stops that agent's running turn (`wl interrupt`, the dashboard) and returns the answer.
+        on_hub_message(sender, text, task) gets each message to hub_worker (the WhatsApp hub, #1588)
+        instead of an agent."""
+        self.hub_worker = hub_worker
+        self.on_hub_message = on_hub_message
         self.on_focus = on_focus
         self.on_interrupt = on_interrupt
         self.hold_work = hold_work
@@ -487,6 +493,14 @@ class WorklogService:
         if ev.get("op") == "block":
             await self._block_notice(ev, mine)
         for m in new_messages:
+            if self.on_hub_message is not None and self.hub_worker and m.to == self.hub_worker:
+                # The WhatsApp hub (#1588): the message goes to the user's phone, not to an agent.
+                if m.sender != self.hub_worker:
+                    try:
+                        await self.on_hub_message(m.sender, m.text, m.task)
+                    except Exception:  # noqa: BLE001 - a failed forward must not stop mail delivery
+                        log.exception("worklog: forward to the WhatsApp hub failed")
+                continue
             # A subagent runs inside its parent's session: a message to "<agent>/sub-N"
             # goes to the parent (else nobody gets it once the subagent has ended).
             to, parent = m.to, m.to.split("/")[0]

@@ -686,7 +686,30 @@ unofficial client, so keep it to a dedicated number you could afford to lose.
 Only messages from `WHATSAPP_OWNER` are acted on; anyone else in a group is
 ignored. Only text is forwarded, so captions count but bare media doesn't.
 `/stop` and `/resume` post a note in the group, and `/delete` leaves it.
-Slash commands stay Discord-only.
+Slash commands stay Discord-only. Send `help` in a group to see what it does.
+
+#### Agents hub: agents on all machines
+
+One WhatsApp number reaches the agents of every machine through the **Agents
+hub** group. The bot creates it when it links (or run `/whatsapp hub:True`,
+which also shows its invite link), posts the command list as its first message,
+and keeps its JID in `data/whatsapp_hub.json`. Only `WHATSAPP_OWNER` can use it.
+
+| Send | Does |
+|---|---|
+| `help` (or `?`) | the command list |
+| `@placeframe is the build green?` | `wl send` to that agent; a short name works (`placeframe`, `harness@gx`); an unclear name gets the candidates |
+| `add: fix the login page #placeframe` | `wl add` (topic optional); replies with the item number |
+| `agents` | agents seen in the last 3 days, and their claims |
+| `items` | open work items |
+| `todo` | items waiting for you |
+| `status 1588` | one item: state, owner, last note |
+| `#1588 yes, go ahead` | sends the text to the agent on that item |
+
+Hub commands run as the worklog worker `whatsapp-hub`. The message to an agent
+says to reply with `wl send whatsapp-hub "..."`; the bot that owns the hub posts
+each such message in the hub group. Done and blocked notices for items added
+from the hub come there too.
 
 ### Several bots on one server
 
@@ -1843,6 +1866,7 @@ harness/
 ├── unitguard.py        # hook: agents can't freeze, stop or kill the harness's own units
 ├── pending.py          # queued messages: edits and deletes reach the agent
 ├── whatsapp.py         # optional WhatsApp mirror: one group per instance (neonize)
+├── whatsapp_hub.py     # WhatsApp Agents hub: @agent, add:, todo ... via the worklog
 ├── worklog.py          # shared worklog: event rules and the `wl` commands
 ├── gdoc.py            # `gdoc`: Markdown reports as Google Docs; gdoc_sync.py edits Docs in place
 ├── gmail.py           # `gmail`: Gmail drafts for the owner (never sends)

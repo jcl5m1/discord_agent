@@ -28,7 +28,7 @@ from pathlib import Path
 import discord
 
 from . import focus as focus_mod
-from . import mailbatch, tokenuse
+from . import mailbatch, tokenuse, whatsapp_hub
 from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, nonraw, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
@@ -1529,7 +1529,10 @@ async def on_ready() -> None:
             hold_work=lambda: update_queue.active() is not None,
             on_update_cancel=_cancel_queued_update,
             on_focus=_on_focus, on_interrupt=_wl_interrupt,
+            **({"hub_worker": whatsapp_hub.HUB_WORKER, "on_hub_message": _hub_forward} if wa is not None else {}),
         )
+        if wa is not None:
+            wa.on_hub = _hub_command
         asyncio.get_running_loop().create_task(_start_worklog(g))
     elif worklog is not None and worklog.ready.is_set():
         asyncio.get_running_loop().create_task(worklog.resync())  # after a reconnect
@@ -1611,6 +1614,19 @@ async def _start_worklog(guild: discord.Guild) -> None:
         if not inst.stopped:
             await worklog.register(_worker(inst), inst.channel_id, inst.session_id or "",
                                    f"{inst.provider} in {inst.workdir}")
+
+
+async def _hub_command(text: str) -> str:
+    """A command typed in the WhatsApp hub group (#1588): its reply."""
+    if worklog is None or not worklog.ready.is_set():
+        return "⏳ the worklog is still starting; try again in a minute."
+    return await whatsapp_hub.handle(text, worklog.state, worklog.run)
+
+
+async def _hub_forward(sender: str, text: str, task: int | None) -> None:
+    """A worklog message to the hub (`wl send whatsapp-hub ...`): into the hub group."""
+    if wa is not None:
+        await wa.forward_to_hub(sender, text, task)
 
 
 async def _worklog_notify(worker: str, text: str) -> None:
@@ -2529,6 +2545,9 @@ async def _process_whatsapp_message(inst: Instance, text: str, sender: str) -> N
     assert wa is not None
     # WhatsApp connects (and replays queued messages) before Discord is ready.
     await client.wait_until_ready()
+    if whatsapp_hub.is_help(text):
+        await wa.send_text(inst, whatsapp_hub.group_help(inst.name, _worker(inst) or inst.name))
+        return
     if inst.stopped:
         await wa.send_text(inst, f"⏸️ {inst.name} is stopped — `/resume name:{inst.name}` in Discord.")
         return
@@ -3978,6 +3997,7 @@ def _wa_qr_file() -> discord.File | None:
     phone="Bot account's number (with country code); default WHATSAPP_BOT_NUMBER, else a QR",
     qr="Show the pairing QR code even if WHATSAPP_BOT_NUMBER is set",
     reset="Move the stored WhatsApp session to a backup and pair from scratch (admin)",
+    hub="Create the Agents hub group (all machines' agents) if missing, and show its invite link",
 )
 @discord.app_commands.default_permissions(administrator=True)
 async def cmd_whatsapp(
@@ -3985,6 +4005,7 @@ async def cmd_whatsapp(
     phone: str | None = None,
     qr: bool = False,
     reset: bool = False,
+    hub: bool = False,
 ) -> None:
     if not config.WHATSAPP_ENABLED:
         await interaction.response.send_message(
@@ -4013,10 +4034,28 @@ async def cmd_whatsapp(
             "Run `/whatsapp` (code) or `/whatsapp qr:True` to pair."
         )
         return
+    if hub:
+        if not wa.linked:
+            await interaction.response.send_message("❌ link WhatsApp first: `/whatsapp`.")
+            return
+        await interaction.response.defer()
+        created = await wa.ensure_hub()
+        if not wa.hub_jid:
+            await interaction.followup.send("❌ could not create the hub group (see logs).")
+            return
+        link = await wa.hub_invite_link()
+        state = "created; its first message lists the commands" if created else "exists"
+        await interaction.followup.send(
+            f"✅ WhatsApp **{whatsapp_hub.HUB_NAME}** {state}. Send `help` there for the commands."
+            + (f"\nInvite link (to rejoin): <{link}>" if link else ""))
+        return
     if wa.linked:
         groups = [i for i in store.all() if i.wa_group]
+        hub_line = (f" Hub: **{whatsapp_hub.HUB_NAME}**." if wa.hub_jid
+                    else " No hub group: `/whatsapp hub:True`.")
         await interaction.response.send_message(
             f"✅ WhatsApp linked — {len(groups)} group(s) mirrored to owner `{config.WHATSAPP_OWNER}`."
+            + hub_line
         )
         return
     await interaction.response.defer()

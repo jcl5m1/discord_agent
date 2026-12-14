@@ -9,6 +9,9 @@ with the owner (WHATSAPP_OWNER) in it, and relays traffic both ways:
 - messages typed in Discord, and every agent reply, are echoed into the group.
 
 Pairing state lives in data/whatsapp.db; link once with /whatsapp in Discord.
+
+One more group, the hub ("Agents hub", harness/whatsapp_hub.py), reaches the
+agents on every machine through the worklog; its JID is in data/whatsapp_hub.json.
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ from neonize.aioze.events import ConnectedEv, DisconnectedEv, LoggedOutEv, Messa
 from neonize.utils import ChatPresence, ChatPresenceMedia, extract_text
 from neonize.utils.jid import build_jid
 
-from . import config
+from . import config, whatsapp_hub
 from .instances import Instance, InstanceManager
 
 log = logging.getLogger(__name__)
@@ -37,6 +40,8 @@ GROUP_CREATE_GAP = 5.0
 
 # (instance, text, sender display name) -> handled by the bot
 MessageHandler = Callable[[Instance, str, str], Awaitable[None]]
+# hub message text -> the hub's reply (whatsapp_hub.handle with the worklog)
+HubHandler = Callable[[str], Awaitable[str]]
 
 
 def group_name(inst: Instance) -> str:
@@ -66,6 +71,8 @@ class WhatsAppBridge:
         # Per-group send locks; asyncio locks are FIFO, so mirrored messages
         # land in the order they were queued even though sends are async tasks.
         self._send_locks: dict[str, asyncio.Lock] = {}
+        self.hub_jid: str | None = whatsapp_hub.load_jid(config.DATA_DIR)
+        self.on_hub: HubHandler | None = None  # set by the bot once the worklog runs
         self.client = self._new_client()
 
     def _new_client(self) -> NewAClient:
@@ -212,6 +219,8 @@ class WhatsAppBridge:
     # --- groups ---
 
     async def ensure_all_groups(self) -> None:
+        if await self.ensure_hub():
+            await asyncio.sleep(GROUP_CREATE_GAP)
         for inst in self.store.all():
             if not inst.stopped and not inst.wa_group:
                 if await self.ensure_group(inst):
@@ -227,7 +236,7 @@ class WhatsAppBridge:
         async with self._group_lock:
             if inst.wa_group:
                 return False
-            owner = build_jid(re.sub(r"\D", "", config.WHATSAPP_OWNER))
+            owner = self._owner_jid()
             try:
                 info = await self.client.create_group(group_name(inst), [owner])
             except Exception:
@@ -236,18 +245,55 @@ class WhatsAppBridge:
             inst.wa_group = info.JID.User
             self.store.put(inst)
             log.info("whatsapp: created group %r (%s)", group_name(inst), inst.wa_group)
-            # The owner's privacy settings may block direct adds; fall back to an invite.
-            if not any(p.PhoneNumber.User == owner.User or p.JID.User == owner.User
-                       for p in info.Participants if not p.Error):
-                try:
-                    link = await self.client.get_group_invite_link(self._jid(inst))
-                    await self.client.send_message(
-                        owner, f"Join *{group_name(inst)}* to chat with that agent: {link}"
-                    )
-                    log.info("whatsapp: owner not added directly; sent invite for %s", inst.name)
-                except Exception:
-                    log.exception("whatsapp: could not send invite for %s", inst.name)
+            await self._invite_if_missing(info, owner, group_name(inst), "to chat with that agent")
             return True
+
+    def _owner_jid(self):
+        return build_jid(re.sub(r"\D", "", config.WHATSAPP_OWNER))
+
+    async def _invite_if_missing(self, info, owner, name: str, why: str) -> None:
+        """The owner's privacy settings may block direct adds; fall back to an invite."""
+        if any(p.PhoneNumber.User == owner.User or p.JID.User == owner.User
+               for p in info.Participants if not p.Error):
+            return
+        try:
+            link = await self.client.get_group_invite_link(build_jid(info.JID.User, GROUP_SERVER))
+            await self.client.send_message(owner, f"Join *{name}* {why}: {link}")
+            log.info("whatsapp: owner not added directly; sent invite for %s", name)
+        except Exception:
+            log.exception("whatsapp: could not send invite for %s", name)
+
+    async def ensure_hub(self) -> bool:
+        """Create the hub group (with the owner in it) if there is none; post the help text first.
+
+        Returns True if the hub was created.
+        """
+        if not self.linked or self.hub_jid:
+            return False
+        async with self._group_lock:
+            if self.hub_jid:
+                return False
+            owner = self._owner_jid()
+            try:
+                info = await self.client.create_group(whatsapp_hub.HUB_NAME, [owner])
+            except Exception:
+                log.exception("whatsapp: could not create the hub group")
+                return False
+            self.hub_jid = info.JID.User
+            whatsapp_hub.save_jid(config.DATA_DIR, self.hub_jid)
+            log.info("whatsapp: created hub group %r (%s)", whatsapp_hub.HUB_NAME, self.hub_jid)
+            await self._invite_if_missing(info, owner, whatsapp_hub.HUB_NAME, "to reach agents on all machines")
+        await self.send_hub(whatsapp_hub.HELP_TEXT)
+        return True
+
+    async def hub_invite_link(self) -> str | None:
+        if not self.linked or not self.hub_jid:
+            return None
+        try:
+            return await self.client.get_group_invite_link(build_jid(self.hub_jid, GROUP_SERVER))
+        except Exception:
+            log.exception("whatsapp: could not get the hub invite link")
+            return None
 
     async def leave_group(self, inst: Instance) -> None:
         if not self.linked or not inst.wa_group:
@@ -273,6 +319,16 @@ class WhatsAppBridge:
                 await self.client.send_message(self._jid(inst), to_whatsapp_markdown(text))
         except Exception:
             log.exception("whatsapp: send failed for %s", inst.name)
+
+    async def send_hub(self, text: str) -> None:
+        """Post in the hub group."""
+        if not self.linked or not self.hub_jid or not text.strip():
+            return
+        try:
+            async with self._send_locks.setdefault(self.hub_jid, asyncio.Lock()):
+                await self.client.send_message(build_jid(self.hub_jid, GROUP_SERVER), to_whatsapp_markdown(text))
+        except Exception:
+            log.exception("whatsapp: send to the hub failed")
 
     async def send_image(self, inst: Instance, png: bytes, caption: str) -> None:
         if not self.linked or not inst.wa_group:
@@ -332,6 +388,9 @@ class WhatsAppBridge:
         # Our own sends (including mirrored Discord traffic) come back as IsFromMe.
         if src.IsFromMe or not src.IsGroup or ev.Info.ID in self._seen:
             return
+        if self.hub_jid and src.Chat.User == self.hub_jid:
+            await self._on_hub_event(ev)
+            return
         inst = next((i for i in self.store.all() if i.wa_group == src.Chat.User), None)
         if inst is None:
             return
@@ -348,3 +407,35 @@ class WhatsAppBridge:
         log.info("[%s] whatsapp message from %s: %.160s", inst.name, sender, text)
         # Handle off the event callback so a long turn doesn't stall other events.
         asyncio.get_running_loop().create_task(self.on_message(inst, text, sender))
+
+    async def _on_hub_event(self, ev: MessageEv) -> None:
+        src = ev.Info.MessageSource
+        if not await self._is_owner(src):
+            # Hub commands send work to agents with full tool access: the owner only.
+            log.warning("[hub] ignoring whatsapp message from non-owner %s", src.Sender.User)
+            return
+        self._seen.add(ev.Info.ID)
+        text = extract_text(ev.Message).strip()
+        if not text:
+            await self.send_hub("⚠️ only text works here. Send *help* for the commands.")
+            return
+        log.info("[hub] whatsapp message: %.160s", text)
+        asyncio.get_running_loop().create_task(self._hub_turn(text))
+
+    async def _hub_turn(self, text: str) -> None:
+        if self.on_hub is None:
+            await self.send_hub("⏳ the worklog is not ready yet; try again in a minute.")
+            return
+        try:
+            reply = await self.on_hub(text)
+        except Exception:
+            log.exception("[hub] command failed: %.160s", text)
+            reply = "❌ harness error (see logs)"
+        await self.send_hub(reply)
+
+    async def forward_to_hub(self, sender: str, text: str, task: int | None = None) -> None:
+        """An agent's `wl send whatsapp-hub` message, into the hub group."""
+        if not self.hub_jid:
+            log.warning("[hub] message from %s for the hub, but there is no hub group", sender)
+            return
+        await self.send_hub(whatsapp_hub.forward_text(sender, text, task))
