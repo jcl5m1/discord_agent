@@ -67,6 +67,8 @@ CONFDIR=/etc/pfnonraw
 SUDOERS=/etc/sudoers.d/pfnonraw
 FW_UNIT=/etc/systemd/system/pfnonraw-firewall.service
 
+umask 022  # sudo keeps a strict umask (077): install -D then made /etc/pfnonraw mode 700 (12-13 "checks failed")
+
 step() { echo; echo "== $*"; }
 run() {  # print a command, then run it (not in a dry run)
   echo "+ $*"
@@ -105,6 +107,9 @@ FORBIDDEN=(
 )
 # Groups the user must not be in (the harness user's group; docker and lxd are root-equivalent).
 FORBIDDEN_GROUPS=("$(id -gn "$OWNER")" docker lxd sudo adm)
+
+step "0. root-owned folders, readable by all (mode 755)"
+for d in "$CONFDIR" "$LIBDIR" "$LIBDIR/bin"; do run install -d -o root -g root -m 755 "$d"; done
 
 step "1. the user $NR_USER (system user, own home, no extra groups, no login shell)"
 if id "$NR_USER" >/dev/null 2>&1; then
