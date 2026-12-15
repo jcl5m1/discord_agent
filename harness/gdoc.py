@@ -53,7 +53,9 @@ from markdown_it import MarkdownIt
 from markdown_it.common.utils import escapeHtml
 from PIL import Image
 
-from . import config, gdoc_sync
+from . import config, gdoc_sync, happy_eyeballs
+
+happy_eyeballs.install()  # no IPv6 route: IPv4 after 0.25 s, not minutes (#1627)
 
 REGISTRY = config.GDOC_REGISTRY
 REMOTE = config.GDOC_REMOTE

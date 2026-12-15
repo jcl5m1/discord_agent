@@ -53,7 +53,9 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
 
-from . import config
+from . import config, happy_eyeballs
+
+happy_eyeballs.install()  # no IPv6 route: IPv4 after 0.25 s, not minutes (#1627)
 
 SCOPE = "https://www.googleapis.com/auth/gmail.compose"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
