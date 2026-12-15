@@ -253,12 +253,17 @@ if [[ $FIREWALL -eq 1 ]]; then
 # #1431: the non-raw user (uid $NR_UID) gets no loopback or LAN services (object stores, databases, tunnels,
 # file servers); only DNS and the harness worklog API. Replies on connections that others open to it (the
 # harness asks kimi web for usage) pass. The internet stays open (provider APIs, git).
+# Only packets from a socket of this user go to the chain "nonraw". Do not write "meta skuid != uid accept":
+# a kernel packet (IPv6 neighbor advert, TCP reset) has no user socket, so that match fails and the packet
+# goes on to the reject rules. Then the router cannot find this host on IPv6 (placeframe #1628).
 table inet pfnonraw
 delete table inet pfnonraw
 table inet pfnonraw {
   chain output {
     type filter hook output priority 0; policy accept;
-    meta skuid != $NR_UID accept
+    meta skuid $NR_UID jump nonraw
+  }
+  chain nonraw {
     ct state established,related accept
     ip daddr 127.0.0.53 udp dport 53 accept
     ip daddr 127.0.0.53 tcp dport 53 accept
