@@ -321,6 +321,13 @@ def main(argv: list[str]) -> int:
         if bad:
             print("refused: " + "; ".join(bad))
             return EXIT_REFUSED
+        # The wall alone is not enough: the user must also be able to start its CLIs. The first setup run
+        # (sudo umask 077) left the CLI folders in its home root-owned, mode 700: every turn failed with
+        # "Permission denied" while this check said ok (12-15).
+        cannot = sorted(cli for cli, exe in conf["clis"].items() if not os.access(exe, os.X_OK))
+        if cannot:
+            print(f"not ready: {conf['user']} cannot run {', '.join(cannot)} (run setup_nonraw_user.sh again)")
+            return EXIT_REFUSED
         print(f"ok user={conf['user']} forbidden_paths={len(conf['forbidden'])} clis={','.join(sorted(conf['clis']))}")
         return 0
     if problems(conf):

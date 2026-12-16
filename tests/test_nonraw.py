@@ -288,6 +288,13 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(r.returncode, 98)
         self.assertIn(b"not as someone-else", r.stdout)
 
+    def test_check_fails_when_a_cli_cannot_run(self):
+        conf = dict(self.conf, forbidden=[str(self.dir / "missing")],
+                    clis={"echo": "/bin/echo", "kimi": str(self.dir / "locked" / "kimi")})
+        r = self.run_launcher("check", conf=conf)
+        self.assertEqual(r.returncode, 98, r.stdout + r.stderr)
+        self.assertIn(b"cannot run kimi", r.stdout)
+
     def test_runs_allowed_cli_with_filtered_env(self):
         conf = dict(self.conf, forbidden=[str(self.dir / "missing")])
         r = self.run_launcher("check", conf=conf)

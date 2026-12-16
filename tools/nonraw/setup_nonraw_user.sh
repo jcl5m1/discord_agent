@@ -170,6 +170,11 @@ for g in "${GRANTS[@]}"; do
 done
 
 step "4. the CLIs: the user's own copies (kimi, muse)"
+# The folders first, owned by the user: install -D makes missing parents root-owned, and the first run
+# (umask 077) left them mode 700, so the user could not start its CLIs (12-15).
+for d in "$NR_HOME/.kimi-code" "$NR_HOME/.kimi-code/bin" "$NR_HOME/.local" "$NR_HOME/.local/bin"; do
+  run install -d -o "$NR_USER" -g "$NR_USER" -m 700 "$d"
+done
 KIMI_SRC="$OWNER_HOME/.kimi-code/bin/kimi"
 MUSE_SRC="$OWNER_HOME/.local/bin/muse"
 CLIS_JSON="{}"
