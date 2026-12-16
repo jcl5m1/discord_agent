@@ -1518,6 +1518,7 @@ async def on_ready() -> None:
         asyncio.get_running_loop().create_task(_focus_loop())
         asyncio.get_running_loop().create_task(_health_loop())
         asyncio.get_running_loop().create_task(_digest_loop())
+        asyncio.get_running_loop().create_task(_shared_ff_loop())
         if limits.pending():
             _start_limit_resumer()  # turns cut off by a usage limit before the restart
     for inst in store.all():
@@ -1530,7 +1531,7 @@ async def on_ready() -> None:
             agents=_agent_statuses, report=_coordinator_report,
             hold_work=lambda: update_queue.active() is not None,
             on_update_cancel=_cancel_queued_update,
-            on_focus=_on_focus, on_interrupt=_wl_interrupt,
+            on_focus=_on_focus, on_interrupt=_wl_interrupt, on_done=_on_wl_done,
             **({"hub_worker": whatsapp_hub.HUB_WORKER, "on_hub_message": _hub_forward} if wa is not None else {}),
         )
         if wa is not None:
@@ -4287,8 +4288,14 @@ async def _update_steps(force: bool) -> tuple[str, list[str], str, str]:
 
     Returns (outcome, report lines, old commit, new commit). The outcome is
     "error" (nothing changed that needs a restart), "current" (already up to
-    date, no restart) or "restart".
+    date, no restart) or "restart". The shared-checkout fast-forward (#872)
+    does not run git in this checkout meanwhile.
     """
+    async with _live_git_lock:
+        return await _update_steps_locked(force)
+
+
+async def _update_steps_locked(force: bool) -> tuple[str, list[str], str, str]:
     _, old = await _run_cmd("git", "rev-parse", "--short", "HEAD")
     rc, pull_out = await _run_cmd("git", "pull", "--ff-only")
     if rc != 0:
@@ -4367,6 +4374,62 @@ async def _upstream_ahead() -> int | None:
 
 def _machine() -> str:
     return socket.gethostname().split(".")[0]
+
+
+# ------------------------------------------------------------------ shared checkouts (#872)
+# Subagents in worktrees cannot run git in the shared checkouts (Claude Code's worktree guard),
+# so the harness fast-forwards them (harness/sharedff.py): after a `wl done` of one of this bot's
+# agents and every sharedff.EVERY seconds. The harness's own checkout moves under _live_git_lock,
+# which /update also holds; the moved code runs after the next restart (`/update` sees the
+# checkout newer than this process and restarts onto it).
+_live_git_lock = asyncio.Lock()
+_shared_ff_wake = asyncio.Event()
+_shared_ff_done: list[int] = []  # work items whose `wl done` asked for a sweep
+
+
+def _on_wl_done(ev: dict) -> None:
+    if type(ev.get("task")) is int:
+        _shared_ff_done.append(ev["task"])
+    _shared_ff_wake.set()
+
+
+async def _shared_ff_loop() -> None:
+    from . import sharedff
+    if not sharedff.ENABLED:
+        return
+    sweeper = sharedff.Sweeper()
+    await asyncio.sleep(60)  # first sweep a minute after the start
+    while True:
+        try:
+            await _shared_ff_sweep(sweeper)
+        except Exception:
+            log.exception("shared checkout fast-forward failed")
+        try:
+            await asyncio.wait_for(_shared_ff_wake.wait(), sharedff.EVERY)
+            await asyncio.sleep(15)  # one sweep for several `wl done` in a row
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _shared_ff_sweep(sweeper) -> None:
+    from . import sharedff
+    _shared_ff_wake.clear()
+    items = list(dict.fromkeys(_shared_ff_done))
+    _shared_ff_done.clear()
+    tops = await asyncio.to_thread(sharedff.checkouts, [inst.workdir for inst in store.all()])
+    leases = list(worklog.state.leases) if worklog is not None else []
+    own = os.path.realpath(config.BASE_DIR)
+    trigger = items[-1] if items else None
+    news = await asyncio.to_thread(sweeper.sweep, [t for t in tops if t != own], leases, trigger=trigger)
+    if own in tops and update_queue.active() is None:
+        async with _live_git_lock:
+            news += await asyncio.to_thread(sweeper.sweep, [own], leases, trigger=trigger)
+    if news and items and worklog is not None and worklog.ready.is_set():
+        text = sharedff.note_text(news)
+        for num in items:
+            await worklog.post({"op": "note", "by": f"harness@{worklog.machine}", "task": num, "harness": True,
+                                "text": text},
+                               settle=0)
 
 
 # ------------------------------------------------------------------ queued update (#524)

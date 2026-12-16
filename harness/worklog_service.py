@@ -106,6 +106,7 @@ class WorklogService:
         on_interrupt: Callable[[str, str], str] | None = None,
         hub_worker: str = "",
         on_hub_message: Callable[[str, str, int | None], Awaitable[None]] | None = None,
+        on_done: Callable[[dict], None] | None = None,
     ):
         """deliver(worker, sender, text) hands a message to that worker's agent;
         notify(worker, text) posts a line in that worker's Discord channel;
@@ -122,7 +123,9 @@ class WorklogService:
         on_focus(event) runs for each new "focus" event (harness/focus.py); on_interrupt(agent,
         who) stops that agent's running turn (`wl interrupt`, the dashboard) and returns the answer.
         on_hub_message(sender, text, task) gets each message to hub_worker (the WhatsApp hub, #1588)
-        instead of an agent."""
+        instead of an agent. on_done(event) runs for each new "done" event of one of this bot's agents
+        (harness/sharedff.py fast-forwards the shared checkouts then)."""
+        self.on_done = on_done
         self.hub_worker = hub_worker
         self.on_hub_message = on_hub_message
         self.on_focus = on_focus
@@ -434,6 +437,12 @@ class WorklogService:
                 self._start_update(msg.id)
             if ev.get("op") == "focus" and self.on_focus is not None:
                 asyncio.get_running_loop().create_task(self.on_focus(ev))
+            if ev.get("op") == "done" and self.on_done is not None \
+                    and str(ev.get("by", "")).split("/")[0] in self.my_workers():
+                try:
+                    self.on_done(ev)
+                except Exception:
+                    log.exception("worklog: on_done failed")
 
     # ------------------------------------------------------------- /update all
     def _start_update(self, req: int) -> None:

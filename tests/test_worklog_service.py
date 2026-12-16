@@ -133,6 +133,18 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
 
 
 class TwoBotTests(TwoBotBase):
+    async def test_on_done_runs_on_the_bot_of_the_agent(self):
+        """#872: `wl done` of one of this bot's agents (or its subagent) starts the shared-checkout fast-forward
+        there; the other bot does not run it."""
+        got = {1: [], 2: []}
+        self.a.on_done = lambda ev: got[1].append(ev["task"])
+        self.b.on_done = lambda ev: got[2].append(ev["task"])
+        await self.a.run(["add", "Fix"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1/sub-3")
+        await self.a.run(["done", "1", "fixed"], "alice@m1/sub-3")
+        await asyncio.sleep(0.5)
+        self.assertEqual(got, {1: [1], 2: []})
+
     async def test_no_release_while_the_view_is_stale(self):
         """#1115: a bot that woke from sleep released claims from a 30-hour-old view. While it resyncs it releases
         nothing; after the resync it releases only what is still lapsed."""
