@@ -312,6 +312,23 @@ else
     if sudo -n -u "$NR_USER" test -r "$p" 2>/dev/null; then echo "  FAIL: $NR_USER can read $p"; fail=1; fi
   done
   if sudo -u "$OWNER" sudo -n -u "$NR_USER" "$LAUNCHER" check; then :; else echo "  FAIL: launcher check"; fail=1; fi
+  if [[ $FIREWALL -eq 1 ]]; then
+    # A loopback service that listens now (not DNS, not the worklog port): the user must not connect to it.
+    port="$(ss -Hltn 2>/dev/null | awk '{print $4}' | sed -n 's/^127\.0\.0\.1:\([0-9]*\)$/\1/p' \
+      | grep -vxE "53|$WL_PORT" | head -1)"
+    if [[ -n "$port" ]]; then
+      if sudo -n -u "$NR_USER" timeout 3 bash -c "exec 3<>/dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+        echo "  FAIL: $NR_USER can connect to 127.0.0.1:$port (firewall)"; fail=1
+      else
+        echo "  OK: $NR_USER cannot connect to 127.0.0.1:$port"
+      fi
+    fi
+    if sudo -n -u "$NR_USER" curl -sS -m8 -o /dev/null https://api.kimi.com/ 2>/dev/null; then
+      echo "  OK: $NR_USER reaches https://api.kimi.com"
+    else
+      echo "  WARN: $NR_USER cannot reach https://api.kimi.com (no internet, or the firewall is too strict)"
+    fi
+  fi
   if [[ $fail -ne 0 ]]; then die "checks failed (see FAIL lines)"; fi
   echo "  OK: $NR_USER cannot read the forbidden paths; the launcher check passes"
 fi
