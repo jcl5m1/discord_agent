@@ -106,7 +106,7 @@ def _argv(args: list[str], timeout: float | None = None, tty: bool = False) -> l
     if timeout:
         line = f"timeout -k 10 {int(timeout)} {line}"
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30",
-            *(["-tt"] if tty else []), host, line]
+            *(["-qtt"] if tty else []), host, line]
 
 
 def _where() -> str:
@@ -483,8 +483,9 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
         rec = {"name": sess, "pid": pid, "who": who, "gpu": gpu, "since": started, "day": today(started),
                "cmd": info["cmd"], "cwd": str(cwd), "rate": rate, "cu": 0.0}
         _record_session(sess, rec)  # before `colab new`: the reaper must know it even if heavy dies right after
-        print(f"heavy: starting a Colab {gpu} runtime ({sess}); balance {before['balance']:.1f} CU", file=sys.stderr,
-              flush=True)
+        print(f"heavy: starting a Colab {gpu} runtime ({sess}); balance {before['balance']:.1f} CU"
+              + (f"; the colab CLI runs on the relay {relay()} (HEAVY_COLAB_RELAY)" if relay() else ""),
+              file=sys.stderr, flush=True)
         known = {s["endpoint"] for s in sessions()}
         r = colab(["new", "-s", sess, "--gpu", gpu], timeout=900)
         if r.returncode != 0:
@@ -502,7 +503,6 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
         print(f"heavy: uploading the inputs ({size / 1048576:.1f} MiB)", file=sys.stderr, flush=True)
         if relay():
             rdir = _relay_dir(sess)
-            print(f"heavy: Colab calls run on the relay {relay()} (HEAVY_COLAB_RELAY)", file=sys.stderr, flush=True)
         src = _put(tgz, rdir) if rdir else str(tgz)
         r = colab(["upload", "-s", sess, src, REMOTE_IN], timeout=1800)
         if r.returncode != 0:

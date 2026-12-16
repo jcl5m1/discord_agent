@@ -303,7 +303,7 @@ class ColabTests(unittest.TestCase):
         bindir = self.tmp / "bin"
         bindir.mkdir()
         ssh = bindir / "ssh"  # a fake ssh: runs the remote command with bash in the "remote" home
-        ssh.write_text("#!/bin/bash\nwhile [[ $1 == -o || $1 == -tt ]]; do [[ $1 == -o ]] && shift; shift; done\n"
+        ssh.write_text("#!/bin/bash\nwhile [[ $1 == -o || $1 == -tt || $1 == -qtt ]]; do [[ $1 == -o ]] && shift; shift; done\n"
                        f"echo \"$1\" >> {self.fake}/ssh_hosts\nshift\ncd {home} && HOME={home} exec bash -c \"$1\"\n")
         ssh.chmod(0o755)
         remote = self.tmp / "remote_heavy"
@@ -333,7 +333,7 @@ class ColabTests(unittest.TestCase):
         bindir = self.tmp / "bin"
         bindir.mkdir()
         ssh = bindir / "ssh"
-        ssh.write_text("#!/bin/bash\nwhile [[ $1 == -o || $1 == -tt ]]; do [[ $1 == -o ]] && shift; shift; done\n"
+        ssh.write_text("#!/bin/bash\nwhile [[ $1 == -o || $1 == -tt || $1 == -qtt ]]; do [[ $1 == -o ]] && shift; shift; done\n"
                        f"echo \"$1\" >> {self.fake}/ssh_hosts\nshift\ncd {home} && HOME={home} exec bash -c \"$1\"\n")
         ssh.chmod(0o755)
         env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HEAVY_COLAB_RELAY": "relayhost",
@@ -342,7 +342,7 @@ class ColabTests(unittest.TestCase):
             rc, err = self.run_job([sys.executable, "-c", self.JOB], gpu="T4")
             self.assertEqual(rc, 0, err)
             self.assertIn("relay relayhost", " ".join(heavy_colab.status_lines()))
-        self.assertIn("Colab calls run on the relay relayhost", err)
+        self.assertIn("the colab CLI runs on the relay relayhost", err)
         self.assertEqual((self.work / "colab-out" / "r.txt").read_text(), "42")
         self.assertEqual(self.live(), {}, "the runtime must be stopped")
         calls = self.calls()
