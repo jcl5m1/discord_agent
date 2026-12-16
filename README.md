@@ -1179,7 +1179,9 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
 - **Log:** `data/heavy/jobs.jsonl` (who, class, command, wait, peak memory, exit code).
 - **Colab (`--class colab`, #1573):** the job runs on a Google Colab runtime, paid with the user's Colab compute
   units (CU), not on this machine (`harness/heavy_colab.py`, the `colab` CLI google-colab-cli). Local GPU first: use
-  Colab when the job does not fit the local GPU or the GPU is busy for hours.
+  Colab when the job does not fit the local GPU or the GPU is busy for hours. GPU order for all agents (also
+  placeframe jobs, which run on 28palomas): 1. the local GPU, 2. Colab (on 28palomas through the DO-VPS relay, below),
+  3. Vast.ai (`vastio`).
   - **Steps:** `colab new -s heavy-colab-<pid> --gpu G`, upload, `colab exec` (the log streams to heavy's output; the
     exit code is the job's), download, `colab stop`. The runtime is always stopped: at the end, on failure, on
     SIGTERM/SIGINT/SIGHUP, and on `heavy stop` (it sends SIGTERM to the colab job's heavy process). Runtimes that heavy
@@ -1215,6 +1217,17 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     to 28palomas without a prompt (`ssh -o BatchMode=yes 28palomas-rtx3090 true`), the harness updated, and the
     `HEAVY_COLAB_HOST` line in `.env`. `HEAVY_COLAB_REMOTE_HEAVY` is the heavy path on the host (default
     `github/jcl5m1/discord_agent/bin/heavy`, relative to the home folder).
+  - **Relay (#1715, the default on 28palomas):** the home network (Xfinity Advanced Security) blocks the runtime hosts
+    `*.prod.r.colab.dev`, so from 28palomas `colab new`/`usage`/`stop` work but upload and exec fail. With
+    `HEAVY_COLAB_RELAY=<ssh host>` in `.env` heavy runs every `colab` call as `ssh <relay> colab ...` on a host in a
+    datacenter: on 28palomas the placeframe DO-VPS, `root@64.227.93.174`. The slot, the budget, the records and the
+    sweep stay on 28palomas. The inputs tar and the job script go to `~/heavy-colab-relay/<host>-<session>/` on the
+    relay, `colab exec` streams over `ssh -tt` (a stop hangs up the remote client), the outputs come back over ssh,
+    and the folder is removed after the job. On the relay: `uv` and the colab tool in `/root/.local/bin`
+    (`uv tool install --with keyrings.alt google-colab-cli`; `HEAVY_COLAB_RELAY_BIN`, default `.local/bin/colab`
+    in its home), the token in `/root/.local/share/python_keyring/keyring_pass.cfg` (mode 600, a copy of the one on
+    28palomas). No system service, no root change outside `/root`. A new sign-in: `heavy colab-login` (it runs on
+    the relay), or copy the keyring file again. Empty `HEAVY_COLAB_RELAY`: the CLI runs locally.
 - **Gradle:** a `gradle`/`gradlew` command (also a simple `sh -c "./gradlew ..."`) gets
   `--no-daemon -Pkotlin.compiler.execution.strategy=in-process`. Then the build and the Kotlin
   compiler run in the job's scope, not in a Gradle or Kotlin daemon that runs outside the limit and

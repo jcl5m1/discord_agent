@@ -324,6 +324,46 @@ class ColabTests(unittest.TestCase):
         self.assertEqual(list((home / "heavy-colab-remote").iterdir()), [], "the remote folder is removed")
         self.assertEqual(self.calls(), [], "no local colab call")
 
+    def test_relay_runs_every_colab_call_over_ssh(self):
+        # #1715: the home network blocks *.prod.r.colab.dev, so the colab CLI runs on a relay host over ssh; the
+        # slot, budget and records stay here.
+        home = self.tmp / "relay_home"
+        (home / ".local" / "bin").mkdir(parents=True)
+        (self.tmp / "colab").rename(home / ".local" / "bin" / "colab")
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        ssh = bindir / "ssh"
+        ssh.write_text("#!/bin/bash\nwhile [[ $1 == -o || $1 == -tt ]]; do [[ $1 == -o ]] && shift; shift; done\n"
+                       f"echo \"$1\" >> {self.fake}/ssh_hosts\nshift\ncd {home} && HOME={home} exec bash -c \"$1\"\n")
+        ssh.chmod(0o755)
+        env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HEAVY_COLAB_RELAY": "relayhost",
+               "HEAVY_COLAB_BIN": str(self.tmp / "no-local-colab")}
+        with mock.patch.dict(os.environ, env):
+            rc, err = self.run_job([sys.executable, "-c", self.JOB], gpu="T4")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("relay relayhost", " ".join(heavy_colab.status_lines()))
+        self.assertIn("Colab calls run on the relay relayhost", err)
+        self.assertEqual((self.work / "colab-out" / "r.txt").read_text(), "42")
+        self.assertEqual(self.live(), {}, "the runtime must be stopped")
+        calls = self.calls()
+        self.assertTrue(any(c.startswith(f"exec -s heavy-colab-{os.getpid()} -f heavy-colab-relay/") for c in calls),
+                        calls)
+        self.assertTrue(all("KEYRING=keyrings.alt.file.PlaintextKeyring" in c for c in calls), calls)
+        self.assertEqual(set((self.fake / "ssh_hosts").read_text().split()), {"relayhost"})
+        self.assertEqual(list((home / "heavy-colab-relay").iterdir()), [], "the relay folder is removed")
+        self.assertEqual(self.usage()[-1]["stopped"], True)
+        self.assertEqual(heavy.holders("colab"), [])
+
+    def test_relay_without_the_cli_says_so(self):
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        (bindir / "ssh").write_text("#!/bin/bash\necho 'bash: colab: No such file or directory' >&2\nexit 127\n")
+        (bindir / "ssh").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{bindir}:{os.environ['PATH']}", "HEAVY_COLAB_RELAY": "relayhost"}):
+            rc, err = self.run_job(["true"])
+        self.assertEqual(rc, 1)
+        self.assertIn("not installed on the relay relayhost", err)
+
 
 if __name__ == "__main__":
     unittest.main()

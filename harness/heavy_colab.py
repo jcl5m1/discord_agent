@@ -33,6 +33,14 @@ Other machines: set HEAVY_COLAB_HOST=<host> (e.g. 28palomas-rtx3090). heavy then
 to ~/heavy-colab-remote/<this host>-<pid>/ on that host, runs heavy --class colab there (one budget, one sign-in, one
 slot for all machines), and fetches the out folder back. A stop of the local heavy closes the ssh session (-tt), and
 the remote heavy then stops the runtime.
+
+Relay (#1715): set HEAVY_COLAB_RELAY=<ssh host> (on 28palomas: the DO-VPS, root@64.227.93.174). The home network
+(Xfinity Advanced Security) blocks the runtime hosts *.prod.r.colab.dev, so heavy then runs EVERY `colab` call as
+`ssh <relay> colab ...` (the CLI's session list stays on the relay). The slot, the budget, the records and the sweep
+stay on this machine. The packed inputs and the job script go to ~/heavy-colab-relay/<host>-<session>/ on the relay,
+the outputs come back the same way, and that folder is removed after the job. The relay needs the colab tool
+(HEAVY_COLAB_RELAY_BIN, default .local/bin/colab in its home) and the token file
+~/.local/share/python_keyring/keyring_pass.cfg (mode 600).
 """
 
 from __future__ import annotations
@@ -81,6 +89,30 @@ def colab_bin() -> str:
             or str(Path.home() / ".local" / "bin" / "colab"))
 
 
+def relay() -> str:
+    """HEAVY_COLAB_RELAY: the ssh host that runs the colab CLI (#1715), or "" (run it here)."""
+    return (os.environ.get("HEAVY_COLAB_RELAY") or "").strip()
+
+
+def _argv(args: list[str], timeout: float | None = None, tty: bool = False) -> list[str]:
+    """The command line of `colab ARGS`: local, or through ssh on the relay (with a remote timeout, so a cut ssh
+    leaves no colab client behind; -tt for a long call: a closed ssh hangs up the remote client)."""
+    host = relay()
+    if not host:
+        return [colab_bin(), *args]
+    b = os.environ.get("HEAVY_COLAB_RELAY_BIN") or ".local/bin/colab"
+    exe = shlex.quote(b) if b.startswith("/") else f'"$HOME"/{shlex.quote(b)}'
+    line = f"env {' '.join(f'{k}={shlex.quote(v)}' for k, v in KEYRING_ENV.items())} {exe} {shlex.join(args)}"
+    if timeout:
+        line = f"timeout -k 10 {int(timeout)} {line}"
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "ServerAliveInterval=30",
+            *(["-tt"] if tty else []), host, line]
+
+
+def _where() -> str:
+    return relay() or socket.gethostname()
+
+
 def daily_cu() -> float:
     try:
         return float(os.environ.get("HEAVY_COLAB_DAILY_CU", "20"))
@@ -119,15 +151,18 @@ def colab(args: list[str], timeout: float = 300) -> subprocess.CompletedProcess:
     """Run `colab ARGS` (no stdin: a sign-in prompt fails at once instead of hanging). Raises ColabError when the CLI
     asks for a sign-in."""
     try:
-        r = subprocess.run([colab_bin(), *args], capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL, env=_env())
+        r = subprocess.run(_argv(args, timeout), capture_output=True, text=True,
+                           timeout=timeout + 30 if relay() else timeout, stdin=subprocess.DEVNULL, env=_env())
     except FileNotFoundError:
         raise ColabError(f"the colab CLI is not installed ({colab_bin()}): "
                          "uv tool install --with keyrings.alt google-colab-cli") from None
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 124, "", f"colab {' '.join(args[:1])} timed out after {timeout:g} s")
+    if relay() and r.returncode == 127:
+        raise ColabError(f"the colab CLI is not installed on the relay {relay()} (HEAVY_COLAB_RELAY): "
+                         "uv tool install --with keyrings.alt google-colab-cli there")
     if "To authorize colab-cli" in (r.stdout + r.stderr):
-        raise ColabError(f"Colab is not signed in on {socket.gethostname()}. The user runs once: {LOGIN_CMD} "
+        raise ColabError(f"Colab is not signed in on {_where()}. The user runs once: {LOGIN_CMD} "
                          "(open the URL with the Google account that has the Colab compute units, paste the code)")
     return r
 
@@ -143,7 +178,8 @@ def cli_text(r: subprocess.CompletedProcess, tail: int = 600) -> str:
     text = _JWT_RE.sub("<token>", _TOKEN_RE.sub(r"\1<token>", (r.stdout or "") + (r.stderr or ""))).strip()
     if "WRONG_VERSION_NUMBER" in text.upper() and "colab.dev" in text:
         text += ("\nheavy: the runtime host (*.prod.r.colab.dev) does not answer with TLS: a network filter "
-                 "intercepts it. Allow *.colab.dev on the network (router or DNS filter), then run the job again.")
+                 "intercepts it. Allow *.colab.dev on the network (router or DNS filter), or set "
+                 "HEAVY_COLAB_RELAY=<ssh host in a datacenter> (#1715), then run the job again.")
     return text[-tail:] if len(text) > tail else text
 
 
@@ -324,6 +360,27 @@ sys.exit(rc)
 """
 
 
+# ------------------------------------------------------------- relay files
+def _relay_dir(sess: str) -> str:
+    return f"heavy-colab-relay/{socket.gethostname().split('.')[0]}-{sess}"
+
+
+def _put(local: Path, rdir: str) -> str:
+    """Copy a file to rdir on the relay; returns its path there (relative to the relay's home)."""
+    dst = f"{rdir}/{local.name}"
+    with local.open("rb") as f:
+        r = _ssh(relay(), f"mkdir -p {shlex.quote(rdir)} && cat > {shlex.quote(dst)}", stdin=f, timeout=1800)
+    if r.returncode != 0:
+        raise ColabError(f"could not copy {local.name} to the relay {relay()} (ssh exit {r.returncode})")
+    return dst
+
+
+def _fetch(src: str, local: Path) -> bool:
+    with local.open("wb") as f:
+        r = _ssh(relay(), f"cat {shlex.quote(src)}", stdout=f, timeout=1800)
+    return r.returncode == 0
+
+
 # ------------------------------------------------------------- the job
 def _record_session(name: str, rec: dict) -> None:
     sessions_dir().mkdir(parents=True, exist_ok=True)
@@ -404,6 +461,7 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
     proc: subprocess.Popen | None = None
     budget_stop = created = False
     known: set | None = None
+    rdir = ""  # the job's folder on the relay (HEAVY_COLAB_RELAY)
 
     def on_signal(signum, frame):
         raise _Stopped(signum)
@@ -442,13 +500,18 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
         tgz = scratch / "in.tgz"
         size = pack(inputs or ["."], tgz, cwd, out_dir)
         print(f"heavy: uploading the inputs ({size / 1048576:.1f} MiB)", file=sys.stderr, flush=True)
-        r = colab(["upload", "-s", sess, str(tgz), REMOTE_IN], timeout=1800)
+        if relay():
+            rdir = _relay_dir(sess)
+            print(f"heavy: Colab calls run on the relay {relay()} (HEAVY_COLAB_RELAY)", file=sys.stderr, flush=True)
+        src = _put(tgz, rdir) if rdir else str(tgz)
+        r = colab(["upload", "-s", sess, src, REMOTE_IN], timeout=1800)
         if r.returncode != 0:
             print(f"heavy: colab upload failed: {cli_text(r)}", file=sys.stderr)
             return 1
         script = scratch / "job.py"
         script.write_text(job_script(cmd, out_dir, {"HEAVY_UNIT": sess, "HEAVY_CLASS": CLASS}))
-        proc = subprocess.Popen([colab_bin(), "exec", "-s", sess, "-f", str(script), "--timeout", "0"],
+        spath = _put(script, rdir) if rdir else str(script)
+        proc = subprocess.Popen(_argv(["exec", "-s", sess, "-f", spath, "--timeout", "0"], tty=bool(rdir)),
                                 env=_env(), stdin=subprocess.DEVNULL, preexec_fn=_pdeathsig)
         while True:
             try:
@@ -467,7 +530,10 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
                     rc = EX_TEMPFAIL
                     break
         if not budget_stop:
-            r = colab(["download", "-s", sess, REMOTE_OUT, str(scratch / "out.tgz")], timeout=1800)
+            dst = f"{rdir}/out.tgz" if rdir else str(scratch / "out.tgz")
+            r = colab(["download", "-s", sess, REMOTE_OUT, dst], timeout=1800)
+            if r.returncode == 0 and rdir and not _fetch(dst, scratch / "out.tgz"):
+                r = subprocess.CompletedProcess([], 1, "", f"could not copy the outputs from the relay {relay()}")
             if r.returncode == 0:
                 unpack(scratch / "out.tgz", cwd / out_dir)
                 print(f"heavy: outputs in {cwd / out_dir}", file=sys.stderr, flush=True)
@@ -532,6 +598,11 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
             slot.release()
         heavy._say_wait(info, CLASS, None)
         shutil.rmtree(scratch, ignore_errors=True)
+        if rdir:
+            try:
+                _ssh(relay(), f"rm -rf {shlex.quote(rdir)}", timeout=120)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         heavy._log({**info, "class": CLASS, "end": time.time(), "wall_s": round(time.time() - t_start - waited),
                     "waited_s": round(waited), "rc": rc, **({"stopped": stop_mark} if stop_mark else {})})
         for s, h in old.items():
@@ -576,7 +647,7 @@ def sweep() -> list[str]:
 # ------------------------------------------------------------- other machines
 def _ssh(host: str, remote_cmd: str, *, stdin=None, stdout=None, tty: bool = False, timeout: float | None = None,
          ) -> subprocess.CompletedProcess:
-    args = ["ssh", "-o", "BatchMode=yes", *(["-tt"] if tty else []), host, remote_cmd]
+    args = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", *(["-tt"] if tty else []), host, remote_cmd]
     return subprocess.run(args, stdin=stdin, stdout=stdout, timeout=timeout)
 
 
@@ -650,7 +721,8 @@ def forward(host: str, cmd: list[str], gpu: str, inputs: list[str], out_dir: str
 
 # ------------------------------------------------------------- status and sign-in
 def status_lines() -> list[str]:
-    lines = [f"colab budget: {used_today():.1f} of {daily_cu():g} CU used today (HEAVY_COLAB_DAILY_CU)"]
+    lines = [f"colab budget: {used_today():.1f} of {daily_cu():g} CU used today (HEAVY_COLAB_DAILY_CU)"
+             + (f"; colab CLI on the relay {relay()}" if relay() else "")]
     for r in _running():
         age = int((time.time() - float(r.get("since") or time.time())) / 60)
         lines.append(f"  colab runtime {r.get('name')} ({r.get('gpu')}, {r.get('who')}, {age} min, "
@@ -660,9 +732,10 @@ def status_lines() -> list[str]:
 
 def login() -> int:
     """The user's one-time sign-in (interactive: it prints a URL and reads the code)."""
-    print(f"Sign in with the Google account that has the Colab compute units. Same as: {LOGIN_CMD}", file=sys.stderr)
+    print(f"Sign in on {_where()} with the Google account that has the Colab compute units. Same as: {LOGIN_CMD}",
+          file=sys.stderr)
     try:
-        return subprocess.call([colab_bin(), "usage"], env=_env())
+        return subprocess.call(_argv(["usage"], tty=bool(relay())), env=_env())
     except FileNotFoundError:
         print(f"heavy: the colab CLI is not installed ({colab_bin()})", file=sys.stderr)
         return 1
