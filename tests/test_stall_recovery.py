@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import bot, config, limits, resume
+from harness import bot, config, limits, login_offer, resume
 from harness.instances import Instance, InstanceManager
 from harness.providers.base import StreamEvent
 from tests.test_fallback import FakeStatus, ScriptedProvider, done, limited
@@ -95,6 +95,9 @@ class StallRecoveryTests(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(config, "CLAUDE_MODEL_CHAIN", []),
             mock.patch.object(config, "PUBLIC_BASE_URL", None),
             mock.patch.object(config, "STEER_HOLD", 0),
+            # The sign-in offer before the fallback (#1779) has its own tests: here a limit falls back at once.
+            mock.patch.object(config, "LOGIN_BEFORE_FALLBACK_S", 0),
+            mock.patch.dict(login_offer._open, {}, clear=True),
             mock.patch.object(bot, "DISCORD_CALL_TIMEOUT", 0.05),
             mock.patch.object(bot, "DISCORD_REPLY_TIMEOUT", 0.05),
             mock.patch.object(bot, "DISCORD_REPLY_RETRIES", 1),

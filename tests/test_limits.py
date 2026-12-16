@@ -197,5 +197,34 @@ sys.exit(1)
         self.assertIn("out of tokens", events[-1].text)
 
 
+class ClearGateTests(unittest.TestCase):
+    """#1779: a sign-in clears the provider's own gate and keeps the cut-off turns."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = mock.patch.object(limits, "PATH", Path(tmp.name) / "usage_limit.json")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_clear_gate_per_provider(self):
+        now = time.time()
+        limits.hit(now + 3600, 1, "a", "cut off", now=now)
+        limits.hit_model("claude-opus", now + 3600, now)
+        limits.hit_provider("kimi", now + 3600, now)
+        self.assertTrue(limits.clear_gate("claude"))
+        self.assertIsNone(limits.resume_at())
+        self.assertIsNone(limits.model_resume_at("claude-opus"))
+        self.assertIsNotNone(limits.provider_resume_at("kimi"), "another provider's gate stays")
+        self.assertEqual(list(limits.due()), [1], "the cut-off turn is due now")
+        self.assertTrue(limits.clear_gate("kimi"))
+        self.assertFalse(limits.clear_gate("kimi"))
+
+    def test_offered_event_is_kept(self):
+        self.assertIsNone(limits.offered("claude"))
+        limits.set_offered("claude", "limit:123")
+        self.assertEqual(limits.offered("claude"), "limit:123")
+
+
 if __name__ == "__main__":
     unittest.main()

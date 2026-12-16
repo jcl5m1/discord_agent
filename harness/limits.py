@@ -97,6 +97,33 @@ def clear_auth(provider: str) -> bool:
     return True
 
 
+def clear_gate(provider: str) -> bool:
+    """A sign-in renewed the provider: forget its usage gate (Claude: the account gate and the model
+    limits), so its turns try the provider again at once (#1779). The cut-off turns stay recorded:
+    they are due now. True if a gate was recorded."""
+    data = _load()
+    if provider == "claude":
+        found = bool(data.get("resume_at") or data.get("models"))
+        for key in ("resume_at", "known", "models"):
+            data.pop(key, None)
+    else:
+        found = (data.get("providers") or {}).pop(provider, None) is not None
+    if found:
+        _save(data)
+    return found
+
+
+def offered(provider: str) -> str | None:
+    """The event (login_offer.event_key) for which a sign-in was last offered for this provider."""
+    return (_load().get("offers") or {}).get(provider)
+
+
+def set_offered(provider: str, key: str) -> None:
+    data = _load()
+    data.setdefault("offers", {})[provider] = key
+    _save(data)
+
+
 def signed_out(provider: str, now: float | None = None) -> dict | None:
     """The provider's sign-in failure ({"since", "at", "text"}) while it holds (AUTH_RETRY after the last one)."""
     rec = (_load().get("auth") or {}).get(provider)

@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import bot, config, limits, resume
+from harness import bot, config, limits, login_offer, resume
 from harness.instances import Instance, InstanceManager
 from harness.providers.base import StreamEvent, TurnControl
 
@@ -19,10 +19,12 @@ class FakeChannel:
     def __init__(self):
         self.sent = []
         self.topics = []
+        self.messages = []
 
     async def send(self, content=None, **kwargs):
         self.sent.append((content, kwargs))
-        return FakeStatus(self)
+        self.messages.append(FakeStatus(self))
+        return self.messages[-1]
 
     async def edit(self, **kwargs):
         self.topics.append(kwargs)
@@ -91,6 +93,9 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             # The Claude model chain (#444) has its own tests; here a limit goes to the secondary.
             mock.patch.object(config, "CLAUDE_MODEL_CHAIN", []),
             mock.patch.object(config, "PUBLIC_BASE_URL", None),
+            # The sign-in offer before the fallback (#1779) has its own tests: here a limit falls back at once.
+            mock.patch.object(config, "LOGIN_BEFORE_FALLBACK_S", 0),
+            mock.patch.dict(login_offer._open, {}, clear=True),
             mock.patch.object(bot, "worklog", None),
             mock.patch.object(bot, "wa", None),
             mock.patch.object(bot, "_harness_brief", return_value="[test brief]\n"),
@@ -612,6 +617,129 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             list(control.messages.values()),
             ["delivered original", "held correction", "held final"],
         )
+
+
+class LoginBeforeFallbackTests(unittest.IsolatedAsyncioTestCase):
+    """#1779: before the fallback, Discord offers a sign-in once and the turn waits for it."""
+    instance = FallbackTests.instance
+
+    def setUp(self):
+        FallbackTests.setUp(self)
+        for patch in (mock.patch.object(config, "LOGIN_BEFORE_FALLBACK_S", 0.3),
+                      mock.patch.object(bot, "_machine", return_value="test-host")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def recover(self, inst, providers, status, prompt="build the feature"):
+        with mock.patch.object(bot, "get_provider", side_effect=providers.__getitem__):
+            await asyncio.wait_for(bot._run_turn_recovering(inst, prompt, status), 5)
+
+    async def sign_in_when_offered(self, provider="claude"):
+        while login_offer.open_offer(provider) is None:
+            await asyncio.sleep(0.01)
+        await bot._after_sign_in(provider)
+
+    async def test_limit_offers_sign_in_once_then_falls_back_after_the_grace(self):
+        claude = ScriptedProvider(limited(time.time() + 3600))
+        kimi = ScriptedProvider(done("secondary reply", "kimi-session"))
+        status = FakeStatus()
+
+        await self.recover(self.instance(), {"claude": claude, "kimi": kimi}, status)
+
+        offers = status.channel.sent
+        self.assertEqual(len(offers), 1)
+        self.assertIn("Claude Code", offers[0][0])
+        self.assertIn("usage limit", offers[0][0])
+        self.assertIn("/login provider:claude", offers[0][0])
+        self.assertIsInstance(offers[0][1]["view"], bot.LoginOfferView)
+        self.assertEqual(len(claude.calls), 1)
+        self.assertEqual(len(kimi.calls), 1, "no sign-in in time: the secondary runs the request")
+        self.assertIn("build the feature", kimi.calls[0]["prompt"])
+        self.assertTrue(any("Waiting until" in e.get("content", "") for e in status.edits))
+        self.assertTrue(any("No Claude sign-in" in e.get("content", "") for e in status.edits))
+        self.assertIsNotNone(limits.resume_at())
+        self.assertIn("no sign-in in time", status.channel.messages[0].edits[-1]["content"])
+
+    async def test_one_offer_for_turns_of_several_channels(self):
+        reset_at = time.time() + 3600
+        first, second = self.instance(), Instance(channel_id=18, name="other", provider="claude",
+                                                  workdir=str(self.root))
+        bot.store.put(second)
+        claude = ScriptedProvider(limited(reset_at), limited(reset_at))
+        kimi = ScriptedProvider(done("a", "k1"), done("b", "k2"))
+        channel = FakeChannel()
+        s1, s2 = FakeStatus(channel), FakeStatus(channel)
+
+        await asyncio.gather(self.recover(first, {"claude": claude, "kimi": kimi}, s1),
+                             self.recover(second, {"claude": claude, "kimi": kimi}, s2))
+
+        self.assertEqual(len(channel.sent), 1, "one offer per provider and event")
+        self.assertEqual(len(kimi.calls), 2)
+        # The same event later (another turn hits the same gate): no new offer, no wait.
+        third = ScriptedProvider(limited(reset_at))
+        await self.recover(first, {"claude": third, "kimi": ScriptedProvider(done("c", "k3"))}, FakeStatus(channel))
+        self.assertEqual(len(channel.sent), 1)
+
+    async def test_sign_in_during_the_wait_clears_the_gate_and_stays_on_the_primary(self):
+        config.LOGIN_BEFORE_FALLBACK_S = 5
+        claude = ScriptedProvider(limited(time.time() + 3600), done("primary reply", "claude-session"))
+        kimi = ScriptedProvider()
+        status = FakeStatus()
+        signer = asyncio.get_running_loop().create_task(self.sign_in_when_offered())
+
+        await self.recover(self.instance(), {"claude": claude, "kimi": kimi}, status)
+        await signer
+
+        self.assertEqual(len(claude.calls), 2)
+        self.assertEqual(kimi.calls, [])
+        self.assertIn("[sign-in]", claude.calls[1]["prompt"])
+        self.assertIn("build the feature", claude.calls[1]["prompt"])
+        self.assertIsNone(limits.resume_at(), "the sign-in cleared the account gate")
+        offer = status.channel.messages[0]
+        self.assertIn("signed in again", offer.edits[-1]["content"])
+        self.assertIsNone(offer.edits[-1]["view"], "the buttons go when the sign-in worked")
+
+    async def test_grace_zero_keeps_the_old_immediate_fallback(self):
+        config.LOGIN_BEFORE_FALLBACK_S = 0
+        claude = ScriptedProvider(limited(time.time() + 3600))
+        kimi = ScriptedProvider(done("secondary reply", "kimi-session"))
+        status = FakeStatus()
+
+        await self.recover(self.instance(), {"claude": claude, "kimi": kimi}, status)
+
+        self.assertEqual(status.channel.sent, [])
+        self.assertEqual(len(kimi.calls), 1)
+        self.assertTrue(any("Switching to" in e.get("content", "") for e in status.edits))
+        self.assertFalse(any("Waiting until" in e.get("content", "") for e in status.edits))
+
+    async def test_signed_out_provider_waits_for_a_sign_in_then_runs_the_request(self):
+        config.LOGIN_BEFORE_FALLBACK_S = 5
+        error = "Failed to authenticate: this login reached its time limit and cannot be renewed."
+        kimi_p = ScriptedProvider([StreamEvent("error", text=error)], done("signed in reply", "kimi-session"))
+        status = FakeStatus()
+        signer = asyncio.get_running_loop().create_task(self.sign_in_when_offered("kimi"))
+
+        inst = Instance(channel_id=17, name="kimi-agent", provider="kimi", workdir=str(self.root))
+        bot.store.put(inst)
+        await self.recover(inst, {"kimi": kimi_p}, status)
+        await signer
+
+        self.assertEqual(len(kimi_p.calls), 2, "the same request runs again after the sign-in")
+        self.assertIn("Kimi Code", status.channel.sent[0][0])
+        self.assertIn("signed out", status.channel.sent[0][0])
+        self.assertIsNone(limits.signed_out("kimi"))
+
+    async def test_login_clears_a_stale_gate(self):
+        """12-15: the usage was reset, but the stale gate kept the agents on the secondary."""
+        limits.hit(time.time() + 3600, 17, "fallback-agent", "x", record=False)
+        limits.hit_model("claude-opus", time.time() + 3600)
+        st = bot.logins.Status(True, True, True, "subscription")
+
+        text = await bot._login_result("claude", st, True, mock.Mock())
+
+        self.assertIn("signed in", text)
+        self.assertIsNone(limits.resume_at())
+        self.assertIsNone(limits.model_resume_at("claude-opus"))
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ import discord
 
 from . import focus as focus_mod
 from . import mailbatch, tokenuse, whatsapp_hub
-from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, logins, nonraw, resume, service, triggers, update_queue, uptime, usage, workdirs
+from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, login_offer, logins, nonraw, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
 from .instances import Instance, InstanceManager, normalize_workdir
@@ -1359,7 +1359,10 @@ async def _run_turn(
                     else f"{provider_name} usage limit reached")
             if use_fallback:
                 what += " on the secondary too"
-            if can_fallback:
+            if can_fallback and login_offer.would_offer(provider_name, "limit"):
+                note = (f"🔑 {what}. This turn waits until <t:{int(time.time() + login_offer.grace())}:t> "
+                        f"for a sign-in (see the sign-in message), then switches to `{_secondary_label(inst)}`.")
+            elif can_fallback:
                 note = (f"🔀 {what}. Switching to `{_secondary_label(inst)}` now. "
                         f"{limits.provider_label(inst.provider)} turns use this secondary until {when}. "
                         "Both sessions are kept.")
@@ -1663,7 +1666,21 @@ async def _limit_resumer() -> None:
         if not limits.pending():
             return
         at = limits.next_due() or time.time()
-        await asyncio.sleep(min(300.0, max(1.0, at - time.time())))
+        _limit_wake.clear()
+        try:
+            await asyncio.wait_for(_limit_wake.wait(), min(300.0, max(1.0, at - time.time())))
+        except asyncio.TimeoutError:
+            pass
+
+
+_limit_wake = asyncio.Event()
+
+
+def _wake_limit_resumer() -> None:
+    """A sign-in cleared a gate: the resumer checks the cut-off turns now."""
+    if limits.pending():
+        _limit_wake.set()
+        _start_limit_resumer()
 
 
 def _health_agent() -> Instance | None:
@@ -3000,10 +3017,126 @@ def _signed_out_text(provider: str, error: str) -> str:
             f"{limits.AUTH_RETRY // 3600} h, then one turn tries again) the harness gives its agents no work items.")
 
 
+def _login_offer_text(inst: Instance, offer: login_offer.Offer) -> str:
+    """The sign-in offer (#1779): the provider, why, and how to sign in from Discord."""
+    provider = offer.provider
+    label = logins.LABELS.get(provider, provider)
+    if offer.kind == "auth":
+        why = "is signed out"
+    else:
+        at = limits.provider_resume_at(provider)
+        why = "reached its usage limit" + (f" (resets <t:{int(at)}:t>)" if at else "")
+    secondary = coordinator.fallback_settings(inst) if provider == inst.provider else None
+    if offer.kind == "auth":
+        then = "stay stopped until a sign-in"
+    elif secondary is not None:
+        then = f"switch to `{_secondary_label(inst)}` until the reset"
+    else:
+        then = "wait for the reset"
+    return (f"🔑 **{label}** on {_machine()} {why}. To keep its agents on {label}, sign in with a "
+            f"subscription (the same account or another one): press **Sign in**, or use "
+            f"`/login provider:{provider} again:True`. Usage already reset, or signed in on the machine? "
+            f"Press **Retry now**. Without that by <t:{int(offer.deadline)}:t>, its agents {then}.")
+
+
+class LoginOfferView(discord.ui.View):
+    """Buttons of a sign-in offer: start the provider's /login flow, or check and retry now."""
+
+    def __init__(self, provider: str):
+        super().__init__(timeout=None)
+        self.provider = provider
+
+    @staticmethod
+    async def _admin(interaction: discord.Interaction) -> bool:
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if perms and perms.administrator:
+            return True
+        await interaction.response.send_message("❌ Sign-in is for server admins only.", ephemeral=True)
+        return False
+
+    @discord.ui.button(label="Sign in", emoji="🔑", style=discord.ButtonStyle.primary)
+    async def sign_in(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if await self._admin(interaction):
+            await _start_login(interaction, self.provider, again=True)
+
+    @discord.ui.button(label="Retry now", emoji="🔁", style=discord.ButtonStyle.secondary)
+    async def retry(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if not await self._admin(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        st = await logins.status(self.provider)
+        label = logins.LABELS.get(self.provider, self.provider)
+        if not st.logged_in:
+            await interaction.followup.send(f"❌ **{label}** is not signed in ({st.detail}). Press **Sign in**.",
+                                            ephemeral=True)
+            return
+        log.info("sign-in offer %s: retry now by %s", self.provider, interaction.user)
+        await _after_sign_in(self.provider)
+        await interaction.followup.send(f"✅ **{label}** is signed in ({st.detail}). Its agents retry it now.",
+                                        ephemeral=True)
+
+
+async def _after_sign_in(provider: str) -> None:
+    """A sign-in worked: clear the provider's gates, wake the waiting turns, close the offer message."""
+    offer = login_offer.signed_in(provider)
+    _wake_limit_resumer()
+    if offer is not None:
+        await _close_login_offer(offer)
+
+
+async def _close_login_offer(offer: login_offer.Offer) -> None:
+    """Show the offer's outcome in its message, once. After a timeout the buttons stay: a later
+    sign-in still returns the agents to the provider at once."""
+    if offer.closed or offer.message is None:
+        return
+    offer.closed = True
+    label = logins.LABELS.get(offer.provider, offer.provider)
+    if offer.signed_in:
+        await _discord_cosmetic(offer.message.edit(content=f"✅ **{label}** is signed in again: its agents use it.",
+                                                   view=None), f"sign-in offer result for {offer.provider}")
+    else:
+        await _discord_cosmetic(offer.message.edit(
+            content=f"🔑 **{label}**: no sign-in in time, so its agents fell back. A sign-in here still returns "
+                    "them at once."), f"sign-in offer result for {offer.provider}")
+
+
+async def _await_sign_in(inst: Instance, provider: str, kind: str, status_msg: discord.Message) -> bool:
+    """Offer a sign-in for the provider (one message per event) and wait for it without holding a
+    turn slot. True if a sign-in worked: the turn runs on the provider again (#1779)."""
+    channel = status_msg.channel
+
+    async def post(offer: login_offer.Offer):
+        return await channel.send(_login_offer_text(inst, offer), view=LoginOfferView(provider))
+
+    offer = await login_offer.offer(provider, kind, post)
+    if offer is None:
+        return False
+    label = logins.LABELS.get(provider, provider)
+    await _discord_cosmetic(
+        status_msg.edit(content=f"🔑 Waiting until <t:{int(offer.deadline)}:t> for a **{label}** sign-in "
+                                "(see the sign-in message). Your message is kept.", view=None),
+        f"sign-in wait notice for {inst.name}",
+    )
+    _global_semaphore.release()
+    try:
+        ok = await login_offer.wait(offer)
+    finally:
+        await _global_semaphore.acquire()
+    if ok:
+        await _discord_cosmetic(status_msg.edit(content=f"🔑 **{label}** is signed in. Running on it again…"),
+                                f"sign-in done notice for {inst.name}")
+    else:
+        await _close_login_offer(offer)
+    return ok
+
+
 async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.Message) -> None:
     """Run a turn with usage-limit failover, stall continuation, and crash recovery."""
     use_fallback = False
     label = limits.provider_label(inst.provider)
+    if (coordinator.primary_resume_at(inst) and login_offer.open_offer(inst.provider)
+            and coordinator.fallback_settings(inst) is not None):
+        await _await_sign_in(inst, inst.provider, "limit", status_msg)  # another channel's offer: wait for it too
     if at := coordinator.primary_resume_at(inst):
         if coordinator.fallback_settings(inst) is not None:
             use_fallback = True
@@ -3074,8 +3207,17 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
             prompt = fallback_context.get("prompt", prompt)  # the next Claude model of the chain
             continue
         if result == "limited" and not use_fallback and coordinator.fallback_settings(inst) is not None:
-            use_fallback = True
             prompt = fallback_context.get("prompt", prompt)
+            if await _await_sign_in(inst, inst.provider, "limit", status_msg):
+                prompt = (f"[sign-in] The {label} usage limit stopped the previous turn; a new sign-in ended it. "
+                          "Inspect the state and do not repeat finished work. The request was:\n" + prompt)
+                continue
+            use_fallback = True
+            if login_offer.grace() > 0:
+                await _discord_cosmetic(
+                    status_msg.edit(content=f"🔀 No {label} sign-in: switching to `{_secondary_label(inst)}`."),
+                    f"fallback after sign-in wait for {inst.name}",
+                )
             cut = limits.take(inst.channel_id, clear_gate=False)
             if cut and (old_prompt := cut[inst.channel_id].get("prompt")) and old_prompt != prompt:
                 prompt = (f"[usage limit] An earlier {label} turn was also cut off. Its request was:\n"
@@ -3124,9 +3266,18 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
                 status_msg.edit(content=help_text, view=None), f"second stall help for {inst.name}"
             )
             return
+        if result == "limited" and not use_fallback and login_offer.would_offer(inst.provider, "limit"):
+            # No secondary: the turn is held until the reset. A sign-in ends the wait now (the resumer runs it).
+            async def post(offer: login_offer.Offer, inst=inst, channel=channel):
+                return await channel.send(_login_offer_text(inst, offer), view=LoginOfferView(inst.provider))
+
+            await login_offer.offer(inst.provider, "limit", post)
+            return
         if result != "crashed":
             return
-        if auth := fallback_context.get("auth"):
+        if (auth := fallback_context.get("auth")) and await _await_sign_in(inst, auth, "auth", status_msg):
+            continue  # signed in again: the same request runs again
+        if auth:
             # A retry or a fresh session fails the same way: only a new sign-in helps (#1371).
             await _discord_cosmetic(
                 status_msg.edit(content=display_crash(_signed_out_text(auth, fallback_context.get("error") or "")),
@@ -3855,9 +4006,10 @@ async def _provider_usage(name: str) -> str:
 _logins: dict[str, logins.LoginSession] = {}
 
 
-def _login_result(name: str, st: logins.Status, ok: bool, session: logins.LoginSession) -> str:
-    if ok and st.logged_in and limits.clear_auth(name):
-        log.info("%s sign-in renewed by /login: its agents get work again", name)
+async def _login_result(name: str, st: logins.Status, ok: bool, session: logins.LoginSession) -> str:
+    if ok and st.logged_in:  # the live status check: a stale usage gate or sign-in failure ends now (#1779)
+        log.info("%s signed in by /login: its agents use it again", name)
+        await _after_sign_in(name)
     if st.logged_in and st.subscription:
         return f"✅ **{logins.LABELS[name]}** is signed in: {st.detail}."
     if st.logged_in:
@@ -3871,7 +4023,7 @@ async def _finish_login(interaction: discord.Interaction, session: logins.LoginS
     ok = await session.wait()
     if _logins.get(session.name) is session:
         _logins.pop(session.name)
-    msg = _login_result(session.name, await logins.status(session.name), ok, session)
+    msg = await _login_result(session.name, await logins.status(session.name), ok, session)
     try:
         await interaction.followup.send(msg, ephemeral=True)
     except discord.HTTPException:  # interaction token expired (15 min)
@@ -3926,9 +4078,17 @@ async def cmd_login(
         ok = await session.wait(timeout=90)
         _logins.pop(provider, None)
         st = await logins.status(provider)
-        await interaction.followup.send(_login_result(provider, st, ok, session), ephemeral=True)
+        await interaction.followup.send(await _login_result(provider, st, ok, session), ephemeral=True)
         return
 
+    await _start_login(interaction, provider, again, deferred=True)
+
+
+async def _start_login(interaction: discord.Interaction, provider: str, again: bool, deferred: bool = False) -> None:
+    """Start the provider's sign-in (/login, or the Sign in button of a sign-in offer)."""
+    if not deferred:
+        await interaction.response.defer(ephemeral=True)
+    label = logins.LABELS[provider]
     st = await logins.status(provider)
     if not st.installed:
         await interaction.followup.send(
@@ -3937,8 +4097,10 @@ async def cmd_login(
         )
         return
     if st.subscription and not again:
+        await _after_sign_in(provider)  # signed in: a stale usage gate ends now (#1779)
         await interaction.followup.send(
-            f"✅ {label} is already signed in: {st.detail}. Use `again:True` to sign in again.",
+            f"✅ {label} is already signed in: {st.detail}. Its agents use it now. "
+            "Use `again:True` to sign in again (e.g. with another account).",
             ephemeral=True,
         )
         return

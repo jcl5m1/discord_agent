@@ -61,6 +61,9 @@ DEFAULT_WORKDIR: str = os.path.expanduser(os.environ.get("DEFAULT_WORKDIR", str(
 AUTO_FALLBACK: bool = os.environ.get("AUTO_FALLBACK", "true").lower() not in {"0", "false", "no"}
 SECONDARY_PROVIDER: str = os.environ.get("SECONDARY_PROVIDER", "kimi")
 SECONDARY_MODEL: str | None = os.environ.get("SECONDARY_MODEL") or None
+# Before a provider at its usage limit or signed out falls back, Discord offers a subscription sign-in
+# (/login) and the turn waits this many seconds for it (#1779). 0 = fall back at once.
+LOGIN_BEFORE_FALLBACK_S: float = float(os.environ.get("LOGIN_BEFORE_FALLBACK_S", "600"))
 MAX_CONCURRENT_TURNS: int = int(os.environ.get("MAX_CONCURRENT_TURNS", "4"))
 # Messages sent while a turn runs go straight into it for agents that support
 # that (Claude Code reads them at its next step); false = they wait their turn.

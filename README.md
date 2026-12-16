@@ -117,6 +117,33 @@ Sign in from Discord with `/login` (server admins; replies only you can see):
   a code: send it with `/login provider:claude code:<the code>`.
 - `again:True` signs in again when a CLI is already signed in.
 
+#### Sign-in before the fallback (#1779)
+
+A provider that `/login` supports (Claude Code, Kimi Code, Muse) can reach its usage
+limit or lose its sign-in. Then the bot first offers a sign-in in Discord:
+
+- It posts one message in the channel whose turn hit the problem: the provider, the
+  machine, the reason (usage limit until a time, or signed out), and two buttons.
+  **Sign in** starts the `/login` flow (`again:True`), for the same or another
+  subscription account. **Retry now** checks the CLI's sign-in status and, if it is
+  signed in, lets the agents use the provider at once (use it after a usage reset or
+  a sign-in in a terminal). The buttons are for server admins.
+- The turn waits `LOGIN_BEFORE_FALLBACK_S` seconds (default 600) for a sign-in,
+  without holding a turn slot. Your message is kept. Turns of other channels that
+  need the same provider meanwhile wait for the same offer.
+- A sign-in in time: the request runs again on the provider.
+- No sign-in in time: the turn falls back as before (to the secondary, or the
+  signed-out notice), and the offer message says so.
+- One offer per provider and event (the usage gate's end time, or the start of the
+  sign-in failure). The same event is not offered again, also after a restart.
+- Without a secondary, a usage limit also posts the offer (no wait: the turn is held
+  until the reset). A sign-in resumes it at once.
+- Each successful `/login`, including "already signed in", clears that provider's
+  usage gate and sign-in failure in `data/usage_limit.json`, so the agents return to it
+  at once. A stale gate after a usage reset or a change of subscription ends this way.
+
+`LOGIN_BEFORE_FALLBACK_S=0` falls back at once, as before.
+
 The harness never stores credentials: each CLI keeps its own login, exactly as if
 you'd signed in at the machine. The setup scripts also drop any of those API keys
 from `.env` (and its backup), and on Windows offer to delete them from your user
