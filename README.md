@@ -574,10 +574,15 @@ opens a shell as this user on this machine, for example to sign in to a CLI from
   `$ ` line, or in backticks in a sentence that says "run"). One parser finds these commands
   (`block_commands` in `harness/worklog_dashboard.py`). A command of more than one line is not
   in the list, because its newline would run it.
-- **Run in terminal**: in **Work items for you** and in the item view, each such command has a
-  host picker and this button next to **Copy**. The button opens the terminal on that host's
-  window and types the command at the prompt. It does not press Enter: check the command, then
-  press Enter. For sudo, type the password in the terminal.
+- **Copy to terminal** (was "Run in terminal"; #1665): in **Work items for you** and in the item
+  view, each such command has a host picker and this button. The button opens the terminal on that
+  host's window and types the command at the prompt. It does not press Enter: check the command,
+  then press Enter. For sudo, type the password in the terminal. With the terminal on, there is no
+  separate **Copy** button. On a phone, the buttons go below the command.
+- **Reply 'X done'** (#1665): a block message that asks for a reply that ends with "done" in quotes
+  (`reply 'nonraw done'`; `done_reply` in `harness/worklog_dashboard.py`) gets a button after the
+  item's last command, in the to-do, the item view and the backlog. It sends that exact text as a
+  reply to the item (POST `reply`, as the reply box). No such reply in the message: no button.
 - The host of a command: (1) a machine named in the sentence of the command, (2) the machine of
   the agent that blocked the item (`name@machine`), (3) this machine. A machine name matches a
   host of the list when the names are equal, or one is the first part of the other before a
@@ -585,7 +590,8 @@ opens a shell as this user on this machine, for example to sign in to a CLI from
   that is not in the list (offline) gets no host: pick one.
 - The terminal shows the **backlog** of the selected host: each command with one sentence that
   tells why (from the block message, else the item title; at most 25 words) and a link to the
-  item. "Other hosts" counts the commands for the other hosts. A work item that is done or no
+  item. The host list shows, next to each host, the number of work items with a command for it.
+  "Work items for other hosts" counts them for the other hosts. A work item that is done or no
   longer blocked drops out when the dashboard state changes (at most every 15 s).
 - Safety: the page sends only the item number, the command index and a host of the list
   (`<token>/terminal-run`). The server reads the command from the worklog. It types only at an

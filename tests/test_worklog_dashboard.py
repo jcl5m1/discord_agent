@@ -479,6 +479,41 @@ class AnswerTests(unittest.TestCase):
         answers = {i["num"]: i["answer"] for g in todo(st) for i in g["items"]}
         self.assertEqual(answers, {1: "ok", 2: "done"})
 
+    def test_done_reply_is_parsed_from_the_block_text(self):
+        from harness.worklog_dashboard import done_reply
+        self.assertEqual(done_reply("on 28palomas, run: `sudo x` (fixes 'Permission denied'). Then reply 'nonraw done'."),
+                         "nonraw done")
+        self.assertEqual(done_reply("2) run: install x  (no URL in chat). 3) Reply 'webhook done'. Next: I test."),
+                         "webhook done")
+        self.assertEqual(done_reply('Then reply "Key Done" here'), "Key Done")
+        self.assertEqual(done_reply("old: reply 'a done'. new: reply 'b done'"), "b done")
+        self.assertEqual(done_reply("Reply 'separate user' in Discord"), "")
+        self.assertEqual(done_reply("run: x. Then tell me 'done'"), "")
+        self.assertEqual(done_reply(""), "")
+
+    def test_todo_items_carry_the_done_reply(self):
+        st = Worklog()
+        st.tasks[1] = Task(1, "Key", status="blocked", owner="a@b", result="On host-a, run: echo k. Then reply 'key done'.")
+        st.tasks[2] = Task(2, "Key", status="blocked", owner="a@b", result="On host-a, run: echo k")
+        replies = {i["num"]: i["done_reply"] for g in todo(st) for i in g["items"]}
+        self.assertEqual(replies, {1: "key done", 2: ""})
+
+    def test_page_has_done_reply_button_and_copy_to_terminal(self):
+        html = page()
+        self.assertIn("function doneReplyButton(num, onStatus) {", html)
+        self.assertIn("\"Reply '\" + text + \"'\"", html)
+        self.assertIn("body: JSON.stringify({task: num, text: text})", html)
+        self.assertIn("'Copy to terminal'", html)
+        self.assertNotIn("'Run in terminal'", html)
+        # With the terminal on, a command row has no separate Copy button.
+        start = html.index("function commandBlock(")
+        body = html[start:html.index("function richText(", start)]
+        self.assertIn("if (!termEnabled) {", body)
+        self.assertIn("row.append(node('code', '', text), select, runButton(", body)
+        # The host list shows the count of work items per host.
+        self.assertIn("function hostItemCount(name) {", html)
+        self.assertIn("termHost.replaceChildren(...termHostList.map(hostOption));", html)
+
     def test_page_offers_send_ok_and_done(self):
         html = page()
         self.assertIn("label: 'OK', text: 'OK, go ahead.'", html)

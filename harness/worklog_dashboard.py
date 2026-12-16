@@ -71,6 +71,18 @@ _CONFIRM_RE = re.compile(r"go-ahead|\bapprov|\bconfirm|\buser'?s? (explicit )?ok
 _CHOICE_RE = re.compile(r"\b(pick|choose|options?|which one|decisions)\b", re.I)
 
 
+# The reply a block reason asks for when the user has done a step: "reply 'nonraw done'" (#1665). The
+# quoted text must end with the word "done". The dashboard offers a button that sends this exact text.
+_DONE_REPLY_RE = re.compile(r"\breply(?: with)?:?\s+(['\"`\u2018\u201c])([^'\"`\u2018\u2019\u201c\u201d\n]{0,60}?\bdone)"
+                            r"['\"`\u2019\u201d]", re.I)
+
+
+def done_reply(reason: str) -> str:
+    """The exact "X done" reply that a block reason asks the user to send (the last one), or ""."""
+    found = _DONE_REPLY_RE.findall(reason or "")
+    return " ".join(found[-1][1].split()) if found else ""
+
+
 def _answer(key: str, reason: str) -> str:
     """The one-tap answer the dashboard offers: "ok" (confirm), "done" (ran the command) or ""."""
     if key == "run":
@@ -154,7 +166,8 @@ def command_backlog(state: Worklog, names, default: str) -> list[dict]:
         own = agent.split("@", 1)[1] if "@" in agent else ""
         for index, item in enumerate(command_details(block_reason(task), task.title, names)):
             entries.append({"num": task.num, "title": task.title, "index": index, **item,
-                            "machine": item["machine"] or own or default})
+                            "machine": item["machine"] or own or default, "owner": task.owner,
+                            "done_reply": done_reply(block_reason(task))})
     return entries
 
 
@@ -185,9 +198,10 @@ def todo(state: Worklog) -> list[dict]:
             "prio": task.prio,
             "action": action,
             "command": commands[0] if key == "run" and commands else "",
-            "commands": commands,  # block_commands(): "Run in terminal" names one by its index (#1576)
+            "commands": commands,  # block_commands(): "Copy to terminal" names one by its index (#1576)
             "reason": reason,
             "answer": _answer(key, reason),
+            "done_reply": done_reply(reason),  # the exact "X done" reply it asks for, or "" (#1665)
             "asks": user_ask(reason),  # "ask", "unsure" or "": the idle monitor's rule too (#885)
             "answered": answered,
             "ack": ack,
@@ -205,7 +219,7 @@ def todo(state: Worklog) -> list[dict]:
 
 # The command a block reason gives to run: the text after "run:", "run this one line:", "run on <host>:"
 # or "command:". block_commands() (#1576) is the one parser: the To-do, the item view and the terminal's
-# command backlog use it; "Run in terminal" finds a command by its index in its list.
+# command backlog use it; "Copy to terminal" finds a command by its index in its list.
 _COMMAND_RE = re.compile(r"\b(?:run(?: this)?(?: one)?(?: line)?(?: (?:on|in) [^.:;\n`]{1,40})?|command):[ \t]*",
                          re.I)
 _FENCE_RE = re.compile(r"```[\w-]*\n?(.*?)```", re.S)
@@ -695,6 +709,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .copy { flex: none; padding: 4px 9px; cursor: pointer; font-size: 11px; }
 .copy-block .run-host { flex: none; max-width: 11em; padding: 3px 5px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: #0e1623; font-size: 11px; }
 .copy.run { border-color: #3f6e91; }
+.copy.done-reply { border-color: #3f8a5e; }
 .term-backlog { margin: 0 0 10px; }
 .term-backlog-head { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .term-backlog-list { margin: 0; padding: 0; list-style: none; }
@@ -868,7 +883,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   .aside { grid-template-columns: 1fr; }
   .side-section:last-child { grid-column: auto; }
   .task-heading { flex-wrap: wrap; }
-  /* A command takes the full width; its buttons (Copy, host, Run in terminal) go on a row below it (#1590). */
+  /* A command takes the full width; its buttons (host, Copy to terminal, Reply 'X done') go on a row below it (#1590). */
   .copy-block code { flex-basis: 100%; }
   .fields { grid-template-columns: 1fr; }
   .field.wide { grid-column: auto; }
@@ -1233,60 +1248,126 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return row;
   }
 
-  // "Run in terminal" (#1576). terminal-hosts gives the host list and the backlog: each command of a
-  // blocked work item with the host it is for. The page sends only the work item and the command index.
+  // "Copy to terminal" (#1576; was "Run in terminal", #1665). terminal-hosts gives the host list and the
+  // backlog: each command of a blocked work item with the host it is for. The page sends only the work item
+  // and the command index. The server types the command at the prompt; it does not press Enter.
   let termEnabled = false;
   let termHostList = [];
   let termBacklog = [];
   let termHostsAt = 0;  // when terminal-hosts was last asked
-  let termItem = null;  // the work item of the last "Run in terminal": "Copy to reply" puts the text in its reply box
+  let termItem = null;  // the work item of the last "Copy to terminal": "Copy to reply" puts the text in its reply box
 
   function backlogEntry(num, index) {
     return termBacklog.find(entry => entry.num === num && entry.index === index) || null;
   }
 
   function runButton(num, index, hostOf) {
-    const run = node('button', 'copy run', 'Run in terminal');
+    const run = node('button', 'copy run', 'Copy to terminal');
     run.type = 'button';
     run.title = 'Type the command in the terminal of the host. It does not press Enter: check the command, then press Enter.';
     run.addEventListener('click', event => { event.preventDefault(); void runInTerminal(num, index, hostOf()); });
     return run;
   }
 
-  // A command of a blocked work item (commands: block_commands() on the server): Copy, the host
-  // (chosen by the server; the user can change it) and "Run in terminal".
+  // The number of work items with a command that waits to run on a host (#1665).
+  function hostItemCount(name) {
+    return new Set(termBacklog.filter(entry => entry.host === name).map(entry => entry.num)).size;
+  }
+
+  function hostOption(h) {
+    const count = hostItemCount(h.name);
+    const option = node('option', '', count ? h.label + ' · ' + count : h.label);
+    option.value = h.name;
+    if (count) option.title = count + (count === 1 ? ' work item has a command' : ' work items have a command') + ' to run here';
+    return option;
+  }
+
+  // The "X done" reply that a blocked work item asks for (done_reply on the server, #1665): a button that
+  // sends this exact text as a reply to the item, as the reply box does. No such reply: no button (null).
+  function doneReplyButton(num, onStatus) {
+    const item = todoItem(num);
+    const text = item ? String(item.done_reply || '') : '';  // also after another reply: it may not be the done one
+    if (!text) return null;
+    const button = node('button', 'copy done-reply', "Reply '" + text + "'");
+    button.type = 'button';
+    button.title = 'Send the reply "' + text + '" to #' + num + (item.owner ? ' (' + item.owner + ')' : '') +
+      ' now. Send it only after you did the step.';
+    button.disabled = !item.owner || replyPending.has(num);
+    button.addEventListener('click', async event => {
+      event.preventDefault();
+      event.stopPropagation();
+      button.disabled = true;
+      replyPending.add(num);
+      try {
+        const response = await fetch('reply' + window.location.search, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({task: num, text: text})
+        });
+        const data = await readJson(response);
+        if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
+        replyFeedback.set(num, {kind: 'success', text: '"' + text + '" sent to #' + num + ' (' + item.owner + ').'});
+      } catch (error) {
+        replyFeedback.set(num, {kind: 'error', text: "Reply '" + text + "' failed: " +
+          (error instanceof Error ? error.message : String(error))});
+      } finally {
+        replyPending.delete(num);
+        if (onStatus) onStatus(replyFeedback.get(num));
+        await refresh();
+      }
+    });
+    return button;
+  }
+
+  // A command of a blocked work item (commands: block_commands() on the server). Terminal on: the host
+  // (chosen by the server; the user can change it) and "Copy to terminal"; else a Copy button. After the
+  // last command of an item that asks for an "X done" reply: the button that sends it (#1665).
   function commandBlock(text, num, index) {
-    const row = copyBlock(text);
-    if (!termEnabled) return row;
+    const item = todoItem(num);
+    const last = !!item && index === (item.commands || []).length - 1;
+    const done = last ? doneReplyButton(num, null) : null;
+    if (!termEnabled) {
+      const row = copyBlock(text);
+      if (done) row.append(done);
+      return row;
+    }
+    const row = node('div', 'copy-block');
     const entry = backlogEntry(num, index);
     const select = node('select', 'run-host');
     select.title = 'The computer to run it on' + (entry && entry.machine ? ' (chosen for ' + entry.machine + ')' : '');
+    select.setAttribute('aria-label', 'Host for the command of #' + num);
     const none = node('option', '', entry && entry.machine ? entry.machine + ': pick a host' : 'Pick a host');
     none.value = '';
-    select.append(none, ...termHostList.map(h => {
-      const option = node('option', '', h.label);
-      option.value = h.name;
-      return option;
-    }));
+    select.append(none, ...termHostList.map(hostOption));
     select.value = entry && entry.host ? entry.host : '';
-    row.append(select, runButton(num, index, () => select.value));
+    row.append(node('code', '', text), select, runButton(num, index, () => select.value));
+    if (done) row.append(done);
     return row;
   }
 
   // Text from agents, as DOM nodes (never HTML). Copy blocks for: ``` fences,
   // the command after "run:" / "run this one line:" / "command:", and lines that
   // start with "$ ". `inline code` shows as code; tap it to copy.
-  // commands (optional): the work item's commands that "Run in terminal" can type. A copy block of one of
+  // commands (optional): the work item's commands that "Copy to terminal" can type. A copy block of one of
   // them gets the button; with the terminal on, the others follow at the end.
   function richText(text, className, task, commands) {
     const box = node('div', 'rich ' + (className || ''));
     const source = String(text || '');
     const used = new Set();
     const block = text => {
-      const index = (commands || []).indexOf(text.trim());
+      const t = text.trim();
+      let index = (commands || []).indexOf(t);
+      // "run: <command>  (more text)": the server ends the command at two spaces, a dash, "; then", a new
+      // sentence (_COMMAND_END_RE). Show the command with its buttons, then the rest as text (#1665).
+      if (index < 0) index = (commands || []).findIndex(c => t.startsWith(c) && /^\s/.test(t.slice(c.length)));
       if (index < 0) return copyBlock(text);
       used.add(index);
-      return commandBlock(commands[index], task, index);
+      const row = commandBlock(commands[index], task, index);
+      const rest = t.slice(commands[index].length).trim();
+      if (!rest) return row;
+      const both = document.createDocumentFragment();
+      both.append(row, inlineCode(rest, task));
+      return both;
     };
     const fence = /```[\w-]*\n?([\s\S]*?)```/g;
     let last = 0;
@@ -3167,16 +3248,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!response.ok) return false;
     const data = await response.json();
     const chosen = termHost.value;
-    termHost.replaceChildren(...(data.hosts || []).map(h => {
-      const option = node('option', '', h.label);
-      option.value = h.name;
-      return option;
-    }));
-    if (chosen) termHost.value = chosen;
     renderTermWindows(data.windows);
     const sig = JSON.stringify([termHostList, termBacklog]);
     termHostList = (data.hosts || []).map(h => ({name: h.name, label: h.label}));
     termBacklog = Array.isArray(data.backlog) ? data.backlog : [];
+    termHost.replaceChildren(...termHostList.map(hostOption));  // each host with its count of work items (#1665)
+    if (chosen) termHost.value = chosen;
     termEnabled = true;
     renderTermBacklog();
     if (currentState && sig !== JSON.stringify([termHostList, termBacklog])) render(currentState);  // the Run buttons
@@ -3190,13 +3267,14 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     void loadTermHosts();
   }
 
-  // The commands that wait to run on the selected host: why (one sentence), the work item, Run.
+  // The commands that wait to run on the selected host: why (one sentence), the work item, "Copy to terminal"
+  // and, after the last command of an item that asks for one, its "X done" reply button (#1665).
   function renderTermBacklog() {
     const host = termHost.value;
     const label = (termHostList.find(h => h.name === host) || {}).label || host;
     const rows = termBacklog.filter(entry => entry.host === host);
     const list = node('ul', 'term-backlog-list');
-    rows.forEach(entry => {
+    rows.forEach((entry, i) => {
       const li = node('li', 'term-backlog-item');
       const line = node('div', 'term-backlog-why');
       const title = String(entry.title || '');
@@ -3205,21 +3283,28 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       link.title = 'Open the work item';
       link.addEventListener('click', event => { event.preventDefault(); showTask(entry.num); });
       line.append(link, document.createTextNode(' · ' + (entry.why || '')));
-      const code = copyBlock(entry.command);
-      code.append(runButton(entry.num, entry.index, () => termHost.value));
+      const code = node('div', 'copy-block');
+      code.append(node('code', '', entry.command), runButton(entry.num, entry.index, () => termHost.value));
+      const lastOfItem = !rows.slice(i + 1).some(other => other.num === entry.num);
+      const done = lastOfItem ? doneReplyButton(entry.num, result => {
+        if (result) setTermStatus(result.kind, result.text);
+        renderTermBacklog();
+      }) : null;
+      if (done) code.append(done);
       li.append(line, code);
       list.append(li);
     });
     const parts = [node('div', 'term-backlog-head', rows.length
-      ? rows.length + (rows.length === 1 ? ' command waits' : ' commands wait') + ' to run on ' + label + '. Run in terminal types it; you press Enter.'
+      ? rows.length + (rows.length === 1 ? ' command waits' : ' commands wait') + ' to run on ' + label + '. Copy to terminal types it; you press Enter.'
       : 'No command of a blocked work item waits to run on ' + label + '.'), list];
     const other = {};
     termBacklog.filter(entry => entry.host !== host).forEach(entry => {
       const name = entry.host || entry.machine + ' (not in the host list)';
-      other[name] = (other[name] || 0) + 1;
+      (other[name] = other[name] || new Set()).add(entry.num);
     });
     const names = Object.keys(other);
-    if (names.length) parts.push(node('div', 'term-backlog-other', 'Other hosts: ' + names.map(n => n + ' ' + other[n]).join(', ')));
+    if (names.length) parts.push(node('div', 'term-backlog-other', 'Work items for other hosts: ' +
+      names.map(n => n + ' ' + other[n].size).join(', ')));
     document.getElementById('term-backlog').replaceChildren(...parts);
   }
 
@@ -3227,7 +3312,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   async function runInTerminal(num, index, host) {
     const fresh = !termFrame.getAttribute('src');
     showTerminal(true);
-    if (!host) { setTermStatus('error', 'Pick the host for the command of #' + num + ', then press Run in terminal again.'); return; }
+    if (!host) { setTermStatus('error', 'Pick the host for the command of #' + num + ', then press Copy to terminal again.'); return; }
     termHost.value = host;
     termItem = num;
     showTermReplyTarget();
@@ -3254,7 +3339,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   // "Copy to reply" (#1590): the terminal text goes into the reply box of a work item: the item of the last
-  // "Run in terminal", else the open work item. It adds to the text in the box and never sends it.
+  // "Copy to terminal", else the open work item. It adds to the text in the box and never sends it.
   const termReply = document.getElementById('term-reply');
 
   function termReplyTarget() {
@@ -3290,7 +3375,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   async function copyTermToReply() {
     const num = termReplyTarget();
     if (num === null) {
-      setTermStatus('error', 'Open a work item (or use Run in terminal of one), then press Copy to reply again.');
+      setTermStatus('error', 'Open a work item (or use Copy to terminal of one), then press Copy to reply again.');
       return;
     }
     let output = termSelection();

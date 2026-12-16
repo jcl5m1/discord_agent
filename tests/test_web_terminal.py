@@ -1,5 +1,5 @@
 """Web terminal (#1574): owner check, proxy to ttyd, host list and host validation; command backlog and
-"Run in terminal" (#1576).
+"Copy to terminal" (#1576, #1665).
 
     .venv/bin/python -m unittest tests.test_web_terminal
 """
