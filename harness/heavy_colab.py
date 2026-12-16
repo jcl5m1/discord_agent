@@ -132,6 +132,21 @@ def colab(args: list[str], timeout: float = 300) -> subprocess.CompletedProcess:
     return r
 
 
+_TOKEN_RE = re.compile(r"((?:proxy-token|token|access_token|authuser_token)=)[^&\s'\")]+", re.I)
+_JWT_RE = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+")
+
+
+def cli_text(r: subprocess.CompletedProcess, tail: int = 600) -> str:
+    """The end of a failed `colab` call's output for the log, with the runtime-proxy tokens (in the URLs it prints)
+    removed. A TLS "wrong version number" from the runtime host (*.prod.r.colab.dev) means a network filter answers
+    in its place (on 28palomas: a safebrowse.io redirect): the user must allow *.colab.dev on the network."""
+    text = _JWT_RE.sub("<token>", _TOKEN_RE.sub(r"\1<token>", (r.stdout or "") + (r.stderr or ""))).strip()
+    if "WRONG_VERSION_NUMBER" in text.upper() and "colab.dev" in text:
+        text += ("\nheavy: the runtime host (*.prod.r.colab.dev) does not answer with TLS: a network filter "
+                 "intercepts it. Allow *.colab.dev on the network (router or DNS filter), then run the job again.")
+    return text[-tail:] if len(text) > tail else text
+
+
 def account() -> dict | None:
     """{"balance": CU, "rate": CU/h} from `colab usage`, or None."""
     r = colab(["usage"], timeout=60)
@@ -165,7 +180,7 @@ def stop_runtime(name: str, tries: int = 3) -> bool:
         text = r.stdout + r.stderr
         if r.returncode == 0 or "not found" in text.lower():
             return True
-        print(f"heavy: colab stop {name} failed (try {i + 1}/{tries}): {text.strip()[-300:]}", file=sys.stderr,
+        print(f"heavy: colab stop {name} failed (try {i + 1}/{tries}): {cli_text(r, 300)}", file=sys.stderr,
               flush=True)
         time.sleep(min(30, 5 * (i + 1)))
     return False
@@ -415,7 +430,7 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
         known = {s["endpoint"] for s in sessions()}
         r = colab(["new", "-s", sess, "--gpu", gpu], timeout=900)
         if r.returncode != 0:
-            print(f"heavy: colab new failed: {(r.stdout + r.stderr).strip()[-600:]}", file=sys.stderr)
+            print(f"heavy: colab new failed: {cli_text(r)}", file=sys.stderr)
             return 1
         created = True
         now = account()
@@ -429,7 +444,7 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
         print(f"heavy: uploading the inputs ({size / 1048576:.1f} MiB)", file=sys.stderr, flush=True)
         r = colab(["upload", "-s", sess, str(tgz), REMOTE_IN], timeout=1800)
         if r.returncode != 0:
-            print(f"heavy: colab upload failed: {(r.stdout + r.stderr).strip()[-600:]}", file=sys.stderr)
+            print(f"heavy: colab upload failed: {cli_text(r)}", file=sys.stderr)
             return 1
         script = scratch / "job.py"
         script.write_text(job_script(cmd, out_dir, {"HEAVY_UNIT": sess, "HEAVY_CLASS": CLASS}))
@@ -457,7 +472,7 @@ def run(cmd: list[str], gpu: str = "T4", inputs: list[str] | None = None, out_di
                 unpack(scratch / "out.tgz", cwd / out_dir)
                 print(f"heavy: outputs in {cwd / out_dir}", file=sys.stderr, flush=True)
             else:
-                print(f"heavy: no outputs downloaded: {(r.stdout + r.stderr).strip()[-300:]}", file=sys.stderr)
+                print(f"heavy: no outputs downloaded: {cli_text(r, 300)}", file=sys.stderr)
         return rc
     except _Stopped as e:
         print(f"heavy: signal {e.args[0]}: stopping the Colab runtime", file=sys.stderr, flush=True)

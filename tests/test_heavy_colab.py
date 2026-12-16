@@ -51,6 +51,11 @@ elif cmd == "new":
     os.makedirs(os.path.join(root, "content"), exist_ok=True)
     print("[colab] Session READY.")
 elif cmd == "upload":
+    if os.path.exists(os.path.join(d, "upload_ssl")):
+        print("[colab] Upload failed: HTTPSConnectionPool(host='8080-gpu-t4-s-x.europe-west4.prod.r.colab.dev', port=443): "
+              "Max retries exceeded with url: /api/contents/content/heavy-in.tgz?authuser=0&colab-runtime-proxy-token="
+              "eyJhbGciOi.eyJhdWQiOi.SECRETSIG (Caused by SSLError(SSLError(1, '[SSL: WRONG_VERSION_NUMBER] wrong "
+              "version number')))", file=sys.stderr); sys.exit(1)
     pos = [a for a in args[1:] if a not in ("-s", opt("-s"))]
     dst = os.path.join(root, pos[1]); os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy(pos[0], dst)
@@ -216,6 +221,16 @@ class ColabTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("colab new failed", err)
         self.assertEqual(self.live(), {"mine": "ep-mine"}, "other sessions of the user are not touched")
+
+    def test_failed_upload_hides_the_proxy_token_and_names_the_network_filter(self):
+        (self.fake / "upload_ssl").touch()
+        rc, err = self.run_job([sys.executable, "-c", "print(1)"])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("SECRETSIG", err)
+        self.assertNotIn("eyJ", err)
+        self.assertIn("colab-runtime-proxy-token=<token>", err)
+        self.assertIn("Allow *.colab.dev", err)
+        self.assertEqual(self.live(), {}, "the runtime must be stopped")
 
     def test_not_signed_in_says_the_login_command(self):
         (self.fake / "signed_out").touch()
