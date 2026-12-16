@@ -14,8 +14,9 @@ Access (#1422, audit S2): each request must name the token as the first path par
 constant time. A wrong or missing token gets 404 with no data, on every route (page, state, events,
 file, history and the POST routes). "/" does not give the token: it goes to the token page only when
 the caller shows the token (old link form /?token=...) or the dashboard cookie, which a page under the
-token path sets. The access log does not write the token. `python -m harness.dashboard_server --link`
-prints the link.
+token path sets, or when DASHBOARD_ALLOWED_LOGINS names logins and the sender is one of them (#1670).
+The access log does not write the token. `python -m harness.dashboard_server --link` prints the link;
+`--rotate` writes a new token (then restart the dashboard unit; old links and cookies stop working).
 
 Tailnet only (#1574): every request needs the Tailscale-User-Login header (Tailscale Serve adds it),
 no Tailscale-Funnel-Request header, and a login in DASHBOARD_ALLOWED_LOGINS when that is set; else 403
@@ -39,6 +40,7 @@ import hmac
 import ipaddress
 import logging
 import json
+import os
 import re
 import secrets
 import shutil
@@ -435,6 +437,24 @@ def tailnet_refusal(request) -> str | None:
     return None
 
 
+def named_login(request) -> bool:
+    """True when DASHBOARD_ALLOWED_LOGINS names logins (not empty) and the sender is one of them.
+
+    Use it only after tailnet_refusal passed. An empty list (any tailnet user) never gives the token."""
+    login = request.headers.get("Tailscale-User-Login", "").strip().lower()
+    return bool(config.DASHBOARD_ALLOWED_LOGINS) and login in config.DASHBOARD_ALLOWED_LOGINS
+
+
+def rotate_token(path: Path = config.DASHBOARD_TOKEN_FILE) -> None:
+    """Write a new token (mode 600, atomic). Old links and cookies stop working at the next start of the
+    dashboard server; logins of DASHBOARD_ALLOWED_LOGINS open "/" without the link (#1670, audit S2)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".new")
+    tmp.write_text(secrets.token_urlsafe(24))
+    tmp.chmod(0o600)
+    os.replace(tmp, path)
+
+
 def is_loopback(host: str) -> bool:
     if host == "localhost":
         return True
@@ -460,8 +480,10 @@ def make_app(token: str) -> web.Application:
         if path == "/api/feed":  # the feed checks its own key
             return await handler(request)
         if path == "/":
-            # The old link form (/?token=...) and a browser that opened the token page before (cookie).
-            if _same(request.query.get("token", ""), token) or _same(request.cookies.get(COOKIE, ""), cookie):
+            # The old link form (/?token=...), a browser that opened the token page before (cookie), or a
+            # login of the named allow-list (#1670, audit S2: after a token rotation no bookmark breaks).
+            if (_same(request.query.get("token", ""), token) or _same(request.cookies.get(COOKIE, ""), cookie)
+                    or named_login(request)):
                 raise web.HTTPFound(f"/{token}/", headers=NO_STORE)
             return _not_found()
         if not _same(path[1:].split("/", 1)[0], token):
@@ -516,7 +538,14 @@ async def serve() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Worklog dashboard server")
     parser.add_argument("--link", action="store_true", help="print the dashboard link (it holds the secret token) and stop")
-    if parser.parse_args().link:
+    parser.add_argument("--rotate", action="store_true",
+                        help="write a new secret token (prints no token); then restart the dashboard unit")
+    args = parser.parse_args()
+    if args.rotate:
+        rotate_token()
+        print(f"new token in {config.DASHBOARD_TOKEN_FILE}; restart worklog-dashboard-preview.service")
+        return
+    if args.link:
         print("\n".join(dashboard_links(load_token())))
         return
     asyncio.run(serve())

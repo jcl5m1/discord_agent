@@ -325,6 +325,33 @@ class TailnetOnlyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get("/tok/", headers={"Tailscale-User-Login": "Me@Example.com"})).status, 200)
             self.assertEqual((await self.client.get("/tok/", headers={"Tailscale-User-Login": "other@example.com"})).status, 403)
 
+    async def test_named_login_opens_root_without_the_link(self):
+        """#1670 (audit S2): after a token rotation an allowed login needs no link; others get no token."""
+        with mock.patch.object(dashboard_server.config, "DASHBOARD_ALLOWED_LOGINS", frozenset({"me@example.com"})):
+            response = await self.client.get("/", allow_redirects=False, headers={"Tailscale-User-Login": "Me@Example.com"})
+            self.assertEqual((response.status, response.headers["Location"]), (302, "/tok/"))
+            response = await self.client.get("/", allow_redirects=False, headers={"Tailscale-User-Login": "other@example.com"})
+            self.assertEqual(response.status, 403)
+            self.assertNotIn("tok", await response.text())
+        with mock.patch.object(dashboard_server.config, "DASHBOARD_ALLOWED_LOGINS", frozenset()):
+            response = await self.client.get("/", allow_redirects=False, headers=TAILNET)
+            self.assertEqual(response.status, 404)
+            self.assertNotIn("Location", response.headers)
+
+    def test_rotate_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data" / "dashboard_token"
+            path.parent.mkdir()
+            path.write_text("old-token")
+            with mock.patch("builtins.print") as out:
+                dashboard_server.rotate_token(path)
+            new = path.read_text()
+            self.assertNotEqual(new, "old-token")
+            self.assertGreaterEqual(len(new), 20)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            out.assert_not_called()
+            self.assertEqual(dashboard_server.load_token(path, Path(tmp) / "none"), new)
+
     def test_loopback_only(self):
         for host in ("127.0.0.1", "::1", "localhost", "127.0.0.2"):
             self.assertTrue(dashboard_server.is_loopback(host), host)
