@@ -71,16 +71,39 @@ _CONFIRM_RE = re.compile(r"go-ahead|\bapprov|\bconfirm|\buser'?s? (explicit )?ok
 _CHOICE_RE = re.compile(r"\b(pick|choose|options?|which one|decisions)\b", re.I)
 
 
-# The reply a block reason asks for when the user has done a step: "reply 'nonraw done'" (#1665). The
-# quoted text must end with the word "done". The dashboard offers a button that sends this exact text.
-_DONE_REPLY_RE = re.compile(r"\breply(?: with)?:?\s+(['\"`\u2018\u201c])([^'\"`\u2018\u2019\u201c\u201d\n]{0,60}?\bdone)"
-                            r"['\"`\u2019\u201d]", re.I)
+# The replies a block reason asks the user to send (#1665, #1772): the quoted texts in the clause after
+# "reply" ("Reply 'done'", "Then reply 'installed'", "reply 'cloudflare done' or '1164 done'",
+# "Reply 'testers' (...) or 'public'"). A quoted text with a placeholder ("fail: ...", "<what you saw>") is
+# not a reply to send as it is. The dashboard offers one button for each reply that sends this exact text.
+_REPLY_WORD_RE = re.compile(r"\breply\b", re.I)
+_QUOTED_RE = re.compile(r"(?<![\w'\"\u2019])(['\"\u2018\u201c])([^'\"\u2018\u2019\u201c\u201d\n]{1,60})"
+                        r"(['\"\u2019\u201d])(?![\w'])")
+_QUOTE_PAIRS = {"'": "'", '"': '"', "\u2018": "\u2019", "\u201c": "\u201d"}
+_CLAUSE_END_RE = re.compile(r"[.!?;](?=\s|$)|\n")
+_EXAMPLE_RE = re.compile(r"(?:\bexample|\be\.g\.)\s*$", re.I)
+_PLACEHOLDER_RE = re.compile(r"\.\.\.|\u2026|[<>]")
+REPLY_WINDOW = 300  # characters after "reply" that can hold its options
+REPLIES_MAX = 3
 
 
-def done_reply(reason: str) -> str:
-    """The exact "X done" reply that a block reason asks the user to send (the last one), or ""."""
-    found = _DONE_REPLY_RE.findall(reason or "")
-    return " ".join(found[-1][1].split()) if found else ""
+def expected_replies(reason: str) -> list[str]:
+    """The exact replies that a block reason asks the user to send, in text order (at most REPLIES_MAX), or []."""
+    reason = reason or ""
+    found: list[str] = []
+    for word in _REPLY_WORD_RE.finditer(reason):
+        window = reason[word.end(): word.end() + REPLY_WINDOW]
+        quotes = [m for m in _QUOTED_RE.finditer(window) if _QUOTE_PAIRS.get(m.group(1)) == m.group(3)]
+        inside = lambda pos: any(q.start() <= pos < q.end() for q in quotes)
+        end = next((m.start() for m in _CLAUSE_END_RE.finditer(window) if not inside(m.start())), len(window))
+        for q in quotes:
+            text = " ".join(q.group(2).split())
+            if q.start() >= end:
+                break
+            if _EXAMPLE_RE.search(window[max(0, q.start() - 14):q.start()]):
+                continue  # "(for example 'S15 done')": a form, not the reply
+            if text and not _PLACEHOLDER_RE.search(text) and text not in found:
+                found.append(text)
+    return found[:REPLIES_MAX]
 
 
 def _answer(key: str, reason: str) -> str:
@@ -167,7 +190,7 @@ def command_backlog(state: Worklog, names, default: str) -> list[dict]:
         for index, item in enumerate(command_details(block_reason(task), task.title, names)):
             entries.append({"num": task.num, "title": task.title, "index": index, **item,
                             "machine": item["machine"] or own or default, "owner": task.owner,
-                            "done_reply": done_reply(block_reason(task))})
+                            "replies": expected_replies(block_reason(task))})
     return entries
 
 
@@ -201,7 +224,7 @@ def todo(state: Worklog) -> list[dict]:
             "commands": commands,  # block_commands(): "Copy to terminal" names one by its index (#1576)
             "reason": reason,
             "answer": _answer(key, reason),
-            "done_reply": done_reply(reason),  # the exact "X done" reply it asks for, or "" (#1665)
+            "replies": expected_replies(reason),  # the exact replies it asks for ("S10 done", "installed"), #1772
             "asks": user_ask(reason),  # "ask", "unsure" or "": the idle monitor's rule too (#885)
             "answered": answered,
             "ack": ack,
@@ -220,14 +243,17 @@ def todo(state: Worklog) -> list[dict]:
 # The command a block reason gives to run: the text after "run:", "run this one line:", "run on <host>:"
 # or "command:". block_commands() (#1576) is the one parser: the To-do, the item view and the terminal's
 # command backlog use it; "Copy to terminal" finds a command by its index in its list.
-_COMMAND_RE = re.compile(r"\b(?:run(?: this)?(?: one)?(?: line)?(?: (?:on|in) [^.:;\n`]{1,40})?|command):[ \t]*",
-                         re.I)
+# "run once:", "run the root install again (why ...):" (#1772): up to 40 characters, then one "(...)".
+_COMMAND_RE = re.compile(r"\b(?:(?<!-)run(?: [^.:;\n`()'\"]{1,40})?(?: \([^()\n]{1,200}\))?|command):[ \t]*", re.I)
+# "run 'sudo x && y'" or "run once: 'x y'": a quoted command with a space in it, after the word "run" (#1772).
+_QUOTED_COMMAND_RE = re.compile(r"\brun(?: once| this| again| (?:on|in) [\w.-]+)*:?[ \t]+'([^'\n]*\s[^'\n]*)'(?!\w)", re.I)
 _FENCE_RE = re.compile(r"```[\w-]*\n?(.*?)```", re.S)
 _DOLLAR_RE = re.compile(r"^[ \t]*\$ (\S.*)$", re.M)
 _INLINE_RE = re.compile(r"`([^`\n]*\s[^`\n]*)`")  # inline code with a space in it: a command, not a file name
 _RUN_WORD_RE = re.compile(r"\b(run|execute|paste)\b", re.I)
 # Where the command after "run:" ends: two spaces, a dash, "; then", or a sentence that starts after it.
-_COMMAND_END_RE = re.compile(r"\s{2,}|\s[—–]\s|\s-\s|\s*;\s*then\b|,\s*then\b|\.\s+(?=[A-Z(])|\.$")
+_COMMAND_END_RE = re.compile(r"\s{2,}|\s[—–]\s|\s-\s|\s*;\s*then\b|,\s*then\b|\.\s+(?=[A-Z(])|\.$"
+                             r"|\s\((?=[a-z]{3,} [a-z]{2,} [a-z]{2,}\b)")  # " (installs the timer ...)": text, not command
 # "run" as a noun ("the practice run: A or B") does not give a command.
 _NOUN_RUN_RE = re.compile(r"(?:^|\s)(?:a|an|the|this|that|each|every|one|first|last|next|practice|test|dry|trial|smoke|"
                           r"full|ci|e2e|benchmark|training|eval|nightly|daily|weekly|previous)\s+$", re.I)
@@ -261,11 +287,16 @@ def _command_spans(reason: str) -> list[tuple[int, int, int, str]]:
         if tick:
             spans.append((m.start(), start + 1, start + 1 + len(tick.group(1)), tick.group(1).strip()))
             continue
+        if re.match(r"'[^'\n]*\s[^'\n]*'(?!\w)", reason[start:]):
+            continue  # a quoted command: _QUOTED_COMMAND_RE takes it without its quotes
         line_end = reason.find("\n", start)
         line = reason[start:] if line_end < 0 else reason[start:line_end]
         cut = _COMMAND_END_RE.search(line)
         command = (line[: cut.start()] if cut else line).strip()
         spans.append((m.start(), start, start + len(command), command))
+    for m in _QUOTED_COMMAND_RE.finditer(reason):
+        if outside(m.start()) and not _NOUN_RUN_RE.search(reason[max(0, m.start() - 12):m.start()]):
+            spans.append((m.start(), m.start(1), m.end(), m.group(1).strip()))  # the end after the quote: why text
     for m in _DOLLAR_RE.finditer(reason):
         if outside(m.start()):
             spans.append((m.start(), m.start(1), m.end(1), m.group(1).strip()))
@@ -1282,53 +1313,55 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return option;
   }
 
-  // The "X done" reply that a blocked work item asks for (done_reply on the server, #1665): a button that
-  // sends this exact text as a reply to the item, as the reply box does. No such reply: no button (null).
-  function doneReplyButton(num, onStatus) {
+  // The replies that a blocked work item asks for ("S10 done", "installed", "phone on": replies on the server,
+  // #1665, #1772): one button for each, that sends this exact text as a reply to the item, as the reply box
+  // does. No such reply: no button ([]).
+  function replyButtons(num, onStatus) {
     const item = todoItem(num);
-    const text = item ? String(item.done_reply || '') : '';  // also after another reply: it may not be the done one
-    if (!text) return null;
-    const button = node('button', 'copy done-reply', "Reply '" + text + "'");
-    button.type = 'button';
-    button.title = 'Send the reply "' + text + '" to #' + num + (item.owner ? ' (' + item.owner + ')' : '') +
-      ' now. Send it only after you did the step.';
-    button.disabled = !item.owner || replyPending.has(num);
-    button.addEventListener('click', async event => {
-      event.preventDefault();
-      event.stopPropagation();
-      button.disabled = true;
-      replyPending.add(num);
-      try {
-        const response = await fetch('reply' + window.location.search, {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({task: num, text: text})
-        });
-        const data = await readJson(response);
-        if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
-        replyFeedback.set(num, {kind: 'success', text: '"' + text + '" sent to #' + num + ' (' + item.owner + ').'});
-      } catch (error) {
-        replyFeedback.set(num, {kind: 'error', text: "Reply '" + text + "' failed: " +
-          (error instanceof Error ? error.message : String(error))});
-      } finally {
-        replyPending.delete(num);
-        if (onStatus) onStatus(replyFeedback.get(num));
-        await refresh();
-      }
+    const texts = item && Array.isArray(item.replies) ? item.replies.map(String).filter(Boolean) : [];
+    return texts.map(text => {
+      const button = node('button', 'copy done-reply', "Reply '" + text + "'");
+      button.type = 'button';
+      button.title = 'Send the reply "' + text + '" to #' + num + (item.owner ? ' (' + item.owner + ')' : '') +
+        ' now. Send it only after you did the step.';
+      button.disabled = !item.owner || replyPending.has(num);
+      button.addEventListener('click', async event => {
+        event.preventDefault();
+        event.stopPropagation();
+        button.disabled = true;
+        replyPending.add(num);
+        try {
+          const response = await fetch('reply' + window.location.search, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({task: num, text: text})
+          });
+          const data = await readJson(response);
+          if (!response.ok || !data.ok) throw new Error(data.text || ('Reply request returned HTTP ' + response.status));
+          replyFeedback.set(num, {kind: 'success', text: '"' + text + '" sent to #' + num + ' (' + item.owner + ').'});
+        } catch (error) {
+          replyFeedback.set(num, {kind: 'error', text: "Reply '" + text + "' failed: " +
+            (error instanceof Error ? error.message : String(error))});
+        } finally {
+          replyPending.delete(num);
+          if (onStatus) onStatus(replyFeedback.get(num));
+          await refresh();
+        }
+      });
+      return button;
     });
-    return button;
   }
 
   // A command of a blocked work item (commands: block_commands() on the server). Terminal on: the host
-  // (chosen by the server; the user can change it) and "Copy to terminal"; else a Copy button. After the
-  // last command of an item that asks for an "X done" reply: the button that sends it (#1665).
+  // (chosen by the server; the user can change it) and "Copy to terminal" (one button, no separate Copy);
+  // else a Copy button. After the last command of an item that asks for replies: their buttons (#1665, #1772).
   function commandBlock(text, num, index) {
     const item = todoItem(num);
     const last = !!item && index === (item.commands || []).length - 1;
-    const done = last ? doneReplyButton(num, null) : null;
+    const replies = last ? replyButtons(num, null) : [];
     if (!termEnabled) {
       const row = copyBlock(text);
-      if (done) row.append(done);
+      row.append(...replies);
       return row;
     }
     const row = node('div', 'copy-block');
@@ -1340,8 +1373,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     none.value = '';
     select.append(none, ...termHostList.map(hostOption));
     select.value = entry && entry.host ? entry.host : '';
-    row.append(node('code', '', text), select, runButton(num, index, () => select.value));
-    if (done) row.append(done);
+    row.append(node('code', '', text), select, runButton(num, index, () => select.value), ...replies);
     return row;
   }
 
@@ -1650,6 +1682,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     } else if (quick && quick.answered && !feedback && !replyPending.has(task.num)) {
       status.textContent = 'You answered ' + formatTime(quick.answered.at) + '. ' +
         (quick.ack ? quick.ack.by + ' replied ' + formatTime(quick.ack.at) + '.' : 'Waiting for the agent.');
+    } else if (quick && (quick.replies || []).length) {
+      // The replies it asks for, not the general Done (#1772); with commands, they follow the last command.
+      if (!(quick.commands || []).length) buttons.push(...replyButtons(task.num, null));
     } else if (quick && QUICK[quick.answer]) {
       buttons.push(quickButton(task.num, task.owner, quick.answer, null));
     }
@@ -2061,7 +2096,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
             if (f) f.textarea.focus();
           });
           row.append(reply);
-          if (QUICK[item.answer]) {
+          const replies = (item.replies || []).length && !(item.commands || []).length ? replyButtons(item.num, result => {
+            if (result) { note.textContent = result.text; note.className = 'reply-status ' + result.kind; }
+          }) : [];
+          row.append(...replies);  // with commands, they follow the last command (commandBlock)
+          if (!(item.replies || []).length && QUICK[item.answer]) {
             row.append(quickButton(item.num, item.owner, item.answer, result => {
               if (result) { note.textContent = result.text; note.className = 'reply-status ' + result.kind; }
             }));
@@ -3268,7 +3307,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   // The commands that wait to run on the selected host: why (one sentence), the work item, "Copy to terminal"
-  // and, after the last command of an item that asks for one, its "X done" reply button (#1665).
+  // and, after the last command of an item that asks for replies, their buttons ("Reply 'S10 done'", #1665, #1772).
   function renderTermBacklog() {
     const host = termHost.value;
     const label = (termHostList.find(h => h.name === host) || {}).label || host;
@@ -3286,11 +3325,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const code = node('div', 'copy-block');
       code.append(node('code', '', entry.command), runButton(entry.num, entry.index, () => termHost.value));
       const lastOfItem = !rows.slice(i + 1).some(other => other.num === entry.num);
-      const done = lastOfItem ? doneReplyButton(entry.num, result => {
+      if (lastOfItem) code.append(...replyButtons(entry.num, result => {
         if (result) setTermStatus(result.kind, result.text);
         renderTermBacklog();
-      }) : null;
-      if (done) code.append(done);
+      }));
       li.append(line, code);
       list.append(li);
     });

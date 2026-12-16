@@ -396,6 +396,15 @@ class BlockCommandTests(unittest.TestCase):
             "Run this:\n```\nline one\nline two\n```": [],  # more than one line: a newline would run it
             "Q4 rollout gate after the practice run: A enable it / B more data": [],  # "run" as a noun
             "Needs a decision: A or B.": [],
+            # #1772: "run once:", words and a "(...)" before the colon, a quoted command, prose after it.
+            "on 28palomas run once: cd ~/pf && sudo sh ops/x.sh (installs the root timer for logs). Reply 'done'.":
+                ["cd ~/pf && sudo sh ops/x.sh"],
+            "run the root install again (the fix; your shell does not wait): ssh -t me@h 'sudo sh x.sh'  -- it enables":
+                ["ssh -t me@h 'sudo sh x.sh'"],
+            "SSH keys only: run 'echo no | sudo tee /etc/x.conf && sudo systemctl reload ssh' (check first).":
+                ["echo no | sudo tee /etc/x.conf && sudo systemctl reload ssh"],
+            "UAC prompt (Steam first-run script for TMNF 11020: regsvr32 x.dll). Please click Yes.": [],
+            "Run (cd /srv && make) now": [],
             "Run: echo a\x1b[2J": [],
         }
         for reason, expected in cases.items():
@@ -479,37 +488,65 @@ class AnswerTests(unittest.TestCase):
         answers = {i["num"]: i["answer"] for g in todo(st) for i in g["items"]}
         self.assertEqual(answers, {1: "ok", 2: "done"})
 
-    def test_done_reply_is_parsed_from_the_block_text(self):
-        from harness.worklog_dashboard import done_reply
-        self.assertEqual(done_reply("on 28palomas, run: `sudo x` (fixes 'Permission denied'). Then reply 'nonraw done'."),
-                         "nonraw done")
-        self.assertEqual(done_reply("2) run: install x  (no URL in chat). 3) Reply 'webhook done'. Next: I test."),
-                         "webhook done")
-        self.assertEqual(done_reply('Then reply "Key Done" here'), "Key Done")
-        self.assertEqual(done_reply("old: reply 'a done'. new: reply 'b done'"), "b done")
-        self.assertEqual(done_reply("Reply 'separate user' in Discord"), "")
-        self.assertEqual(done_reply("run: x. Then tell me 'done'"), "")
-        self.assertEqual(done_reply(""), "")
+    def test_expected_replies_are_parsed_from_the_block_text(self):
+        from harness.worklog_dashboard import expected_replies as r
+        self.assertEqual(r("on 28palomas, run: `sudo x` (fixes 'Permission denied'). Then reply 'nonraw done'."),
+                         ["nonraw done"])
+        self.assertEqual(r("2) run: install x  (no URL in chat). 3) Reply 'webhook done'. Next: I test."),
+                         ["webhook done"])
+        self.assertEqual(r('Then reply "Key Done" here'), ["Key Done"])
+        self.assertEqual(r("Reply 'done'."), ["done"])
+        self.assertEqual(r("ACTION for you: run x. Reply '1697 done'."), ["1697 done"])
+        self.assertEqual(r("Run it, then reply 'S10 done'"), ["S10 done"])
+        self.assertEqual(r("Reply 'cloudflare done' or '1164 done'. Next: agents test the key."),
+                         ["cloudflare done", "1164 done"])
+        self.assertEqual(r("Then reply 'installed'. After that I end it."), ["installed"])
+        self.assertEqual(r("Then reply 'phone on'. Rule B is in the app."), ["phone on"])
+        self.assertEqual(r("Reply \u2018terms done\u2019."), ["terms done"])
+        self.assertEqual(r("Reply 'testers' (they are invited: keep it off) or 'public' (set it on)."),
+                         ["testers", "public"])
+        self.assertEqual(r("REPLY 'tested'. I then check the logs for 'tile route'."), ["tested"])  # next sentence: no
+        self.assertEqual(r("Reply 'pass' or 'fail: ...'."), ["pass"])  # a placeholder is not a reply
+        self.assertEqual(r("Reply 'zoom ok' or 'zoom bad: <what you saw>'"), ["zoom ok"])
+        self.assertEqual(r("Reply 'cloudflare done' or the step names (for example 'S15 done')."), ["cloudflare done"])
+        self.assertEqual(r("The user's reply was 'no' last time. Run x."), ["no"])
+        self.assertEqual(r("Reply ok or what you heard."), [])  # not quoted
+        self.assertEqual(r("run: x. Then tell me 'done'"), [])
+        self.assertEqual(r("Reply 'a', 'b', 'c' or 'd'"), ["a", "b", "c"])  # at most REPLIES_MAX
+        self.assertEqual(r(""), [])
 
-    def test_todo_items_carry_the_done_reply(self):
+    def test_todo_items_carry_the_replies(self):
         st = Worklog()
         st.tasks[1] = Task(1, "Key", status="blocked", owner="a@b", result="On host-a, run: echo k. Then reply 'key done'.")
         st.tasks[2] = Task(2, "Key", status="blocked", owner="a@b", result="On host-a, run: echo k")
-        replies = {i["num"]: i["done_reply"] for g in todo(st) for i in g["items"]}
-        self.assertEqual(replies, {1: "key done", 2: ""})
+        st.tasks[3] = Task(3, "Phone", status="blocked", owner="a@b", result="Turn the phone on. Reply 'phone on'.")
+        replies = {i["num"]: i["replies"] for g in todo(st) for i in g["items"]}
+        self.assertEqual(replies, {1: ["key done"], 2: [], 3: ["phone on"]})
+        from harness.worklog_dashboard import command_backlog
+        rows = command_backlog(st, [], "host-a")
+        self.assertEqual([(row["num"], row["replies"]) for row in rows], [(1, ["key done"]), (2, [])])
 
-    def test_page_has_done_reply_button_and_copy_to_terminal(self):
+    def test_page_has_reply_buttons_and_copy_to_terminal(self):
         html = page()
-        self.assertIn("function doneReplyButton(num, onStatus) {", html)
+        self.assertIn("function replyButtons(num, onStatus) {", html)
+        self.assertNotIn("doneReplyButton", html)
         self.assertIn("\"Reply '\" + text + \"'\"", html)
         self.assertIn("body: JSON.stringify({task: num, text: text})", html)
         self.assertIn("'Copy to terminal'", html)
         self.assertNotIn("'Run in terminal'", html)
-        # With the terminal on, a command row has no separate Copy button.
+        # With the terminal on, a command row has one button (Copy to terminal), then the reply buttons.
         start = html.index("function commandBlock(")
         body = html[start:html.index("function richText(", start)]
         self.assertIn("if (!termEnabled) {", body)
-        self.assertIn("row.append(node('code', '', text), select, runButton(", body)
+        self.assertIn("row.append(node('code', '', text), select, runButton(num, index, () => select.value), ...replies);",
+                      body)
+        self.assertNotIn("copyBlock", body[body.index("const row = node('div', 'copy-block');"):])
+        # The terminal backlog: the replies after the last command of an item.
+        start = html.index("function renderTermBacklog(")
+        body = html[start:html.index("async function runInTerminal(", start)]
+        self.assertIn("if (lastOfItem) code.append(...replyButtons(entry.num,", body)
+        # A to-do item without a command gets its reply buttons in its row, and no general Done then.
+        self.assertIn("if (!(item.replies || []).length && QUICK[item.answer]) {", html)
         # The host list shows the count of work items per host.
         self.assertIn("function hostItemCount(name) {", html)
         self.assertIn("termHost.replaceChildren(...termHostList.map(hostOption));", html)
@@ -519,7 +556,7 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("label: 'OK', text: 'OK, go ahead.'", html)
         self.assertIn("label: 'Done', text: 'Done: I ran the command.", html)
         self.assertIn("} else if (quick && QUICK[quick.answer]) {\n      buttons.push(quickButton(", html)
-        self.assertIn("if (QUICK[item.answer]) {", html)
+        self.assertIn("if (!(item.replies || []).length && QUICK[item.answer]) {", html)
 
     def test_todo_rows_have_short_reply_ok_done_buttons(self):
         html = page()

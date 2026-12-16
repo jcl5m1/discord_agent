@@ -570,7 +570,8 @@ opens a shell as this user on this machine, for example to sign in to a CLI from
   The buttons under the list switch between the open windows. A failed ssh keeps its window and
   message; open the host again to try again.
 - Commands for you (#1576): an agent that needs you to run a command writes it in its
-  `wl block` message (after "run:", "run on <host>:", "command:", in a one-line ``` fence, on a
+  `wl block` message (after "run:", "run on <host>:", "run once:", "run <a few words> (<why>):",
+  "command:", in single quotes after "run" (`run 'sudo x && y'`), in a one-line ``` fence, on a
   `$ ` line, or in backticks in a sentence that says "run"). One parser finds these commands
   (`block_commands` in `harness/worklog_dashboard.py`). A command of more than one line is not
   in the list, because its newline would run it.
@@ -579,10 +580,14 @@ opens a shell as this user on this machine, for example to sign in to a CLI from
   host's window and types the command at the prompt. It does not press Enter: check the command,
   then press Enter. For sudo, type the password in the terminal. With the terminal on, there is no
   separate **Copy** button. On a phone, the buttons go below the command.
-- **Reply 'X done'** (#1665): a block message that asks for a reply that ends with "done" in quotes
-  (`reply 'nonraw done'`; `done_reply` in `harness/worklog_dashboard.py`) gets a button after the
-  item's last command, in the to-do, the item view and the backlog. It sends that exact text as a
-  reply to the item (POST `reply`, as the reply box). No such reply in the message: no button.
+- **Reply buttons** (#1665, #1772): a block message that asks for a quoted reply gets one button for
+  each reply (at most 3): `Reply 'done'`, `Then reply 'installed'`, `reply 'S10 done'`,
+  `Reply 'cloudflare done' or '1164 done'`, `Reply 'phone on'` (`expected_replies` in
+  `harness/worklog_dashboard.py`). The quoted texts in the clause after "reply" count; a text with a
+  placeholder (`'fail: ...'`, `<what you saw>`) or after "for example" does not. The buttons go after
+  the item's last command (to-do, item view, terminal backlog), or in the item's button row when it has
+  no command; there they replace the general **Done**. A button sends that exact text as a reply to the
+  item (POST `reply`, as the reply box). No quoted reply in the message: no button.
 - The host of a command: (1) a machine named in the sentence of the command, (2) the machine of
   the agent that blocked the item (`name@machine`), (3) this machine. A machine name matches a
   host of the list when the names are equal, or one is the first part of the other before a
