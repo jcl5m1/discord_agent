@@ -34,6 +34,43 @@ ROOT = Path(__file__).resolve().parent.parent
 HAS_SYSTEMD = shutil.which("systemd-run") and subprocess.run(
     ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
 
+# heavy in a child process, isolated from the machine (#1717): its own data folder (no live health gate, holds, waiters
+# or slots of other test runs), no .env and no HEAVY_* settings, and no sweep of the machine's real scopes.
+_CHILD = ("import sys; from pathlib import Path; from harness import config, heavy; "
+          "config.DATA_DIR = Path(sys.argv[1]); heavy.DIR = config.DATA_DIR / 'heavy'; "
+          "heavy.LOG = heavy.DIR / 'jobs.jsonl'; heavy.sweep = lambda: []; sys.exit(heavy.main(sys.argv[2:]))")
+
+
+def isolated_heavy(test: unittest.TestCase, *args: str) -> subprocess.Popen:
+    """heavy --class test-heavy ARGS in a child, with a temporary data folder; killed at the end of the test."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_")}
+    env.update(HARNESS_NO_DOTENV="1", PYTHONPATH=str(ROOT))
+    p = subprocess.Popen([sys.executable, "-c", _CHILD, tmp.name, "--class", "test-heavy", *args],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=ROOT)
+    test.addCleanup(lambda: p.poll() is None and p.kill())
+    return p
+
+
+def wait_for_scope(test: unittest.TestCase, p: subprocess.Popen) -> str:
+    """The unit of p's job once its scope is active. A deadline, not a timing: a loaded machine starts it late."""
+    unit, end = f"heavy-test-heavy-{p.pid}", time.monotonic() + 60
+    while subprocess.run(["systemctl", "--user", "is-active", f"{unit}.scope"], capture_output=True,
+                         text=True).stdout.strip() != "active":
+        if p.poll() is not None:
+            test.fail(f"heavy exited ({p.returncode}) before the job's scope started: {p.stderr.read()}")
+        if time.monotonic() > end:
+            test.fail("the job's scope did not start")
+        time.sleep(0.1)
+    return unit
+
+
+def heavy_sleep(fn):
+    """Replace the sleep of heavy's own code only. heavy.time is the time module: patching heavy.time.sleep also
+    replaced the sleep of subprocess.run, so a slow nvidia-smi in heavy.status() called fn again (RecursionError, #1717)."""
+    return mock.patch.object(heavy, "time", mock.Mock(wraps=time, sleep=fn))
+
 
 class SlotAndGateTests(unittest.TestCase):
     def setUp(self):
@@ -309,7 +346,8 @@ class WaitForHoldTests(unittest.TestCase):
                   mock.patch.object(config, "DATA_DIR", self.data),
                   mock.patch.object(config, "HEAVY_SLOTS", "android-emulator=1,default=1"),
                   mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]),
-                  mock.patch.object(heavy, "mem_available", return_value=int(4.1 * GIB))):
+                  mock.patch.object(heavy, "mem_available", return_value=int(4.1 * GIB)),
+                  mock.patch.object(heavy, "gpu_procs", return_value=None)):  # status(): never the live GPU
             p.start()
             self.addCleanup(p.stop)
 
@@ -323,7 +361,7 @@ class WaitForHoldTests(unittest.TestCase):
             seen.append(heavy.status())
             real_sleep(s)
 
-        with mock.patch.object(heavy.time, "sleep", sleep), mock.patch("sys.stderr") as err:
+        with heavy_sleep(sleep), mock.patch("sys.stderr") as err:
             rc = heavy.run("android-emulator", ["true"], "5G", "0", None, max_wait=0.2, force=True)
         self.assertEqual(rc, 75)  # --force does not skip the room rule
         self.assertIn("waits: big reconstruction 6d515cee holds up to 21 GiB; 4.1 GiB free", seen[0])
@@ -348,7 +386,7 @@ class WaitForHoldTests(unittest.TestCase):
             started.append(args)
             return mock.Mock(wait=mock.Mock(return_value=0), poll=mock.Mock(return_value=0), pid=1)
 
-        with mock.patch.object(heavy.time, "sleep", sleep), mock.patch.object(heavy.subprocess, "Popen", popen), \
+        with heavy_sleep(sleep), mock.patch.object(heavy.subprocess, "Popen", popen), \
                 mock.patch.object(heavy, "_stop_unit"), mock.patch("sys.stderr"):
             rc = heavy.run("android-emulator", ["true"], "5G", "0", None, max_wait=30, force=False)
         self.assertEqual(rc, 0)
@@ -407,9 +445,8 @@ class GradleTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_SYSTEMD, "needs a systemd user session")
 class RunTests(unittest.TestCase):
-    def heavy(self, *args, **kw):
-        return subprocess.Popen([sys.executable, str(ROOT / "bin" / "heavy"), "--class", "test-heavy", *args],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+    def heavy(self, *args):
+        return isolated_heavy(self, *args)
 
     def test_memory_limit_stops_the_job_not_the_machine(self):
         p = self.heavy("--mem", "100M", "--swap", "0", "--", sys.executable, "-c",
@@ -436,16 +473,8 @@ class RunTests(unittest.TestCase):
             self.assertIn(k, rec)
 
     def test_job_stops_with_its_caller(self):
-        p = self.heavy("--mem", "100M", "--", "sh", "-c", "sleep 300 & sleep 300; wait")
-        unit = None
-        for _ in range(50):
-            time.sleep(0.1)
-            units = subprocess.run(["systemctl", "--user", "list-units", "--type=scope", "--no-legend",
-                                    "--plain", f"heavy-test-heavy-{p.pid}*"], capture_output=True, text=True).stdout
-            if units.strip():
-                unit = units.split()[0]
-                break
-        self.assertIsNotNone(unit, "the job's scope did not start")
+        p = self.heavy("--mem", "100M", "--max-wait", "0", "--", "sh", "-c", "sleep 300 & sleep 300; wait")
+        unit = wait_for_scope(self, p) + ".scope"
         p.send_signal(signal.SIGTERM)
         p.wait(timeout=60)
         state = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True).stdout
@@ -597,7 +626,7 @@ class PriorityTests(unittest.TestCase):
             real_sleep(min(sec, 0.01))
 
         with mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit", stop_unit), \
-                mock.patch.object(heavy.time, "sleep", sleep), mock.patch.object(heavy, "_unit_gone"), \
+                heavy_sleep(sleep), mock.patch.object(heavy, "_unit_gone"), \
                 mock.patch.object(heavy, "_usage", return_value={}), mock.patch.object(heavy, "_ctr_usage"), \
                 mock.patch("sys.stderr") as err:
             rc = heavy.run("gpu", ["true"], "1G", "0", None, max_wait=30, force=False, prio="low")
@@ -970,18 +999,8 @@ class StopTests(unittest.TestCase):
 class RealStopTests(unittest.TestCase):
     def test_stop_frees_the_jobs_scope_and_heavy_exits(self):
         """A real test job of its own (class test-heavy): heavy stop ends its scope; heavy exits."""
-        p = subprocess.Popen([sys.executable, str(ROOT / "bin" / "heavy"), "--class", "test-heavy", "--mem", "100M",
-                              "--", "sh", "-c", "sleep 300 & sleep 300; wait"],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: p.poll() is None and p.kill())
-        unit = f"heavy-test-heavy-{p.pid}"
-        for _ in range(50):
-            time.sleep(0.1)
-            if subprocess.run(["systemctl", "--user", "is-active", f"{unit}.scope"], capture_output=True,
-                              text=True).stdout.strip() == "active":
-                break
-        else:
-            self.fail("the job's scope did not start")
+        p = isolated_heavy(self, "--mem", "100M", "--max-wait", "0", "--", "sh", "-c", "sleep 300 & sleep 300; wait")
+        unit = wait_for_scope(self, p)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)):
             done = heavy.stop_job({"state": "running", "unit": unit, "pid": p.pid, "class": "test-heavy"}, "t", "")
         self.assertIn("stopped", done)
