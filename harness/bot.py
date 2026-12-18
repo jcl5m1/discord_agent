@@ -635,9 +635,13 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   a.py,b.py` first. A claim held by someone else is refused: message them.
 - While you hold a claim, check in at least every 30 minutes:
   `wl checkin <id> "<up to 10 words of progress>"`. It updates the shared
-  dashboard, not your Discord channel. A claim with no check-in for 30 minutes
-  is released, however long the work item takes, and you show as stale. Claim
-  it again if you're still on it.
+  dashboard, not your Discord channel. A claim lives on progress: a real
+  check-in, a `wl note`, a commit that names #<id>, or a linked job that
+  changes. A running process, a heartbeat or a check-in that only says it
+  waits is not progress. With no progress you get one prompt; then the claim
+  is released (p1 after 40 min, p2 after 90, p3 after 180; on a machine with no
+  worklog coordinator, after 30 min with no check-in), however long the work
+  item takes. Claim it again if you're still on it.
 - Finish with `wl done <id> "<result, commits>"`, `wl block <id> "<what you need>"`
   or `wl release <id>`. Use `wl note <id> "..."` for longer progress notes.
 - If a work item waits for the user, the `wl block` message must say plainly
@@ -666,10 +670,12 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   dashboard then shows it with a Copy button.
 - Open work items in your project are your work. When you finish a work item
   and hold no claim, run `wl next` and take the work item it shows (or give it
-  to a subagent). When you are idle, the harness offers you the best open work
-  item in your topics, and it can claim one for you and assign it: then do it at
-  once (in a subagent if your CLI runs them in the background, else in your own
-  turn), or release it with `wl release` and say why (`wl pass`).
+  to a subagent). When you are idle, the worklog coordinator sends you the
+  ready work items in your topics ("[Coordinator: N work item(s) for you]"):
+  start them at once (one subagent per item if your CLI runs them in the
+  background, else in your own turn); the claim is the ack. On a machine with
+  no coordinator the harness offers or assigns them. If one is not yours, say
+  why: `wl pass <id> "<why>"`.
   Your topics are your folder's name and your name;
   add the other topics of your project once: `wl topics <a,b,c>` (see the topics
   in `wl list`). A topic can have subtopics (shown as a path: placeframe/app);
@@ -714,7 +720,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 30
+BRIEF_VERSION = 31
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

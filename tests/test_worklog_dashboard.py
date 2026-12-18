@@ -10,9 +10,9 @@ from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
 
-from harness import focus, update_queue
+from harness import focus, update_queue, worklog_dashboard
 from harness.worklog import TEXT_MAX, Lease, Message, Task, Worker, Worklog
-from harness.worklog_dashboard import HISTORY_LIMIT, page, snapshot, todo, user_ask
+from harness.worklog_dashboard import HISTORY_LIMIT, coordinator_metrics, page, snapshot, todo, user_ask
 
 TASK_FIELDS = {
     "num", "title", "desc", "topic", "topic_path", "files", "prio", "status", "owner", "created_by",
@@ -168,11 +168,34 @@ class SnapshotTests(unittest.TestCase):
     def test_empty_state_is_json_safe(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(update_queue, "PATH", Path(tmp) / "queue.json"), \
-                mock.patch.object(focus, "ACTIVITY_PATH", Path(tmp) / "activity.json"):
+                mock.patch.object(focus, "ACTIVITY_PATH", Path(tmp) / "activity.json"), \
+                mock.patch.object(worklog_dashboard, "COORD_METRICS", Path(tmp) / "metrics.jsonl"):
             self.assertEqual(snapshot(Worklog(), "none", now=0.0), {
                 "generated_at": 0.0, "machine": "none", "tasks": [], "todo": [], "topics": {}, "topic_parents": {},
                 "workers": [], "leases": [], "history": [], "update": "", "focus": {}, "activity": {},
+                "coordinator": {},
             })
+
+    def test_coordinator_card_reads_the_last_tick_and_the_trend(self):
+        """#1321: the card of data/wlcoord/metrics.jsonl (docs/worklog_coordinator.md 2.9)."""
+        now = 10 * 86400.0
+        rows = [{"t": now - 7 * 86400 - 30, "open": 40, "agents_idle_with_ready": 0, "stall_hours": 0.0},
+                {"t": now - 86400 - 30, "open": 30, "agents_idle_with_ready": 1, "stall_hours": 0.5}]
+        rows += [{"t": now - 600 + 60 * i, "open": 27, "ready_unassigned": 0, "agents_idle_with_ready": int(i < 3),
+                  "assigned_unacked": 1, "stall_hours": 0.25 * (i == 2), "ttfa_median_min_24h": 0.4,
+                  "ack_median_min": 1.0} for i in range(10)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            self.assertEqual(coordinator_metrics(now, path), {})  # no file: no card
+            path.write_text("\n".join(json.dumps(r) for r in rows) + "\nnot json\n")
+            m = coordinator_metrics(now, path)
+            self.assertEqual((m["open"], m["open_24h_ago"], m["open_7d_ago"]), (27, 30, 40))
+            self.assertEqual(m["idle_with_ready_min_24h"], 3)  # the 24-h-old line is out of the window
+            self.assertEqual(m["stall_hours_max_24h"], 0.25)
+            self.assertEqual((m["ttfa_median_min_24h"], m["ack_median_min"]), (0.4, 1.0))
+            self.assertFalse(m["stale"])
+            self.assertTrue(coordinator_metrics(now + 3600, path)["stale"])  # no tick for an hour
+            self.assertIsNone(coordinator_metrics(now + 3 * 86400, path)["open_24h_ago"])  # no line near that time
 
     def test_a_pending_update_shows_what_it_waits_for(self):
         with tempfile.TemporaryDirectory() as tmp, \
@@ -208,6 +231,8 @@ class PageTests(unittest.TestCase):
         self.assertNotIn('id="chart-workers"', self.html)
         self.assertIn("Agents and subagents on this machine", self.html)
         self.assertIn("function agentTotals", self.html)
+        self.assertIn('id="coord"', self.html)
+        self.assertIn("renderCoord(data.coordinator || null);", self.html)
         self.assertNotIn('id="refresh"', self.html)
         self.assertNotIn(">Refresh<", self.html)
         self.assertNotIn("refreshButton", self.html)

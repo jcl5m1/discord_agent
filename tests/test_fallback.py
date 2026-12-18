@@ -383,7 +383,8 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         # the pause rule. Each version pins its text: when you change the brief, raise BRIEF_VERSION and add
         # its hash here (do not change an old entry).
         import hashlib
-        pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71"}
+        pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71",
+                31: "8c9623a6c9757c1c"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
                          "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
@@ -403,6 +404,16 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         brief = " ".join(bot._HARNESS_BRIEF.split())
         self.assertIn("Use the local GPU first.", brief)
         self.assertIn("`heavy --class colab --gpu T4|L4", brief)
+
+    def test_brief_says_claims_live_on_progress(self):
+        """#1321: the brief matches the worklog coordinator (docs/worklog_coordinator.md 2.6, 2.7)."""
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 31)
+        brief = " ".join(bot._WORKLOG_BRIEF.split())
+        self.assertIn("A claim lives on progress: a real check-in, a `wl note`, a commit that names #<id>, "
+                      "or a linked job that changes.", brief)
+        self.assertIn("(p1 after 40 min, p2 after 90, p3 after 180;", brief)
+        self.assertIn('"[Coordinator: N work item(s) for you]"', brief)
+        self.assertNotIn("it can claim one for you", brief)
 
     def test_brief_gives_the_gpu_order_with_the_colab_relay(self):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 30)

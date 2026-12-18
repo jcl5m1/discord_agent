@@ -22,6 +22,9 @@ All decided by the user on 2026-12-09: D1-D9 as recommended; D6 with the user's 
 
 ## Summary
 
+- Status 2026-12-17: one week of act mode with no regression. Step 4 (dashboard card) and the agent brief of step 5
+  are done. The code removal of step 5 waits for step 6: the other machines still use the old code. See
+  [section 9](#9-one-week-check-of-12-17-and-step-5).
 - Status 2026-12-10: act mode is live on 28palomas since 04:41 PST. The first 4.4 h: 13 items dispatched and all
   acked in under 30 s, 0 misses, 1 false alarm (fixed). See [section 8](#8-act-mode-check-of-12-10).
 - The audit covers 4 days (12-04 23:00 to 12-08 23:00 PST). It counts 15 failure patterns from the worklog
@@ -351,9 +354,11 @@ Replay over the audit window (a tick each 5 min, agents from the idle samples; n
    The gdoc registry key of this Doc is the worktree path: after the merge, move the entry to
    `~/github/jcl5m1/discord_agent/docs/worklog_coordinator.md` so that a new publish updates this Doc.
 3. **Watch for 24 h**: `compare`, `metrics.jsonl` (ready and unassigned, ack time, stall hours), false releases.
-4. **Dashboard card** for the metrics and the capacity table (2.9).
+4. **Dashboard card** for the metrics and the capacity table (2.9). Done 12-17 (#1321): one line under the status
+   counts (section 9). The capacity table is not in it yet.
 5. **Remove** the replaced code (2.10) after a week with no regression, and update the agent brief (claims live on
-   progress; `wl link` long jobs; a block is for the user only).
+   progress; `wl link` long jobs; a block is for the user only). Brief: done 12-17 (BRIEF_VERSION 31). Removal: waits
+   for step 6 (section 9).
 6. **Other machines**: each machine's idle monitor publishes its agent file; the coordinator reads them all, and one
    lease (`wlcoord`) keeps one coordinator active.
 
@@ -513,6 +518,56 @@ Other machines:
 
 ### 8.4 Still open (not part of #1115)
 
-- Remove the replaced code (2.10, step 5) after one week with no regression: earliest 2026-12-16.
-- Dashboard card for the metrics (step 4).
+- Remove the replaced code (2.10, step 5) after one week with no regression: earliest 2026-12-16. Waits for step 6
+  (section 9).
+- Dashboard card for the metrics (step 4): done 12-17 (section 9).
 - The other machines' agents (step 6, 2.11).
+
+## 9. One-week check of 12-17, and step 5
+
+Work item #1321. Author: harness-2@28palomas-rtx3090/sub-15. Date: 2026-12-17 (PST).
+
+### 9.1 Result
+
+- No regression in the week of act mode (12-10 04:41 to 12-17 04:41 PST). There is no open coordinator bug item. The
+  two fixes of 12-11 (#1371, #1463) hold.
+- `metrics.jsonl` on 12-17 16:00 PST: `ready_unassigned` 0, `stall_hours` 0.0 (24-h max 0.01), time to first agent
+  0.4 min, ack 1.0 min, open items 24 (26 a day ago, 25 seven days ago).
+- Idle agents with ready work: almost all spells last 1 min (a dispatch and its ack in the next tick). The longer ones
+  (21 to 52 min: 12-13 23:55, 12-15 21:31 and 23:00, 12-16 04:40, 05:14 and 10:20) had the items dispatched and
+  waiting for the agent's ack (1 to 10 not acked). On 12-15 21:31 the machine had 17 busy subagents (cap 20) and 17
+  ready items for a while. The resend rule covers this; no item was lost.
+- Step 4 and the brief of step 5 are done (9.2, 9.3). The code removal of step 5 is **not** done (9.4).
+
+### 9.2 Dashboard card (step 4)
+
+`harness/worklog_dashboard.py`: the state has a `coordinator` key (`coordinator_metrics`), and the page shows one line
+under the status counts: last tick (red with "not running" after 5 min with no tick), open items now, 24 h ago and
+7 days ago, ready items with no agent, idle agents with ready work (now, and minutes in 24 h), stall hours (now and
+24-h max), time to first agent, ack time, busy subagents. It reads only the last 6 MB of the file (about 7 days), once
+per file change. With no file there is no line. The capacity table of 2.9 is not in it.
+
+### 9.3 Agent brief (step 5)
+
+`harness/bot.py`, BRIEF_VERSION 31: a claim lives on progress (a real check-in, a note, a commit that names the item,
+a linked job that changes); a running process, a heartbeat or a "waits" check-in is not progress; one prompt, then
+release at 40/90/180 min (p1/p2/p3). Idle agents get the coordinator's message and start one subagent per item; the
+claim is the ack. The brief also names the old rule (30 min with no check-in) for machines with no coordinator.
+
+### 9.4 Why the code removal waits
+
+The coordinator only dispatches and releases for the agents of 28palomas (2.11; `ready_elsewhere` items it leaves to
+their machine). The other machines still run the old code for their own agents. In the worklog events since the
+switch: `harness@acerhelios300` dispatched to scara (5) and released scara subagent claims (3);
+`harness@arcade-rtx5070` dispatched to autopilot and simlauncher (8) and released their claims (10), the last on
+12-13. Removing `_dispatch_work`, `_offer_work`, `_check_claims`, `_check_stalls` and idlemon actions 1, 2 and 5
+would stop all dispatch and all release of dead claims on those machines.
+
+Options:
+
+1. **Do step 6 first** (recommended): the coordinator reads every machine's idle-monitor file and one lease keeps one
+   coordinator active; then set the act `.env` lines on every machine, and then remove the code.
+2. Remove the code now: the agents of acerhelios300, arcade-rtx5070 and gx10-645d get no dispatch and no claim
+   release; their items wait for a person.
+3. Remove only what is off everywhere. Nothing in the list is off everywhere today.
+

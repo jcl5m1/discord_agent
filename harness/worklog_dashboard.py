@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -11,6 +12,11 @@ from . import config, focus as focus_mod, update_queue
 from .worklog import PERSON_RE, TEXT_MAX, Worklog, fmt_utc
 
 HISTORY_LIMIT = 100
+# The worklog coordinator's metrics, one line per tick (harness/wlcoord/run.py; docs/worklog_coordinator.md 2.9).
+COORD_METRICS: Path = Path(os.environ.get("COORD_OUT", config.DATA_DIR / "wlcoord")) / "metrics.jsonl"
+COORD_TAIL_BYTES = 6 << 20  # about 7 days of one-minute lines
+COORD_STALE_S = 300  # no tick for this long: the card says the coordinator is not running
+_coord_cache: dict = {}
 
 
 def _entry(item: tuple[float, str, str]) -> dict:
@@ -510,6 +516,54 @@ def waiting(state: Worklog, task, now: float) -> str:
     return "; ".join(parts)
 
 
+def _coord_rows(path: Path) -> list[dict]:
+    """The last ~7 days of metrics lines, parsed once per file change."""
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if _coord_cache.get("key") != key:
+        with open(path, "rb") as f:
+            f.seek(max(0, st.st_size - COORD_TAIL_BYTES))
+            lines = f.read().splitlines()
+        if st.st_size > COORD_TAIL_BYTES:
+            lines = lines[1:]  # the first line may be cut
+        rows = []
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("t"), (int, float)):
+                rows.append(row)
+        _coord_cache.update(key=key, rows=rows)
+    return _coord_cache["rows"]
+
+
+def coordinator_metrics(now: float, path: Path | None = None) -> dict:
+    """The dashboard card of the worklog coordinator: its last tick, and the open-item trend and the minutes with
+    idle agents while ready work waited (24 h). {} when there is no metrics file."""
+    rows = _coord_rows(COORD_METRICS if path is None else path)
+    if not rows:
+        return {}
+    last = rows[-1]
+
+    def open_at(ago: float):
+        old = [r for r in rows if r["t"] <= now - ago]
+        return old[-1].get("open") if old and now - ago - old[-1]["t"] < 3600 else None
+
+    day = [r for r in rows if r["t"] > now - 86400]
+    out = {k: last.get(k) for k in ("open", "ready", "ready_unassigned", "oldest_ready_min", "assigned_unacked",
+                                     "busy_subagents", "agents_idle_with_ready", "stall_hours",
+                                     "ttfa_median_min_24h", "ack_median_min")}
+    out.update(at=last["t"], stale=now - last["t"] > COORD_STALE_S, open_24h_ago=open_at(86400),
+               open_7d_ago=open_at(7 * 86400),
+               idle_with_ready_min_24h=sum(1 for r in day if (r.get("agents_idle_with_ready") or 0) > 0),
+               stall_hours_max_24h=max((r.get("stall_hours") or 0 for r in day), default=0))
+    return out
+
+
 def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
     generated_at = time.time() if now is None else now
     threads: dict[int, list[dict]] = {}
@@ -586,6 +640,8 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
                   for agent, f in sorted(state.focus.items()) if f["until"] > generated_at},
         # This machine's running turns: agent -> {"turn_since", "tool_since", "background"}.
         "activity": focus_mod.read_activity(),
+        # The worklog coordinator's last tick and trend (coordinator_metrics), {} when it does not run here.
+        "coordinator": coordinator_metrics(generated_at),
     }
 
 
@@ -686,6 +742,10 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .stat.status-chip[aria-pressed="false"] { opacity: .45; border-style: dashed; }
 .stat.status-chip[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .16); }
 .stat-sub { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
+.coord { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline; margin: -6px 0 18px; padding: 9px 15px; border: 1px solid var(--line); border-radius: 11px; background: rgba(18, 25, 38, .5); color: var(--muted); font-size: 12px; }
+.coord .coord-value { color: var(--text); }
+.coord .coord-bad .coord-value { color: var(--red); }
+.coord .coord-title { text-transform: uppercase; letter-spacing: .06em; font-size: 11px; }
 .stat-label { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
 .todo { margin: 18px 0; padding: 16px; border: 1px solid #3c7d6e; border-radius: var(--radius); background: rgba(22, 48, 44, .45); }
 .todo .section-head { margin: 0; }
@@ -995,6 +1055,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 <p id="error" class="notice" role="alert" hidden></p>
 <p id="loading" class="loading">Loading worklog…</p>
 <section id="stats" class="stats" aria-label="Work item counts. Tap a status to show or hide its work items. Tap Total to show all."></section>
+<section id="coord" class="coord" aria-label="Worklog coordinator: assignment metrics" hidden></section>
 <details id="trends" class="trends">
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Over time</h2>
     <span id="window-toggle" class="window-toggle" role="group" aria-label="Time window"><button type="button" data-window="24h" aria-pressed="true">24 h</button><button type="button" data-window="7d" aria-pressed="false">7 days</button></span></summary>
@@ -2035,6 +2096,36 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       card.addEventListener('click', () => toggleStatus(key));
       stats.append(card);
     });
+  }
+
+  // The worklog coordinator card (snapshot "coordinator", data/wlcoord/metrics.jsonl): one line of its numbers.
+  function renderCoord(m) {
+    const section = document.getElementById('coord');
+    if (!changed('coord', [m])) return;
+    section.replaceChildren();
+    section.hidden = !m || m.at === undefined;
+    if (section.hidden) return;
+    const num = v => (v === null || v === undefined) ? '–' : String(Math.round(v * 10) / 10);
+    const item = (label, value, bad, title) => {
+      const span = node('span', bad ? 'coord-bad' : '');
+      span.append(label + ' ', node('span', 'coord-value', value));
+      if (title) span.title = title;
+      section.append(span);
+    };
+    section.append(node('span', 'coord-title', 'Coordinator'));
+    item('last tick', formatTime(m.at) + (m.stale ? ' (not running)' : ''), m.stale,
+      'The coordinator ticks each minute (wlcoord.timer).');
+    item('open', num(m.open) + ' (24 h ago ' + num(m.open_24h_ago) + ', 7 d ago ' + num(m.open_7d_ago) + ')', false);
+    item('ready, no agent', num(m.ready_unassigned), m.ready_unassigned > 0,
+      'Ready work items that no agent on this machine takes; oldest ' + num(m.oldest_ready_min) + ' min.');
+    item('idle agents with ready work', num(m.agents_idle_with_ready) + ' (' + num(m.idle_with_ready_min_24h)
+      + ' min in 24 h)', m.agents_idle_with_ready > 0 && m.assigned_unacked === 0,
+      'Usually a dispatch that is not acked yet: ' + num(m.assigned_unacked) + ' now.');
+    item('stall h', num(m.stall_hours) + ' (max 24 h ' + num(m.stall_hours_max_24h) + ')', m.stall_hours > 0,
+      'Time over the progress prompt limit, summed over all claims.');
+    item('first agent', num(m.ttfa_median_min_24h) + ' min', false, 'Median time to first agent, last 24 h.');
+    item('ack', num(m.ack_median_min) + ' min', false, 'Median dispatch ack time, last 50 acks.');
+    item('busy subagents', num(m.busy_subagents), false);
   }
 
   function renderTodo(groups) {
@@ -3094,6 +3185,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     keepView(() => {
       renderTodo(Array.isArray(data.todo) ? data.todo : []);
       renderStats(Array.isArray(data.tasks) ? data.tasks : []);
+      renderCoord(data.coordinator || null);
       renderTasks();
       renderPreview();
       renderUsage(data.usage || null);
