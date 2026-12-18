@@ -1205,6 +1205,11 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   below it, the lowest-priority, newest gpu job that uses GPU memory is stopped and runs again from the
   start later (not paused: a paused CUDA process keeps its memory). `heavy status` lists the GPU memory of
   every process. Run research and test GPU jobs with `--prio low`, and make them safe to restart.
+- **Yield back-off (#1842):** a job that yielded (to a prod job or for production GPU memory) waits before its
+  rerun: 60 s after yield 1, doubling per yield, up to 15 min (`HEAVY_YIELD_BACKOFF_S`, `HEAVY_YIELD_BACKOFF_MAX_S`;
+  0: off). A run of 30 min or more before a yield starts the count again (`HEAVY_YIELD_RESET_S`). Then a GPU job
+  reruns only when its GPU memory fits for 60 s without a break (`HEAVY_YIELD_STEADY_S`; 0: off). The job's output
+  and `heavy status` say `back-off: waits N s after yield K`.
 - **Stops with its caller:** stopping heavy stops the scope and the Docker
   containers labelled `heavy.unit=$HEAVY_UNIT`; the uptime monitor sweeps up what a
   hard-killed heavy left.

@@ -75,6 +75,13 @@ Every agent on the machine shares it, so jobs stop colliding:
   class yields); it waits again (max_wait again) and then runs its command again from the start (the log line has
   "yielded": n). A signal while it waits again stops heavy, as usual. A build hold that waits for its gpu slots
   (placeframe reconstruct_ram.HeavyHold) writes a prod wait file too.
+- Yield back-off (#1842, placeframe #1835: a low GPU job yielded 3 times in 8 min; each rerun 2 s later reloaded
+  8.3 GiB from the HDD). After yield K the job waits min(HEAVY_YIELD_BACKOFF_S x 2^(K-1), HEAVY_YIELD_BACKOFF_MAX_S)
+  before it waits for a slot again (default 60 s, doubling, up to 900 s; 0: off). A run of HEAVY_YIELD_RESET_S
+  (default 1800) or more before a yield starts the count again at 1. Then a job of a GPU class reruns only when its GPU
+  memory (--gpu-mem + margin + kept for production builds) fits for HEAVY_YIELD_STEADY_S (default 60; 0: off) without
+  a break. The job's output and heavy status say "back-off: waits N s after yield K"; the log line has
+  "waits" {"backoff": s}.
 - Short GPU lane (class gpu-short, placeframe #1035): its own slot (1 unless HEAVY_SLOTS names it) for GPU jobs of
   minutes (person masks), so they do not wait hours behind the long jobs and build holds of class gpu. The GPU memory
   rules below apply to it as to gpu; build holds do not take its slot.
@@ -604,6 +611,50 @@ def yield_to(cls: str, prio: str, pid: int | None = None) -> dict | None:
     return None
 
 
+def _num(name: str, default: float) -> float:
+    v = setting(name)
+    return max(0.0, v) if v is not None else default
+
+
+def yield_backoff_s(k: int) -> float:
+    """The wait before the rerun after yield k (#1842): HEAVY_YIELD_BACKOFF_S x 2^(k-1), at most
+    HEAVY_YIELD_BACKOFF_MAX_S (0: no back-off)."""
+    first = _num("HEAVY_YIELD_BACKOFF_S", 60.0)
+    if first <= 0 or k <= 0:
+        return 0.0
+    return min(first * 2 ** min(k - 1, 30), _num("HEAVY_YIELD_BACKOFF_MAX_S", 900.0))
+
+
+def yield_reset_s() -> float:
+    """HEAVY_YIELD_RESET_S (#1842): a run this long before a yield starts the back-off count again at yield 1."""
+    return _num("HEAVY_YIELD_RESET_S", 1800.0)
+
+
+def yield_steady_s() -> float:
+    """HEAVY_YIELD_STEADY_S (#1842): after a yield, a GPU job reruns only when its GPU memory fits this long."""
+    return _num("HEAVY_YIELD_STEADY_S", 60.0)
+
+
+def _backoff_wait(cls: str, info: dict, k: int, waits: dict | None = None) -> None:
+    """Wait yield_backoff_s(k) before the rerun after yield k (#1842); heavy status shows it as a wait."""
+    delay = yield_backoff_s(k)
+    if delay <= 0:
+        return
+    msg = f"back-off: waits {delay:.0f} s after yield {k} before the rerun (#1842)"
+    print(f"heavy: {msg}", file=sys.stderr, flush=True)
+    start = time.time()
+    end = start + delay
+    try:
+        while (left := end - time.time()) > 0:
+            _say_wait({**info, "blocked": "backoff", "yields": k, "backoff_s": delay}, cls, f"{msg}; {left:.0f} s left")
+            time.sleep(min(POLL, left))
+    finally:
+        _say_wait(info, cls, None)
+        if waits is not None:
+            w = waits.setdefault("waits", {})
+            w["backoff"] = w.get("backoff", 0.0) + max(0.0, time.time() - start)
+
+
 def gpu_free_gib() -> float | None:
     """Free memory of the first GPU now (GiB); None without nvidia-smi."""
     try:
@@ -1116,10 +1167,11 @@ def wait_reason(why: str, blocked: str | None) -> str:
 
 
 def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, prio: str,
-               gpu_mem: float | None, waits: dict | None = None) -> "Slot | None":
+               gpu_mem: float | None, waits: dict | None = None, steady_s: float = 0.0) -> "Slot | None":
     """Wait for the gate, the room, a higher-priority waiter, GPU memory and a slot; None after max_wait.
-    waits (#1181): {"waits": {reason: s}, "waits_gpu_idle": {reason: s}} is added to while the job waits."""
-    started_wait, said, slot_since, idle_since, last = time.time(), "", None, None, None
+    waits (#1181): {"waits": {reason: s}, "waits_gpu_idle": {reason: s}} is added to while the job waits.
+    steady_s (#1842, a rerun after a yield): a job of a GPU class waits until its GPU memory fits this long."""
+    started_wait, said, slot_since, idle_since, last, fits_since = time.time(), "", None, None, None, None
     while True:
         blocked = None
         why = None if force else gate()
@@ -1130,6 +1182,12 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         if why is None:
             why = gpu_room(cls, gpu_mem, prio)
             blocked = "gpu-mem" if why else None
+            if steady_s > 0 and cls in GPU_CLASSES:
+                fits_since = None if why else (fits_since or time.time())
+                if why is None and time.time() - fits_since < steady_s:
+                    why = (f"GPU memory fits; a rerun after a yield waits until it fits for {steady_s:.0f} s "
+                           f"(#1842); {time.time() - fits_since:.0f} s so far")
+                    blocked = "gpu-mem"
         on = fix_1181()
         util = gpu_util() if on and cls in GPU_CLASSES else None
         idle_since = (idle_since or time.time()) if util is not None and util <= GPU_IDLE_PCT else None
@@ -1222,9 +1280,13 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     ins = inputs(cmd, given_inputs or [])
     cmd = gradle_cmd(cmd, env)
     t_start, waited, yields, waits = time.time(), 0.0, 0, {}
+    level = 0  # #1842: yields since the job last ran HEAVY_YIELD_RESET_S without a yield (the back-off step)
     while True:
         w0 = time.time()
-        slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem, waits)  # each wait (also after a yield): max_wait
+        if level:
+            _backoff_wait(cls, info, level, waits)
+        slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem, waits,  # each wait (also after a yield): max_wait
+                          steady_s=yield_steady_s() if level else 0.0)
         waited += time.time() - w0
         if slot is None:
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
@@ -1234,7 +1296,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit,
                                  *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
         old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
-        yielded = None
+        yielded, t_run = None, time.time()
         try:
             t0 = time.monotonic()
             while True:
@@ -1274,6 +1336,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         if not yielded:
             break
         yields += 1
+        level = 1 if time.time() - t_run >= yield_reset_s() else level + 1
     stopped = _take_stop_mark(info["pid"])
     if stopped:
         print(f"heavy: stopped by `heavy stop` ({stopped.get('by')}"

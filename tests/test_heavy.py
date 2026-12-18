@@ -496,7 +496,8 @@ class PriorityTests(unittest.TestCase):
                   mock.patch.object(heavy, "gpu_free_gib", return_value=20.0),
                   mock.patch.object(heavy, "gpu_procs", return_value=[]),  # never the live GPU
                   mock.patch.object(heavy, "gpu_util", return_value=None),
-                  mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1"})):
+                  mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1", "HEAVY_YIELD_BACKOFF_S": "0",
+                                               "HEAVY_YIELD_STEADY_S": "0"})):  # back-off: YieldBackoffTests
             p.start()
             self.addCleanup(p.stop)
         self.other = subprocess.Popen(["sleep", "300"])
@@ -733,6 +734,7 @@ class GpuBuildReserveTests(unittest.TestCase):
                   mock.patch.object(config, "HEAVY_SLOTS", "gpu=3,default=2"),
                   mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]),
                   mock.patch.dict(os.environ, {"HEAVY_YIELD_S": "0.1", "HEAVY_GPU_BUILD_RESERVE_GIB": "5",
+                                               "HEAVY_YIELD_BACKOFF_S": "0", "HEAVY_YIELD_STEADY_S": "0",
                                                "HEAVY_GPU_PROD_CONTAINERS": "placeframe-reconstructor-cuda-1",
                                                "HEAVY_GPU_MEM_GIB": "4.5", "HEAVY_GPU_MARGIN_GIB": "1"}),
                   mock.patch.object(heavy, "gpu_free_gib", return_value=None),  # never the live GPU
@@ -985,7 +987,7 @@ class StopTests(unittest.TestCase):
     def test_run_records_the_rerun_command(self):
         seen = {}
 
-        def fake_wait(cls, info, *a):
+        def fake_wait(cls, info, *a, **kw):
             seen.update(info)
             return None
         with mock.patch.object(heavy, "_wait_slot", side_effect=fake_wait), \
@@ -1131,6 +1133,170 @@ class Fix1181Tests(unittest.TestCase):
         self.assertGreater(waits["waits"]["slot"], 0.1)
         self.assertGreater(waits["waits_gpu_idle"]["slot"], 0.1)
         self.assertEqual(set(waits["waits"]), {"slot"})
+
+
+
+class FakeClock:
+    """A clock for heavy's own time calls: sleep moves it on at once (no real sleep)."""
+
+    def __init__(self):
+        self.now, self.slept = 1_000_000.0, 0.0
+
+    def time(self):
+        return self.now
+
+    def sleep(self, sec):
+        self.now += sec
+        self.slept += sec
+
+    def patch(self):
+        return mock.patch.object(heavy, "time", mock.Mock(wraps=time, time=self.time, monotonic=self.time,
+                                                          sleep=self.sleep))
+
+
+class YieldBackoffTests(unittest.TestCase):
+    """#1842 (placeframe #1835): a low GPU job yielded 3 times in 8 min; heavy reran it 2 s after each yield and each
+    rerun reloaded 8.3 GiB from the HDD. Now a back-off before the rerun, and the GPU memory must fit steadily."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.clock = FakeClock()
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(heavy, "LOG", self.data / "heavy" / "jobs.jsonl"),
+                  mock.patch.object(config, "DATA_DIR", self.data),
+                  mock.patch.object(config, "HEAVY_SLOTS", "gpu=1,default=2"),
+                  mock.patch.object(heavy, "sweep", return_value=[]),
+                  mock.patch.object(heavy, "gate", return_value=None),
+                  mock.patch.object(heavy, "gpu_free_gib", return_value=None),  # never the live GPU
+                  mock.patch.object(heavy, "gpu_procs", return_value=None),
+                  mock.patch.object(heavy, "gpu_util", return_value=None),
+                  mock.patch.object(heavy, "yield_to", return_value=None),
+                  self.clock.patch()):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_backoff_doubles_up_to_the_max_and_is_env_configurable(self):
+        self.assertEqual([heavy.yield_backoff_s(k) for k in range(0, 7)], [0, 60, 120, 240, 480, 900, 900])
+        self.assertEqual((heavy.yield_reset_s(), heavy.yield_steady_s()), (1800, 60))
+        with mock.patch.dict(os.environ, {"HEAVY_YIELD_BACKOFF_S": "10", "HEAVY_YIELD_BACKOFF_MAX_S": "25",
+                                          "HEAVY_YIELD_RESET_S": "100", "HEAVY_YIELD_STEADY_S": "5"}):
+            self.assertEqual([heavy.yield_backoff_s(k) for k in (1, 2, 3)], [10, 20, 25])
+            self.assertEqual((heavy.yield_reset_s(), heavy.yield_steady_s()), (100, 5))
+        with mock.patch.dict(os.environ, {"HEAVY_YIELD_BACKOFF_S": "0"}):
+            self.assertEqual(heavy.yield_backoff_s(3), 0)  # off
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "c.toml"
+            f.write_text("[home]\nyield_backoff_s = 30\n")
+            with mock.patch.dict(os.environ, {"HEAVY_YIELD_BACKOFF_S": f"{f}:home.yield_backoff_s"}):
+                self.assertEqual(heavy.yield_backoff_s(2), 60)
+
+    def run_job(self, run_s: list[float]):
+        """heavy.run of a low gpu job; run i lasts run_s[i] s, then yields GPU memory (the last run ends with 0).
+        Returns (start times of the runs, stderr text, log record)."""
+        starts, procs = [], []
+        clock = self.clock
+
+        class Proc:
+            pid = 1
+            rc = None
+
+            def __init__(self):
+                self.end = clock.now + run_s[len(starts) - 1]
+
+            def wait(self, timeout=None):
+                if self.rc is None and len(starts) < len(run_s):
+                    clock.now += timeout
+                    raise subprocess.TimeoutExpired("x", timeout)
+                self.rc = 0 if self.rc is None else self.rc
+                return self.rc
+
+            def poll(self):
+                return self.rc
+
+            @property
+            def returncode(self):
+                return self.rc
+
+        def popen(args, **kw):
+            starts.append(clock.now)
+            procs.append(Proc())
+            return procs[-1]
+
+        def stop_unit(unit):
+            if procs and procs[-1].rc is None and len(starts) < len(run_s):
+                procs[-1].rc = -15
+
+        def gpu_yield(*a):
+            return "GPU memory: 0.3 GiB free < 5.0 GiB needed" if clock.now >= procs[-1].end else None
+
+        with mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit", stop_unit), \
+                mock.patch.object(heavy, "gpu_yield", gpu_yield), mock.patch.object(heavy, "_unit_gone"), \
+                mock.patch.object(heavy, "_usage", return_value={}), mock.patch.object(heavy, "_ctr_usage"), \
+                mock.patch("sys.stderr") as err:
+            rc = heavy.run("gpu", ["true"], "1G", "0", None, max_wait=3600, force=False, prio="low", gpu_mem=6.0)
+        self.assertEqual(rc, 0)
+        rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
+        return starts, "".join(c.args[0] for c in err.write.call_args_list), rec
+
+    def test_rerun_waits_back_off_then_steady_gpu_memory(self):
+        with mock.patch.object(heavy, "gpu_room", return_value=None):
+            starts, out, rec = self.run_job([100, 100, 100, 0])
+        # after run i (100 s): back-off 60, 120, 240 s, then 60 s of GPU memory that fits (5 s polls)
+        gaps = [round(b - a - 100) for a, b in zip(starts, starts[1:])]
+        for gap, backoff in zip(gaps, (60, 120, 240)):
+            self.assertGreaterEqual(gap, backoff + 60)
+            self.assertLess(gap, backoff + 60 + 2 * heavy.POLL)
+        for k, n in ((1, 60), (2, 120), (3, 240)):
+            self.assertIn(f"back-off: waits {n} s after yield {k}", out)
+        self.assertIn("a rerun after a yield waits until it fits for 60 s", out)
+        self.assertEqual(rec["yielded"], 3)
+        self.assertEqual(round(rec["waits"]["backoff"]), 420)
+        self.assertEqual(len(list((self.data / "heavy" / "wait").glob("*.json"))), 0)  # no wait file left
+
+    def test_a_long_run_resets_the_back_off(self):
+        with mock.patch.dict(os.environ, {"HEAVY_YIELD_STEADY_S": "0"}), \
+                mock.patch.object(heavy, "gpu_room", return_value=None):
+            starts, out, rec = self.run_job([100, 2000, 100, 0])
+        self.assertEqual(out.count("waits 60 s after yield 1"), 2)  # run 2 lasted >= 1800 s: yield 1 again
+        self.assertIn("waits 120 s after yield 2", out)
+        self.assertNotIn("after yield 3", out)
+        self.assertEqual(rec["yielded"], 3)
+
+    def test_steady_gpu_memory_restarts_after_a_break(self):
+        fits = iter([True] * 6 + [False] + [True] * 100)  # fits 25 s, a break, then fits
+        room = lambda *a: None if next(fits) else "GPU memory: 1.0 GiB free"
+        info = {"pid": os.getpid(), "unit": "heavy-gpu-1", "who": "t", "name": "vlm", "prio": "low"}
+        t0 = self.clock.now
+        with mock.patch.object(heavy, "gpu_room", room), mock.patch("sys.stderr"):
+            slot = heavy._wait_slot("gpu", info, "1G", 3600, False, "low", 6.0, {}, steady_s=60)
+        self.assertIsNotNone(slot)
+        slot.release()
+        self.assertGreaterEqual(self.clock.now - t0, 30 + 60)  # the 60 s count starts again after the break
+        with mock.patch.object(heavy, "gpu_room", return_value=None):  # steady_s 0 (a first run): no extra wait
+            t0 = self.clock.now
+            heavy._wait_slot("gpu", info, "1G", 3600, False, "low", 6.0, {}).release()
+            self.assertEqual(self.clock.now, t0)
+
+    def test_status_shows_the_back_off(self):
+        info = {"pid": os.getpid(), "unit": "heavy-gpu-1", "who": "pf", "name": "signage vlm signs views",
+                "prio": "low", "mem": "12G", "since": self.clock.now}
+        seen = []
+        real = self.clock.sleep
+
+        def sleep(sec):
+            if not seen:
+                seen.append(heavy.status())
+            real(sec)
+
+        with mock.patch.object(heavy.time, "sleep", sleep), mock.patch("sys.stderr") as err, \
+                mock.patch.object(heavy, "recent_stops", return_value=[]):
+            heavy._backoff_wait("gpu", info, 2)
+        self.assertIn("waiting: pf (gpu, low, 12G, 0 min) signage vlm signs views: waits: back-off: waits 120 s after "
+                      "yield 2 before the rerun (#1842); 120 s left", seen[0])
+        self.assertIn("heavy: back-off: waits 120 s after yield 2", "".join(c.args[0] for c in err.write.call_args_list))
+        self.assertEqual(heavy.waiting(), [])
 
 
 if __name__ == "__main__":
