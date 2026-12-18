@@ -14,6 +14,8 @@ from harness import bot, config, limits, login_offer, resume
 from harness.instances import Instance, InstanceManager
 from harness.providers.base import StreamEvent, TurnControl
 
+_REAL_HARNESS_BRIEF = bot._harness_brief  # setUp patches bot._harness_brief
+
 
 class FakeChannel:
     def __init__(self):
@@ -384,10 +386,49 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         # its hash here (do not change an old entry).
         import hashlib
         pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71",
-                31: "8c9623a6c9757c1c"}
+                31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
                          "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
+
+    def test_brief_says_bind_servers_to_localhost(self):
+        # #1839: http.server binds all addresses by default, which opens agent pages to the LAN.
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 32)
+        brief = " ".join(bot._HARNESS_BRIEF.split())
+        self.assertIn("Bind every server to 127.0.0.1 (or the tailnet address), never 0.0.0.0", brief)
+        with mock.patch.object(bot.files, "files_dir", return_value=mock.MagicMock()), \
+                mock.patch.object(bot.store, "put"):
+            inst = mock.MagicMock(name="inst")
+            inst.name = "x"
+            inst.ensure_web_token.return_value = "t"
+            self.assertRegex(_REAL_HARNESS_BRIEF(inst), r"http\.server[^\n]*--bind[^\n]*127\.0\.0\.1")  # Linux and Windows
+
+    def test_port_detector_sees_localhost_and_warns_once_on_all_addresses(self):
+        # #1839: a server bound only to 127.0.0.1 still gets its URL; one bound to all addresses gets one warning.
+        ss = ("LISTEN 0 5 127.0.0.1:8123 0.0.0.0:*\n"
+              "LISTEN 0 5 0.0.0.0:8124 0.0.0.0:*\n"
+              "LISTEN 0 5 [::]:8125 [::]:*\n"
+              "LISTEN 0 5 100.87.240.10%tailscale0:8126 0.0.0.0:*\n"
+              "LISTEN 0 5 0.0.0.0:22 0.0.0.0:*\n")
+        listening = bot._parse_listening(ss, windows=False)
+        self.assertEqual(listening[8123], {"127.0.0.1"})
+        self.assertEqual(listening[8126], {"100.87.240.10"})
+        self.assertNotIn(22, listening)
+        netstat = ("  TCP    127.0.0.1:8130         0.0.0.0:0              LISTENING       1234\n"
+                   "  TCP    0.0.0.0:8131           0.0.0.0:0              LISTENING       1235\n")
+        self.assertEqual(set(bot._parse_listening(netstat, windows=True)), {8130, 8131})
+        with mock.patch.object(bot, "_warned_wide_ports", set()), \
+                mock.patch.object(bot.config, "AGENT_PORT_START", 8100), \
+                mock.patch.object(bot.config, "AGENT_PORT_END", 8999), \
+                mock.patch.object(bot.config, "PUBLIC_BASE_URL", "https://h"), \
+                mock.patch.object(bot, "_announced_ports", {}), mock.patch.object(bot.store, "put"):
+            self.assertEqual(bot._warn_wide_open(listening), [8124, 8125])
+            self.assertEqual(bot._warn_wide_open(listening), [])
+            inst = mock.MagicMock()
+            inst.name = "x"
+            inst.ensure_web_token.return_value = "t"
+            urls = bot._new_server_urls(inst, set(), set(listening))
+            self.assertIn("https://h/agents/x/t/8123/", urls)
 
     def test_brief_says_a_user_pause_is_not_a_pass(self):
         brief = " ".join(bot._WORKLOG_BRIEF.format(worker="w").split())

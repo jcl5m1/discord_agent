@@ -442,7 +442,18 @@ def _listening_ports() -> set[int]:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
     except Exception:
         return set()
-    ports = set()
+    listening = _parse_listening(out, windows)
+    _warn_wide_open(listening)
+    return set(listening)
+
+
+# Addresses that mean "all interfaces": a server there is open to the LAN.
+_WIDE_HOSTS = {"0.0.0.0", "::", "[::]", "*", "[::0]"}
+
+
+def _parse_listening(out: str, windows: bool) -> dict[int, set[str]]:
+    """Map each listening port (1024-65535, not the proxy) to its bound hosts, from `ss -tlnH` or `netstat -ano`."""
+    ports: dict[int, set[str]] = {}
     for line in out.splitlines():
         parts = line.split()
         if windows:
@@ -453,12 +464,29 @@ def _listening_ports() -> set[int]:
             if len(parts) < 4:
                 continue
             local_address = parts[3]
-        tail = local_address.rsplit(":", 1)[-1]
+        host, _, tail = local_address.rpartition(":")
         if tail.isdigit():
             port = int(tail)
             if 1024 <= port <= 65535 and port != config.PROXY_PORT:
-                ports.add(port)
+                ports.setdefault(port, set()).add(host.split("%", 1)[0])
     return ports
+
+
+# Agent-range ports already logged as bound to all addresses (#1839): one warning per port.
+_warned_wide_ports: set[int] = set()
+
+
+def _warn_wide_open(listening: dict[int, set[str]]) -> list[int]:
+    """Log once per port when a server in the agent range binds all addresses; return the newly warned ports."""
+    fresh = sorted(
+        p for p, hosts in listening.items()
+        if config.AGENT_PORT_START <= p <= config.AGENT_PORT_END
+        and p not in _warned_wide_ports and hosts & _WIDE_HOSTS
+    )
+    for port in fresh:
+        log.warning("port %s listens on all addresses (open to the LAN); agents should bind 127.0.0.1", port)
+    _warned_wide_ports.update(fresh)
+    return fresh
 
 
 # Ports we have already posted a link for, per instance name.
@@ -502,6 +530,8 @@ Output formats you can choose from, in order of richness:
    harness shows them as images; tables of long sentences become lists. Headings
    below ### show as bold text.
 Keep servers on ports {port_start}-{port_end} only; other ports are ignored.
+Bind every server to 127.0.0.1 (or the tailnet address), never 0.0.0.0: the
+harness proxy reaches 127.0.0.1. Give tailnet or proxy URLs, not LAN addresses.
 Annotation feedback (already wired up — nothing for you to enable): every HTML
 page you serve is automatically injected with the reviewjs annotate toolbar.
 The user can highlight text, draw, pin, and comment directly on the page;
@@ -720,7 +750,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 31
+BRIEF_VERSION = 32
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -834,10 +864,10 @@ def _harness_brief(inst: Instance) -> str:
     return _HARNESS_BRIEF.format(
         host_platform="Windows" if os.name == "nt" else "Linux",
         server_command=(
-            "Start-Process python -ArgumentList '-m','http.server','<port>' "
+            "Start-Process python -ArgumentList '-m','http.server','<port>','--bind','127.0.0.1' "
             "-WorkingDirectory <dir> -WindowStyle Hidden"
             if os.name == "nt" else
-            "cd <dir> && setsid nohup python3 -m http.server <port> >/dev/null 2>&1 &"
+            "cd <dir> && setsid nohup python3 -m http.server <port> --bind 127.0.0.1 >/dev/null 2>&1 &"
         ),
         workdir=inst.workdir,
         port_start=config.AGENT_PORT_START,
