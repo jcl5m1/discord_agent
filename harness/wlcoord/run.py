@@ -24,11 +24,11 @@ import urllib.request
 from pathlib import Path
 
 from .. import config
-from ..worklog import DISPATCHED_TEXT, event_time
+from ..worklog import COORD_LEASE, DISPATCHED_TEXT, event_time, machine_key
 from . import rules
 from .settings import SETTINGS, Settings
-from .snapshot import (Feed, Snapshot, agents_elsewhere, agents_from_idlemon, agents_from_sample, commit_refs,
-                       linked_job_changes, load_events, working_items)
+from .snapshot import (Feed, Snapshot, agents_elsewhere, agents_from_idlemon, agents_from_sample, agents_from_views,
+                       commit_refs, linked_job_changes, load_events, machines_seen, working_items)
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("COORD_DATA", ROOT / "data"))
@@ -60,7 +60,7 @@ def save_state(path: Path, st: rules.CoordState) -> None:
     tmp.replace(path)
 
 
-def live_snapshot(now: float | None = None) -> Snapshot:
+def live_snapshot(now: float | None = None, s: Settings = SETTINGS) -> Snapshot:
     now = time.time() if now is None else now
     feed = Feed(load_events(str(DATA / "worklog.db")))
     feed.upto(now + 1)
@@ -71,12 +71,26 @@ def live_snapshot(now: float | None = None) -> Snapshot:
     if now - idle.get("t", 0) > FRESH:
         idle = {}  # stale: no agents (the coordinator dispatches nothing on old facts)
     agents = agents_from_idlemon(idle, feed.wl, config.WORKLOG_TOPIC_ALIASES)
+    jobs = linked_job_changes(str(DATA / "idle" / "linkjobs.json"))
+    working = working_items(idle, now)
+    # The covered machines' agents, linked jobs and working subagents, from their bots' "agents" events (#1811).
+    # A view older than remote_fresh_min: the machine is offline (its agents get no dispatch).
+    local = machine_key(MACHINE)
+    views = {m: v for m, v in feed.wl.machine_views.items()
+             if m in s.machines and m != local and now - v["at"] < s.remote_fresh_min * 60}
+    for name, g in agents_from_views(feed.wl, views, config.WORKLOG_TOPIC_ALIASES).items():
+        agents.setdefault(name, g)
+    for v in views.values():
+        for n, t in v["jobs"].items():
+            jobs[n] = max(jobs.get(n, 0), t)
+        for n in v["working"]:
+            working[n] = now
     return Snapshot(now, feed.wl, agents,
                     feed.last_real, feed.first_real, feed.worker_real, feed.releases,
-                    jobs=linked_job_changes(str(DATA / "idle" / "linkjobs.json")),
-                    commits=commit_refs(REPOS), working=working_items(idle, now), last_worker=feed.last_worker,
-                    remote=agents_elsewhere(feed.wl, agents, MACHINE, now, SETTINGS.remote_seen_h * 3600,
-                                            config.WORKLOG_TOPIC_ALIASES))
+                    jobs=jobs, commits=commit_refs(REPOS), working=working, last_worker=feed.last_worker,
+                    remote=agents_elsewhere(feed.wl, agents, MACHINE, now, s.remote_seen_h * 3600,
+                                            config.WORKLOG_TOPIC_ALIASES),
+                    machine=local, views=views, machine_seen=machines_seen(feed.wl))
 
 
 # ------------------------------------------------------------------ what the current logic did
@@ -155,20 +169,57 @@ def to_wl(a: rules.Action, snap: Snapshot) -> list[list[str]]:
     return []
 
 
+def cover_text(s: Settings, local: str) -> str:
+    """The coordinator lease's "why": the machines it covers (worklog.COORD_COVER_RE reads it on each bot)."""
+    act = [local] + sorted(m for m, mode in s.machines.items() if mode == "act" and m != local)
+    shadow = sorted(m for m, mode in s.machines.items() if mode == "shadow" and m != local)
+    return ("worklog coordinator (#1811): act on " + ",".join(act)
+            + (f"; shadow on {','.join(shadow)}" if shadow else ""))
+
+
+def hold_lease(snap: Snapshot, s: Settings) -> tuple[bool, str]:
+    """Take or renew the coordinator lease (worklog.COORD_LEASE): one coordinator acts, and the lease tells the
+    covered machines' bots to post their agent view and (act) to stand down. (acts, why not): False when another
+    coordinator holds the lease, or the worklog refused it."""
+    me = f"coordinator@{MACHINE}"
+    why = cover_text(s, snap.machine or machine_key(MACHINE))
+    held = snap.wl.live_lease(COORD_LEASE, snap.now)
+    if held and held.owner != me:
+        return False, f"{held.owner} holds {COORD_LEASE}"
+    if held and held.why == why and held.expires - snap.now > s.lease_renew_s:
+        return True, ""
+    out = wl_call(["lease", COORD_LEASE, "--ttl", str(int(s.lease_ttl_s)), "--why", why], me)
+    return (False, out) if out.startswith("refused") else (True, "")
+
+
 # ------------------------------------------------------------------ commands
 
 def tick(mode: str, s: Settings = SETTINGS) -> dict:
     now = time.time()
-    snap = live_snapshot(now)
+    snap = live_snapshot(now, s)
     st = load_state(OUT / "state.json")
     actions, cap = rules.decide(snap, st, s)
     m = rules.metrics(snap, st, s, cap)
     events = load_events(str(DATA / "worklog.db"))
     did = current_logic(events, now - 120, now + 1)
-    rows = [{"t": round(now), "mode": mode, **a.to_dict(), "current": did.get(a.task, [])} for a in actions]
+    act = mode == "act" and os.environ.get("COORD_ACT") == "1"
+    passive = ""
+    if act:
+        try:
+            act, passive = hold_lease(snap, s)
+        except Exception as e:  # noqa: BLE001 - no lease: post nothing this tick
+            act, passive = False, f"lease: {e}"
+    m["passive"] = passive or None
+
+    def row_mode(a: rules.Action) -> str:
+        return "shadow" if a.mode == "shadow" else "passive" if passive else mode
+
+    rows = [{"t": round(now), **a.to_dict(), "mode": row_mode(a), "current": did.get(a.task, [])} for a in actions]
     posted = []
-    if mode == "act" and os.environ.get("COORD_ACT") == "1":
+    if act:
         for a in actions:
+            if a.mode == "shadow":
+                continue  # a machine in shadow mode: its bot still dispatches and releases (#1811)
             for argv in to_wl(a, snap):
                 try:
                     posted.append(wl_call(argv, f"coordinator@{MACHINE}")[:200])

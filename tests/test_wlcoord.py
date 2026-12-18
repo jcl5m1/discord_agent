@@ -406,5 +406,167 @@ class RunTests(unittest.TestCase):
         self.assertEqual(run.to_wl(rules.Action("release", 1, MAIN, why="x"), snap)[0][:3], ["release", "1", "--force"])
 
 
+SCARA = "scara@m2"
+
+
+class MachinesTests(unittest.TestCase):
+    """#1811: one coordinator (on m1) covers the agents of other machines through their bots' "agents" events."""
+
+    def history(self, view_at=0.0, jobs=None):
+        h = History().register()
+        h.ev(-100, op="register", by=SCARA, machine="m2", bot=2, channel=2, session="s", desc="claude in /x/scara")
+        h.add(-5, by=SCARA, title="Fix the arm calibration drift", topic="scara")
+        if view_at is not None:
+            h.ev(view_at, op="agents", by="harness@m2", machine="m2", agents=[{"n": SCARA, "s": "idle"}],
+                 working=[], jobs=jobs or {})
+        return h
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        (self.data / "idle").mkdir()
+
+    def live(self, h: History, minute: float, machines: dict, idle_subs: int = 0):
+        """run.live_snapshot over these events, as the coordinator on m1 reads them."""
+        db = self.data / "worklog.db"
+        db.unlink(missing_ok=True)
+        c = sqlite3.connect(db)
+        c.execute("create table events(id integer primary key, json text not null)")
+        c.executemany("insert into events values (?, ?)", [(i, json.dumps(e)) for i, e in sorted(h.events)])
+        c.commit()
+        c.close()
+        now = T0 + minute * 60
+        subs = [{"name": f"{MAIN}/sub-{i}", "parent": MAIN, "state": "working"} for i in range(idle_subs)]
+        (self.data / "idle" / "idlemon.json").write_text(json.dumps(
+            {"t": now, "agents": [{"name": MAIN, "raw": "idle", "bg_ok": True}], "subagents": subs}))
+        s = Settings(machines=machines)
+        with mock.patch.object(run, "DATA", self.data), mock.patch.object(run, "MACHINE", "m1"), \
+                mock.patch.object(run, "REPOS", []):
+            return run.live_snapshot(now, s), s
+
+    def test_settings_parse(self):
+        from harness.wlcoord.settings import _machines
+        self.assertEqual(_machines("acerhelios300=act, GX10-645d.local=shadow,arcade"),
+                         {"acerhelios300": "act", "gx10-645d": "shadow", "arcade": "shadow"})
+
+    def test_dispatch_to_an_agent_on_another_machine(self):
+        snap, s = self.live(self.history(), 1, {"m2": "act"})
+        self.assertEqual(snap.agents[SCARA].machine, "m2")
+        st = rules.CoordState()
+        acts, cap = rules.decide(snap, st, s)
+        self.assertEqual([(a.kind, a.agent, a.tasks, a.mode) for a in acts], [("dispatch", SCARA, [1], "")])
+        m = rules.metrics(snap, st, s, cap)
+        self.assertEqual(m["machines"], {"m2": {"mode": "act", "view": "view"}})
+        self.assertEqual((m["ready"], m["ready_elsewhere"]), (1, 0))
+        # The next tick does not send it again (no double dispatch); the claim of its subagent is the ack.
+        acts, _ = rules.decide(self.live(self.history(), 2, {"m2": "act"})[0], st, s)
+        self.assertEqual(acts, [])
+        h = self.history().ev(3, op="claim", by=f"{SCARA}/sub-1", task=1, text="start")
+        rules.decide(self.live(h, 4, {"m2": "act"})[0], st, s)
+        self.assertEqual((st.assigned, [n for n, _ in st.acks]), ({}, [1]))
+
+    def test_shadow_machine_is_logged_not_posted(self):
+        snap, s = self.live(self.history(), 1, {"m2": "shadow"})
+        acts, _ = rules.decide(snap, rules.CoordState(), s)
+        self.assertEqual([(a.kind, a.agent, a.mode) for a in acts], [("dispatch", SCARA, "shadow")])
+
+    def test_uncovered_machine_is_left_to_its_bot(self):
+        snap, s = self.live(self.history(), 1, {})
+        self.assertNotIn(SCARA, snap.agents)  # its view is not read
+        acts, cap = rules.decide(snap, rules.CoordState(), s)
+        self.assertEqual(acts, [])  # no dispatch, no orphan
+        self.assertEqual(rules.metrics(snap, rules.CoordState(), s, cap)["ready_elsewhere"], 1)
+
+    def test_offline_machine_gets_no_dispatch_and_no_escalation(self):
+        snap, s = self.live(self.history(), 200, {"m2": "act"})  # the last view and event: 200 min ago
+        self.assertNotIn(SCARA, snap.agents)
+        st = rules.CoordState()
+        acts, cap = rules.decide(snap, st, s)
+        self.assertEqual(acts, [])
+        m = rules.metrics(snap, st, s, cap)
+        self.assertEqual((m["machines"]["m2"]["view"], m["ready_elsewhere"], m["ready_unassigned"]), ("offline", 1, 0))
+
+    def test_online_machine_with_no_view_escalates_once(self):
+        h = self.history(view_at=None)  # its bot runs code from before #1811
+        h.ev(25, op="note", by=f"{SCARA}/sub-2", task=1, text="looked at it")
+        st = rules.CoordState()
+        acts, _ = rules.decide(self.live(h, 10, {"m2": "act"})[0], st, Settings(machines={"m2": "act"}))
+        self.assertEqual(acts, [])  # the first view comes a minute after the lease names the machine
+        acts, _ = rules.decide(*self.live_st(h, 26, {"m2": "act"}, st))
+        self.assertEqual([a.kind for a in acts], ["escalate"])
+        self.assertIn("m2 is covered", acts[0].why)
+        acts, _ = rules.decide(*self.live_st(h, 27, {"m2": "act"}, st))
+        self.assertEqual(acts, [])
+
+    def live_st(self, h, minute, machines, st):
+        snap, s = self.live(h, minute, machines)
+        return snap, st, s
+
+    def claim_history(self, last_m2_event: float, jobs=None):
+        h = self.history(view_at=None).ev(0, op="claim", by=f"{SCARA}/sub-1", task=1, text="start")
+        h.ev(last_m2_event, op="agents", by="harness@m2", machine="m2", agents=[{"n": SCARA, "s": "idle"}],
+             working=[], jobs=jobs or {})
+        return h
+
+    def kinds(self, snap, s):
+        return [(a.kind, a.mode) for a in rules.claims(snap, rules.CoordState(), s)]
+
+    def test_claim_clock_per_machine(self):
+        # p2: release after 90 min with no progress.
+        h = self.claim_history(95)
+        self.assertEqual(self.kinds(*self.live(h, 100, {})), [])  # not covered, online: its bot's 30-min clock
+        self.assertEqual(self.kinds(*self.live(h, 100, {"m2": "act"})), [("release", "")])
+        snap, s = self.live(h, 100, {"m2": "shadow"})
+        acts = rules.claims(snap, rules.CoordState(), s)
+        rules.tag_shadow(acts, snap, s)
+        self.assertEqual([(a.kind, a.mode) for a in acts], [("release", "shadow")])
+        # Offline (no event from m2 for 2 h): its bot runs no clock, so the coordinator releases its dead claims.
+        self.assertEqual(self.kinds(*self.live(self.claim_history(10), 300, {})), [("release", "")])
+        # A linked job on m2 that changed (from its view) is progress.
+        h = self.claim_history(95, jobs={"1": int(T0 + 94 * 60)})
+        self.assertEqual(self.kinds(*self.live(h, 100, {"m2": "act"})), [])
+
+    def test_subagent_cap_is_per_machine(self):
+        h = self.history()
+        h.add(-5, title="Fix the viewer zoom wheel")
+        snap, s = self.live(h, 1, {"m2": "act"}, idle_subs=2)
+        s.subagent_cap = 2  # m1 is full, m2 is not
+        acts, _ = rules.decide(snap, rules.CoordState(), s)
+        self.assertEqual([(a.kind, a.agent, a.tasks) for a in acts], [("dispatch", SCARA, [1])])
+
+    def test_act_tick_takes_the_lease_and_posts(self):
+        h = self.history()
+        posts = []
+
+        def wl_call(argv, worker):
+            posts.append((worker, argv[:2]))
+            return "ok"
+
+        def tick(machines, events=None):
+            posts.clear()
+            snap, s = self.live(events or h, 1, machines)
+            with mock.patch.object(run, "DATA", self.data), mock.patch.object(run, "OUT", self.data / "wlcoord"), \
+                    mock.patch.object(run, "MACHINE", "m1"), mock.patch.object(run, "REPOS", []), \
+                    mock.patch.object(run.time, "time", lambda: T0 + 60), mock.patch.object(run, "wl_call", wl_call), \
+                    mock.patch.dict(os.environ, {"COORD_ACT": "1"}):
+                (self.data / "wlcoord" / "state.json").unlink(missing_ok=True)
+                return run.tick("act", s)
+
+        res = tick({"m2": "act"})
+        self.assertEqual(posts, [("coordinator@m1", ["lease", "wlcoord"]), ("coordinator@m1", ["send", SCARA])])
+        self.assertEqual(run.cover_text(Settings(machines={"m2": "act", "m3": "shadow"}), "m1"),
+                         "worklog coordinator (#1811): act on m1,m2; shadow on m3")
+        res = tick({"m2": "shadow"})
+        self.assertEqual(posts, [("coordinator@m1", ["lease", "wlcoord"])])  # the dispatch is only logged
+        self.assertEqual([r["mode"] for r in res["actions"]], ["shadow"])
+        # Another coordinator holds the lease: this one posts nothing.
+        other = self.history().ev(0.5, op="lease", by="coordinator@m9", res="wlcoord", ttl=1800, why="act on m9")
+        res = tick({"m2": "act"}, other)
+        self.assertEqual(posts, [])
+        self.assertEqual([r["mode"] for r in res["actions"]], ["passive"])
+        self.assertIn("coordinator@m9", res["metrics"]["passive"])
+
+
 if __name__ == "__main__":
     unittest.main()

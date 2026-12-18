@@ -67,6 +67,10 @@ ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
    person are never touched. WORKLOG_BLOCK_DRY (the default for the first runs): only log what it would do.
 Each prompt respects the worklog's WAKE_LIMIT (it waits for the next minute when the limit is used).
 
+COORDINATOR (#1811): while the worklog coordinator's lease covers this machine (worklog.COORD_LEASE), each tick also
+posts this machine's agent view (agent_view, worklog_service.publish_agents) for the coordinator on the other machine.
+On a machine it covers in act mode, actions 1, 2 and 5 stand down (the coordinator owns them); 3 and 4 run.
+
 REVIEW: each final action (a release, an escalation, a dropped update) is an event of a cause pattern
 (for example "claim-idle:subagent" or "unclaimed:retries"). Each pattern has ONE review work item
 (title tag "[idlemon:<pattern>]", topic IDLEMON_REVIEW_TOPIC) that asks for the root cause and a
@@ -331,6 +335,43 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
     }
 
 
+PUBLISH_STATES = ("stopped", "limit", "login", "dormant")  # the agent states the coordinator needs as they are
+VIEW_MAX = 1500  # characters of the "agents" event's view (one Discord message holds 1700 of event JSON)
+
+
+def agent_view(snap: dict, jobs: dict[str, dict] | None, now: float, hold: bool = False) -> dict:
+    """This machine's agents for the worklog coordinator on another machine (#1811; the "agents" event): per agent
+    its state (busy, background and idle are all "idle": the coordinator dispatches to each of them), whether its
+    CLI runs background subagents, and its working subagents (the part after "/"); the items that a working subagent
+    has; the last progress of each claim's linked jobs (linkjobs.claim_progress); and "hold" while a harness update is
+    pending here (no new work then)."""
+    agents = []
+    for a in snap.get("agents", []):
+        raw = a.get("raw") or "idle"
+        busy = sorted(x["name"].split("/", 1)[1] for x in snap.get("subagents", [])
+                      if x.get("parent") == a["name"] and x.get("state") == "working" and "/" in x["name"])
+        row = {"n": a["name"], "s": raw if raw in PUBLISH_STATES else "idle"}
+        if not a.get("bg_ok", True):
+            row["bg"] = 0
+        if busy:
+            row["b"] = busy
+        agents.append(row)
+    working = sorted({x["item"] for x in snap.get("subagents", [])
+                      if x.get("state") == "working" and isinstance(x.get("item"), int)})
+    view = {"agents": agents, "working": working,
+            "jobs": {str(n): int(t) for n, t in sorted(linkjobs.claim_progress(jobs or {}, now).items())}}
+    if hold:
+        view["hold"] = 1
+    # One Discord message: long subagent lists become placeholders of the same count, then old jobs go.
+    if len(json.dumps(view, separators=(",", ":"))) > VIEW_MAX:
+        for row in agents:
+            if "b" in row:
+                row["b"] = [str(i) for i in range(len(row["b"]))]
+    while len(json.dumps(view, separators=(",", ":"))) > VIEW_MAX and view["jobs"]:
+        view["jobs"].pop(min(view["jobs"], key=lambda k: view["jobs"][k]))
+    return view
+
+
 def totals_text(snap: dict) -> str:
     t = snap["totals"]
 
@@ -505,22 +546,32 @@ class Monitor:
         tmp = self.dir / (SNAPSHOT + ".tmp")
         tmp.write_text(json.dumps(snap))
         tmp.replace(self.dir / SNAPSHOT)
+        publish = getattr(service, "publish_agents", None)
+        if publish is not None:  # the worklog coordinator on another machine reads it (#1811)
+            try:
+                await publish(agent_view(snap, self.poller.jobs, now, hold=update_rec is not None), now)
+            except Exception:
+                log.exception("idle monitor: agent view not published")
         if not config.IDLEMON:
             self.poller.save(now)
             return []
+        # The worklog coordinator covers this machine (#1811): it owns claim progress, dispatch and stale blocks.
+        coordinated = bool(getattr(service, "coordinated", lambda now=None: False)(now))
         self.events = []
         alerts: list[str] = []
         escalations: list[str] = []
         await self._linked(service, job_events, now, alerts)
         self.poller.save(now)
-        await self._claims(service, snap, now, alerts)
+        if not coordinated:
+            await self._claims(service, snap, now, alerts)
         holding = update_rec is not None
         if holding:
             self.held = now
-        elif now - self.held >= HOLD_GRACE_S:  # after a hold, the dispatcher goes first
+        elif now - self.held >= HOLD_GRACE_S and not coordinated:  # after a hold, the dispatcher goes first
             await self._unclaimed(service, snap, now, alerts, escalations)
         await self._update(update_rec, now, alerts, cancel_update)
-        await self._blocked(service, now, alerts)
+        if not coordinated:
+            await self._blocked(service, now, alerts)
         if escalations and service.report is not None:
             await service.report("[Idle monitor: work items that stay unclaimed]\n"
                                  + "\n".join(f"- {x}" for x in escalations) + "\n"

@@ -16,8 +16,8 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 
-from ..worklog import (DISPATCHED_TEXT, HEARTBEAT_TEXT, WAIT_RE, Worklog, event_time, is_activity, same_agent,
-                       topic_keys, topic_matches)
+from ..worklog import (DISPATCHED_TEXT, HEARTBEAT_TEXT, WAIT_RE, Worklog, event_time, is_activity, machine_key,
+                       same_agent, topic_keys, topic_matches)
 
 COORD_PREFIX = "coordinator@"
 
@@ -33,7 +33,7 @@ class AgentView:
     machine: str = ""
 
     def eligible(self, wake_dormant: bool, prefixes: tuple[str, ...] = ()) -> bool:
-        if self.state in ("stopped", "limit", "login"):
+        if self.state in ("stopped", "limit", "login", "hold"):  # hold: a harness update is pending on its machine
             return False
         return self.state != "dormant" or wake_dormant or self.name.startswith(prefixes)
 
@@ -54,6 +54,10 @@ class Snapshot:
     #                                                                         work on it (no pass, no source script)
     remote: dict[str, AgentView] = field(default_factory=dict)  # agents on other machines (worklog registry): their
     #                                       items are not orphans here (12-10 act mode: #1175 of simlauncher@arcade)
+
+    machine: str = ""  # this coordinator's machine (worklog.machine_key); "" in the replay and old tests: one machine
+    views: dict[str, dict] = field(default_factory=dict)  # covered machine -> its fresh agent view (#1811)
+    machine_seen: dict[str, float] = field(default_factory=dict)  # machine -> the last event of any of its workers
 
     def agent_of(self, worker: str) -> str:
         return worker.split("/")[0]
@@ -180,10 +184,36 @@ def agents_elsewhere(wl: Worklog, local: dict[str, AgentView], machine: str, now
     orphan."""
     out: dict[str, AgentView] = {}
     for name, w in wl.workers.items():
-        if ("/" in name or "@" not in name or name in local or not w.machine or w.machine == machine
+        if ("/" in name or "@" not in name or name in local or not w.machine
+                or machine_key(w.machine) == machine_key(machine)
                 or name.startswith(("harness@", COORD_PREFIX, "human:")) or now - w.seen > seen_s):
             continue
         out[name] = AgentView(name, "remote", topic_keys(w, aliases), machine=w.machine)
+    return out
+
+
+def agents_from_views(wl: Worklog, views: dict[str, dict], aliases: dict | None = None) -> dict[str, AgentView]:
+    """The agents of other machines from their bots' "agents" events (#1811; idlemon.agent_view)."""
+    out: dict[str, AgentView] = {}
+    for m, view in views.items():
+        for a in view.get("agents", []):
+            name = str(a.get("n", ""))
+            if "@" not in name or "/" in name:
+                continue
+            w = wl.workers.get(name)
+            state = "hold" if view.get("hold") else str(a.get("s") or "idle")
+            out[name] = AgentView(name, state, topic_keys(w, aliases) if w else set(), bool(a.get("bg", 1)),
+                                  busy_subs={f"{name}/{b}" for b in a.get("b", [])}, machine=m)
+    return out
+
+
+def machines_seen(wl: Worklog) -> dict[str, float]:
+    """machine -> the time of the last event of any of its workers (agents, subagents, its bot)."""
+    out: dict[str, float] = {}
+    for name, w in wl.workers.items():
+        m = wl.machine_of(name)
+        if m and w.seen > out.get(m, 0):
+            out[m] = w.seen
     return out
 
 
@@ -248,6 +278,7 @@ def heartbeat_or_wait(text: str) -> bool:
     return text == HEARTBEAT_TEXT or bool(WAIT_RE.search(text))
 
 
-__all__ = ["AgentView", "Snapshot", "Feed", "load_events", "agents_from_idlemon", "agents_elsewhere", "agents_from_sample", "matches",
+__all__ = ["AgentView", "Snapshot", "Feed", "load_events", "agents_from_idlemon", "agents_elsewhere", "agents_from_sample",
+           "agents_from_views", "machines_seen", "machine_key", "matches",
            "linked_job_changes", "working_items", "commit_refs", "real_activity", "same_agent", "DISPATCHED_TEXT",
            "time"]

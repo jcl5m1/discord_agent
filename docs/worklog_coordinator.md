@@ -22,6 +22,9 @@ All decided by the user on 2026-12-09: D1-D9 as recommended; D6 with the user's 
 
 ## Summary
 
+- Status 2026-12-17 (step 6, #1811): the code for the other machines is on main. One coordinator on 28palomas covers
+  the machines in `COORD_MACHINES`, first in shadow mode, then in act mode. The rollout waits for the harness update.
+  See [section 10](#10-step-6-the-other-machines-1811).
 - Status 2026-12-17: one week of act mode with no regression. Step 4 (dashboard card) and the agent brief of step 5
   are done. The code removal of step 5 waits for step 6: the other machines still use the old code. See
   [section 9](#9-one-week-check-of-12-17-and-step-5).
@@ -258,7 +261,8 @@ work, and stall hours, plus a table of the agents' capacity (migration step 4).
 ### 2.11 Limits of this design
 
 - The coordinator sees agents only on the machine whose idle monitor it reads (28palomas). Other machines' agents
-  stay with today's logic until their idle monitors publish the same file (a later step).
+  stay with today's logic until their idle monitors publish the same file (a later step). Step 6 (#1811, section 10):
+  the bots of the covered machines post their agent view as an "agents" worklog event.
 - It cannot start a subagent itself. It asks the agent's main session, and checks the ack. An agent that does not
   answer is the retry and escalation path, not a silent stall.
 - The replay has no linked-job, commit or task-file data for the past, so its release count is an upper bound.
@@ -360,7 +364,8 @@ Replay over the audit window (a tick each 5 min, agents from the idle samples; n
    progress; `wl link` long jobs; a block is for the user only). Brief: done 12-17 (BRIEF_VERSION 31). Removal: waits
    for step 6 (section 9).
 6. **Other machines**: each machine's idle monitor publishes its agent file; the coordinator reads them all, and one
-   lease (`wlcoord`) keeps one coordinator active.
+   lease (`wlcoord`) keeps one coordinator active. Code done 12-17 (#1811, section 10). Rollout: shadow, then act per
+   machine (10.4).
 
 ## 5. Cleanup done on 12-09 (no restart)
 
@@ -570,4 +575,89 @@ Options:
 2. Remove the code now: the agents of acerhelios300, arcade-rtx5070 and gx10-645d get no dispatch and no claim
    release; their items wait for a person.
 3. Remove only what is off everywhere. Nothing in the list is off everywhere today.
+
+## 10. Step 6: the other machines (#1811)
+
+Work item #1811. Author: harness-2@28palomas-rtx3090/sub-16. Date: 2026-12-17 (PST).
+
+### 10.1 Decision: one central coordinator
+
+One coordinator on 28palomas covers all machines, as step 6 says. Not one coordinator per machine. Reasons:
+
+- The worklog is shared. A dispatch is a `wl send`, and a release is a worklog event. The bot of the agent's machine
+  delivers the message. So the coordinator can reach every agent from one machine.
+- One coordinator has one memory (`state.json`): no double dispatch between two coordinators, one ack clock, one
+  machine-wide view for dedupe and escalation.
+- The coordinator already applied its claim clock to all claims since 12-10. It only lacked the other machines'
+  agents (state, busy subagents) and their progress facts (linked jobs, working subagents).
+
+### 10.2 How it works
+
+- **Lease.** In act mode the coordinator holds the worklog lease `wlcoord` (TTL 30 min, renewed when 20 min are
+  left: about 6 events per hour). Its text names the covered machines: `act on 28palomas-rtx3090,acerhelios300;
+  shadow on gx10-645d`. A second coordinator that finds the lease of another one posts nothing (`passive` rows).
+- **Agent view.** The bot of each machine that the lease names (not the coordinator's own machine) posts an
+  `agents` event from its idle monitor: per agent the state (stopped, limit, login, dormant, else idle), no background
+  subagents, the working subagents; the items of working subagents; the last progress of each linked job; `hold`
+  while a harness update waits. At most one event per 3 min, and one each 10 min with no change
+  (`WORKLOG_AGENTS_MIN_S`, `WORKLOG_AGENTS_EVERY_S`). A bot with older code refuses the event (unknown op).
+- **Coordinator input.** `run.live_snapshot` adds the agents of each covered machine with a view newer than 20 min
+  (`COORD_REMOTE_FRESH_MIN`), and merges their linked jobs and working items into the progress facts. The subagent cap
+  (20) is now per machine.
+- **Stand-down.** On a machine that the live lease covers in act mode, `WorklogService.coordinated()` is true. Then
+  `_dispatch_work`, `_offer_work`, `_check_claims` (heartbeat, reminder, 30-min release), `_check_stalls` and idle
+  monitor actions 1, 2 and 5 do not run. This needs no `.env` change on that machine. When the lease ends (the
+  coordinator stopped for 30 min), the old code runs again by itself.
+- **Shadow per machine.** For a machine in shadow mode, the coordinator writes its actions for that machine's agents
+  to `shadow.jsonl` with `"mode":"shadow"` and posts nothing for them. The machine's own bot still dispatches and
+  releases.
+
+### 10.3 Claim clock per machine (matches the agent brief)
+
+| Owner's machine | Who releases a claim with no progress | When |
+|---|---|---|
+| 28palomas, or a machine in act mode | the coordinator | p1 40 min, p2 90, p3 180 (prompt at 20/45/90) |
+| A machine in shadow mode | its own bot (the coordinator logs what it would do) | 30 min with no check-in |
+| A machine that is not covered, online | its own bot (the coordinator does nothing) | 30 min with no check-in |
+| Any machine with no worklog event for 2 h (offline) | the coordinator (the machine's bot runs no clock) | p1 40 / p2 90 / p3 180 |
+
+This matches the brief of BRIEF_VERSION 31 ("p1 after 40 min, p2 after 90, p3 after 180; on a machine with no worklog
+coordinator, after 30 min with no check-in"). The brief did not change. Before #1811 the coordinator also released
+the claims of acerhelios300 and arcade-rtx5070 while their bots ran the 30-min clock (two clocks on one claim).
+
+Offline machines: a covered machine with no fresh view gets no dispatch. Its items count as `ready_elsewhere`, not as
+orphans, and do not escalate. A covered machine that is online (its workers post events) but posts no view for 15 min
+(old code) escalates to main once per 6 h. `metrics.jsonl` has `machines` (mode and view, no view or offline) and
+`passive`.
+
+### 10.4 Rollout
+
+All steps run on 28palomas, except the harness update (all machines). No `.env` change on the other machines.
+
+1. Harness update (`wl update`) on 28palomas, acerhelios300 and gx10-645d. arcade-rtx5070 is offline since 12-13; it
+   gets the update when it is back.
+2. Shadow: add a drop-in to `wlcoord.service` and reload:
+   `printf '[Service]\nEnvironment=COORD_MACHINES=acerhelios300=shadow,gx10-645d=shadow\n' >
+   ~/.config/systemd/user/wlcoord.service.d/machines.conf; systemctl --user daemon-reload`.
+   The next tick renews the lease with the new text. Check after a few minutes: `metrics.jsonl` `machines` shows
+   `view` for both; `grep '"mode":"shadow"' data/wlcoord/shadow.jsonl`.
+3. After 24 h of shadow: compare the shadow rows with what the bots did (`python -m harness.wlcoord compare --hours
+   24`). Then set `=act` per machine in `machines.conf` and reload. The bots of those machines log "the worklog
+   coordinator covers this machine" and stand down.
+4. arcade-rtx5070: after its update, add `arcade-rtx5070=shadow`, then `=act`.
+5. When all machines are in act mode for one week: #1321 removes the old code.
+
+Roll back: remove `machines.conf` and reload. The next lease renewal names only 28palomas; the other bots run their
+old code again. A stopped coordinator also gives the machines back after 30 min (the lease TTL).
+
+### 10.5 Tests
+
+`tests/test_wlcoord.py` MachinesTests (9): dispatch to an agent on another machine and no second dispatch; a shadow
+machine is logged only; an uncovered machine is left to its bot; an offline machine gets no dispatch and no
+escalation; an online machine with no view escalates once; the claim clock per machine (with a linked job on the
+other machine as progress); the subagent cap per machine; the act tick takes the lease, posts, and stays passive when
+another coordinator holds the lease. `tests/test_worklog_service.py`: the lease covers another machine (the view is
+posted and rate-limited; dispatch, offers and the claim clock stand down and come back when the lease ends); an
+`agents` event only from the bot of its machine. `tests/test_idlemon.py` CoordinatedTests (3): stand-down of actions
+1 and 2 and the view; the old logic without a coordinator; the view's content and size.
 

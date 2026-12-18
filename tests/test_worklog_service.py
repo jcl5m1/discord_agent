@@ -175,6 +175,45 @@ class TwoBotTests(TwoBotBase):
         await asyncio.sleep(0.5)
         self.assertEqual(self.a.state.tasks[1].status, "claimed")
 
+    async def test_coordinator_lease_covers_another_machine(self):
+        """#1811: the coordinator on m1 covers m2 (act). Bot b posts its agent view for it, and its own dispatch,
+        offers and claim clock stand down (no double dispatch). When the lease ends, they run again."""
+        why = "worklog coordinator (#1811): act on m1,m2"
+        ok, _ = await self.a.run(["lease", "wlcoord", "--ttl", "1800", "--why", why], "coordinator@m1")
+        self.assertTrue(ok)
+        await asyncio.sleep(0.5)
+        now = time.time()
+        self.assertEqual(self.b.state.coord_cover(now), {"m1": "act", "m2": "act"})
+        self.assertTrue(self.b.coordinated(now))
+        view = {"agents": [{"n": "bob@m2", "s": "idle", "b": ["sub-1"]}], "working": [], "jobs": {"7": int(now)}}
+        self.assertTrue(await self.b.publish_agents(view, now))
+        self.assertFalse(await self.b.publish_agents(view, now + 60))  # at most once per WORKLOG_AGENTS_MIN_S
+        self.assertFalse(await self.b.publish_agents(view, now + 300))  # no change: again after WORKLOG_AGENTS_EVERY_S
+        self.assertFalse(await self.a.publish_agents(view, now))  # the coordinator's own machine reads its own file
+        await asyncio.sleep(0.5)
+        got = self.a.state.machine_views["m2"]
+        self.assertEqual((got["agents"][0]["n"], got["jobs"]), ("bob@m2", {7: float(int(now))}))
+        calls = []
+
+        async def called(name):
+            calls.append(name)
+
+        for name in ("_check_claims", "_dispatch_work", "_offer_work"):
+            setattr(self.b, name, lambda name=name: called(name))
+        await self.b._duty_once()
+        self.assertEqual(calls, [])
+        later = time.time() + 1900  # the lease ended: the coordinator stopped
+        with mock.patch.object(svc.time, "time", lambda: later):
+            self.assertFalse(self.b.coordinated())
+            await self.b._duty_once()
+            self.assertFalse(await self.b.publish_agents(view, later))
+        self.assertEqual(calls, ["_check_claims", "_dispatch_work", "_offer_work"])
+
+    async def test_agents_event_only_from_the_bot_of_its_machine(self):
+        ok, text = await self.b.post({"op": "agents", "by": "bob@m2", "machine": "m2", "agents": []}, settle=0.3)
+        self.assertFalse(ok)
+        self.assertIn("harness@<machine>", text)
+
     async def test_coordinator_messages_pass_wake_limit(self):
         """#1115: WAKE_LIMIT left 427 messages unread on 12-08; the coordinator's dispatches always go out."""
         with mock.patch.object(svc, "WAKE_LIMIT", 1):

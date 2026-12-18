@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
-from ..worklog import HEARTBEAT_TEXT, WAIT_RE, same_agent
+from ..worklog import HEARTBEAT_TEXT, WAIT_RE, machine_key, same_agent
 from .settings import Settings
 from .snapshot import AgentView, Snapshot, matches, project_of
 
@@ -26,6 +26,7 @@ class Action:
     agent: str = ""
     why: str = ""
     tasks: list[int] = field(default_factory=list)  # dispatch: all items of one message
+    mode: str = ""  # "shadow": for an agent of a machine in shadow mode (#1811): logged, not posted
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v not in ("", [], None) or k == "task"}
@@ -59,6 +60,63 @@ class CoordState:
         for d in (self.nudged, self.escalated, self.flagged):
             for k in [k for k, t in d.items() if now - t > 3 * DAY]:
                 del d[k]
+
+
+# ------------------------------------------------------------------ machines (#1811)
+
+def machine_mode(snap: Snapshot, s: Settings, machine: str) -> str:
+    """How this coordinator covers a machine: "local" (its own machine, or one machine only: the replay and the old
+    tests), "act" or "shadow" (Settings.machines), or "" (not covered: its own bot runs the old logic)."""
+    if not snap.machine or not machine or machine == snap.machine:
+        return "local"
+    return s.machines.get(machine, "")
+
+
+def offline(snap: Snapshot, s: Settings, machine: str) -> bool:
+    """No worklog event from any worker of the machine (agents, subagents, its bot) for offline_min."""
+    return snap.now - snap.machine_seen.get(machine, 0) > s.offline_min * 60
+
+
+def claim_mode(owner: str, snap: Snapshot, s: Settings) -> str:
+    """Who decides on a claim: "act" (this coordinator), "shadow" (log only: the bot of its machine still runs its
+    claim clock) or "skip" (not covered: the bot of its machine runs its 30-min clock, as the agent brief says). The
+    dead claims of an offline machine are released here in all cases: its bot runs no clock."""
+    m = snap.wl.machine_of(owner)
+    mode = machine_mode(snap, s, m)
+    if mode in ("local", "act") or offline(snap, s, m):
+        return "act"
+    return mode or "skip"
+
+
+def tag_shadow(actions: list, snap: Snapshot, s: Settings) -> None:
+    """Mark the actions for the agents of a machine in shadow mode: logged, not posted."""
+    for a in actions:
+        if not a.agent or a.kind == "escalate":
+            continue
+        if a.kind in ("nudge", "park", "release"):
+            shadow = claim_mode(a.agent, snap, s) == "shadow"
+        else:
+            shadow = machine_mode(snap, s, snap.wl.machine_of(a.agent)) == "shadow"
+        if shadow:
+            a.mode = "shadow"
+
+
+def check_views(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
+    """A covered machine that is online (its workers post events) but posts no agent view: its bot runs code from
+    before #1811, or the view fails. Escalate once per repeat_min, after 15 min of coverage (the first view comes a
+    minute after the lease names the machine). An offline machine is not escalated: it gets no dispatch."""
+    out: list[Action] = []
+    for m, mode in sorted(s.machines.items()):
+        if m == snap.machine:
+            continue
+        st.flagged.setdefault(f"cover|{m}", snap.now)
+        if m in snap.views or offline(snap, s, m) or snap.now - st.flagged[f"cover|{m}"] < 15 * 60:
+            continue
+        out += escalate(st, snap.now, s, None, f"view|{m}",
+                        f"{m} is covered by the worklog coordinator ({mode}) but posted no agent view for "
+                        f"{s.remote_fresh_min:.0f} min while its workers post events: update its harness "
+                        "(`wl update`), or take it out of COORD_MACHINES")
+    return out
 
 
 # ------------------------------------------------------------------ progress
@@ -246,6 +304,8 @@ def claims(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
     for t in sorted(snap.wl.tasks.values(), key=lambda t: (t.prio, t.num)):
         if t.status != "claimed" or not t.owner:
             continue
+        if claim_mode(t.owner, snap, s) == "skip":
+            continue  # the bot of the owner's machine runs its claim clock (#1811)
         p = min(max(t.prio, 1), 3)
         at, src = progress_at(t, snap)
         age = now - at
@@ -387,8 +447,15 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
     first). `released`: items this tick releases (ready now; the worklog event comes later)."""
     now = snap.now
     cap = capacity(snap, st, s)
-    used = sum(c["busy"] + c["in_flight"] for c in cap.values())
-    free_machine = max(0, s.subagent_cap - used)
+
+    def mkey(g: AgentView) -> str:
+        return machine_key(g.machine) if snap.machine else ""
+
+    # The subagent cap is per machine (user 12-07: 20 on a machine): each machine's agents share their own.
+    free_machine: dict[str, int] = {}
+    for g in snap.agents.values():
+        free_machine.setdefault(mkey(g), s.subagent_cap)
+        free_machine[mkey(g)] -= cap[g.name]["busy"] + cap[g.name]["in_flight"]
     claimed_files: set[str] = set()
     for t in snap.wl.tasks.values():
         if t.status == "claimed" and t.files:
@@ -434,9 +501,10 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
                 if esc:  # the orphan line only with its escalation (12-09 shadow: 2 944 of 3 328 lines)
                     out += [Action("orphan", t.num, why=reason)] + esc
             continue
-        free = [g for g in cands if cap[g.name]["busy"] + cap[g.name]["in_flight"] < s.agent_cap]
-        if not free or free_machine <= 0:
-            continue  # back-pressure: the machine is at its subagent cap
+        free = [g for g in cands if cap[g.name]["busy"] + cap[g.name]["in_flight"] < s.agent_cap
+                and free_machine.get(mkey(g), 0) > 0]
+        if not free:
+            continue  # back-pressure: the agent or its machine is at its subagent cap
         # The agent that worked on it before; else the least loaded agent; on a tie an active agent before a
         # dormant one (D6: dormant placeframe* agents take work too).
         g = prev if prev in free else min(free, key=lambda g: (cap[g.name]["busy"] + cap[g.name]["in_flight"],
@@ -444,7 +512,7 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
         cap[g.name]["in_flight"] += 1
         for c in cands:
             want[c.name] -= 1  # given out: no more demand from this item
-        free_machine -= 1
+        free_machine[mkey(g)] -= 1
         claimed_files |= files
         st.assigned[t.num] = {"agent": g.name, "at": now, "attempts": 1, "tried": [g.name], "first": now}
         batches.setdefault(g.name, []).append(t.num)
@@ -486,9 +554,12 @@ def decide(snap: Snapshot, st: CoordState, s: Settings, followups: bool = True) 
     actions += dedupe(snap, st, s)
     actions += deps_and_blocks(snap, st)
     actions += claims(snap, st, s)
+    actions += check_views(snap, st, s)
     released = {a.task for a in actions if a.kind == "release"}
     more, cap = assign(snap, st, s, eligible, released)
-    return actions + more, cap
+    actions += more
+    tag_shadow(actions, snap, s)
+    return actions, cap
 
 
 def metrics(snap: Snapshot, st: CoordState, s: Settings, cap: dict) -> dict:
@@ -518,4 +589,8 @@ def metrics(snap: Snapshot, st: CoordState, s: Settings, cap: dict) -> dict:
         "ttfa_median_min_24h": round(recent[len(recent) // 2] / 60, 1) if recent else None,
         "ack_median_min": (round(sorted(x for _, x in st.acks[-50:])[len(st.acks[-50:]) // 2] / 60, 1)
                            if st.acks else None),
+        # Covered machines (#1811): mode, and "view" (agents dispatched to), "no view" (online, no view) or "offline".
+        "machines": {m: {"mode": mode, "view": "view" if m in snap.views else
+                         "offline" if offline(snap, s, m) else "no view"}
+                     for m, mode in sorted(s.machines.items()) if snap.machine and m != snap.machine},
     }

@@ -44,8 +44,8 @@ from aiohttp import web
 from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
 from .access_log import RedactingAccessLogger
 from .worklog import (CANON, CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
-                      Worklog, decode, encode, fmt_time, harness_release, is_activity, no_progress, prio_name,
-                      run_command, split_event, topic_keys, topic_matches)
+                      Worklog, decode, encode, fmt_time, harness_release, is_activity, machine_key, no_progress,
+                      prio_name, run_command, split_event, topic_keys, topic_matches)
 
 log = logging.getLogger("discord_agent.worklog")
 
@@ -682,16 +682,56 @@ class WorklogService:
             except Exception:
                 log.exception("worklog duty check failed")
 
+    def cover_mode(self, now: float | None = None) -> str:
+        """"act", "shadow" or "": how the live worklog coordinator covers this machine (#1811; worklog.COORD_LEASE)."""
+        return self.state.coord_cover(time.time() if now is None else now).get(machine_key(self.machine), "")
+
+    def coordinated(self, now: float | None = None) -> bool:
+        """The worklog coordinator (harness/wlcoord) acts for this machine's agents now: this bot's dispatch, offers,
+        claim clock, stall check and idle-monitor actions 1, 2 and 5 stand down (no double dispatch, one claim clock).
+        They run again when the coordinator's lease ends."""
+        return self.cover_mode(now) == "act"
+
     async def _duty_once(self) -> None:
-        await self._check_claims()
+        coordinated = self.coordinated()
+        if coordinated != getattr(self, "_was_coordinated", False):
+            self._was_coordinated = coordinated
+            log.warning("worklog: %s", "the worklog coordinator covers this machine: own dispatch, offers and claim "
+                                       "clock stand down" if coordinated else
+                        "no worklog coordinator covers this machine: own dispatch, offers and claim clock run")
+        if not coordinated:
+            await self._check_claims()
         self.sync_lease_flags()
         await self._tell_lease_waiters()
+        if coordinated:
+            return  # the coordinator dispatches to this machine's agents (#1811)
         if self.hold_work is not None and self.hold_work():
             return  # a harness update is pending: start no new work
         if config.WORKLOG_DISPATCH:
             await self._dispatch_work()
         if config.WORKLOG_OFFERS:
             await self._offer_work()
+
+    async def publish_agents(self, view: dict, now: float | None = None) -> bool:
+        """Post this machine's agent view (an "agents" event) for the worklog coordinator, when the coordinator
+        covers this machine and runs on another one (#1811). At most one post per WORKLOG_AGENTS_MIN_S; a view that
+        did not change goes again after WORKLOG_AGENTS_EVERY_S (the coordinator treats an older view as offline).
+        Returns True when it posted."""
+        now = time.time() if now is None else now
+        if not self.cover_mode(now) or self.state.coord_machine(now) in ("", machine_key(self.machine)):
+            return False
+        digest = json.dumps({k: v for k, v in view.items() if k != "jobs"}, sort_keys=True)
+        last_at, last_digest = getattr(self, "_agents_posted", (0.0, ""))
+        if now - last_at < config.WORKLOG_AGENTS_MIN_S:
+            return False
+        if digest == last_digest and now - last_at < config.WORKLOG_AGENTS_EVERY_S:
+            return False
+        self._agents_posted = (now, digest)
+        ok, text = await self.post({"op": "agents", "by": f"harness@{self.machine}", "machine": self.machine,
+                                    **view}, settle=0)
+        if not ok:
+            log.warning("worklog: agent view not posted: %s", text)
+        return ok
 
     async def _tell_lease_waiters(self, now: float | None = None) -> None:
         """A yield request whose holder did not release the lease: tell the requester (an agent of this bot) once,

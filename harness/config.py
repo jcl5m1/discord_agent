@@ -212,6 +212,11 @@ WORKLOG_DISPATCH_MAX: int = int(os.environ.get("WORKLOG_DISPATCH_MAX", "0"))
 # 0: off, when the worklog coordinator (harness/wlcoord, #1115, act mode) owns claim progress and release.
 WORKLOG_CLAIM_CLOCK: bool = os.environ.get("WORKLOG_CLAIM_CLOCK", "1").lower() not in ("0", "false", "no", "off")
 WORKLOG_STALL_HOURS: float = float(os.environ.get("WORKLOG_STALL_HOURS", "3"))
+# The agent view for the worklog coordinator on another machine (#1811, worklog_service.publish_agents): posted
+# only while the coordinator's lease covers this machine; at most once per WORKLOG_AGENTS_MIN_S, and at least once
+# per WORKLOG_AGENTS_EVERY_S (the coordinator treats a view older than COORD_REMOTE_FRESH_MIN as offline).
+WORKLOG_AGENTS_MIN_S: float = float(os.environ.get("WORKLOG_AGENTS_MIN_S", "180"))
+WORKLOG_AGENTS_EVERY_S: float = float(os.environ.get("WORKLOG_AGENTS_EVERY_S", "600"))
 WORKLOG_STALL_GRACE_MIN: float = float(os.environ.get("WORKLOG_STALL_GRACE_MIN", "60"))
 WORKLOG_DISPATCH_RETRIES: int = int(os.environ.get("WORKLOG_DISPATCH_RETRIES", "3"))
 WORKLOG_DISPATCH_BACKOFF: float = float(os.environ.get("WORKLOG_DISPATCH_BACKOFF", "1800"))

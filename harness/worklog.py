@@ -36,7 +36,15 @@ STALE_AFTER = CHECKIN_EVERY  # a worker not seen for this long (or holding a lap
 DISCORD_EPOCH_MS = 1420070400000
 OPS = {"register", "add", "claim", "checkin", "note", "done", "block", "release",
        "reopen", "drop", "lease", "unlease", "send", "depends", "pass", "update", "updated", "area",
-       "part", "long", "area_set", "topic_parent", "topic", "topic_set", "focus", "defer", "link"}
+       "part", "long", "area_set", "topic_parent", "topic", "topic_set", "focus", "defer", "link", "agents"}
+# The worklog coordinator on other machines (#1811, docs/worklog_coordinator.md 2.11 and step 6). One coordinator
+# (harness/wlcoord) holds the lease COORD_LEASE; its "why" names the machines it covers: "act on m1,m2; shadow on m3".
+# The bot of a machine in that list posts its agent view as an "agents" event (Worklog.machine_views): the coordinator
+# reads it and dispatches to that machine's agents. On an "act" machine the bot's own dispatch, offers, claim clock,
+# stall check and idle-monitor actions 1, 2 and 5 stand down while the lease is live; when the lease ends (the
+# coordinator stopped), they run again. A bot with older code refuses the "agents" event (unknown event).
+COORD_LEASE = "wlcoord"
+COORD_COVER_RE = re.compile(r"\b(act|shadow) on ([\w.,-]+)")
 # Linked jobs (`wl link N --unit U | --job ID | --watch FILE`; Task.links; harness/linkjobs.py): the idle
 # monitor of the machine that runs the job counts its progress as progress on the claim. A bot with older
 # code refuses the "link" event (unknown event).
@@ -385,6 +393,9 @@ class Worklog:
         self.topic_parents: dict[str, str] = {}
         # Focus per top-level agent: {"task", "by", "since", "until", "minutes"} (see focus_of).
         self.focus: dict[str, dict] = {}
+        # The agent view of each machine's bot ("agents" events, #1811): machine -> {"at", "by", "agents", "working",
+        # "jobs", "hold"}. Only the latest view per machine.
+        self.machine_views: dict[str, dict] = {}
         self.last_id = 0
         self._event_id = 0
         self._parts: dict[tuple[str, str], dict[int, str]] = {}  # (by, group) -> {k: text}
@@ -624,6 +635,47 @@ class Worklog:
                 f"{res} is free ({by} released it): run `wl lease {res} --prio {prio_name(wait.prio)}` now. "
                 f"It is kept for you until {fmt_time(wait.until)}."))
         return True, f"released {res}"
+
+    def _op_agents(self, by, t, ev):
+        machine = machine_key(str(ev.get("machine", "")))
+        if not machine or by != f"harness@{ev.get('machine')}":
+            return False, "an agent view comes from the bot of its machine (harness@<machine>)"
+        agents = [a for a in ev.get("agents", []) if isinstance(a, dict) and a.get("n")]
+        jobs = {}
+        for k, v in (ev.get("jobs") or {}).items():
+            try:
+                jobs[int(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        self.machine_views[machine] = {
+            "at": t, "by": by, "agents": agents, "hold": bool(ev.get("hold")),
+            "working": [n for n in ev.get("working", []) if type(n) is int], "jobs": jobs}
+        return True, f"{machine}: agent view ({len(agents)} agents)"
+
+    def coord_cover(self, now: float) -> dict[str, str]:
+        """machine -> "act" | "shadow": the machines that the live coordinator lease covers (COORD_LEASE)."""
+        held = self.live_lease(COORD_LEASE, now)
+        if held is None:
+            return {}
+        out: dict[str, str] = {}
+        for mode, names in COORD_COVER_RE.findall(held.why):
+            for name in names.split(","):
+                if machine_key(name):
+                    out.setdefault(machine_key(name), mode)
+        return out
+
+    def coord_machine(self, now: float) -> str:
+        """The machine of the live coordinator ("" when no coordinator lease is live)."""
+        held = self.live_lease(COORD_LEASE, now)
+        return machine_key(held.owner.split("@", 1)[1]) if held and "@" in held.owner else ""
+
+    def machine_of(self, worker: str) -> str:
+        """The machine of a worker: its agent's registered machine, else the part after "@" in its name."""
+        agent = worker.split("/")[0]
+        w = self.workers.get(agent)
+        if w and w.machine:
+            return machine_key(w.machine)
+        return machine_key(agent.split("@", 1)[1]) if "@" in agent else ""
 
     def live_lease(self, res: str, now: float) -> Lease | None:
         held = self.leases.get(res)
@@ -1004,6 +1056,11 @@ class CommandError(Exception):
 class _Parser(argparse.ArgumentParser):
     def error(self, message):  # report instead of exiting the harness
         raise CommandError(f"{message}\n{self.format_usage()}")
+
+
+def machine_key(name: str) -> str:
+    """One spelling of a machine name: lower case, no domain (acerhelios300.local -> acerhelios300)."""
+    return name.strip().split(".")[0].lower()
 
 
 def topic_key(topic: str) -> str:
@@ -1677,6 +1734,9 @@ def summary(ev: dict) -> str:
         "lease": f"🔑 {by} " + ("asks to preempt " if ev.get("preempt") else "leases ") + f"{ev.get('res')} ({ev.get('ttl')}s"
                  + (f", {ev['prio']}" if ev.get("prio") else "") + f"): {ev.get('why', '')}",
         "unlease": f"🔓 {by} released lease {ev.get('res')}",
+        "agents": f"🛰️ {ev.get('machine')}: " + ", ".join(
+            f"{str(a.get('n', '')).split('@')[0]} {a.get('s', '')}" + (f" {len(a['b'])} busy" if a.get("b") else "")
+            for a in ev.get("agents", []) if isinstance(a, dict)),
         "area": f"🗂️ {by} on topic {topic}: " + "; ".join(x for x in (
             f"{ev.get('label') or 'Dashboard'} {ev['link']}" if ev.get("link") else "",
             f"removed {ev['unlink']}" if ev.get("unlink") else "",

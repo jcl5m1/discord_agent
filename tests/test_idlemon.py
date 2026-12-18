@@ -581,6 +581,56 @@ class UnclaimedTests(Base):
         self.assertEqual(len(self.svc.reports), 1)
 
 
+class CoordinatedTests(Base):
+    """#1811: the worklog coordinator on another machine covers this one. The idle monitor posts the agent view, and
+    in act mode actions 1 (claims), 2 (unclaimed) and 5 (stale blocks) stand down: no double dispatch, one clock."""
+
+    def setUp(self):
+        super().setUp()
+        self.views = []
+        self.mode = "act"
+
+        async def publish(view, now=None):
+            self.views.append(view)
+            return True
+
+        self.svc.publish_agents = publish
+        self.svc.coordinated = lambda now=None: self.mode == "act"
+        self.svc.at(0).apply({"op": "add", "by": B, "title": "One", "topic": "app"})
+        self.svc.at(0).apply({"op": "claim", "by": f"{A}/sub-1", "task": 1, "text": "start"})
+        self.svc.at(0).apply({"op": "add", "by": B, "title": "p1 work", "topic": "app", "prio": 1})
+
+    async def test_act_mode_stands_down_and_publishes(self):
+        for t in (61, 92, 125):
+            await self.tick(t * MIN)
+        self.assertEqual(self.svc.delivered, [])  # no prompt, no "start a subagent"
+        self.assertEqual(self.svc.state.tasks[1].status, "claimed")  # no release: the coordinator decides
+        self.assertEqual(len(self.views), 3)
+        self.assertEqual([a["n"] for a in self.views[0]["agents"]], [A, B])
+
+    async def test_without_the_coordinator_the_old_logic_runs(self):
+        self.mode = ""  # the lease ended (the coordinator stopped), or the machine is in shadow mode
+        await self.tick(61 * MIN)
+        await self.tick(92 * MIN)
+        self.assertEqual(self.svc.state.tasks[1].status, "open")
+        self.assertTrue(self.svc.delivered)
+
+    def test_agent_view(self):
+        snap = {"agents": [{"name": A, "raw": "busy", "bg_ok": True}, {"name": B, "raw": "dormant", "bg_ok": False}],
+                "subagents": [{"name": f"{A}/sub-1", "parent": A, "state": "working", "item": 1},
+                              {"name": f"{A}/sub-2", "parent": A, "state": "idle", "item": 2}]}
+        jobs = {"1:unit:x": {"task": 1, "kind": "unit", "changed": T0 - 50, "ended": True}}
+        view = idlemon.agent_view(snap, jobs, T0, hold=True)
+        self.assertEqual(view["agents"], [{"n": A, "s": "idle", "b": ["sub-1"]}, {"n": B, "s": "dormant", "bg": 0}])
+        self.assertEqual((view["working"], view["jobs"], view["hold"]), ([1], {"1": int(T0 - 50)}, 1))
+        many = {"agents": [{"name": f"agent{i}@m", "raw": "idle"} for i in range(8)],
+                "subagents": [{"name": f"agent{i}@m/sub-with-a-long-name-{k}", "parent": f"agent{i}@m",
+                               "state": "working"} for i in range(8) for k in range(20)]}
+        big = idlemon.agent_view(many, {}, T0)
+        self.assertLessEqual(len(json.dumps(big, separators=(",", ":"))), idlemon.VIEW_MAX)
+        self.assertEqual(len(big["agents"][0]["b"]), 20)  # the count stays
+
+
 class UpdateTests(Base):
     async def test_stuck_update_is_dropped_once(self):
         cancel = mock.AsyncMock(return_value="dropped")

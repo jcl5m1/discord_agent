@@ -15,6 +15,17 @@ def _prio(name: str, p1: float, p2: float, p3: float) -> dict[int, float]:
     return {1: _f(f"{name}_P1", p1), 2: _f(f"{name}_P2", p2), 3: _f(f"{name}_P3", p3)}
 
 
+def _machines(text: str) -> dict[str, str]:
+    """COORD_MACHINES "a=act,b=shadow,c" -> {"a": "act", "b": "shadow", "c": "shadow"} (names as worklog.machine_key)."""
+    out: dict[str, str] = {}
+    for part in text.split(","):
+        name, _, mode = part.partition("=")
+        name = name.strip().split(".")[0].lower()
+        if name:
+            out[name] = "act" if mode.strip().lower() == "act" else "shadow"
+    return out
+
+
 @dataclass
 class Settings:
     # Assignment: a dispatch must be acknowledged (real activity on the item by the agent or its subagent)
@@ -53,6 +64,21 @@ class Settings:
     # An item whose topic only an agent on another machine takes (seen in the last REMOTE_SEEN_H hours) is that
     # machine's: no dispatch here, no orphan escalation, not in ready_unassigned (12-10: #1175 simlauncher@arcade).
     remote_seen_h: float = _f("COORD_REMOTE_SEEN_H", 14 * 24)
+    # Other machines (#1811, design 2.11 and step 6): "acerhelios300=act,gx10-645d=shadow" (a name with no mode is
+    # shadow). The coordinator's lease (worklog.COORD_LEASE) names them; their bots then post their agent view
+    # ("agents" events). shadow: the coordinator logs what it would do for that machine's agents; their bot still
+    # dispatches and releases. act: the coordinator dispatches to them and owns their claims; their bot's old code
+    # stands down. A machine not in the list keeps its own bot's logic (claims: 30 min with no check-in).
+    machines: dict[str, str] = field(default_factory=lambda: _machines(os.environ.get("COORD_MACHINES", "")))
+    # A covered machine's view older than this: the machine is offline (no dispatch to its agents).
+    remote_fresh_min: float = _f("COORD_REMOTE_FRESH_MIN", 20)
+    # A machine with no worklog event from any of its workers for this long is offline: the coordinator releases its
+    # dead claims by the progress rule also when the machine is not covered (its bot runs no clock).
+    offline_min: float = _f("COORD_OFFLINE_MIN", 120)
+    # The coordinator lease: its time to live, and the time left at which the coordinator renews it. A stopped
+    # coordinator's lease ends after lease_ttl_s; then the covered machines' old code runs again.
+    lease_ttl_s: float = _f("COORD_LEASE_TTL_S", 1800)
+    lease_renew_s: float = _f("COORD_LEASE_RENEW_S", 1200)
     # Escalations go to this agent (the main session), at most once per item and reason per REPEAT minutes.
     escalate_to: str = os.environ.get("COORD_ESCALATE_TO", "placeframe@28palomas-rtx3090")
     repeat_min: float = _f("COORD_REPEAT_MIN", 360)
