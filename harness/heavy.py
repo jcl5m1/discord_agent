@@ -106,6 +106,10 @@ Every agent on the machine shares it, so jobs stop colliding:
     HEAVY_GPU_IDLE_SLOTS extra slots (<class>.<n>.lock after the normal ones) when the GPU was idle (utilization
     <= HEAVY_GPU_IDLE_PCT %) for HEAVY_GPU_IDLE_S. Build holds never take these slots, and a job in one does not
     yield its slot to a prod waiter (that would not free a normal slot).
+    #1872: with HEAVY_GPU_IDLE_MEAN_PCT set (a number or "<toml>:<key>"), the GPU is idle when its mean utilization
+    over HEAVY_GPU_IDLE_S (the job's own polls) is at or below that %: bursty GPU jobs leave the GPU idle in gaps of
+    seconds, never 60 s without a break. Then an idle-GPU slot also keeps free the GPU memory that the running
+    GPU-class jobs declared (--gpu-mem, else HEAVY_GPU_MEM_GIB) and do not use yet. Unset: as before.
   * Wait reasons: the job log line has "waits" {reason: s} (health, hold, ram, paging, prio, gpu-mem, slot) and, for
     GPU classes, "waits_gpu_idle" {reason: s with the GPU idle}; ops/job_report.py sums them.
 
@@ -307,6 +311,26 @@ def gpu_idle_s() -> float:
     """HEAVY_GPU_IDLE_S (#1181): how long the GPU must be idle before a waiting job takes an idle-GPU slot."""
     v = setting("HEAVY_GPU_IDLE_S")
     return max(0.0, v) if v is not None else 60.0
+
+
+def gpu_idle_mean_pct() -> float | None:
+    # HEAVY_GPU_IDLE_MEAN_PCT (#1872): when set, the GPU is idle for an idle-GPU slot when its mean utilization over
+    # HEAVY_GPU_IDLE_S is at or below this %. Unset: the utilization must stay <= GPU_IDLE_PCT for all of
+    # HEAVY_GPU_IDLE_S. On 12-18 the bursty GPU jobs (frame passes, segment, VLM) left the GPU idle in gaps of a few
+    # seconds: a slot waiter saw 60 s without a break in 165 of its 6,108 s with the GPU idle.
+    v = setting("HEAVY_GPU_IDLE_MEAN_PCT")
+    return max(0.0, v) if v is not None else None
+
+
+def gpu_quiet(samples: list[tuple[float, float]], since: float, now: float) -> bool:
+    # samples: the (time, utilization %) polls of this wait, oldest first, within the last HEAVY_GPU_IDLE_S.
+    window = gpu_idle_s()
+    if not samples or now - since < window:
+        return False
+    mean_pct = gpu_idle_mean_pct()
+    if mean_pct is None:
+        return all(u <= GPU_IDLE_PCT for _, u in samples)
+    return sum(u for _, u in samples) / len(samples) <= mean_pct
 
 
 def gpu_util() -> float | None:
@@ -671,18 +695,47 @@ def _gpu_need(gpu_mem: float | None) -> float:
     return need + float(os.environ.get("HEAVY_GPU_MARGIN_GIB", "1"))
 
 
-def gpu_room(cls: str, gpu_mem: float | None, prio: str = "normal") -> str | None:
+def gpu_room(cls: str, gpu_mem: float | None, prio: str = "normal", extra: float = 0.0) -> str | None:
     """Why a job of a GPU class cannot start for GPU memory (None: it fits, or not a GPU class, or no GPU info).
-    A job that is not prod also leaves the GPU memory kept for production builds free (#897)."""
+    A job that is not prod also leaves the GPU memory kept for production builds free (#897). extra (#1872): GiB
+    more to keep free (the declared GPU memory that running jobs do not use yet)."""
     if cls not in GPU_CLASSES:
         return None
     need = _gpu_need(gpu_mem)
     kept, kept_why = (0.0, "") if prio == "prod" else build_gpu_kept()
     free = gpu_free_gib()
-    if free is None or free >= need + kept:
+    if free is None or free >= need + kept + extra:
         return None
     return (f"GPU memory: {free:.1f} GiB free, this job needs {need:.1f} GiB (--gpu-mem + margin)"
-            + (f" + {kept:.1f} GiB kept for production builds ({kept_why})" if kept else ""))
+            + (f" + {kept:.1f} GiB kept for production builds ({kept_why})" if kept else "")
+            + (f" + {extra:.1f} GiB declared by running jobs" if extra else ""))
+
+
+def gpu_pending_gib(procs: list[dict] | None = None, held: list[dict] | None = None) -> tuple[float, str]:
+    # (#1872) The GPU memory that running jobs of the GPU classes declared (--gpu-mem, else HEAVY_GPU_MEM_GIB) and do
+    # not use now: a job that has just started, or is between its GPU steps, takes it later. An idle-GPU slot keeps it
+    # free, so a job does not start into memory that a running job (or pf-edge-gpu next to them) will need.
+    held = holders() if held is None else held
+    jobs = [h for h in held if str(h.get("slot", "")).split(".")[0] in GPU_CLASSES and h.get("unit")
+            and not (h.get("name") or "").startswith("hold:")]
+    if not jobs:
+        return 0.0, ""
+    procs = gpu_procs() if procs is None else procs
+    if procs is None:
+        return 0.0, ""
+    use: dict = {}
+    for p in procs:
+        if p.get("unit"):
+            use[p["unit"]] = use.get(p["unit"], 0.0) + p["gib"]
+    default = float(os.environ.get("HEAVY_GPU_MEM_GIB", "4.5"))
+    parts, total = [], 0.0
+    for h in jobs:
+        declared = float(h["gpu_mem"]) if isinstance(h.get("gpu_mem"), (int, float)) else default
+        left = max(0.0, declared - use.get(h["unit"], 0.0))
+        if left > 0:
+            total += left
+            parts.append(f"{h.get('name') or h.get('cmd', '')[:40]} {left:.1f} GiB")
+    return total, ", ".join(parts)
 
 
 # ------------------------------------------------------------- GPU memory of each process (#897)
@@ -1171,7 +1224,9 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
     """Wait for the gate, the room, a higher-priority waiter, GPU memory and a slot; None after max_wait.
     waits (#1181): {"waits": {reason: s}, "waits_gpu_idle": {reason: s}} is added to while the job waits.
     steady_s (#1842, a rerun after a yield): a job of a GPU class waits until its GPU memory fits this long."""
-    started_wait, said, slot_since, idle_since, last, fits_since = time.time(), "", None, None, None, None
+    started_wait, said, slot_since, last, fits_since = time.time(), "", None, None, None
+    utils: list[tuple[float, float]] = []
+    seen_since: float | None = None
     while True:
         blocked = None
         why = None if force else gate()
@@ -1190,22 +1245,33 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                     blocked = "gpu-mem"
         on = fix_1181()
         util = gpu_util() if on and cls in GPU_CLASSES else None
-        idle_since = (idle_since or time.time()) if util is not None and util <= GPU_IDLE_PCT else None
+        now = time.time()
+        if util is None:
+            utils, seen_since = [], None
+        else:
+            seen_since = seen_since or now
+            utils = [s for s in utils if now - s[0] <= gpu_idle_s()] + [(now, util)]
         if why is None:
-            slot = take_slot(cls, info)
-            if slot is None and on and cls in GPU_CLASSES and gpu_idle_slots() > 0:
-                if idle_since is not None and time.time() - idle_since >= gpu_idle_s():
+            slot, idle_note = take_slot(cls, info), ""
+            if slot is None and on and cls in GPU_CLASSES and gpu_idle_slots() > 0 and seen_since is not None \
+                    and gpu_quiet(utils, seen_since, now):
+                pending, pending_why = gpu_pending_gib() if gpu_idle_mean_pct() is not None else (0.0, "")
+                if pending > 0 and gpu_room(cls, gpu_mem, prio, extra=pending) is not None:
+                    idle_note = (f"; the GPU is idle, but an idle-GPU slot also waits for the GPU memory that running "
+                                 f"jobs declared and do not use yet ({pending_why})")
+                else:
                     slot = take_idle_slot(cls, info)
-                    if slot is not None:
-                        print(f"heavy: the GPU is idle ({util:g} %) for {time.time() - idle_since:.0f} s: this job "
-                              f"takes an idle-GPU slot of {cls} (#1181)", file=sys.stderr, flush=True)
+                if slot is not None:
+                    mean = sum(u for _, u in utils) / len(utils)
+                    print(f"heavy: the GPU is idle (mean {mean:.0f} % over {now - utils[0][0]:.0f} s): this job "
+                          f"takes an idle-GPU slot of {cls} (#1181, #1872)", file=sys.stderr, flush=True)
             if slot is not None:
                 _say_wait(info, cls, None)
                 _count_wait(waits, last)
                 return slot
             busy = ", ".join(f"{h.get('who')} ({h.get('name') or h.get('cmd', '')[:60]})"
                              for h in holders(cls)) or "?"
-            why = f"all {slots().get(cls, slots()['default'])} {cls} slots are in use: {busy}"
+            why = f"all {slots().get(cls, slots()['default'])} {cls} slots are in use: {busy}{idle_note}"
             blocked = "slot"
         if on:
             _count_wait(waits, last)

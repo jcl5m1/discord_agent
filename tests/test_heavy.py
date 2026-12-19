@@ -3,6 +3,8 @@
     .venv/bin/python -m unittest tests.test_heavy
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -1098,6 +1100,72 @@ class Fix1181Tests(unittest.TestCase):
             d1 = heavy.take_slot("default", {"pid": 1}); d2 = heavy.take_slot("default", {"pid": 2})
             self.addCleanup(d1.release); self.addCleanup(d2.release)
             self.assertIsNone(heavy._wait_slot("default", info, "1G", 0.1, False, "normal", None))
+
+    def test_idle_by_mean_utilization(self):
+        # placeframe #1872: 12-18 the GPU idled in gaps of seconds between bursts; 60 s without a break was rare
+        with mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_S": "60"}):
+            bursty = [(t, 40.0 if t % 20 == 0 else 0.0) for t in range(1000, 1060, 5)]  # mean 13 %
+            self.assertFalse(heavy.gpu_quiet(bursty, 1000, 1060))  # unset: <= 5 % all the time
+            self.assertTrue(heavy.gpu_quiet([(t, 0.0) for t in range(1000, 1060, 5)], 1000, 1060))
+            with mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_MEAN_PCT": "20"}):
+                self.assertTrue(heavy.gpu_quiet(bursty, 1000, 1060))
+                self.assertFalse(heavy.gpu_quiet(bursty, 1010, 1060))  # watched for 50 s only
+                self.assertFalse(heavy.gpu_quiet([(t, 30.0) for t in range(1000, 1060, 5)], 1000, 1060))
+            f = self.data / "c.toml"
+            f.write_text("[home]\nheavy_gpu_idle_mean_pct = 20\n")
+            with mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_MEAN_PCT": f"{f}:home.heavy_gpu_idle_mean_pct"}):
+                self.assertEqual(heavy.gpu_idle_mean_pct(), 20.0)
+
+    def test_idle_slot_with_a_bursty_gpu(self):
+        other = heavy.take_slot("gpu", {"pid": 11, "prio": "low", "name": "frame pass"})
+        self.addCleanup(other.release)
+        info = {"pid": os.getpid(), "who": "t", "name": "signage ocr views", "prio": "low"}
+        polls = iter([0.0, 30.0] * 100)
+        with mock.patch.object(heavy, "gpu_util", side_effect=lambda: next(polls)), \
+                mock.patch.object(heavy, "gpu_pending_gib", return_value=(0.0, "")), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_S": "0.1"}):
+            self.assertIsNone(heavy._wait_slot("gpu", info, "3.5G", 0.3, False, "low", 2.0))  # never 0.1 s idle
+            with mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_MEAN_PCT": "20"}):  # mean 15 %
+                slot = heavy._wait_slot("gpu", info, "3.5G", 2.0, False, "low", 2.0)
+                self.assertIsNotNone(slot)
+                self.addCleanup(slot.release)
+                self.assertEqual(slot.path.name, "gpu.1.lock")
+
+    def test_idle_slot_keeps_the_declared_gpu_memory_of_running_jobs(self):
+        held = [{"slot": "gpu.0", "pid": 11, "unit": "heavy-gpu-11", "name": "floorplan vlm", "gpu_mem": 7.8},
+                {"slot": "gpu.1", "pid": 12, "unit": "heavy-gpu-12", "name": "frame pass"},
+                {"slot": "gpu-short.0", "pid": 13, "unit": "heavy-gpu-short-13", "name": "person masks", "gpu_mem": 3},
+                {"slot": "gpu.2", "pid": 14, "unit": "heavy-gpu-14", "name": "hold: big build", "gpu_mem": 9},
+                {"slot": "default.0", "pid": 15, "unit": "heavy-default-15", "name": "cpu job", "gpu_mem": 9}]
+        procs = [{"pid": 1, "gib": 2.0, "unit": "heavy-gpu-11"}, {"pid": 2, "gib": 5.0, "unit": "heavy-gpu-12"},
+                 {"pid": 3, "gib": 3.7, "unit": None, "container": "pf-edge-gpu"}]
+        total, why = heavy.gpu_pending_gib(procs, held)
+        self.assertAlmostEqual(total, 5.8 + 3.0)  # vlm 7.8 - 2.0; frame pass uses more than 4.5; masks 3 - 0
+        self.assertIn("floorplan vlm 5.8 GiB", why)
+        self.assertEqual(heavy.gpu_pending_gib(procs, [held[3], held[4]]), (0.0, ""))  # holds, other classes
+        self.assertIsNone(heavy.gpu_room("gpu", 2.0, "low", extra=8.8))  # 20 free >= 3 + 8.8
+        self.assertIn("declared by running jobs", heavy.gpu_room("gpu", 2.0, "low", extra=18.0))
+        other = heavy.take_slot("gpu", {"pid": 11, "prio": "low", "name": "floorplan vlm"})
+        self.addCleanup(other.release)
+        info = {"pid": os.getpid(), "who": "t", "name": "signage ocr views", "prio": "low"}
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.object(heavy, "gpu_pending_gib", return_value=(18.0, "floorplan vlm 18.0 GiB")):
+            slot = heavy._wait_slot("gpu", info, "3.5G", 0.5, False, "low", 2.0)  # mean rule unset: as before
+            self.assertIsNotNone(slot)
+            slot.release()
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.object(heavy, "gpu_pending_gib", return_value=(18.0, "floorplan vlm 18.0 GiB")), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_MEAN_PCT": "20"}):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIsNone(heavy._wait_slot("gpu", info, "3.5G", 0.1, False, "low", 2.0))  # 20 < 3 + 18
+            self.assertIn("declared and do not use yet", err.getvalue())
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.object(heavy, "gpu_pending_gib", return_value=(10.0, "floorplan vlm 10.0 GiB")), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_MEAN_PCT": "20"}):
+            slot = heavy._wait_slot("gpu", info, "3.5G", 0.5, False, "low", 2.0)  # 20 >= 3 + 10
+            self.assertIsNotNone(slot)
+            slot.release()
 
     def test_an_idle_slot_job_does_not_yield(self):
         normal = heavy.take_slot("gpu", {"pid": 11, "prio": "normal", "since": time.time() - 100})

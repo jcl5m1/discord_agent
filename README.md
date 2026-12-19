@@ -1189,6 +1189,10 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   machine-wide slots per class; a job waits for a free one and says who holds them.
   `gpu-short` (1 slot unless `HEAVY_SLOTS` names it; placeframe #1035) is the lane for GPU jobs of minutes (person
   masks) next to the long jobs and build holds of `gpu`; the GPU memory rules apply to both classes.
+  Idle-GPU slots (placeframe #1181): `HEAVY_GPU_IDLE_SLOTS` more slots of each GPU class, taken by a job that waits
+  only for a slot while the GPU is idle for `HEAVY_GPU_IDLE_S`. With `HEAVY_GPU_IDLE_MEAN_PCT` (#1872), idle means a
+  mean utilization at or below that % over the window (else <= 5 % all the time; bursty jobs never give 60 s without a
+  break); then an idle-GPU slot also keeps free the GPU memory that running GPU jobs declared and do not use yet.
   `android-emulator` (one slot) is the lock for one Android emulator session; the emulator itself runs on
   msi-gt72s, never on 28palomas (user 12-08): the app repo `placeframe-nav-app` (`~/github/placeframe-nav-app`) `tool/sim_test/emulator/emu.py`.
 - **Gate:** a job waits while memory health is warn/critical or the disk is full
