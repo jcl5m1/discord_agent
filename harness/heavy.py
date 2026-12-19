@@ -1431,7 +1431,8 @@ _NO_EXPAND: list[str] | None = None
 
 def no_expand() -> list[str]:
     """["--expand-environment=no"] where systemd-run has it (systemd >= 254), else []. Without it systemd-run
-    expands $VAR and ${VAR} in the job's arguments: `sh -c 'exit $1'` or `kill $$` came out wrong (#1879)."""
+    expands ${VAR} in the job's arguments from its own environment and turns $$ into $: `sh -c 'A=5; exit ${A}'`
+    exited 0, `kill $$` failed (#1879)."""
     global _NO_EXPAND
     if _NO_EXPAND is None:
         try:

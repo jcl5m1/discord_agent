@@ -477,8 +477,8 @@ class RunTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_SYSTEMD and heavy_mod.no_expand(), "systemd-run without --expand-environment (systemd < 254)")
     def test_dollar_in_the_command_stays(self):
-        """#1879: systemd-run expanded $1 and $$ in the job's arguments (sh -c 'exit $1' gave exit 0)."""
-        p = self.heavy("--mem", "100M", "--", "sh", "-c", 'exit "$1"', "sh", "5")
+        """#1879: systemd-run expanded ${A} (unset in its environment: empty) and $$ in the job's arguments."""
+        p = self.heavy("--mem", "100M", "--", "sh", "-c", "A=5; exit ${A}")
         p.communicate(timeout=60)
         self.assertEqual(p.returncode, 5)
 
