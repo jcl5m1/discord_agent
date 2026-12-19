@@ -33,6 +33,7 @@ def setUpModule():
         del os.environ[k]
 
 ROOT = Path(__file__).resolve().parent.parent
+heavy_mod = heavy  # (RunTests has a method named heavy)
 HAS_SYSTEMD = shutil.which("systemd-run") and subprocess.run(
     ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
 
@@ -445,6 +446,14 @@ class GradleTests(unittest.TestCase):
         self.assertEqual(started[0][-4:], ["./gradlew", "assemble", *self.FLAGS])
 
 
+class ExitCodeTests(unittest.TestCase):
+    def test_signal_kill_is_128_plus_n(self):  # #1879
+        self.assertEqual(heavy.exit_code(0), 0)
+        self.assertEqual(heavy.exit_code(3), 3)
+        self.assertEqual(heavy.exit_code(-signal.SIGKILL), 137)
+        self.assertEqual(heavy.exit_code(-signal.SIGTERM), 143)
+
+
 @unittest.skipUnless(HAS_SYSTEMD, "needs a systemd user session")
 class RunTests(unittest.TestCase):
     def heavy(self, *args):
@@ -454,8 +463,24 @@ class RunTests(unittest.TestCase):
         p = self.heavy("--mem", "100M", "--swap", "0", "--", sys.executable, "-c",
                        "x = bytearray(400 * 1024 * 1024); print('survived')")
         out, _ = p.communicate(timeout=60)
-        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(p.returncode, 128 + signal.SIGKILL)  # the OOM kill, as a shell reports it (#1879)
         self.assertNotIn("survived", out)
+
+    def test_exit_code_of_the_job_comes_through(self):
+        """#1879: heavy exits with the job's exit code; a signal kill gives 128 + N (not 256 - N)."""
+        p = self.heavy("--mem", "100M", "--", "sh", "-c", "exit 3")
+        p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 3)
+        p = self.heavy("--mem", "100M", "--", "sh", "-c", 'kill -KILL "$$"')
+        p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 137)
+
+    @unittest.skipUnless(HAS_SYSTEMD and heavy_mod.no_expand(), "systemd-run without --expand-environment (systemd < 254)")
+    def test_dollar_in_the_command_stays(self):
+        """#1879: systemd-run expanded $1 and $$ in the job's arguments (sh -c 'exit $1' gave exit 0)."""
+        p = self.heavy("--mem", "100M", "--", "sh", "-c", 'exit "$1"', "sh", "5")
+        p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 5)
 
     def test_log_has_inputs_and_totals(self):
         with tempfile.TemporaryDirectory() as d:

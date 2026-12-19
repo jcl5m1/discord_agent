@@ -47,6 +47,9 @@ Every agent on the machine shares it, so jobs stop colliding:
 - Limits: the job runs in its own systemd scope (systemd-run --user --scope) with MemoryMax (--mem),
   MemorySwapMax (--swap) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
   machine. The scope is named heavy-<class>-<pid>; HEAVY_UNIT holds the name.
+- Exit code: the job's own exit code. A job ended by a signal (the kernel's OOM kill at MemoryMax: SIGKILL) gives
+  128 + the signal number, as a shell does (137 for SIGKILL, 143 for SIGTERM; #1879: it was 256 - N, e.g. 247).
+  systemd-run gets --expand-environment=no (systemd >= 254): a $ in the job's arguments stays as it is.
 - Stops with its caller: if heavy is stopped (Ctrl-C, SIGTERM, a timeout) it stops the whole scope and
   the Docker containers labelled heavy.unit=$HEAVY_UNIT (start them with `--label heavy.unit=$HEAVY_UNIT`
   and a `--memory` limit: containers run outside the scope). If heavy itself is killed hard, the next
@@ -1360,7 +1363,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         if yields:
             _unit_gone(unit)  # the scope of the run before must be unloaded, else systemd-run refuses the name
         proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit,
-                                 *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
+                                 *no_expand(), *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
         old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
         yielded, t_run = None, time.time()
         try:
@@ -1420,7 +1423,28 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
               "ctr_read_mib": sum(c.get("read", 0) for c in ctrs.values()) // 1048576,
               "ctr_written_mib": sum(c.get("written", 0) for c in ctrs.values()) // 1048576,
               "containers": len(ctrs)} if ctrs else {})})
-    return rc
+    return exit_code(rc)
+
+
+_NO_EXPAND: list[str] | None = None
+
+
+def no_expand() -> list[str]:
+    """["--expand-environment=no"] where systemd-run has it (systemd >= 254), else []. Without it systemd-run
+    expands $VAR and ${VAR} in the job's arguments: `sh -c 'exit $1'` or `kill $$` came out wrong (#1879)."""
+    global _NO_EXPAND
+    if _NO_EXPAND is None:
+        try:
+            out = subprocess.run(["systemd-run", "--help"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        _NO_EXPAND = ["--expand-environment=no"] if "--expand-environment" in out else []
+    return _NO_EXPAND
+
+
+def exit_code(rc: int) -> int:
+    """heavy's exit code for the job's returncode: a signal kill (-N) gives 128 + N, as a shell does (#1879)."""
+    return 128 - rc if rc < 0 else rc
 
 
 # ------------------------------------------------------------- heavy stop (#1071)
