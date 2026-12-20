@@ -96,6 +96,18 @@ class AdmissionTests(unittest.TestCase):
         jobs = [job(f"heavy-gpu-{i}", 1000, 1.0) for i in range(1, 5)]
         self.assertEqual(verdicts(snap(20, jobs=jobs, waiters=[waiter(9, 1, 9000)]))[9]["verdict"], "wait")
 
+    def test_protected_and_unknown_holders(self):
+        procs = [{"pid": 1, "gib": 4.0, "unit": None, "container": "pf-edge-gpu", "cgroup": ""},
+                 {"pid": 2, "gib": 3.0, "unit": "heavy-ingest-9", "container": None, "cgroup": ""},
+                 {"pid": 3, "gib": 2.0, "unit": "heavy-gpu-7", "container": None, "cgroup": ""},
+                 {"pid": 4, "gib": 2.5, "unit": None, "container": None, "cgroup": "", "name": "python"}]
+        held = [{"slot": "gpu.0", "unit": "heavy-gpu-7", "pid": 7, "name": "seg", "since": 1}]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)):
+            s = G.snapshot(totals={"total": 24.0, "free": 12.0, "util": 0.0}, procs=procs, held=held, waits=[])
+        self.assertEqual(s["protected"], 7.0)  # the container and the other class's heavy job
+        self.assertEqual([u["pid"] for u in s["unknown"]], [4])
+        self.assertEqual(s["jobs"][0]["use"], 2.0)
+
     def test_learned_peak_counts(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)):
             sig = G.signature("gpu", "signage vlm views 1a2b3c4d")

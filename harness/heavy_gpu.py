@@ -270,7 +270,8 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
     need_reserve = max([H.gpu_build_reserve_gib(), *[float(h["gpu_gib"]) for h in H.gpu_holds(held)
                                                      if isinstance(h.get("gpu_gib"), (int, float))]])
     heavy_units = {j["unit"] for j in jobs}
-    protected = sum(p["gib"] for p in procs if p.get("container") and p.get("unit") not in heavy_units)
+    # protected: containers (localizer, reconstructor) and heavy jobs of other classes (e.g. the prod ingest's GPU use)
+    protected = sum(p["gib"] for p in procs if p.get("unit") not in heavy_units and (p.get("container") or p.get("unit")))
     unknown = [{"pid": p["pid"], "gib": round(p["gib"], 2), "name": p.get("name"), "unit": p.get("unit")}
                for p in procs if not p.get("container") and not p.get("unit")
                and not any(str(h.get("cgroup") or "~").rstrip("/") in (p.get("cgroup") or "") for h in holds)]
