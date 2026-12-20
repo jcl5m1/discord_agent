@@ -806,11 +806,7 @@ def gpu_procs() -> list[dict] | None:
                       "container": None, "name": name})
     ids = {m.group(1): p for p in procs if (m := re.search(r"docker-([0-9a-f]{12,64})\.scope", p["cgroup"]))}
     if ids and shutil.which("docker"):
-        try:
-            ps = subprocess.run(["docker", "ps", "--no-trunc", "--format", '{{.ID}} {{.Names}} {{.Label "heavy.unit"}}'],
-                                capture_output=True, text=True, timeout=10).stdout
-        except (OSError, subprocess.SubprocessError):
-            ps = ""
+        ps = _docker_ps(set(ids))
         names = {}
         for line in ps.splitlines():
             parts = line.split()
@@ -822,6 +818,25 @@ def gpu_procs() -> list[dict] | None:
                 p["container"], label = names[m.group(1)]
                 p["unit"] = p["unit"] or label
     return procs
+
+
+_PS_CACHE: tuple[float, frozenset, str] = (0.0, frozenset(), "")
+
+
+def _docker_ps(ids: set) -> str:
+    """`docker ps` names and heavy.unit labels; cached 15 s while the same containers use the GPU (#1906: the GPU
+    monitor reads the GPU processes each second)."""
+    global _PS_CACHE
+    t, known, out = _PS_CACHE
+    if time.time() - t < 15 and set(ids) <= known:
+        return out
+    try:
+        out = subprocess.run(["docker", "ps", "--no-trunc", "--format", '{{.ID}} {{.Names}} {{.Label "heavy.unit"}}'],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    _PS_CACHE = (time.time(), frozenset(line.split()[0] for line in out.splitlines() if line.split()), out)
+    return out
 
 
 def gpu_build_reserve_gib() -> float:

@@ -287,6 +287,17 @@ class DeadlockTests(unittest.TestCase):
 
 
 class ShadowTests(unittest.TestCase):
+    def test_mode_live_off_switch_in_dotenv(self):
+        from harness import config
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "BASE_DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow"}), mock.patch.object(G, "_live", (0.0, "")):
+            os.environ.pop("HARNESS_NO_DOTENV", None)
+            (Path(d) / ".env").write_text("HEAVY_GPU_SCHED=off\n")
+            self.assertEqual(G.mode_live(), "off")
+            G._live = (0.0, "")
+            (Path(d) / ".env").write_text("HEAVY_GPU_SCHED=on\n")  # never more than the process's own mode
+            self.assertEqual(G.mode_live(), "shadow")
+
     def test_shadow_logs_and_does_not_act(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
                 mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow"}), \

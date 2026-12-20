@@ -82,6 +82,30 @@ def mode() -> str:
     return v if v in ("shadow", "on") else "off"
 
 
+_live: tuple[float, str] = (0.0, "off")
+
+
+def mode_live() -> str:
+    """The mode as the .env file says it now (read every 30 s), for the monitor of a long-running heavy process: a
+    change to "off" in .env stops its monitor at once, without a restart. Without the line: the process's mode()."""
+    global _live
+    if time.time() - _live[0] < 30:
+        return _live[1]
+    m = mode()
+    if not os.environ.get("HARNESS_NO_DOTENV"):
+        try:
+            from . import config
+            for line in (Path(config.BASE_DIR) / ".env").read_text().splitlines():
+                k, _, v = line.partition("=")
+                if k.strip() == "HEAVY_GPU_SCHED":
+                    v = v.strip().strip("'\"").lower()
+                    m = "off" if v not in ("shadow", "on") else min(m, v, key=("off", "shadow", "on").index)
+        except (OSError, AttributeError):
+            pass
+    _live = (time.time(), m)
+    return m
+
+
 def _f(name: str, default: float) -> float:
     v = H.setting(name)
     return max(0.0, v) if v is not None else default
@@ -781,7 +805,7 @@ def _monitor_loop() -> None:
     while True:
         t0 = time.time()
         try:
-            if mode() == "off":
+            if mode_live() == "off":
                 time.sleep(5.0)
                 continue
             s = snapshot()
