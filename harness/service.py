@@ -32,6 +32,10 @@ DASHBOARD_UNIT = "worklog-dashboard-preview.service"
 # The /tmp cleaner (harness/tmpcare.py, #1024): a oneshot service and its timer. Only the timer is enabled.
 TMPCARE_UNIT = "discord-agent-tmpcare.service"
 TMPCARE_TIMER = "discord-agent-tmpcare.timer"
+# The GPU scheduler health check (harness/heavy_gpu.py check, #1906): a oneshot service each minute and its timer.
+GPU_CHECK_UNIT = "heavy-gpu-check.service"
+GPU_CHECK_TIMER = "heavy-gpu-check.timer"
+_ONESHOTS = (TMPCARE_UNIT, GPU_CHECK_UNIT)  # started by their timers: not enabled
 _MANAGED = "# Managed by harness/service.py"
 # systemd's default PATH; the user bin dirs from config are put in front of it.
 _SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
@@ -121,6 +125,32 @@ Description=Discord agent harness: /tmp care every 15 min
 [Timer]
 OnBootSec=5min
 OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+""",
+    GPU_CHECK_UNIT: """\
+# Managed by harness/service.py — local edits are overwritten on the next sync.
+[Unit]
+Description=heavy GPU scheduler health check (#1906): GPU use and waits over 10 min; paused-job recovery
+
+[Service]
+Type=oneshot
+WorkingDirectory={repo}
+Environment=PATH={path}
+ExecStart={python} {repo}/bin/heavy gpu-check
+TimeoutStartSec=50
+Nice=5
+""",
+    GPU_CHECK_TIMER: """\
+# Managed by harness/service.py — local edits are overwritten on the next sync.
+[Unit]
+Description=heavy GPU scheduler health check every minute (#1906)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target
@@ -221,11 +251,11 @@ def sync(unit: str | None = None) -> list[str]:
     if any(name in units for name in changed):
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         # A watchdog or dashboard unit installed for the first time must also start at login.
-        subprocess.run(["systemctl", "--user", "enable", "--quiet", *(u for u in units if u != TMPCARE_UNIT)],
+        subprocess.run(["systemctl", "--user", "enable", "--quiet", *(u for u in units if u not in _ONESHOTS)],
                        check=False)
         # The uptime and dashboard units and the timer run independently of the bot, so (re)start them here:
         # nothing else would pick up a freshly installed or changed unit.
-        for name in (UPTIME_UNIT, DASHBOARD_UNIT, TMPCARE_TIMER):
+        for name in (UPTIME_UNIT, DASHBOARD_UNIT, TMPCARE_TIMER, GPU_CHECK_TIMER):
             if name in changed:
                 subprocess.run(["systemctl", "--user", "--no-block", "restart", name], check=False)
     return changed

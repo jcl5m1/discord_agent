@@ -1216,6 +1216,23 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   0: off). A run of 30 min or more before a yield starts the count again (`HEAVY_YIELD_RESET_S`). Then a GPU job
   reruns only when its GPU memory fits for 60 s without a break (`HEAVY_YIELD_STEADY_S`; 0: off). The job's output
   and `heavy status` say `back-off: waits N s after yield K`.
+- **GPU scheduler (#1906, `harness/heavy_gpu.py`):** `HEAVY_GPU_SCHED=off|shadow|on` (default off).
+  - Admission (on): a GPU job starts when max(`--gpu-mem`, its learned peak) + `HEAVY_GPU_SCHED_MARGIN_GIB` (0.5)
+    fits in the measured free GPU memory, less the production reserve, less the need of jobs that started less than
+    `HEAVY_GPU_RAMP_S` (120 s) ago, less the low-water mark. Up to `HEAVY_GPU_MAX_JOBS` (4) jobs per GPU class.
+    One admission at a time. RAM, paging, health and priority gates stay.
+  - Low water (on): a 1 Hz monitor (a thread of a heavy GPU process) sees free GPU memory below
+    `HEAVY_GPU_LOW_WATER_GIB` (1). It pauses the growing job if it has `--pausable` (cuda-checkpoint moves its VRAM to
+    host RAM, then SIGSTOP), else it requeues the youngest job (stop; heavy runs it again later). At most one paused
+    job; no new GPU job starts while one is paused. A pause ends after `HEAVY_GPU_PAUSE_MAX_S` (900 s) with a requeue.
+    Never paused or requeued: prod jobs, `--preempt never`, jobs requeued 2 times. `--pausable` only for jobs without
+    live network streams, cross-job locks or docker. The checkpoint copy needs host RAM and room under `--mem`.
+  - Holds: `--until` (end; default 12 h when on, `HEAVY_HOLD_DEFAULT_H`) and `--block-classes` (scope). When on,
+    `--block-prio` blocks a GPU job only if `--block-classes` names its class; expired holds drop.
+  - Health: `heavy-gpu-check.timer` runs `heavy gpu-check` each minute: GPU use and waits over 10 min in
+    `data/heavy/gpu/health.json`; placeframe `ops/watchdog.py` files a dashboard incident for each rule that fires.
+    `heavy gpu-report [hours]` gives the numbers of a period. In shadow mode all of this runs and only logs.
+  - The deadlock table and the rule for each row: `heavy_gpu.DEADLOCKS`.
 - **Stops with its caller:** stopping heavy stops the scope and the Docker
   containers labelled `heavy.unit=$HEAVY_UNIT`; the uptime monitor sweeps up what a
   hard-killed heavy left.

@@ -120,8 +120,18 @@ Every agent on the machine shares it, so jobs stop colliding:
   * Wait reasons: the job log line has "waits" {reason: s} (health, hold, ram, paging, prio, gpu-mem, slot) and, for
     GPU classes, "waits_gpu_idle" {reason: s with the GPU idle}; ops/job_report.py sums them.
 
-Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 2 for a usage
-error.
+- GPU scheduler (#1906, harness/heavy_gpu.py; HEAVY_GPU_SCHED = off (default) | shadow | on). User design 12-20:
+  admit a GPU job when the MEASURED free GPU memory is enough; pause a job that grows when memory runs low; at most
+  one paused job. on: a job of a GPU class starts when max(--gpu-mem, learned peak) + HEAVY_GPU_SCHED_MARGIN_GIB fits
+  in free GPU memory - production reserve - the ramp of new jobs (need until HEAVY_GPU_RAMP_S) - low water - the
+  head-of-queue reservation, up to HEAVY_GPU_MAX_JOBS jobs per class (extra slots); one admission at a time.
+  A 1 Hz monitor (in a heavy process) pauses a --pausable grower (cuda-checkpoint + SIGSTOP) or requeues the youngest
+  job (stop, rerun later) below HEAVY_GPU_LOW_WATER_GIB; heavy-gpu-check.timer (`heavy gpu-check`) writes the health
+  state each minute. Holds: --until (end), --block-classes (scope). shadow: logs what it would do, no change.
+  `heavy gpu-report [hours]`: the numbers of a period. Flags: --pausable, --preempt requeue|never.
+
+Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 76 if the job
+can never fit on the GPU (#1906, HEAVY_GPU_SCHED=on); 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -306,6 +316,12 @@ def fix_1181(now: float | None = None) -> bool:
     return t is not None and (time.time() if now is None else now) >= t
 
 
+def _gpu_mode() -> str:
+    """HEAVY_GPU_SCHED (#1906): off (default), shadow (log only) or on. See harness/heavy_gpu.py."""
+    v = os.environ.get("HEAVY_GPU_SCHED", "").strip().lower()
+    return v if v in ("shadow", "on") else "off"
+
+
 GPU_IDLE_PCT = 5.0  # utilization at or below this is idle (ops/job_report.py GPU_IDLE_PCT)
 
 
@@ -394,7 +410,9 @@ def holds(held: list[dict] | None = None) -> list[dict]:
         out[key] = {"reason": name.removeprefix("hold:").strip(), "cgroup": str(h.get("cgroup") or ""),
                     "peak": None if peak is None else int(float(peak) * GIB), "used": used,
                     "pass_kinds": list(h.get("pass_kinds") or []), "pass_prio": list(h.get("pass_prio") or []),
-                    "block_prio": list(h.get("block_prio") or [])}
+                    "block_prio": list(h.get("block_prio") or []),
+                    "block_classes": list(h.get("block_classes") or []), "since": h.get("since"),
+                    "until": h.get("until")}
     return list(out.values())
 
 
@@ -484,8 +502,14 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
     hs = [h for h in holds(held) if not passes(h, kind, prio)]
     if fix_1181():
         hs = one_per_cgroup(hs)
+    sched_on = _gpu_mode() == "on"
+    if sched_on:  # #1906 (13): expired holds drop; a GPU job waits for --block-prio only if --block-classes names it
+        from . import heavy_gpu
+        hs = [h for h in hs if not heavy_gpu.hold_expired(h) or (h["peak"] is not None and h.get("cgroup"))]
     for h in hs:
         if prio and prio in h.get("block_prio", []):
+            if sched_on and not heavy_gpu.hold_blocks(h, cls, prio):
+                continue
             return f"{h['reason']} holds the machine; {prio} jobs wait (pass: kinds {h['pass_kinds'] or '-'}, prio {h['pass_prio'] or '-'})"
     if not (cls in BIG_CLASSES or need is None or need >= BIG_MEM):
         return None  # a small job: the health gate is enough
@@ -995,6 +1019,11 @@ def _stop_unit(unit: str) -> bool:
     TimeoutExpired, and a GPU yield failed the job). A stop that times out or fails gets a SIGKILL of the scope.
     True: the scope stopped; False: it is still live after the SIGKILL and KILL_WAIT_S."""
     ok = True
+    try:  # #1906: a paused job (SIGSTOP, CUDA checkpoint) gets SIGCONT first, so it can end on SIGTERM
+        from . import heavy_gpu
+        heavy_gpu.thaw_if_paused(unit)
+    except Exception:  # noqa: BLE001  a stop must not fail on this
+        pass
     try:
         subprocess.run(["systemctl", "--user", "stop", f"{unit}.scope"], capture_output=True, timeout=STOP_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as e:
@@ -1286,6 +1315,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
     waits (#1181): {"waits": {reason: s}, "waits_gpu_idle": {reason: s}} is added to while the job waits.
     steady_s (#1842, a rerun after a yield): a job of a GPU class waits until its GPU memory fits this long."""
     started_wait, said, slot_since, last, fits_since = time.time(), "", None, None, None
+    sched_on = _gpu_mode() == "on" and cls in GPU_CLASSES
     utils: list[tuple[float, float]] = []
     seen_since: float | None = None
     while True:
@@ -1295,7 +1325,32 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
             why = room(cls, mem, kind=info.get("kind"), prio=prio)  # checked before the slot, so a waiting job does not keep a slot
         if why is None:
             why = ahead(cls, prio, info["pid"])
-        if why is None:
+        if why is None and sched_on:  # #1906: admission by measured GPU memory, one admission at a time
+            from . import heavy_gpu
+            with heavy_gpu.admit_lock():
+                ok, why, scen = heavy_gpu.admit(cls, info, "slot")
+                if scen == 5:
+                    _say_wait(info, cls, None)
+                    _count_wait(waits, last)
+                    raise NeverFits(why)
+                if ok and steady_s > 0:
+                    fits_since = fits_since or time.time()
+                    if time.time() - fits_since < steady_s:
+                        ok, why = False, (f"GPU memory fits; a rerun after a yield waits until it fits for "
+                                          f"{steady_s:.0f} s (#1842); {time.time() - fits_since:.0f} s so far")
+                elif not ok:
+                    fits_since = None
+                if ok:
+                    run_info = {**info, "run_since": time.time()}
+                    slot = take_slot(cls, run_info) or heavy_gpu.take_extra_slot(cls, run_info)
+                    if slot is not None:
+                        print(f"heavy: GPU memory fits ({why}): the job starts (#1906)", file=sys.stderr, flush=True)
+                        _say_wait(info, cls, None)
+                        _count_wait(waits, last)
+                        return slot
+                    why = f"GPU memory fits, but all {cls} slots are in use (HEAVY_GPU_MAX_JOBS)"
+            blocked = "gpu-mem" if why and not why.startswith("GPU memory fits, but") else "slot"
+        elif why is None:
             why = gpu_room(cls, gpu_mem, prio)
             blocked = "gpu-mem" if why else None
             if steady_s > 0 and cls in GPU_CLASSES:
@@ -1313,7 +1368,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
             seen_since = seen_since or now
             utils = [s for s in utils if now - s[0] <= gpu_idle_s()] + [(now, util)]
         if why is None:
-            slot, idle_note = take_slot(cls, info), ""
+            slot, idle_note = take_slot(cls, {**info, "run_since": time.time()}), ""
             if slot is None and on and cls in GPU_CLASSES and gpu_idle_slots() > 0 and seen_since is not None \
                     and gpu_quiet(utils, seen_since, now):
                 pending, pending_why = gpu_pending_gib() if gpu_idle_mean_pct() is not None else (0.0, "")
@@ -1341,7 +1396,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
             print(f"heavy: waiting: {why}", file=sys.stderr, flush=True)
         said = why
         slot_since = (slot_since or time.time()) if blocked == "slot" else None  # yield_to counts only slot waits
-        _say_wait({**info, "blocked": blocked, "waits_since": slot_since}, cls, why)
+        _say_wait({**info, "blocked": blocked, "waits_since": slot_since, "reason": wait_reason(why, blocked)}, cls, why)
         if time.time() - started_wait > max_wait:
             _say_wait(info, cls, None)
             _count_wait(waits, last)
@@ -1351,6 +1406,13 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         except KeyboardInterrupt:
             _say_wait(info, cls, None)
             raise
+
+
+class NeverFits(Exception):
+    """#1906 (5): the job's GPU memory need is more than the GPU has without the reserve: it is never queued."""
+
+
+NOFIT_RC = 76  # heavy's exit code for a job that can never fit on the GPU (#1906)
 
 
 def _count_wait(waits: dict | None, last: tuple | None) -> None:
@@ -1369,24 +1431,38 @@ def _count_wait(waits: dict | None, last: tuple | None) -> None:
 def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_wait: float,
         force: bool, name: str = "", given_inputs: list[str] | None = None, prio: str | None = None,
         gpu_mem: float | None = None, kind: str | None = None, pass_kinds: str = "", pass_prio: str = "",
-        block_prio: str = "") -> int:
+        block_prio: str = "", pausable: bool = False, preempt: str | None = None, until: float | None = None,
+        block_classes: str = "") -> int:
     cls = _cls(cls)
+    from . import heavy_gpu
+    pausable = pausable or os.environ.get("HEAVY_PAUSABLE", "") == "1"
     kind = kind or os.environ.get("HEAVY_KIND") or None
     lists = {k: [x.strip() for x in v.split(",") if x.strip()]
-             for k, v in (("pass_kinds", pass_kinds), ("pass_prio", pass_prio), ("block_prio", block_prio))}
+             for k, v in (("pass_kinds", pass_kinds), ("pass_prio", pass_prio), ("block_prio", block_prio),
+                          ("block_classes", block_classes))}
     prio = prio_name(prio)
     who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
     unit = f"heavy-{cls}-{os.getpid()}"
     rerun = (["heavy", "--class", cls, "--mem", mem] + (["--swap", swap] if swap != "1G" else [])
              + (["--cpus", f"{cpus:g}"] if cpus else []) + (["--name", name] if name else [])
              + (["--prio", prio] if prio != "normal" else []) + (["--gpu-mem", f"{gpu_mem:g}"] if gpu_mem is not None else [])
-             + (["--kind", kind] if kind else [])
+             + (["--kind", kind] if kind else []) + (["--pausable"] if pausable else [])
+             + (["--preempt", preempt] if preempt else [])
              + [x for k, v in lists.items() if v for x in (f"--{k.replace('_', '-')}", ",".join(v))]
              + ["--", *cmd])
     info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
             "mem": mem, "prio": prio, "since": time.time(), "cwd": os.getcwd(), "rerun": shlex.join(rerun),
             **({"gpu_mem": gpu_mem} if gpu_mem is not None else {}), **({"kind": kind} if kind else {}),
-            **{k: v for k, v in lists.items() if v}}
+            **{k: v for k, v in lists.items() if v},
+            # #1906: the job's signature (learned peaks), pause and requeue flags, the hold's end
+            "sig": heavy_gpu.signature(cls, name, " ".join(cmd)), **({"pausable": True} if pausable else {}),
+            **({"preempt": preempt} if preempt else {}), **({"until": until} if until is not None else {})}
+    if name.startswith("hold:") and until is None and _gpu_mode() == "on":
+        info["until"] = info["since"] + heavy_gpu.hold_default_s()
+        print(f"heavy: a hold needs an end (--until); this one ends in {heavy_gpu.hold_default_s() / 3600:g} h "
+              f"(HEAVY_HOLD_DEFAULT_H, #1906)", file=sys.stderr, flush=True)
+    if cls in GPU_CLASSES:
+        heavy_gpu.start_monitor()
     sweep()
     props = ["-p", f"MemoryMax={mem}", "-p", f"MemorySwapMax={swap}"]
     if cpus:
@@ -1412,8 +1488,13 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         w0 = time.time()
         if level:
             _backoff_wait(cls, info, level, waits)
-        slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem, waits,  # each wait (also after a yield): max_wait
-                          steady_s=yield_steady_s() if level else 0.0)
+        try:
+            slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem, waits,  # each wait (also after a yield): max_wait
+                              steady_s=yield_steady_s() if level else 0.0)
+        except NeverFits as e:
+            print(f"heavy: this job can never fit on this GPU: {e}. Use a bigger GPU (Colab/Vast) or a smaller "
+                  f"--gpu-mem (#1906)", file=sys.stderr, flush=True)
+            return NOFIT_RC
         waited += time.time() - w0
         if slot is None:
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
@@ -1460,6 +1541,11 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             slot.release()
             for sig, h in old_handlers.items():  # a signal while it waits again stops heavy, as before the run
                 signal.signal(sig, h)
+        mark = heavy_gpu.take_requeue_mark(info["pid"]) if cls in GPU_CLASSES else None
+        if mark and not yielded and rc not in (0, None) and not _stop_mark(info["pid"]).exists():  # #1906: the GPU scheduler requeued it
+            yielded = f"requeued by the GPU scheduler (scenario {mark.get('scenario')}): {mark.get('why')}"
+            print(f"heavy: {yielded}; this job runs again later", file=sys.stderr, flush=True)
+            info["requeues"] = int(info.get("requeues") or 0) + 1
         if stuck and (yielded or rc is None):  # #1889: no rerun while the old run still lives
             _err(f"{unit}.scope did not stop (systemctl stop timed out or failed, then SIGKILL); "
                  + ("the job does not run again; " if yielded else "")
@@ -1471,6 +1557,12 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             break
         yields += 1
         level = 1 if time.time() - t_run >= yield_reset_s() else level + 1
+    gpu_peak = heavy_gpu.live_peak(unit) if cls in GPU_CLASSES else 0.0
+    if gpu_peak or use.get("anon"):
+        try:
+            heavy_gpu.learn(info["sig"], gpu_gib=gpu_peak or None, ram_mib=use.get("anon", 0) // 1048576 or None)
+        except OSError:
+            pass
     stopped = _take_stop_mark(info["pid"])
     if stopped:
         print(f"heavy: stopped by `heavy stop` ({stopped.get('by')}"
@@ -1481,7 +1573,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
           "anon_peak_mib": use.get("anon", 0) // 1048576,
           "cpu_s": use.get("cpu_s"), "read_mib": use.get("read", 0) // 1048576,
           "written_mib": use.get("written", 0) // 1048576, "inputs": ins,
-          **({"yielded": yields} if yields else {}),
+          **({"yielded": yields} if yields else {}), **({"gpu_peak_gib": gpu_peak} if gpu_peak else {}),
+          **({"requeues": info["requeues"]} if info.get("requeues") else {}),
           **{k: {r: round(v) for r, v in d.items() if round(v)} for k, d in waits.items() if any(round(v) for v in d.values())},
           **({"ctr_cpu_s": round(sum(c.get("cpu_s", 0) for c in ctrs.values()), 1),
               "ctr_peak_mib": max(c.get("peak", 0) for c in ctrs.values()) // 1048576,
@@ -1738,6 +1831,12 @@ def status() -> str:
                          + (" [idle-GPU slot, #1181]" if h.get("idle_slot") else "")
                          + f": {h.get('name') or h.get('cmd', '')[:100]}")
     lines += gpu_status()
+    if _gpu_mode() != "off":  # #1906
+        try:
+            from . import heavy_gpu
+            lines += heavy_gpu.status_lines()
+        except Exception as e:  # noqa: BLE001  status must not fail on this part
+            lines.append(f"gpu scheduler: ? ({e})")
     if "colab" in slots():
         try:
             from . import heavy_colab
@@ -1774,6 +1873,17 @@ def main(argv: list[str] | None = None) -> int:
     if argv[:1] == ["colab-login"]:
         from . import heavy_colab
         return heavy_colab.login()
+    if argv[:1] == ["gpu-check"]:  # #1906: the 1-min health check (heavy-gpu-check.timer)
+        from . import heavy_gpu
+        st = heavy_gpu.check()
+        print(json.dumps({k: st[k] for k in ("mode", "util_mean", "waiting", "idle_wait_s", "idle_fit_s", "fired",
+                                             "actions")}))
+        return 0
+    if argv[:1] == ["gpu-report"]:  # #1906: the numbers of a shadow period
+        from . import heavy_gpu
+        hours = float(argv[1]) if len(argv) > 1 else 24.0
+        print(json.dumps(heavy_gpu.report(hours), indent=1))
+        return 0
     if argv[:1] == ["sweep"]:
         print("\n".join(sweep()) or "nothing to stop")
         return 0
@@ -1798,6 +1908,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pass-kinds", default="", help="hold only: comma list of job kinds that pass this hold")
     ap.add_argument("--pass-prio", default="", help="hold only: comma list of priorities that pass this hold")
     ap.add_argument("--block-prio", default="", help="hold only: comma list of priorities that wait, small jobs too")
+    ap.add_argument("--block-classes", default="", help="hold only (#1906): the classes that --block-prio blocks "
+                    "(with HEAVY_GPU_SCHED=on a GPU job waits for --block-prio only if its class is named here)")
+    ap.add_argument("--until", default="", help="hold only (#1906): the hold's end, a Unix time or a duration "
+                    "(90m, 6h, 2d); default HEAVY_HOLD_DEFAULT_H (12 h) when HEAVY_GPU_SCHED=on")
+    ap.add_argument("--pausable", action="store_true", help="GPU job (#1906): the job tolerates a pause (CUDA "
+                    "checkpoint + SIGSTOP) when the GPU memory runs low: no live network streams, no cross-job "
+                    "locks, no docker (default: $HEAVY_PAUSABLE=1)")
+    ap.add_argument("--preempt", choices=("requeue", "never"), help="GPU job (#1906): requeue (stop and run again "
+                    "later; default for low and normal) or never (a long job that must not restart; default for prod)")
     ap.add_argument("--gpu", help="class colab: the Colab GPU, T4 (default) or L4; A100/H100/G4 need the user's OK")
     ap.add_argument("--colab-in", action="append", default=[], metavar="PATH",
                     help="class colab: a file or folder to upload (repeatable; default: the working folder)")
@@ -1816,8 +1935,15 @@ def main(argv: list[str] | None = None) -> int:
     if a.gpu or a.colab_in or a.colab_allow_big:
         print("heavy: --gpu, --colab-in and --colab-allow-big are for --class colab", file=sys.stderr)
         return 2
+    try:
+        from .heavy_gpu import parse_until
+        until = parse_until(a.until)
+    except ValueError as e:
+        print(f"heavy: {e}", file=sys.stderr)
+        return 2
     return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input, a.prio,
-               a.gpu_mem, a.kind, a.pass_kinds, a.pass_prio, a.block_prio)
+               a.gpu_mem, a.kind, a.pass_kinds, a.pass_prio, a.block_prio, a.pausable, a.preempt, until,
+               a.block_classes)
 
 
 if __name__ == "__main__":
