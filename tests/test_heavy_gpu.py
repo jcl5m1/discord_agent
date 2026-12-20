@@ -230,6 +230,7 @@ class DeadlockTests(unittest.TestCase):
                 mock.patch.object(heavy, "holders", return_value=[{"unit": "heavy-gpu-1", "pid": 1}]), \
                 mock.patch.object(heavy, "waiting", return_value=[]), \
                 mock.patch.object(heavy, "gpu_free_gib", return_value=2.0), \
+                mock.patch.object(G, "ensure_monitor", return_value=""), \
                 mock.patch.object(G, "requeue") as rq, mock.patch.object(G, "resume", return_value=True) as rs:
             (Path(d) / "gpu" / "paused").mkdir(parents=True)
             (Path(d) / "gpu" / "paused" / "heavy-gpu-1.json").write_text(json.dumps(
@@ -287,6 +288,17 @@ class DeadlockTests(unittest.TestCase):
 
 
 class ShadowTests(unittest.TestCase):
+    def test_12_timer_starts_a_monitor_when_none_runs(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow", "HARNESS_NO_DOTENV": "1"}), \
+                mock.patch.object(G, "_live", (0.0, "")), \
+                mock.patch.object(G.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")) as run:
+            self.assertEqual(G.ensure_monitor(busy=False), "")
+            run.assert_not_called()
+            self.assertEqual(G.ensure_monitor(busy=True), "started the monitor unit")
+            self.assertIn("--unit=heavy-gpu-monitor", run.call_args[0][0])
+            self.assertEqual(run.call_args[0][0][-1], "gpu-monitor")
+
     def test_mode_live_off_switch_in_dotenv(self):
         from harness import config
         with tempfile.TemporaryDirectory() as d, mock.patch.object(config, "BASE_DIR", Path(d)), \

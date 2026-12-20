@@ -1894,6 +1894,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({k: st[k] for k in ("mode", "util_mean", "waiting", "idle_wait_s", "idle_fit_s", "fired",
                                              "actions")}))
         return 0
+    if argv[:1] == ["gpu-monitor"]:  # #1906: the monitor in its own process (heavy-gpu-check.timer starts it)
+        from . import heavy_gpu
+        return heavy_gpu.run_monitor()
     if argv[:1] == ["gpu-report"]:  # #1906: the numbers of a shadow period
         from . import heavy_gpu
         hours = float(argv[1]) if len(argv) > 1 else 24.0

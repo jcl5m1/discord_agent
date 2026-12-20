@@ -261,9 +261,8 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
         declared = float(w["gpu_mem"]) if isinstance(w.get("gpu_mem"), (int, float)) else c["default_gib"]
         wl.append({"pid": w.get("pid"), "cls": w["class"], "prio": w.get("prio") or "normal",
                    "since": float(w.get("since") or now), "need": max(declared, learned_gib(sig, pk)),
-                   "declared": declared, "reason": w.get("reason") or ("slot" if w.get("blocked") == "slot" else
-                                                                      "gpu-mem" if w.get("blocked") == "gpu-mem"
-                                                                      else "other"),
+                   "declared": declared,
+                   "reason": w.get("reason") or H.wait_reason(str(w.get("why") or ""), w.get("blocked")),
                    "requeues": int(w.get("requeues") or 0), "sig": sig, "name": w.get("name") or w.get("cmd", "")[:60],
                    "hold": hold_wait(hs, w["class"], w.get("prio"), w.get("mem"), now) if w.get("reason") == "hold"
                    else None})
@@ -785,7 +784,7 @@ def start_monitor() -> None:
     threading.Thread(target=_monitor_loop, name="heavy-gpu-monitor", daemon=True).start()
 
 
-def _monitor_loop() -> None:
+def _monitor_loop(idle_exit_s: float | None = None) -> None:
     try:
         gdir().mkdir(parents=True, exist_ok=True)
         fd = os.open(gdir() / "monitor.lock", os.O_RDWR | os.O_CREAT, 0o644)
@@ -801,9 +800,12 @@ def _monitor_loop() -> None:
     os.write(fd, str(os.getpid()).encode())
     mon = Monitor()
     _prune()
-    last_sweep = time.time()
+    last_sweep = last_busy = time.time()
     while True:
         t0 = time.time()
+        if idle_exit_s is not None and t0 - last_busy > idle_exit_s:
+            os.close(fd)
+            return
         try:
             if mode_live() == "off":
                 time.sleep(5.0)
@@ -811,6 +813,8 @@ def _monitor_loop() -> None:
             s = snapshot()
             if s is not None:
                 mon.tick(s)
+                if s["jobs"] or s["waiters"] or s["paused"]:
+                    last_busy = time.time()
             if mode() == "on" and time.time() - last_sweep > 60:  # 6: heavy's own orphans
                 last_sweep = time.time()
                 H.sweep()
@@ -821,6 +825,35 @@ def _monitor_loop() -> None:
                 pass
             time.sleep(5.0)
         time.sleep(max(0.05, TICK_S - (time.time() - t0)))
+
+
+MONITOR_UNIT = "heavy-gpu-monitor"
+
+
+def run_monitor() -> int:
+    """`heavy gpu-monitor`: the monitor in its own process (started by heavy-gpu-check.timer as the transient unit
+    heavy-gpu-monitor when GPU jobs run or wait and no heavy process runs a monitor). It ends after 5 min without
+    GPU jobs, waiters or paused jobs."""
+    if mode() == "off":
+        return 0
+    _monitor_loop(idle_exit_s=300.0)
+    return 0
+
+
+def ensure_monitor(busy: bool) -> str:
+    """12: a monitor runs whenever GPU jobs run, wait or are paused (also when the heavy processes of old code run
+    them, or the monitor's process died)."""
+    if not busy or mode_live() == "off" or monitor_alive():
+        return ""
+    from . import config
+    py = Path(config.BASE_DIR) / ".venv" / "bin" / "python"
+    try:
+        r = subprocess.run(["systemd-run", "--user", f"--unit={MONITOR_UNIT}", "--collect", "--quiet",
+                            str(py if py.exists() else "python3"), str(Path(config.BASE_DIR) / "bin" / "heavy"),
+                            "gpu-monitor"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return f"monitor not started: {e}"
+    return "started the monitor unit" if r.returncode == 0 else f"monitor not started: {r.stderr.strip()[:200]}"
 
 
 def monitor_alive() -> bool:
@@ -973,12 +1006,20 @@ def check(now: float | None = None, act: bool = True) -> dict:
         f"pid {u['pid']} {u.get('name')} {u['gib']:.1f} GiB for {u['age_s'] / 60:.0f} min" for u in unk) or "-"))
     rule("hold_idle_block", agg["hold_block_idle_s"] >= frac * win,
          f"a hold blocked GPU jobs with the GPU idle {agg['hold_block_idle_s']} s")
-    rule("monitor_missing", bool(waits) and mode() != "off" and not monitor_alive(),
-         f"{len(waits)} GPU jobs wait and no heavy GPU monitor runs")
     expired = [h for h in H.holds() if h.get("block_prio") and hold_expired(h, now)]
     actions = []
     if act and mode() == "on":
         actions = _recover_paused(paused, now, c)
+    if act:
+        busy = bool(waits or paused or any(_cls_of(h) in H.GPU_CLASSES for h in H.holders()))
+        started = ensure_monitor(busy)
+        if started:
+            actions.append(started)
+    if mode() != "off" and waits and not monitor_alive():
+        time.sleep(2.0 if any(x.startswith("started") for x in actions) else 0.0)
+    rule("monitor_missing", bool(waits) and mode() != "off" and not monitor_alive(),
+         f"{len(waits)} GPU jobs wait and no heavy GPU monitor runs")
+    state_fired = [r["rule"] for r in rules if r["fired"]]
     state = {"t": now, "mode": mode(), "window_s": win, "covered_s": round(covered), "util_mean": round(util, 1),
              "used_mean_gib": round(used, 2), **agg, "idle_wait_reason_s": reasons,
              "waiting": len(waits), "waiting_reasons": _count(w.get("reason") or w.get("blocked") or "?" for w in waits),
@@ -986,7 +1027,7 @@ def check(now: float | None = None, act: bool = True) -> dict:
                         for p in paused],
              "expired_holds": [h["reason"] for h in expired], "unknown": last.get("unknown") or [],
              "events": _count(e.get("event") for e in evs), "rules": rules,
-             "fired": [r["rule"] for r in rules if r["fired"]], "actions": actions}
+             "fired": state_fired, "actions": actions}
     try:
         gdir().mkdir(parents=True, exist_ok=True)
         tmp = gdir() / "health.json.tmp"
