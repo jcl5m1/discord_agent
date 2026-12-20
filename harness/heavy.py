@@ -54,6 +54,10 @@ Every agent on the machine shares it, so jobs stop colliding:
   the Docker containers labelled heavy.unit=$HEAVY_UNIT (start them with `--label heavy.unit=$HEAVY_UNIT`
   and a `--memory` limit: containers run outside the scope). If heavy itself is killed hard, the next
   heavy run or the uptime monitor's sweep stops what it left.
+- Slow stop (#1889): when `systemctl --user stop <unit>.scope` takes over STOP_TIMEOUT_S (60 s; disk stalls, a slow
+  vLLM EngineCore), heavy sends SIGKILL to the scope (`systemctl --user kill --signal=SIGKILL`) and waits up to
+  KILL_WAIT_S (60 s) until it is inactive. A yield then goes on as usual (back-off, rerun). If the scope (or the job's
+  process) still does not stop, heavy does not run the job again: it prints an error and exits with STUCK_RC (71).
 - Log: one line per job in data/heavy/jobs.jsonl: who, class, command, wait and wall time, exit
   code, and the scope's totals: peak_mib (memory.peak, incl. the file cache the job caused),
   anon_peak_mib (the job's own memory, the max of the samples), CPU seconds, MiB read and written.
@@ -116,7 +120,8 @@ Every agent on the machine shares it, so jobs stop colliding:
   * Wait reasons: the job log line has "waits" {reason: s} (health, hold, ram, paging, prio, gpu-mem, slot) and, for
     GPU classes, "waits_gpu_idle" {reason: s with the GPU idle}; ops/job_report.py sums them.
 
-Exit code: the job's; 75 if it waited longer than --max-wait; 2 for a usage error.
+Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 2 for a usage
+error.
 """
 
 from __future__ import annotations
@@ -945,13 +950,67 @@ def waiting() -> list[dict]:
 
 
 # ------------------------------------------------------------- cleanup
-def _stop_unit(unit: str) -> None:
-    subprocess.run(["systemctl", "--user", "stop", f"{unit}.scope"], capture_output=True, timeout=60)
+STOP_TIMEOUT_S = 60.0  # systemctl --user stop of a job's scope (#1889)
+KILL_WAIT_S = 60.0  # after the SIGKILL of a scope that did not stop in time: wait this long until it is inactive
+STUCK_RC = 71  # heavy's exit code when the job's scope does not stop (#1889)
+_LIVE = ("active", "activating", "deactivating", "reloading", "refreshing")
+
+
+def _err(msg: str) -> None:
+    print(f"heavy: {msg}", file=sys.stderr, flush=True)
+
+
+def _why(e: BaseException) -> str:
+    return f"timed out after {e.timeout:.0f} s" if isinstance(e, subprocess.TimeoutExpired) else str(e) or type(e).__name__
+
+
+def _scope_state(unit: str) -> str | None:
+    """`systemctl --user is-active` of the scope ("inactive" also for an unknown unit); None if systemctl fails."""
+    try:
+        return subprocess.run(["systemctl", "--user", "is-active", f"{unit}.scope"], capture_output=True, text=True,
+                              timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _kill_unit(unit: str, wait_s: float = KILL_WAIT_S) -> bool:
+    """SIGKILL to all processes of the scope, then wait up to wait_s until it is not live (#1889). True: it stopped."""
+    try:
+        subprocess.run(["systemctl", "--user", "kill", "--signal=SIGKILL", f"{unit}.scope"], capture_output=True,
+                       timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        _err(f"systemctl --user kill --signal=SIGKILL {unit}.scope: {_why(e)}")
+    end = time.time() + wait_s
+    while True:
+        state = _scope_state(unit)
+        if state is not None and state not in _LIVE:
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(1.0)
+
+
+def _stop_unit(unit: str) -> bool:
+    """Stop the job's scope and its labelled containers. Never raises (#1889: a stop that took over 60 s raised
+    TimeoutExpired, and a GPU yield failed the job). A stop that times out or fails gets a SIGKILL of the scope.
+    True: the scope stopped; False: it is still live after the SIGKILL and KILL_WAIT_S."""
+    ok = True
+    try:
+        subprocess.run(["systemctl", "--user", "stop", f"{unit}.scope"], capture_output=True, timeout=STOP_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError) as e:
+        _err(f"systemctl --user stop {unit}.scope: {_why(e)}; sends SIGKILL to the scope (#1889)")
+        ok = _kill_unit(unit)
+        _err(f"{unit}.scope stopped after the SIGKILL" if ok
+             else f"{unit}.scope is still live {KILL_WAIT_S:.0f} s after the SIGKILL")
     if shutil.which("docker"):
-        ids = subprocess.run(["docker", "ps", "-q", "--filter", f"label=heavy.unit={unit}"],
-                             capture_output=True, text=True, timeout=30).stdout.split()
-        if ids:
-            subprocess.run(["docker", "stop", "-t", "10", *ids], capture_output=True, timeout=120)
+        try:
+            ids = subprocess.run(["docker", "ps", "-q", "--filter", f"label=heavy.unit={unit}"],
+                                 capture_output=True, text=True, timeout=30).stdout.split()
+            if ids:
+                subprocess.run(["docker", "stop", "-t", "10", *ids], capture_output=True, timeout=120)
+        except (OSError, subprocess.SubprocessError) as e:
+            _err(f"docker stop of the containers labelled heavy.unit={unit}: {_why(e)}")
+    return ok
 
 
 def sweep() -> list[str]:
@@ -965,8 +1024,7 @@ def sweep() -> list[str]:
         return stopped
     for line in out.splitlines():
         unit = line.split()[0].removesuffix(".scope") if line.split() else ""
-        if unit.startswith("heavy-") and not _owner_alive(unit):
-            _stop_unit(unit)
+        if unit.startswith("heavy-") and not _owner_alive(unit) and _stop_unit(unit):
             stopped.append(unit)
     if (DIR / "colab-sessions").exists():  # #1573: Colab runtimes of heavy processes that were killed hard
         from . import heavy_colab
@@ -1393,15 +1451,22 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                         break
         finally:
             if proc.poll() is None:
-                _stop_unit(unit)
-                proc.wait()
-                rc = proc.returncode
+                stuck = not _stop_unit(unit)
+                rc = _reap(proc, unit)
+                stuck = stuck or rc is None
             else:
                 rc = proc.poll()
-                _stop_unit(unit)  # what the job left running in its scope or in labelled containers
+                stuck = not _stop_unit(unit)  # what the job left running in its scope or in labelled containers
             slot.release()
             for sig, h in old_handlers.items():  # a signal while it waits again stops heavy, as before the run
                 signal.signal(sig, h)
+        if stuck and (yielded or rc is None):  # #1889: no rerun while the old run still lives
+            _err(f"{unit}.scope did not stop (systemctl stop timed out or failed, then SIGKILL); "
+                 + ("the job does not run again; " if yielded else "")
+                 + f"exit {STUCK_RC}. Check `systemctl --user status {unit}.scope`")
+            rc, yielded = None, None
+        elif stuck:
+            _err(f"{unit}.scope still has processes after the job ended (#1889); keeps the job's exit code {rc}")
         if not yielded:
             break
         yields += 1
@@ -1411,7 +1476,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         print(f"heavy: stopped by `heavy stop` ({stopped.get('by')}"
               + (f": {stopped['why']}" if stopped.get("why") else "") + "); rerun it when the machine is free",
               file=sys.stderr, flush=True)
-    _log({**info, "class": cls, **({"stopped": stopped} if stopped else {}), "end": time.time(), "wall_s": round(time.time() - t_start - waited),
+    _log({**info, "class": cls, **({"stopped": stopped} if stopped else {}), **({"stuck": True} if rc is None else {}), "end": time.time(), "wall_s": round(time.time() - t_start - waited),
           "waited_s": round(waited), "rc": rc, "mem": mem, "peak_mib": use.get("peak", 0) // 1048576,
           "anon_peak_mib": use.get("anon", 0) // 1048576,
           "cpu_s": use.get("cpu_s"), "read_mib": use.get("read", 0) // 1048576,
@@ -1423,7 +1488,22 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
               "ctr_read_mib": sum(c.get("read", 0) for c in ctrs.values()) // 1048576,
               "ctr_written_mib": sum(c.get("written", 0) for c in ctrs.values()) // 1048576,
               "containers": len(ctrs)} if ctrs else {})})
-    return exit_code(rc)
+    return STUCK_RC if rc is None else exit_code(rc)
+
+
+def _reap(proc, unit: str) -> int | None:
+    """The job's returncode once its process ends after the stop of its scope; None if it does not end (#1889).
+    A process that lives on after the scope stop gets a SIGKILL of its own."""
+    try:
+        return proc.wait(timeout=KILL_WAIT_S)
+    except subprocess.TimeoutExpired:
+        pass
+    _err(f"the job's process {proc.pid} still runs after the stop of {unit}.scope; sends it SIGKILL (#1889)")
+    try:
+        proc.kill()
+        return proc.wait(timeout=KILL_WAIT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 _NO_EXPAND: list[str] | None = None
@@ -1572,7 +1652,8 @@ def stop_job(j: dict, by: str, why: str) -> str:
                 return f"not stopped: kill {j.get('pid')}: {e}"
             done = f"stopped {unit}: its heavy process stops the Colab runtime"
         else:
-            _stop_unit(unit)  # systemctl --user stop <unit>.scope; docker stop of label heavy.unit=<unit>
+            if not _stop_unit(unit):  # systemctl --user stop <unit>.scope; docker stop of label heavy.unit=<unit>
+                return f"not stopped: {unit}.scope is still live after SIGKILL (#1889)"
             done = f"stopped {unit}.scope and its labelled containers"
     else:
         pid = j.get("pid")

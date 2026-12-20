@@ -152,7 +152,7 @@ class SweepTests(unittest.TestCase):
         stopped = []
         with mock.patch.object(heavy.subprocess, "run", return_value=mock.Mock(stdout=listing)), \
                 mock.patch.object(heavy.Path, "read_bytes", read_bytes), \
-                mock.patch.object(heavy, "_stop_unit", side_effect=stopped.append):
+                mock.patch.object(heavy, "_stop_unit", side_effect=lambda u: stopped.append(u) or True):
             heavy.sweep()
         self.assertEqual(stopped, ["heavy-gpu-222"])  # 111's heavy runs; 'odd' isn't heavy's name
 
@@ -643,6 +643,7 @@ class PriorityTests(unittest.TestCase):
             stops.append(unit)
             if len(started) == 1:  # the yield stops the job
                 procs[0].rc = -15
+            return True
 
         sleeps = [0]
         real_sleep = time.sleep
@@ -898,6 +899,7 @@ class GpuBuildReserveTests(unittest.TestCase):
         def stop_unit(unit):
             if len(started) == 1:
                 procs[0].rc = -15
+            return True
 
         with mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit", stop_unit), \
                 mock.patch.object(heavy, "gpu_yield", side_effect=lambda *a: next(yields, None)), \
@@ -938,7 +940,7 @@ class StopTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.stopped, self.killed = [], []
-        for p in (mock.patch.object(heavy, "_stop_unit", side_effect=self.stopped.append),
+        for p in (mock.patch.object(heavy, "_stop_unit", side_effect=lambda u: self.stopped.append(u) or True),
                   mock.patch.object(heavy.os, "kill", side_effect=lambda pid, sig: self.killed.append((pid, sig))),
                   mock.patch.object(heavy, "_is_heavy", return_value=True)):
             p.start()
@@ -1320,6 +1322,7 @@ class YieldBackoffTests(unittest.TestCase):
         def stop_unit(unit):
             if procs and procs[-1].rc is None and len(starts) < len(run_s):
                 procs[-1].rc = -15
+            return True
 
         def gpu_yield(*a):
             return "GPU memory: 0.3 GiB free < 5.0 GiB needed" if clock.now >= procs[-1].end else None
@@ -1390,6 +1393,132 @@ class YieldBackoffTests(unittest.TestCase):
                       "yield 2 before the rerun (#1842); 120 s left", seen[0])
         self.assertIn("heavy: back-off: waits 120 s after yield 2", "".join(c.args[0] for c in err.write.call_args_list))
         self.assertEqual(heavy.waiting(), [])
+
+
+class StopTimeoutTests(unittest.TestCase):
+    """#1889: a GPU yield crashed heavy when `systemctl --user stop <unit>.scope` took over 60 s (TimeoutExpired in
+    _stop_unit); the job failed instead of running again. Fake systemctl, fake clock: no real systemctl or sleep."""
+
+    def setUp(self):
+        YieldBackoffTests.setUp(self)
+        self.calls, self.procs, self.kill_works = [], [], True
+        for p in (mock.patch.object(heavy.subprocess, "run", self.fake_run),
+                  mock.patch.object(heavy.shutil, "which", return_value=None)):  # no docker
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_run(self, args, **kw):
+        self.calls.append(args[:3])
+        if args[:3] == ["systemctl", "--user", "stop"]:
+            self.clock.now += kw["timeout"]
+            raise subprocess.TimeoutExpired(args, kw["timeout"])
+        if args[:3] == ["systemctl", "--user", "kill"]:
+            if self.kill_works and self.procs:
+                self.procs[-1].rc = -9
+            return mock.Mock(stdout="", returncode=0)
+        if args[:3] == ["systemctl", "--user", "is-active"]:
+            live = self.procs and self.procs[-1].rc is None
+            return mock.Mock(stdout="deactivating\n" if live else "inactive\n", returncode=0 if live else 3)
+        raise AssertionError(f"unexpected command {args}")
+
+    def popen(self, args, **kw):
+        clock, test = self.clock, self
+
+        class Proc:
+            pid, rc, last = 4242, None, len(self.procs) >= 1  # the second run ends by itself
+
+            def wait(self, timeout=None):
+                if self.rc is None and self.last:
+                    self.rc = 0
+                if self.rc is not None:
+                    return self.rc
+                clock.now += timeout
+                raise subprocess.TimeoutExpired("x", timeout)
+
+            def poll(self):
+                return self.rc
+
+            def kill(self):
+                if test.kill_works:
+                    self.rc = -9
+
+            @property
+            def returncode(self):
+                return self.rc
+
+        self.procs.append(Proc())
+        return self.procs[-1]
+
+    def run_job(self):
+        gpu_yield = lambda *a: "GPU memory: 0.3 GiB free < 5.0 GiB needed" if len(self.procs) == 1 else None
+        with mock.patch.object(heavy.subprocess, "Popen", self.popen), mock.patch.object(heavy, "gpu_yield", gpu_yield), \
+                mock.patch.object(heavy, "gpu_room", return_value=None), mock.patch.object(heavy, "_unit_gone"), \
+                mock.patch.object(heavy, "_usage", return_value={}), mock.patch.object(heavy, "_ctr_usage"), \
+                mock.patch("sys.stderr") as err:
+            rc = heavy.run("gpu", ["true"], "1G", "0", None, max_wait=3600, force=False, prio="low", gpu_mem=6.0)
+        rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
+        return rc, "".join(c.args[0] for c in err.write.call_args_list), rec
+
+    def test_stop_timeout_kills_the_scope_and_returns_true(self):
+        self.procs.append(mock.Mock(rc=None))
+        with mock.patch("sys.stderr") as err:
+            self.assertTrue(heavy._stop_unit("heavy-gpu-1"))
+        out = "".join(c.args[0] for c in err.write.call_args_list)
+        self.assertEqual([c[2] for c in self.calls], ["stop", "kill", "is-active"])
+        self.assertIn("systemctl --user stop heavy-gpu-1.scope: timed out after 60 s; sends SIGKILL", out)
+        self.assertIn("heavy-gpu-1.scope stopped after the SIGKILL", out)
+
+    def test_scope_that_stays_live_gives_false_without_a_traceback(self):
+        self.kill_works = False
+        self.procs.append(mock.Mock(rc=None))
+        t0 = self.clock.now
+        with mock.patch("sys.stderr") as err:
+            self.assertFalse(heavy._stop_unit("heavy-gpu-1"))
+        self.assertEqual(self.clock.now - t0, heavy.STOP_TIMEOUT_S + heavy.KILL_WAIT_S)  # fake time only
+        self.assertIn("still live 60 s after the SIGKILL", "".join(c.args[0] for c in err.write.call_args_list))
+
+    def test_docker_timeout_does_not_raise(self):
+        self.procs.append(mock.Mock(rc=-9))
+        runs = [mock.Mock(stdout="")]  # systemctl stop: ok
+
+        def run(args, **kw):
+            if args[0] == "docker":
+                raise subprocess.TimeoutExpired(args, kw["timeout"])
+            return runs.pop()
+
+        with mock.patch.object(heavy.subprocess, "run", run), mock.patch.object(heavy.shutil, "which", return_value="/x"), \
+                mock.patch("sys.stderr") as err:
+            self.assertTrue(heavy._stop_unit("heavy-gpu-1"))
+        self.assertIn("docker stop of the containers labelled heavy.unit=heavy-gpu-1: timed out",
+                      "".join(c.args[0] for c in err.write.call_args_list))
+
+    def test_yield_with_a_slow_stop_backs_off_and_runs_again(self):
+        rc, out, rec = self.run_job()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.procs), 2)
+        self.assertIn("yielding GPU memory", out)
+        self.assertIn("sends SIGKILL to the scope (#1889)", out)
+        self.assertIn("back-off: waits 60 s after yield 1", out)
+        self.assertEqual(rec["yielded"], 1)
+        self.assertNotIn("stuck", rec)
+
+    def test_yield_with_a_scope_that_does_not_stop_ends_with_stuck_rc(self):
+        self.kill_works = False
+        rc, out, rec = self.run_job()
+        self.assertEqual(rc, heavy.STUCK_RC)
+        self.assertEqual(len(self.procs), 1)  # no rerun while the old run still lives
+        self.assertIn("did not stop", out)
+        self.assertIn("the job does not run again; exit 71", out)
+        self.assertNotIn("Traceback", out)
+        self.assertTrue(rec["stuck"])
+        self.assertIsNone(rec["rc"])
+
+    def test_heavy_stop_reports_a_scope_that_does_not_stop(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.object(heavy, "_stop_unit", return_value=False), \
+                mock.patch.object(heavy, "_is_heavy", return_value=False):
+            done = heavy.stop_job({"state": "running", "unit": "heavy-gpu-4242", "pid": 4242, "class": "gpu"}, "t", "")
+        self.assertEqual(done, "not stopped: heavy-gpu-4242.scope is still live after SIGKILL (#1889)")
 
 
 if __name__ == "__main__":
