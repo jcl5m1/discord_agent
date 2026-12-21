@@ -76,6 +76,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   holds) <= fraction x MemTotal; this replaces the margin rule above (holds without a declared peak still block).
   While the RAM rule is on, a big job also waits while the machine pages: swap in + out >= HEAVY_SWAP_MBS_MAX
   (default 32 MB/s; 0: off; placeframe #807). MemAvailable does not count what the services keep in swap.
+  #1975: paging does not stop a job when MemAvailable - --mem >= HEAVY_SWAP_HEADROOM_GIB (default 8; 0: off), or
+  when it has waited HEAVY_SWAP_WAIT_MAX_S (default 1800; 0: off) since paging first stopped it. Swap-in of old
+  pages and reclaim for high-order allocations page with much free RAM; that must not keep the GPU idle.
 - Priority (--prio, or HEAVY_PRIO; placeframe #786): prod > normal (default) > low. A job does not start while a
   job of a higher priority waits for the same class. Yield: a running job that is not prod is stopped when a prod
   job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot of its class (only the newest non-prod job of the
@@ -494,9 +497,10 @@ def passes(h: dict, kind: str | None, prio: str | None) -> bool:
 
 
 def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None = None,
-         kind: str | None = None, prio: str | None = None) -> str | None:
+         kind: str | None = None, prio: str | None = None, paging_s: float = 0.0) -> str | None:
     """Why a job of --mem cannot start now next to the active holds and the running big jobs (None: it fits).
-    A small job waits only for a hold whose --block-prio has its priority."""
+    A small job waits only for a hold whose --block-prio has its priority. paging_s: how long since paging first
+    stopped this job (#1975)."""
     need = parse_mem(mem)
     held = holders() if held is None else held
     hs = [h for h in holds(held) if not passes(h, kind, prio)]
@@ -526,7 +530,7 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
             in_reserve = bool(hs)  # the job itself must still fit in the free memory now (below)
     frac = ram_max_fraction()
     if frac is not None:  # the RAM rule: every big job, with or without running jobs and holds
-        return paging_room(mem) or _room_fraction(frac, cls, mem, need, jobs, declared, avail)
+        return paging_room(mem, avail=avail, paging_s=paging_s) or _room_fraction(frac, cls, mem, need, jobs, declared, avail)
     if not declared and not jobs and not in_reserve:
         return None
     avail = mem_available() if avail is None else avail
@@ -615,16 +619,41 @@ def swap_rate(sample_s: float = 1.0) -> float | None:
     return max(0, pages - p0) * os.sysconf("SC_PAGE_SIZE") / 1e6 / max(now - t0, 1e-3)
 
 
-def paging_room(mem: str, rate: float | None = None) -> str | None:
+def swap_headroom_gib() -> float:
+    """HEAVY_SWAP_HEADROOM_GIB (#1975): paging does not stop a big job when MemAvailable - --mem >= this; 0: off."""
+    return _num("HEAVY_SWAP_HEADROOM_GIB", 8.0)
+
+
+def swap_wait_max_s() -> float:
+    """HEAVY_SWAP_WAIT_MAX_S (#1975): after a job has waited this long since paging first stopped it, paging does
+    not stop it again (the RAM rule still does); 0: off."""
+    return _num("HEAVY_SWAP_WAIT_MAX_S", 1800.0)
+
+
+def paging_room(mem: str, rate: float | None = None, avail: int | None = None, paging_s: float = 0.0) -> str | None:
     """Why a big job waits while the machine pages (placeframe #807): MemAvailable does not count what the services
-    keep in swap, so the RAM rule alone admits jobs that push them out and page them back in. None: not paging."""
+    keep in swap, so the RAM rule alone admits jobs that push them out and page them back in. None: not paging.
+    #1975 (12-21: 3 GPU jobs waited 2.5 h at 60-95 MB/s with 22 of 30 GiB available, the GPU idle): the traffic was
+    swap-in of old pages and reclaim for failed high-order allocations (compaction), not a RAM shortage. So the
+    job starts when MemAvailable - --mem >= HEAVY_SWAP_HEADROOM_GIB, or when it has waited HEAVY_SWAP_WAIT_MAX_S
+    since paging first stopped it (paging_s): no job waits for paging for ever."""
     limit = swap_mbs_max()
     if limit <= 0:
         return None
     rate = swap_rate() if rate is None else rate
     if rate is None or rate < limit:
         return None
-    return f"the machine pages: swap in + out {rate:.0f} MB/s >= {limit:g} MB/s (HEAVY_SWAP_MBS_MAX); this job needs {mem}"
+    head, cap = swap_headroom_gib(), swap_wait_max_s()
+    need = parse_mem(mem)
+    avail = mem_available() if avail is None else avail
+    if head > 0 and avail is not None and avail - (need if need is not None else BIG_MEM) >= head * GIB:
+        return None
+    if cap > 0 and paging_s >= cap:
+        return None
+    return (f"the machine pages: swap in + out {rate:.0f} MB/s >= {limit:g} MB/s (HEAVY_SWAP_MBS_MAX); this job needs "
+            f"{mem}" + (f", {avail / GIB:.1f} GiB available (starts at {head:g} GiB left, HEAVY_SWAP_HEADROOM_GIB)"
+                        if head > 0 and avail is not None else "")
+            + (f"; paging wait {paging_s / 60:.0f} of {cap / 60:.0f} min (HEAVY_SWAP_WAIT_MAX_S)" if cap > 0 else ""))
 
 
 # ------------------------------------------------------------- priority and GPU memory (placeframe #786)
@@ -1333,11 +1362,20 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
     sched_on = _gpu_mode() == "on" and cls in GPU_CLASSES
     utils: list[tuple[float, float]] = []
     seen_since: float | None = None
+    paging_since: float | None = None  # #1975: when paging first stopped this job
+    paging_said = False
     while True:
         blocked = None
         why = None if force else gate()
         if why is None:
-            why = room(cls, mem, kind=info.get("kind"), prio=prio)  # checked before the slot, so a waiting job does not keep a slot
+            paging_s = time.time() - paging_since if paging_since else 0.0
+            why = room(cls, mem, kind=info.get("kind"), prio=prio, paging_s=paging_s)  # checked before the slot, so a waiting job does not keep a slot
+            if why and wait_reason(why, None) == "paging":
+                paging_since = paging_since or time.time()
+            elif paging_since and not paging_said and paging_s >= swap_wait_max_s() > 0:
+                print(f"heavy: this job has waited {paging_s / 60:.0f} min since paging first stopped it "
+                      f"(HEAVY_SWAP_WAIT_MAX_S): paging no longer stops it (#1975)", file=sys.stderr, flush=True)
+                paging_said = True
         if why is None:
             why = ahead(cls, prio, info["pid"])
         if why is None and sched_on:  # #1906: admission by measured GPU memory, one admission at a time

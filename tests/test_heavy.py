@@ -717,10 +717,43 @@ class PagingTests(unittest.TestCase):
 
     def test_paging_room(self):
         with mock.patch.dict(os.environ, {"HEAVY_SWAP_MBS_MAX": "32"}):
-            self.assertIsNone(heavy.paging_room("8G", rate=5.0))
-            self.assertIn("the machine pages", heavy.paging_room("8G", rate=190.0))
+            self.assertIsNone(heavy.paging_room("8G", rate=5.0, avail=10 * self.G))
+            self.assertIn("the machine pages", heavy.paging_room("8G", rate=190.0, avail=10 * self.G))
         with mock.patch.dict(os.environ, {"HEAVY_SWAP_MBS_MAX": "0"}):
-            self.assertIsNone(heavy.paging_room("8G", rate=190.0))  # 0: off
+            self.assertIsNone(heavy.paging_room("8G", rate=190.0, avail=10 * self.G))  # 0: off
+
+    def test_paging_with_much_free_ram_does_not_block(self):
+        # #1975, 12-21 01:30: swap-in of old pages + compaction reclaim at 63-95 MB/s, 22 of 30 GiB available,
+        # 3 GPU jobs of 7-9G waited 2.5 h and the GPU sat idle
+        env = {"HEAVY_SWAP_MBS_MAX": "32", "HEAVY_SWAP_HEADROOM_GIB": "8", "HEAVY_SWAP_WAIT_MAX_S": "1800"}
+        with mock.patch.dict(os.environ, env):
+            self.assertIsNone(heavy.paging_room("9G", rate=95.0, avail=22 * self.G))  # 13 GiB left
+            self.assertIsNone(heavy.paging_room("7G", rate=95.0, avail=15 * self.G))  # 8 GiB left: at the line
+            why = heavy.paging_room("9G", rate=95.0, avail=16 * self.G)  # 7 GiB left: waits
+            self.assertIn("HEAVY_SWAP_HEADROOM_GIB", why)
+            self.assertIn("0 of 30 min", why)
+        with mock.patch.dict(os.environ, {**env, "HEAVY_SWAP_HEADROOM_GIB": "0"}):
+            self.assertIsNotNone(heavy.paging_room("9G", rate=95.0, avail=22 * self.G))  # 0: headroom off
+
+    def test_paging_wait_is_time_limited(self):
+        env = {"HEAVY_SWAP_MBS_MAX": "32", "HEAVY_SWAP_HEADROOM_GIB": "8", "HEAVY_SWAP_WAIT_MAX_S": "1800"}
+        with mock.patch.dict(os.environ, env):
+            self.assertIsNotNone(heavy.paging_room("9G", rate=190.0, avail=10 * self.G, paging_s=1799))
+            self.assertIsNone(heavy.paging_room("9G", rate=190.0, avail=10 * self.G, paging_s=1800))
+        with mock.patch.dict(os.environ, {**env, "HEAVY_SWAP_WAIT_MAX_S": "0"}):
+            self.assertIsNotNone(heavy.paging_room("9G", rate=190.0, avail=10 * self.G, paging_s=10 ** 6))
+
+    def test_room_passes_paging_time_but_keeps_the_ram_rule(self):
+        env = {"HEAVY_RAM_MAX_FRACTION": "0.9", "HEAVY_SWAP_MBS_MAX": "32", "HEAVY_SWAP_HEADROOM_GIB": "8",
+               "HEAVY_SWAP_WAIT_MAX_S": "1800"}
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(heavy, "holders", return_value=[]), \
+                mock.patch.object(heavy, "mem_total", return_value=30 * self.G), \
+                mock.patch.object(heavy, "swap_rate", return_value=190.0):
+            self.assertIn("the machine pages", heavy.room("default", "6G", held=[], avail=10 * self.G))
+            self.assertIsNone(heavy.room("default", "6G", held=[], avail=10 * self.G, paging_s=1900))
+            # after the paging wait, the RAM rule still applies: 18 + max(26, 0) > 27
+            self.assertIn("RAM rule", heavy.room("default", "18G", held=[], avail=4 * self.G, paging_s=1900))
 
     def test_room_waits_while_paging_with_the_ram_rule(self):
         # the 12-08 02:14 case: 10 GiB available (the services' 16 GiB in swap not counted), swap-out 190 MB/s
@@ -728,7 +761,7 @@ class PagingTests(unittest.TestCase):
                 mock.patch.object(heavy, "holders", return_value=[]), \
                 mock.patch.object(heavy, "mem_total", return_value=30 * self.G):
             with mock.patch.object(heavy, "swap_rate", return_value=190.0):
-                self.assertIn("the machine pages", heavy.room("default", "6G", held=[], avail=int(20 * self.G)))
+                self.assertIn("the machine pages", heavy.room("default", "6G", held=[], avail=int(10 * self.G)))
                 self.assertIsNone(heavy.room("default", "2G", held=[], avail=int(20 * self.G)))  # small: not checked
             with mock.patch.object(heavy, "swap_rate", return_value=3.0):
                 self.assertIsNone(heavy.room("default", "6G", held=[], avail=int(20 * self.G)))
