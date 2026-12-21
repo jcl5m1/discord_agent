@@ -311,6 +311,16 @@ class DeadlockTests(unittest.TestCase):
             self.assertEqual((st["idle_wait_s"], st["idle_gpu_wait_s"]), (590, 0))
             self.assertIn("ram 590 s", next(r["text"] for r in st["rules"] if r["rule"] == "idle_wait"))
 
+    def test_15_idle_wait_ticks_of_an_older_monitor_count(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow"}), \
+                mock.patch.object(heavy, "waiting", return_value=[]), mock.patch.object(heavy, "holds", return_value=[]):
+            G._append("ticks", {"t": time.time() - 10, "dt": 590, "n": 590, "idle_wait_s": 590,
+                                "idle_wait_reason_s": {"ram": 590}})
+            st = G.check(act=False)
+            self.assertIn("idle_wait", st["fired"])
+            self.assertEqual(st["idle_gpu_wait_s"], 590)
+
     def test_16_preempt_never_is_no_victim(self):
         g = job("heavy-gpu-1", 9000, 6.0, preempt="never")
         prev = snap(2.0, t=9995, jobs=[dict(g, use=4.0)])

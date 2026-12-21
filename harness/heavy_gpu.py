@@ -984,10 +984,11 @@ def check(now: float | None = None, act: bool = True) -> dict:
     ticks = read_lines("ticks", now - win, now + 1)
     evs = read_lines("events", now - win, now + 1)
     covered = sum(float(t.get("dt") or 0) for t in ticks)
-    agg = {k: sum(t.get(k) or 0 for t in ticks) for k in ("idle_s", "wait_s", "idle_wait_s", "idle_gpu_wait_s",
-                                                         "wait_fit_s", "idle_fit_s", "hold_block_idle_s", "paused_s",
-                                                         "low_s", "near_oom_s",
-                                                         "virt_low_s", "virt_oom_s", "n")}
+    agg = {k: sum(t.get(k) or 0 for t in ticks) for k in ("idle_s", "wait_s", "idle_wait_s", "wait_fit_s",
+                                                         "idle_fit_s", "hold_block_idle_s", "paused_s", "low_s",
+                                                         "near_oom_s", "virt_low_s", "virt_oom_s", "n")}
+    # a tick of a monitor started before #2000 has no idle_gpu_wait_s: all its idle-wait seconds count
+    agg["idle_gpu_wait_s"] = sum(t.get("idle_gpu_wait_s", t.get("idle_wait_s")) or 0 for t in ticks)
     reasons: dict = {}
     for t in ticks:
         for k, v in (t.get("idle_wait_reason_s") or {}).items():
