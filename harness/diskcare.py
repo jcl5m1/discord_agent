@@ -243,6 +243,7 @@ def offload(path: str, dest_root: str | None = None) -> str:
     if dest.exists():
         raise SystemExit(f"{dest} exists already")
     size = _size(src)
+    Path(dest_root).mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(dest_root).free < size * 1.1:
         raise SystemExit(f"not enough space on {dest_root}")
     dest.parent.mkdir(parents=True, exist_ok=True)
