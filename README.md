@@ -1193,6 +1193,13 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   only for a slot while the GPU is idle for `HEAVY_GPU_IDLE_S`. With `HEAVY_GPU_IDLE_MEAN_PCT` (#1872), idle means a
   mean utilization at or below that % over the window (else <= 5 % all the time; bursty jobs never give 60 s without a
   break); then an idle-GPU slot also keeps free the GPU memory that running GPU jobs declared and do not use yet.
+  Override (#1872): `data/heavy/overrides.json` (untracked) wins over the environment, which wins over the toml it
+  points to. heavy reads it at each setting read, so it also reaches agents that inherited the harness's `.env` at its
+  start (a `.env` edit reaches them only after a harness restart). Format:
+  `{"settings": {"HEAVY_GPU_IDLE_MEAN_PCT": "off"}, "reason": "...", "at": "2026-12-21T10:00:00Z"}`. A value is
+  `"off"` or `null` (unset: the <= 5 % rule), a number, or `"<toml>:<key>"`; it works for every HEAVY_* number
+  setting (not `HEAVY_SLOTS` or `HEAVY_GPU_SCHED`). Turn the mean rule off at once: write that file. Back to the
+  environment: delete the file or the key. A missing file or bad JSON is no override (bad JSON: one warning).
   `android-emulator` (one slot) is the lock for one Android emulator session; the emulator itself runs on
   msi-gt72s, never on 28palomas (user 12-08): the app repo `placeframe-nav-app` (`~/github/placeframe-nav-app`) `tool/sim_test/emulator/emu.py`.
 - **Gate:** a job waits while memory health is warn/critical or the disk is full
