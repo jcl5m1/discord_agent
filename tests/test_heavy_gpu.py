@@ -284,12 +284,31 @@ class DeadlockTests(unittest.TestCase):
             m = G.Monitor()
             t0 = time.time() - 590
             for i in range(590):
-                m._account(snap(14, t=t0 + i, waiters=[waiter(1, 4, t0, reason="ram")]),
+                m._account(snap(14, t=t0 + i, waiters=[waiter(1, 4, t0, reason="ram"),
+                                                       waiter(2, 4, t0, reason="gpu-mem")]),
                            [{"verdict": "wait"}], 0.0, C())
             m.acc["t0"] = t0
             m._flush(snap(14))
             st = G.check(act=False)
             self.assertIn("idle_wait", st["fired"])
+            self.assertIn("gpu-mem 590 s", next(r["text"] for r in st["rules"] if r["rule"] == "idle_wait"))
+
+    def test_15_idle_wait_not_for_machine_gates(self):
+        # #2000: the GPU idle while every waiter waits for the RAM rule or paging is a correct wait
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow"}), \
+                mock.patch.object(heavy, "waiting", return_value=[]), mock.patch.object(heavy, "holds", return_value=[]):
+            m = G.Monitor()
+            t0 = time.time() - 590
+            for i in range(590):
+                m._account(snap(14, t=t0 + i, waiters=[waiter(1, 4, t0, reason="ram" if i % 2 else "paging"),
+                                                       waiter(2, 4, t0, reason="ram")]),
+                           [{"verdict": "wait"}], 0.0, C())
+            m.acc["t0"] = t0
+            m._flush(snap(14))
+            st = G.check(act=False)
+            self.assertNotIn("idle_wait", st["fired"])
+            self.assertEqual((st["idle_wait_s"], st["idle_gpu_wait_s"]), (590, 0))
             self.assertIn("ram 590 s", next(r["text"] for r in st["rules"] if r["rule"] == "idle_wait"))
 
     def test_16_preempt_never_is_no_victim(self):

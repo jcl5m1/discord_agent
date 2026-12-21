@@ -282,6 +282,9 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
 
 # ------------------------------------------------------------------ admission (plan)
 NEW_GATES = ("slot", "gpu-mem", "hold")  # waits the new rule decides itself; ram, paging, health, prio, backoff stay
+# #2000: waits for the machine (RAM rule, paging, system health), not for the GPU. The GPU idle while every waiter waits
+# for one of them is a correct wait: idle_wait does not fire on it (the seconds stay in idle_wait_s and its reasons).
+MACHINE_GATES = ("ram", "paging", "health")
 
 
 def ramp_pending(j: dict, now: float, c: dict) -> float:
@@ -588,9 +591,9 @@ class Monitor:
     @staticmethod
     def _zero() -> dict:
         return {"t0": time.time(), "n": 0, "util": 0.0, "used": 0.0, "free_min": None, "idle_s": 0, "waiters": 0,
-                "wait_s": 0, "idle_wait_s": 0, "wait_fit_s": 0, "idle_fit_s": 0, "idle_wait_reason_s": {},
-                "hold_block_idle_s": 0, "would_admit": 0, "would_reject": 0, "paused_s": 0, "low_s": 0,
-                "near_oom_s": 0, "virt_low_s": 0, "virt_oom_s": 0, "jobs_max": 0}
+                "wait_s": 0, "idle_wait_s": 0, "idle_gpu_wait_s": 0, "wait_fit_s": 0, "idle_fit_s": 0,
+                "idle_wait_reason_s": {}, "hold_block_idle_s": 0, "would_admit": 0, "would_reject": 0, "paused_s": 0,
+                "low_s": 0, "near_oom_s": 0, "virt_low_s": 0, "virt_oom_s": 0, "jobs_max": 0}
 
     def tick(self, s: dict) -> None:
         c = cfg()
@@ -707,6 +710,8 @@ class Monitor:
                     a["idle_wait_reason_s"][r] = a["idle_wait_reason_s"].get(r, 0) + 1
                 if any(x["reason"] == "hold" for x in w):
                     a["hold_block_idle_s"] += 1
+                if any(x["reason"] not in MACHINE_GATES for x in w):
+                    a["idle_gpu_wait_s"] += 1
         fit = any(v["verdict"] == "admit" for v in verdicts)
         a["wait_fit_s"] += fit
         a["idle_fit_s"] += fit and idle
@@ -724,9 +729,10 @@ class Monitor:
         rec = {"t": now, "dt": round(now - a["t0"], 1), "mode": mode(), "n": a["n"],
                "util_mean": round(a["util"] / n, 1), "used_mean": round(a["used"] / n, 2),
                "free_min": round(a["free_min"] or 0, 2), "total": round(s["total"], 2),
-               **{k: a[k] for k in ("idle_s", "waiters", "wait_s", "idle_wait_s", "wait_fit_s", "idle_fit_s",
-                                    "idle_wait_reason_s", "hold_block_idle_s", "would_admit", "would_reject",
-                                    "paused_s", "low_s", "near_oom_s", "virt_low_s", "virt_oom_s", "jobs_max")},
+               **{k: a[k] for k in ("idle_s", "waiters", "wait_s", "idle_wait_s", "idle_gpu_wait_s", "wait_fit_s",
+                                    "idle_fit_s", "idle_wait_reason_s", "hold_block_idle_s", "would_admit",
+                                    "would_reject", "paused_s", "low_s", "near_oom_s", "virt_low_s", "virt_oom_s",
+                                    "jobs_max")},
                "paused": [{"unit": p["unit"], "age_s": round(now - float(p["t"]))} for p in s["paused"]],
                "unknown": [u for u in s["unknown"] if u.get("age_s") is not None],
                "holds": [{"name": h.get("name"), "until": h.get("until"), "block_prio": h.get("block_prio"),
@@ -978,8 +984,9 @@ def check(now: float | None = None, act: bool = True) -> dict:
     ticks = read_lines("ticks", now - win, now + 1)
     evs = read_lines("events", now - win, now + 1)
     covered = sum(float(t.get("dt") or 0) for t in ticks)
-    agg = {k: sum(t.get(k) or 0 for t in ticks) for k in ("idle_s", "wait_s", "idle_wait_s", "wait_fit_s", "idle_fit_s",
-                                                         "hold_block_idle_s", "paused_s", "low_s", "near_oom_s",
+    agg = {k: sum(t.get(k) or 0 for t in ticks) for k in ("idle_s", "wait_s", "idle_wait_s", "idle_gpu_wait_s",
+                                                         "wait_fit_s", "idle_fit_s", "hold_block_idle_s", "paused_s",
+                                                         "low_s", "near_oom_s",
                                                          "virt_low_s", "virt_oom_s", "n")}
     reasons: dict = {}
     for t in ticks:
@@ -996,9 +1003,10 @@ def check(now: float | None = None, act: bool = True) -> dict:
 
     def rule(name: str, fired: bool, text: str) -> None:
         rules.append({"rule": name, "fired": bool(fired), "text": text})
-    rule("idle_wait", agg["idle_wait_s"] >= frac * win,
+    rule("idle_wait", agg["idle_gpu_wait_s"] >= frac * win,
          f"GPU idle with GPU jobs waiting {agg['idle_wait_s']} s of the last {win / 60:.0f} min "
-         f"({agg['idle_fit_s']} s of it a waiter fits by measured memory); reasons: "
+         f"({agg['idle_gpu_wait_s']} s of it a waiter waits for the GPU, not only for RAM, paging or health; "
+         f"{agg['idle_fit_s']} s a waiter fits by measured memory); reasons: "
          + (", ".join(f"{k} {v} s" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])) or "-"))
     oldest = max((now - float(p.get("t") or now) for p in paused), default=0.0)
     rule("pause_long", oldest > c["pause_max_s"], f"oldest pause {oldest:.0f} s (limit {c['pause_max_s']:.0f} s)")
