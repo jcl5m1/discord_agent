@@ -297,8 +297,10 @@ def ram_max_fraction() -> float | None:
 def setting(name: str) -> float | None:
     """A number setting of the environment: a number, or "<toml file>:<dotted key>" read from a central config (read at
     each call, so a change there applies at once). None: not set or broken."""
-    v = os.environ.get(name, "").strip()
-    if not v:
+    v = override(name)
+    if v is None:
+        v = os.environ.get(name, "").strip()
+    if not v or v == "off":
         return None
     try:
         if ":" not in v:
@@ -311,6 +313,41 @@ def setting(name: str) -> float | None:
         return float(node)
     except (OSError, ValueError, KeyError, TypeError, ImportError):
         return None
+
+
+# placeframe #1872: data/heavy/overrides.json (untracked) overrides HEAVY_* number settings at once, also for agents that
+# inherited the harness's .env at its start (a .env edit reaches them only after a harness restart). It is read at each
+# setting() call and wins over the environment, which wins over the toml it points to. Format:
+#   {"settings": {"HEAVY_GPU_IDLE_MEAN_PCT": "off"}, "reason": "...", "at": "2026-12-21T10:00:00Z"}
+# A value is "off" or null (the setting is unset), a number, or "<toml file>:<dotted key>". A key that is missing, a
+# missing file or bad JSON: no override (bad JSON logs one warning per process).
+_override_warned = False
+
+
+def override_file() -> Path:
+    return DIR / "overrides.json"
+
+
+def override(name: str) -> str | None:
+    global _override_warned
+    path = override_file()
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    try:
+        values = json.loads(text).get("settings", {})
+        if not isinstance(values, dict):
+            raise ValueError("settings is not an object")
+    except (ValueError, AttributeError) as e:
+        if not _override_warned:
+            _override_warned = True
+            print(f"heavy: {path}: bad override file, ignored ({e})", file=sys.stderr, flush=True)
+        return None
+    if name not in values:
+        return None
+    v = "off" if values[name] is None else str(values[name]).strip()
+    return "off" if v.lower() == "off" else v
 
 
 def fix_1181(now: float | None = None) -> bool:

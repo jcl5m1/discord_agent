@@ -31,6 +31,10 @@ def setUpModule():
     unittest.addModuleCleanup(env.stop)
     for k in [k for k in os.environ if k.startswith("HEAVY_")]:
         del os.environ[k]
+    # nor the machine's data/heavy/overrides.json (#1872); OverrideTests use their own file
+    files = mock.patch.object(heavy, "override_file", return_value=ROOT / "tests" / "absent-overrides.json")
+    files.start()
+    unittest.addModuleCleanup(files.stop)
 
 ROOT = Path(__file__).resolve().parent.parent
 heavy_mod = heavy  # (RunTests has a method named heavy)
@@ -1280,6 +1284,81 @@ class FakeClock:
     def patch(self):
         return mock.patch.object(heavy, "time", mock.Mock(wraps=time, time=self.time, monotonic=self.time,
                                                           sleep=self.sleep))
+
+
+class OverrideTests(unittest.TestCase):
+    # placeframe #1872: a revert of a HEAVY_* setting must reach agents that inherited the harness's .env at its start
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        self.file = self.data / "heavy" / "overrides.json"
+        self.file.parent.mkdir()
+        p = mock.patch.object(heavy, "override_file", return_value=self.file)
+        p.start()
+        self.addCleanup(p.stop)
+        w = mock.patch.object(heavy, "_override_warned", False)
+        w.start()
+        self.addCleanup(w.stop)
+        toml = self.data / "c.toml"
+        toml.write_text("[home]\nheavy_gpu_idle_mean_pct = 20\nother = 7\n")
+        e = mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_MEAN_PCT": f"{toml}:home.heavy_gpu_idle_mean_pct",
+                                         "HEAVY_GPU_IDLE_SLOTS": "1"})
+        e.start()
+        self.addCleanup(e.stop)
+        self.toml = toml
+
+    def write(self, settings: dict) -> None:
+        self.file.write_text(json.dumps({"settings": settings, "reason": "test", "at": "2026-12-21T10:00:00Z"}))
+
+    def test_no_file_uses_the_environment(self):
+        self.assertEqual(heavy.gpu_idle_mean_pct(), 20.0)
+        self.assertEqual(heavy.gpu_idle_slots(), 1)
+
+    def test_off_wins_over_the_environment(self):
+        for off in ("off", "OFF", None, ""):
+            self.write({"HEAVY_GPU_IDLE_MEAN_PCT": off})
+            self.assertIsNone(heavy.gpu_idle_mean_pct(), off)
+            self.assertEqual(heavy.gpu_idle_slots(), 1)  # other keys keep the environment
+
+    def test_a_number_or_a_toml_key(self):
+        self.write({"HEAVY_GPU_IDLE_MEAN_PCT": 10, "HEAVY_GPU_IDLE_SLOTS": "0"})
+        self.assertEqual(heavy.gpu_idle_mean_pct(), 10.0)
+        self.assertEqual(heavy.gpu_idle_slots(), 0)
+        self.write({"HEAVY_GPU_IDLE_MEAN_PCT": f"{self.toml}:home.other"})
+        self.assertEqual(heavy.gpu_idle_mean_pct(), 7.0)
+        with mock.patch.dict(os.environ, {"HEAVY_GPU_IDLE_MEAN_PCT": ""}):
+            self.assertEqual(heavy.gpu_idle_mean_pct(), 7.0)  # also when the environment does not set it
+
+    def test_read_at_each_call(self):
+        self.write({"HEAVY_GPU_IDLE_MEAN_PCT": "off"})
+        self.assertIsNone(heavy.gpu_idle_mean_pct())
+        self.file.unlink()
+        self.assertEqual(heavy.gpu_idle_mean_pct(), 20.0)
+
+    def test_bad_json_is_no_override_and_one_warning(self):
+        for bad in ("{not json", "[1, 2]", json.dumps({"settings": [1]})):
+            self.file.write_text(bad)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(heavy.gpu_idle_mean_pct(), 20.0)
+                self.assertEqual(heavy.gpu_idle_mean_pct(), 20.0)
+            self.assertEqual(err.getvalue().count("bad override file"), 1 if bad == "{not json" else 0)
+
+    def test_a_process_with_the_old_inherited_environment(self):
+        # a child with HEAVY_GPU_IDLE_MEAN_PCT in its environment (as an agent of the harness) and the file saying off
+        self.write({"HEAVY_GPU_IDLE_MEAN_PCT": "off"})
+        code = ("import sys; from pathlib import Path; from harness import config, heavy; "
+                "heavy.DIR = Path(sys.argv[1]); print(heavy.gpu_idle_mean_pct(), heavy.gpu_idle_slots())")
+        env = {**os.environ, "HARNESS_NO_DOTENV": "1", "PYTHONPATH": str(ROOT)}
+        out = subprocess.run([sys.executable, "-c", code, str(self.file.parent)], capture_output=True, text=True,
+                             env=env, cwd=ROOT, timeout=60)
+        self.assertEqual(out.stdout.split(), ["None", "1"], out.stderr)
+        self.file.unlink()
+        out = subprocess.run([sys.executable, "-c", code, str(self.file.parent)], capture_output=True, text=True,
+                             env=env, cwd=ROOT, timeout=60)
+        self.assertEqual(out.stdout.split(), ["20.0", "1"], out.stderr)
 
 
 class YieldBackoffTests(unittest.TestCase):
