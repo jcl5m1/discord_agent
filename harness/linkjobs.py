@@ -8,6 +8,8 @@ on this machine:
   IOReadBytes, IOWriteBytes) and the unit's newest journal line (its cursor). A new journal line, a new
   state, or CPU time (whole seconds) or IO bytes that grew is a change (#858: a unit that logs to a file,
   not the journal, works quietly; its CPU time grows). Active with no growth for the stall limit: stalled.
+  A name with no type suffix is <name>.service, else <name>.scope (#2063: a heavy job's scope); a heavy
+  job (heavy-<class>-<pid>) with no scope whose heavy process runs waits for a slot: not ended.
 - job: the map updater's state files (<IDLEMON_JOB_DIRS>/<id>/job.json "state", work/.done-<stage>,
   the size and last line of log.txt). A new state, a new done stage or new log output is a change.
   A job folder with no job.json is a job too (#938: a leased part, e.g. a redo "<id>-r1", runs on this
@@ -94,13 +96,49 @@ def _counter(v: str | None) -> int | None:
     return n if 0 <= n < 2 ** 63 else None
 
 
-def probe_unit(unit: str, now: float, run=_run) -> dict:
+UNIT_TYPES = (".service", ".scope", ".socket", ".timer", ".target", ".slice", ".mount", ".automount", ".path",
+              ".swap", ".device")
+HEAVY_RE = re.compile(r"^heavy-[a-z0-9-]+-(\d+)$")
+
+
+def _show(unit: str, run) -> dict:
     props = {}
     for line in run(["systemctl", "--user", "show", unit, "--no-pager",
                      "-p", "LoadState,ActiveState,SubState,Result,CPUUsageNSec,IOReadBytes,IOWriteBytes"]
                     ).splitlines():
         k, _, v = line.partition("=")
-        props[k.strip()] = v.strip()
+        if k.strip():
+            props[k.strip()] = v.strip()
+    return props
+
+
+def _heavy_alive(pid: int) -> bool:
+    """True when process `pid` is a `heavy` run (its command line names heavy)."""
+    try:
+        return b"heavy" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
+def probe_unit(unit: str, now: float, run=_run) -> dict:
+    # #2063: a name with no type suffix is a .service for systemctl and journalctl. A heavy job runs as a
+    # transient scope (heavy-<class>-<pid>.scope) and its link names the unit with no suffix, so the
+    # .service was "not-found" and the running job was reported as ended. Try <name>.service, then
+    # <name>.scope; the first that is loaded is the unit.
+    names = [unit] if unit.endswith(UNIT_TYPES) else [f"{unit}.service", f"{unit}.scope"]
+    props, name = {}, unit
+    for n in names:
+        p = _show(n, run)
+        if p and p.get("LoadState") != "not-found":
+            props, name = p, n
+            break
+        props = props or p
+    heavy = HEAVY_RE.match(unit)
+    if heavy and (not props or props.get("LoadState") == "not-found") and _heavy_alive(int(heavy.group(1))):
+        # A heavy job that waits for a slot (or yielded) has no scope yet; its heavy process still runs.
+        state = f"waiting (heavy process {heavy.group(1)} runs, no {unit}.scope now: it waits for a slot)"
+        return {"fp": f"{state}||", "ended": False, "stage": state, "evidence": f"unit {unit}: {state}"}
+    unit = name
     journal = {}
     out = run(["journalctl", "--user", "-u", unit, "-n", "1", "-o", "json", "--no-pager", "-q"]).strip()
     if out:

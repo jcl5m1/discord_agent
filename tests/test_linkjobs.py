@@ -226,6 +226,40 @@ class ProbeTests(unittest.TestCase):
                                    if argv[0] == "systemctl" else "")
         self.assertTrue(gone["ended"])
 
+    def test_unit_bare_name_finds_the_heavy_scope(self):
+        """#2063: `wl link N --unit heavy-ml-cpu-1991` names a heavy scope with no suffix. systemctl reads a bare
+        name as .service (not-found); the probe must find heavy-ml-cpu-1991.scope and see it run."""
+        asked = []
+
+        def run(argv):
+            if argv[0] == "systemctl":
+                asked.append(argv[3])
+                if argv[3] == "heavy-ml-cpu-1991.scope":
+                    return "LoadState=loaded\nActiveState=active\nSubState=running\nResult=success\n"
+                return "LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\n"
+            asked.append(argv[3])
+            return ""
+        with mock.patch.object(linkjobs, "_heavy_alive", return_value=True):
+            p = linkjobs.probe_unit("heavy-ml-cpu-1991", T0, run)
+        self.assertFalse(p["ended"])
+        self.assertIn("unit heavy-ml-cpu-1991.scope: active (running)", p["evidence"])
+        self.assertEqual(asked, ["heavy-ml-cpu-1991.service", "heavy-ml-cpu-1991.scope", "heavy-ml-cpu-1991.scope"])
+        gone = lambda argv: "LoadState=not-found\nActiveState=inactive\n" if argv[0] == "systemctl" else ""
+        # A heavy job that waits for a slot has no scope; its heavy process runs: not ended.
+        with mock.patch.object(linkjobs, "_heavy_alive", return_value=True):
+            w = linkjobs.probe_unit("heavy-ml-cpu-1991", T0, gone)
+        self.assertFalse(w["ended"])
+        self.assertIn("waits for a slot", w["evidence"])
+        # No scope and no heavy process: ended.
+        with mock.patch.object(linkjobs, "_heavy_alive", return_value=False):
+            e = linkjobs.probe_unit("heavy-ml-cpu-1991", T0, gone)
+        self.assertTrue(e["ended"])
+        self.assertIn("unit heavy-ml-cpu-1991: gone", e["evidence"])
+        # A bare name of a service still finds the service first.
+        svc = linkjobs.probe_unit("pf-x", T0, lambda argv: "LoadState=loaded\nActiveState=active\nSubState=running\n"
+                                  if argv[0] == "systemctl" and argv[3] == "pf-x.service" else "")
+        self.assertIn("unit pf-x.service: active (running)", svc["evidence"])
+
     def test_unit_quiet_but_busy_is_progress(self):
         """#858: a unit that logs to a file writes no journal lines; its CPU time or IO bytes that grow are
         progress, the same counters are not; sub-second CPU growth and unset counters do not change it."""
