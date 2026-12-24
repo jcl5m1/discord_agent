@@ -1223,7 +1223,8 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   0: off). A run of 30 min or more before a yield starts the count again (`HEAVY_YIELD_RESET_S`). Then a GPU job
   reruns only when its GPU memory fits for 60 s without a break (`HEAVY_YIELD_STEADY_S`; 0: off). The job's output
   and `heavy status` say `back-off: waits N s after yield K`.
-- **GPU scheduler (#1906, `harness/heavy_gpu.py`):** `HEAVY_GPU_SCHED=off|shadow|on` (default off).
+- **GPU scheduler (#1906, `harness/heavy_gpu.py`):** `HEAVY_GPU_SCHED=off|shadow|on` (default off). Agents keep
+  the `.env` value of the harness start; `data/heavy/overrides.json` (#1872) switches them at once.
   - Admission (on): a GPU job starts when max(`--gpu-mem`, its learned peak) + `HEAVY_GPU_SCHED_MARGIN_GIB` (0.5)
     fits in the measured free GPU memory, less the production reserve, less the need of jobs that started less than
     `HEAVY_GPU_RAMP_S` (120 s) ago, less the low-water mark. Up to `HEAVY_GPU_MAX_JOBS` (4) jobs per GPU class.

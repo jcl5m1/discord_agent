@@ -357,8 +357,9 @@ def fix_1181(now: float | None = None) -> bool:
 
 
 def _gpu_mode() -> str:
-    """HEAVY_GPU_SCHED (#1906): off (default), shadow (log only) or on. See harness/heavy_gpu.py."""
-    v = os.environ.get("HEAVY_GPU_SCHED", "").strip().lower()
+    """HEAVY_GPU_SCHED (#1906): off (default), shadow (log only) or on. See harness/heavy_gpu.py. The override file
+    (#1872) wins over the environment: agents keep the .env value of the harness start until the next restart."""
+    v = (override("HEAVY_GPU_SCHED") or os.environ.get("HEAVY_GPU_SCHED", "")).strip().lower()
     return v if v in ("shadow", "on") else "off"
 
 

@@ -78,8 +78,9 @@ DEADLOCKS = {
 
 # ------------------------------------------------------------------ settings
 def mode() -> str:
-    v = os.environ.get("HEAVY_GPU_SCHED", "").strip().lower()
-    return v if v in ("shadow", "on") else "off"
+    """The process's mode: data/heavy/overrides.json (#1872) wins over the environment (an agent keeps the .env value
+    of the harness start until the next restart)."""
+    return H._gpu_mode()
 
 
 _live: tuple[float, str] = (0.0, "off")

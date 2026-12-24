@@ -24,6 +24,10 @@ def setUpModule():
     unittest.addModuleCleanup(env.stop)
     for k in [k for k in os.environ if k.startswith("HEAVY_")]:
         del os.environ[k]
+    # not the machine's data/heavy/overrides.json (#1872); tests that need one patch override_file
+    files = mock.patch.object(heavy, "override_file", return_value=Path(__file__).parent / "absent-overrides.json")
+    files.start()
+    unittest.addModuleCleanup(files.stop)
 
 
 def C(**kw):
@@ -350,6 +354,18 @@ class ShadowTests(unittest.TestCase):
             G._live = (0.0, "")
             (Path(d) / ".env").write_text("HEAVY_GPU_SCHED=on\n")  # never more than the process's own mode
             self.assertEqual(G.mode_live(), "shadow")
+
+    def test_override_file_wins_over_inherited_env(self):
+        # agents keep the .env value of the harness start; the override file (#1872) switches them at once
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow"}), \
+                mock.patch.object(heavy, "override_file", return_value=Path(d) / "overrides.json"):
+            self.assertEqual(G.mode(), "shadow")
+            (Path(d) / "overrides.json").write_text('{"settings": {"HEAVY_GPU_SCHED": "on"}}')
+            self.assertEqual((G.mode(), heavy._gpu_mode()), ("on", "on"))
+            (Path(d) / "overrides.json").write_text('{"settings": {"HEAVY_GPU_SCHED": "off"}}')
+            self.assertEqual((G.mode(), heavy._gpu_mode()), ("off", "off"))
+            (Path(d) / "overrides.json").write_text('{"settings": {"HEAVY_GPU_SCHED": "bad"}}')
+            self.assertEqual(G.mode(), "off")
 
     def test_shadow_logs_and_does_not_act(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
