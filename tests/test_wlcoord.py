@@ -166,7 +166,7 @@ class AssignTests(unittest.TestCase):
         self.assertEqual([(a.kind, a.agent) for a in acts], [("dispatch", MAIN)])
         # A non-placeframe agent never gets a Placeframe item, even when it is the only one.
         acts, _ = rules.decide(snap_at(h, 30, {other: agents[other]}), rules.CoordState(), S)
-        self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
+        self.assertEqual([a.kind for a in acts], ["orphan"])  # #2093: the dashboard only, no agent of its topic
         self.assertIn("no agent takes its topic", acts[0].why)
 
     def test_item_of_an_agent_on_another_machine_is_not_an_orphan(self):  # 12-10 act mode: #1175 simlauncher@arcade
@@ -187,7 +187,7 @@ class AssignTests(unittest.TestCase):
         stale = snapshot.agents_elsewhere(f.wl, {}, "m1", T0 + S.remote_seen_h * 3600 + 7200, S.remote_seen_h * 3600)
         self.assertEqual(stale, {})
         acts, _ = rules.decide(snap_at(h, 60), rules.CoordState(), S)
-        self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
+        self.assertEqual([a.kind for a in acts], ["orphan"])  # #2093: no agent of its topic: the dashboard only
 
     def test_dormant_stopped_and_passed(self):
         h = History().register().add(0)
@@ -196,6 +196,37 @@ class AssignTests(unittest.TestCase):
         acts, _ = rules.decide(snap_at(h, 30, agents), rules.CoordState(), S)
         self.assertEqual([a.kind for a in acts], ["orphan", "escalate"])
         self.assertIn("stopped, dormant", acts[0].why)
+
+    def test_orphan_escalation_only_to_agents_of_its_topic(self):  # #2093, user 12-24: autopilot #1559-#1564
+        ap2, ap = "autopilot-2@m1", "autopilot@m2"
+        h = History().register().register(ap2).add(0, by=ap, topic="autopilot", title="Run the arcade test now")
+        h.ev(0.5, op="pass", by=ap2, task=1, text="needs the Windows game PC")
+        h.ev(0.6, op="pass", by=f"{MAIN}/sub-9", task=1, text="not a placeframe topic")
+        agents = {MAIN: AgentView(MAIN, "idle", {"placeframe", "github"}),
+                  ap2: AgentView(ap2, "idle", {"autopilot"})}
+        s = Settings(escalate_to=MAIN)
+        st = rules.CoordState()
+        acts, _ = rules.decide(snap_at(h, 30, agents), st, s)
+        self.assertEqual([a.kind for a in acts], ["orphan"])  # the dashboard only: never MAIN, never ap2 (passed)
+        self.assertIn("every agent of its topic passed", acts[0].why)
+        for m in (31, 60 * 12, 60 * 23):  # no repeat in 24 h (the 12 h re-sends were noise)
+            self.assertEqual(rules.decide(snap_at(h, m, agents), st, s)[0], [])
+        self.assertEqual([a.kind for a in rules.decide(snap_at(h, 60 * 25, agents), st, s)[0]], ["orphan"])
+        # An agent of its topic on another machine did not pass: its bot takes it, no orphan here.
+        remote = {ap: AgentView(ap, "remote", {"autopilot"}, machine="m2")}
+        self.assertEqual(rules.decide(snap_at(h, 30, agents, remote=remote), rules.CoordState(), s)[0], [])
+
+    def test_orphan_escalation_goes_to_the_topic_agent_not_the_main_session(self):  # #2093
+        ap2 = "autopilot-2@m1"
+        h = History().register().register(ap2).add(0, topic="autopilot", title="Run the arcade test now")
+        agents = {MAIN: AgentView(MAIN, "idle", {"placeframe"}), ap2: AgentView(ap2, "stopped", {"autopilot"})}
+        acts, _ = rules.decide(snap_at(h, 30, agents), rules.CoordState(), Settings(escalate_to=MAIN))
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("orphan", ""), ("escalate", ap2)])
+        # A Placeframe item still escalates to the main session.
+        h = History().register().register(W3).add(0)
+        agents = {MAIN: AgentView(MAIN, "stopped", {"placeframe"}), W3: AgentView(W3, "stopped", {"placeframe"})}
+        acts, _ = rules.decide(snap_at(h, 30, agents), rules.CoordState(), Settings(escalate_to=MAIN))
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("orphan", ""), ("escalate", MAIN)])
 
     def test_file_overlap_protects(self):
         h = History().register().add(0, files="a.py").add(0, title="Another different change here", files="a.py")
@@ -291,7 +322,7 @@ class ShadowReviewTests(unittest.TestCase):
         for m in range(0, 10):
             acts, _ = rules.decide(snap_at(h, m, {MAIN: AgentView(MAIN, "idle", {"placeframe"})}), st, S)
             kinds += [a.kind for a in acts]
-        self.assertEqual(kinds, ["orphan", "escalate"])
+        self.assertEqual(kinds, ["orphan"])  # #2093: no agent takes "nobody": no message
 
 
 class DedupeTests(unittest.TestCase):

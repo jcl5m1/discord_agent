@@ -223,8 +223,13 @@ Never progress: an automatic heartbeat, a check-in that only says it waits, the 
   `wl link`, or release it". A parked claim hides the item and holds a slot.
 - **Release loop**: the second release of one item in 24 h also escalates to main with the evidence, once per 6 h.
 - **Orphan**: a ready item with no candidate agent (no agent of its topic, all passed, all dormant or stopped)
-  escalates once per 6 h.
-- Escalations go to placeframe main (`COORD_ESCALATE_TO`).
+  shows on the dashboard and escalates at most once per 24 h (`COORD_ORPHAN_REPEAT_MIN`). When every agent of its
+  topic here passed, but an agent of its topic on another machine did not pass, it is that machine's item (no orphan
+  here).
+- An escalation of an item goes only to an agent whose topics take the item and that did not pass on it (#2093,
+  user 12-24: "Placeframe should not be handling autopilot requests"): placeframe main (`COORD_ESCALATE_TO`) when
+  its topics take the item, else an agent of the topic on this machine (a running one first), else one on another
+  machine. With no such agent, no message is sent: the item shows on the dashboard only.
 
 ### 2.8 Agent capacity and scaling
 

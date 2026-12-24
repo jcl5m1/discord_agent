@@ -337,7 +337,8 @@ def claims(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
             loops = [r for r in snap.releases.get(t.num, []) if now - r < DAY]
             out.append(Action("release", t.num, t.owner, why=f"no progress for {age / 60:.0f} min (last: {src})"))
             if len(loops) + 1 >= s.loop_releases:
-                out += escalate(st, now, s, t.num, "loop", f"#{t.num} released {len(loops) + 1} times in 24 h")
+                out += escalate(st, now, s, t.num, "loop", f"#{t.num} released {len(loops) + 1} times in 24 h",
+                                to=escalation_target(t, snap, s))
         elif age > s.nudge_min[p] * 60:
             key = f"{t.num}|{t.owner}|{int(at)}"
             if key not in st.nudged:
@@ -346,12 +347,34 @@ def claims(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
     return out
 
 
-def escalate(st: CoordState, now: float, s: Settings, num: int | None, reason: str, why: str) -> list[Action]:
+def escalate(st: CoordState, now: float, s: Settings, num: int | None, reason: str, why: str,
+             to: str | None = None, repeat_min: float | None = None) -> list[Action]:
+    """One escalation message, at most once per item and reason per repeat_min. `to`: the recipient (default
+    s.escalate_to); "" = no agent may get it: nothing is sent (#2093)."""
     key = f"{num}|{reason}"
-    if now - st.escalated.get(key, 0) < s.repeat_min * 60:
+    if now - st.escalated.get(key, 0) < (s.repeat_min if repeat_min is None else repeat_min) * 60:
         return []
     st.escalated[key] = now
-    return [Action("escalate", num, s.escalate_to, why=why)]
+    to = s.escalate_to if to is None else to
+    return [Action("escalate", num, to, why=why)] if to else []
+
+
+def escalation_target(t, snap: Snapshot, s: Settings) -> str:
+    """The agent that gets an item's escalation: an agent whose topics take the item and that did not pass on it
+    (#2093, user 12-24: "Placeframe should not be handling autopilot requests"). The main session (s.escalate_to)
+    first, then an agent of this machine that runs, then any agent of this machine, then an agent on another
+    machine. "" = no such agent: the item shows on the dashboard only."""
+    def ok(g: AgentView) -> bool:
+        return (matches(t, g, snap.wl, s.project_prefixes)
+                and not any(same_agent(g.name, p) for p in t.passes))
+    local = [g for g in snap.agents.values() if ok(g)]
+    remote = [g for g in snap.remote.values() if ok(g) and g.name not in snap.agents]
+    if any(g.name == s.escalate_to for g in local + remote):
+        return s.escalate_to
+    for group in ([g for g in local if g.state not in ("stopped", "limit", "login", "hold")], local, remote):
+        if group:
+            return min(group, key=lambda g: (g.state == "dormant", g.name)).name
+    return ""
 
 
 # ------------------------------------------------------------------ acks and retries
@@ -411,7 +434,8 @@ def follow_up(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentV
             continue
         del st.assigned[num]
         st.flagged[f"hold|{num}"] = now  # not dispatched again before the escalation's repeat time
-        out += escalate(st, now, s, num, "no-ack", f"#{num}: no agent acked the dispatch ({', '.join(a['tried'])})")
+        out += escalate(st, now, s, num, "no-ack", f"#{num}: no agent acked the dispatch ({', '.join(a['tried'])})",
+                        to=escalation_target(t, snap, s))
     return out
 
 
@@ -491,15 +515,21 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
         files = {f.strip() for f in t.files.split(",") if f.strip()} if t.files else set()
         if files & claimed_files:
             continue  # protects the work: another claim edits these files
-        if not cands and not topical and elsewhere(t, snap, s):
+        if not cands and not open_to and elsewhere(t, snap, s):
             continue  # an agent on another machine takes it: its bot assigns it (not an orphan here)
         if not cands:
             reason = ("no agent takes its topic" if not topical else "every agent of its topic passed"
                       if not open_to else "its agents are stopped, dormant or at their limit")
             if now - (t.open_since or t.created) > s.ack_min[p] * 60:
-                esc = escalate(st, now, s, t.num, "orphan", f"#{t.num} has no agent: {reason}")
-                if esc:  # the orphan line only with its escalation (12-09 shadow: 2 944 of 3 328 lines)
-                    out += [Action("orphan", t.num, why=reason)] + esc
+                # #2093: only to an agent of its topic that did not pass; with no such agent, the orphan line on the
+                # dashboard only. At most once per orphan_repeat_min (the 12 h re-sends were noise).
+                to = escalation_target(t, snap, s)
+                key = f"{t.num}|orphan"
+                if now - st.escalated.get(key, 0) >= s.orphan_repeat_min * 60:
+                    # the orphan line only with its escalation (12-09 shadow: 2 944 of 3 328 lines)
+                    out += [Action("orphan", t.num, why=reason)] + escalate(
+                        st, now, s, t.num, "orphan", f"#{t.num} has no agent: {reason}", to=to,
+                        repeat_min=s.orphan_repeat_min)
             continue
         free = [g for g in cands if cap[g.name]["busy"] + cap[g.name]["in_flight"] < s.agent_cap
                 and free_machine.get(mkey(g), 0) > 0]
@@ -528,10 +558,13 @@ def assign(snap: Snapshot, st: CoordState, s: Settings, eligible: list[AgentView
 
 
 def elsewhere(t, snap: Snapshot, s: Settings) -> bool:
-    """No agent of this machine takes the item's topic, but an agent on another machine does."""
-    if any(matches(t, g, snap.wl, s.project_prefixes) for g in snap.agents.values()):
+    """No agent of this machine takes the item's topic (or every one passed on it, #2093), but an agent on another
+    machine takes it and did not pass."""
+    def open_to(g: AgentView) -> bool:
+        return matches(t, g, snap.wl, s.project_prefixes) and not any(same_agent(g.name, p) for p in t.passes)
+    if any(open_to(g) for g in snap.agents.values()):
         return False
-    return any(matches(t, g, snap.wl, s.project_prefixes) for g in snap.remote.values())
+    return any(open_to(g) for g in snap.remote.values())
 
 
 # ------------------------------------------------------------------ one tick
