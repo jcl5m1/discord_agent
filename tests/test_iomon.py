@@ -151,6 +151,53 @@ class IoSamplerTests(unittest.TestCase):
         self.assertEqual(iomon.psi(), (95.1, 88.0))
 
 
+class ProcBytesTests(unittest.TestCase):
+    """proc_bytes sums the live thread counters: IO of reaped children does not go to the parent (#2134)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proc = Path(tmp.name)
+        patch = mock.patch.object(iomon, "PROC", self.proc)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def io(self, path, rd, wr):
+        path.mkdir(parents=True, exist_ok=True)
+        (path / "io").write_text(f"rchar: 1\nwchar: 1\nsyscr: 1\nsyscw: 1\nread_bytes: {rd}\n"
+                                 f"write_bytes: {wr}\ncancelled_write_bytes: 0\n")
+
+    def parent(self, process_read):
+        """pid 500 (the bot): two threads read 1 MB; the process count also holds the reaped children."""
+        self.io(self.proc / "500", process_read, 4 * MB)
+        self.io(self.proc / "500" / "task" / "500", 1 * MB, 1 * MB)
+        self.io(self.proc / "500" / "task" / "501", 0, 2 * MB)
+
+    def test_reaped_child_io_does_not_go_to_the_parent(self):
+        self.parent(5 * MB)
+        before = iomon.proc_bytes([500])
+        self.parent(5 * MB + 870 * MB)  # a claude CLI child read 870 MB and was reaped
+        after = iomon.proc_bytes([500])
+        self.assertEqual(before, {500: (1 * MB, 3 * MB)})
+        self.assertEqual(after, before)
+        self.assertEqual(iomon._io_bytes(self.proc / "500" / "io")[0], 875 * MB)  # the process count jumps
+
+    def test_rate_of_the_parent_is_zero_in_the_sampler(self):
+        self.parent(5 * MB)
+        pr0 = iomon.proc_bytes([500])
+        self.parent(875 * MB)
+        pr1 = iomon.proc_bytes([500])
+        users = iomon._attribute("/bot.service", 87e6, 0, "nvme0n1", {500: "/bot.service", 600: "/bot.service"},
+                                 pr0, pr1, 10.0)
+        self.assertEqual([u.get("pid") for u in users], [None])  # the IO stays on the cgroup, not on the bot
+
+    def test_fallback_to_process_io_when_task_files_are_unreadable(self):
+        self.io(self.proc / "700", 9 * MB, 0)  # no task directory
+        self.io(self.proc / "800", 7 * MB, 0)
+        (self.proc / "800" / "task" / "800").mkdir(parents=True)  # a task without a readable io file
+        self.assertEqual(iomon.proc_bytes([700, 800, 900]), {700: (9 * MB, 0), 800: (7 * MB, 0)})
+
+
 class DiskStallAlertTests(unittest.TestCase):
     STATE = {"level": "critical", "cause": "io", "reasons": ["disk stall: tasks waited for disk IO 95% of the time"],
              "top_mem": [], "actions": [], "disks": [{"device": "hdd12t-data", "busy_pct": 97, "read_mbs": 245.0,

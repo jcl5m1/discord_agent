@@ -6,7 +6,7 @@ rises while much RAM is available. See health.cause().
 
     s = Sampler()
     s.sample()               # each tick: cheap (io.stat of the deepest cgroups, /proc/diskstats,
-                             # /proc/<pid>/io only in the busiest cgroups)
+                             # thread io files only in the busiest cgroups)
     s.report(ctx)            # the rates since the previous sample, with owners (owners.Context)
 
 Only sysfs and procfs are read: no scan of a disk.
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 CG_ROOT = Path("/sys/fs/cgroup")
+PROC = Path("/proc")
 PSI_PATH = Path("/proc/pressure/io")
 DISKSTATS = Path("/proc/diskstats")
 SYS_BLOCK = Path("/sys/block")
@@ -111,15 +112,32 @@ def cgroup_bytes() -> tuple[dict[str, dict[str, tuple[int, int]]], set[str]]:
     return out, agg
 
 
-def proc_bytes(pids) -> dict[int, tuple[int, int]]:
-    """{pid: (read bytes, written bytes)} from /proc/<pid>/io (storage bytes) of these pids.
+def _io_bytes(path: Path) -> tuple[int, int]:
+    """(read_bytes, write_bytes) of one /proc io file."""
+    f = dict(line.split(": ", 1) for line in path.read_text().splitlines())
+    return int(f["read_bytes"]), int(f["write_bytes"])
 
-    Another user's process can be unreadable: it is left out."""
+
+def proc_bytes(pids) -> dict[int, tuple[int, int]]:
+    """{pid: (read bytes, written bytes)} (storage bytes) of these pids: the sum of the io files of its live threads.
+
+    Do not use /proc/<pid>/io: when a child process is reaped, or a thread exits, the kernel adds its
+    counters to the process counters. A parent that starts many children (harness.bot starts claude CLIs)
+    then shows their IO as its own IO. /proc/<pid>/task/<tid>/io counts only the IO of that thread.
+    If the task files are unreadable, /proc/<pid>/io is the fallback. Another user's process can be
+    unreadable: it is left out."""
     out = {}
     for pid in pids:
         try:
-            f = dict(line.split(": ", 1) for line in Path(f"/proc/{pid}/io").read_text().splitlines())
-            out[pid] = (int(f["read_bytes"]), int(f["write_bytes"]))
+            tids = [t for t in os.listdir(PROC / str(pid) / "task") if t.isdigit()]
+            vals = [_io_bytes(PROC / str(pid) / "task" / t / "io") for t in tids]
+            if vals:
+                out[pid] = (sum(v[0] for v in vals), sum(v[1] for v in vals))
+                continue
+        except (OSError, ValueError, KeyError):
+            pass  # a thread exited during the read, or no access: fall back to the process counters
+        try:
+            out[pid] = _io_bytes(PROC / str(pid) / "io")
         except (OSError, ValueError, KeyError):
             continue
     return out
@@ -154,7 +172,7 @@ def _cg_rates(cg0: dict, cg1: dict, dt: float) -> dict[str, tuple[float, float, 
 
 def _attribute(path: str, rd: float, wr: float, device: str, procs: dict[int, str],
                pr0: dict, pr1: dict, dt: float) -> list[dict]:
-    """The IO users of one busy cgroup: its processes that do the IO (/proc/<pid>/io deltas).
+    """The IO users of one busy cgroup: its processes that do the IO (deltas of proc_bytes).
 
     A cgroup can hold many processes (cron.service: all cron jobs), so its first pid is not named.
     IO that no readable process explains stays on a cgroup line with its process count and no pid."""
@@ -169,7 +187,7 @@ def _attribute(path: str, rd: float, wr: float, device: str, procs: dict[int, st
         prd, pwr = max(pr1[pid][0] - pr0[pid][0], 0) / dt, max(pr1[pid][1] - pr0[pid][1], 0) / dt
         if prd + pwr < MIN_RATE:
             continue
-        prd, pwr = min(prd, rd), min(pwr, wr)  # /proc/<pid>/io can jump while threads exit
+        prd, pwr = min(prd, rd), min(pwr, wr)  # a fallback /proc/<pid>/io can jump (reaped children)
         out.append(user(cg, prd, pwr, pid=pid))
         done_r, done_w = done_r + prd, done_w + pwr
     if not out and unmeasured == 1 and len(procs) == 1:
