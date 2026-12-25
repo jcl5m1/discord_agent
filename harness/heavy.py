@@ -273,6 +273,15 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 BIG_CLASSES = ("android-emulator",)  # always big: an emulator takes several GiB, whatever --mem says
 
 
+def hold_small_min() -> int:
+    """HEAVY_HOLD_SMALL_MIN_GIB (placeframe #2140, default 2): a non-prod job below BIG_MEM with at least this --mem
+    also waits for the RAM that holds declared (smaller jobs: the health gate only)."""
+    try:
+        return int(float(os.environ.get("HEAVY_HOLD_SMALL_MIN_GIB", "2")) * GIB)
+    except ValueError:
+        return 2 * GIB
+
+
 def margin_gib() -> float:
     try:
         return float(os.environ.get("HEAVY_MEM_MARGIN_GIB", "2"))
@@ -547,7 +556,8 @@ def passes(h: dict, kind: str | None, prio: str | None) -> bool:
 
 
 def is_big(cls: str, mem: str) -> bool:
-    """A big job: --mem >= 4G, no --mem limit, or a class of BIG_CLASSES. Only big jobs are checked for RAM."""
+    """A big job: --mem >= 4G, no --mem limit, or a class of BIG_CLASSES. Only big jobs are checked for RAM;
+    a non-prod job of --mem >= HEAVY_HOLD_SMALL_MIN_GIB also next to a hold with a declared peak (#2140)."""
     need = parse_mem(mem)
     return cls in BIG_CLASSES or need is None or need >= BIG_MEM
 
@@ -556,7 +566,8 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
          kind: str | None = None, prio: str | None = None, paging_s: float = 0.0, info: dict | None = None,
          paging: bool = True, readings: dict | None = None) -> str | None:
     """Why a job of --mem cannot start now next to the active holds and the running big jobs (None: it fits).
-    A small job waits only for a hold whose --block-prio has its priority. paging_s: how long since paging first
+    A small job waits for a hold whose --block-prio has its priority; a non-prod one of --mem >=
+    HEAVY_HOLD_SMALL_MIN_GIB also for the RAM that holds declared (#2140). paging_s: how long since paging first
     stopped this job (#1975). info: the job's slot info (pid, name, sig: its learned RAM peak, #2102). paging=False:
     no paging check (the re-check under the RAM admission lock). readings: /proc values for ram_measured (tests)."""
     need = parse_mem(mem)
@@ -573,9 +584,17 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
             if sched_on and not heavy_gpu.hold_blocks(h, cls, prio):
                 continue
             return f"{h['reason']} holds the machine; {prio} jobs wait (pass: kinds {h['pass_kinds'] or '-'}, prio {h['pass_prio'] or '-'})"
-    if not is_big(cls, mem):
-        return None  # a small job: the health gate is enough
     declared = [h for h in hs if h["peak"] is not None]
+    big = is_big(cls, mem)
+    if not big and (prio == "prod" or not declared or need is None or need < hold_small_min()):
+        return None  # a small job: the health gate is enough
+    # placeframe #2140: a small non-prod job of --mem >= HEAVY_HOLD_SMALL_MIN_GIB also waits for the RAM a hold
+    # declared (a big build). 3.5-3.9 GiB floor plan and eval jobs next to user build 1e94e1a0 took the RAM of its
+    # mapper peak (12-25: 9.5 % RAM available; the health monitor restarted the reconstructor; the build was lost).
+    # The margin rule, also with HEAVY_RAM_MAX_FRACTION: --mem + what the holds may still grow (peak - use now)
+    # <= MemAvailable - margin. The fraction rule counts max(use now, peaks) and admitted them next to the build.
+    if not big:
+        return _room_margin(cls, mem, need, [], declared, False, None, avail)
     for h in hs:
         if h["peak"] is None and "big" in h["reason"].lower():
             return f"{h['reason']} holds the machine (no declared peak); this job is big (--mem {mem})"

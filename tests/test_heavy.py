@@ -226,6 +226,20 @@ class RoomNextToHoldsTests(unittest.TestCase):
         self.assertIsNone(heavy.room("android-emulator", "5G", [], avail=1 * GIB))
         self.assertIsNone(heavy.room("android-emulator", "5G", [{"who": "a", "name": "ffmpeg"}], avail=GIB))
 
+    def test_small_non_prod_job_waits_for_a_declared_hold(self):  # placeframe #2140
+        with mock.patch.dict(os.environ, {"HEAVY_MEM_MARGIN_GIB": "2"}):
+            why = heavy.room("gpu", "3.5G", [HOLD], avail=14 * GIB, prio="normal")
+            self.assertIn("big reconstruction 6d515cee holds up to 21 GiB", why)
+            self.assertIn("big reconstruction 6d515cee", heavy.room("gpu", "3900M", [HOLD], avail=14 * GIB))
+            self.assertIsNone(heavy.room("gpu", "3.5G", [HOLD], avail=14 * GIB, prio="prod"))
+            self.assertIsNone(heavy.room("gpu", "3.5G", [HOLD], avail=40 * GIB, prio="low"))
+            self.assertIsNone(heavy.room("gpu", "1G", [HOLD], avail=14 * GIB, prio="low"))  # below the minimum
+            self.assertIsNone(heavy.room("gpu", "3.5G", [], avail=1 * GIB, prio="low"))
+            with mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": "0.9"}):  # the margin rule also then
+                self.assertIsNotNone(heavy.room("gpu", "3.5G", [HOLD], avail=14 * GIB, prio="low"))
+            with mock.patch.dict(os.environ, {"HEAVY_HOLD_SMALL_MIN_GIB": "4"}):
+                self.assertIsNone(heavy.room("gpu", "3.5G", [HOLD], avail=14 * GIB, prio="low"))
+
     def test_no_declared_peak_falls_back_to_big(self):
         hold = {**HOLD, "name": "hold: big reconstruction 6d515cee"}
         self.assertIn("no declared peak", heavy.room("android-emulator", "1G", [hold], avail=100 * GIB))
