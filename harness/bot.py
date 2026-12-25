@@ -1762,12 +1762,10 @@ is saturated, and a restart can leave a container stopped. Work quickly:
    `wl status` shows what each agent works on. More detail: `cat /proc/pressure/io`. Do not scan the
    busy disk (no du or find on it): that adds more IO.
 2. Ask the owner of the biggest reader or writer to stop or limit it now: `wl send <worker> "..."`.
-   Ask for one large read or copy at a time, run under `heavy`, at the idle IO class
-   (`ionice -c3 <command>`; in a container, `docker exec <c> ionice -c3 <command>`), or with smaller
-   batches.
+   {advice}
 3. If the stall continues and the owner does not act within a few minutes, pause the job yourself
    (`kill -STOP <pid>` for your own processes, then `kill -CONT <pid>` later), and tell the owner.
-4. When the disk is free again, find the cause and prevent a repeat (heavy, ionice, fewer parallel reads).
+4. When the disk is free again, find the cause and prevent a repeat (heavy, fewer parallel reads, an IO limit that works on this disk).
 5. Report in one short message what you did and what the owners must change."""
 
 
@@ -1907,7 +1905,8 @@ async def _health_loop() -> None:
                     or "- (none over 1 MB/s in the last seconds)"
                 prompt = (f"[System health: {level.upper()} — DISK STALL] {'; '.join(state.get('reasons', []))}.\n"
                           f"Disks: {iomon.fmt_disks(state.get('disks', [])) or '?'}.\nTop IO users:\n{users}\n"
-                          + (f"Actions the monitor took:\n{acts}\n" if acts else "") + _IO_ORDERS)
+                          + (f"Actions the monitor took:\n{acts}\n" if acts else "")
+                          + _IO_ORDERS.format(advice=iomon.io_advice(iomon.stall_devices(state))))
             else:
                 prompt = (f"[System health: {level.upper()}] {'; '.join(state.get('reasons', []))}. "
                           f"Swap {state.get('swap_used_pct')}% used.\n{note}Top memory:\n{top}\nTop CPU:\n{cpu}\n"

@@ -308,3 +308,107 @@ def fmt_disks(disks: list[dict]) -> str:
     """'hdd12t-data 97% busy (read 245.0 MB/s, write 1.2 MB/s)' joined by '; '."""
     return "; ".join(f"{d['device']} {d['busy_pct']}% busy (read {d['read_mbs']:.1f} MB/s, write {d['write_mbs']:.1f} MB/s)"
                      for d in disks)
+
+
+def _block(name: str) -> str | None:
+    """The /sys/block entry of a device name: sda, dm-1 for 'hdd12t-data', sda for the partition sda3."""
+    try:
+        entries = sorted(SYS_BLOCK.iterdir())
+    except OSError:
+        return None
+    if (SYS_BLOCK / name).is_dir():
+        return name
+    for b in entries:
+        try:
+            if b.name.startswith("dm-") and (b / "dm" / "name").read_text().strip() == name:
+                return b.name
+        except OSError:
+            pass
+        if (b / name).is_dir():  # a partition of the disk b
+            return b.name
+    return None
+
+
+def phys_disks(name: str, _depth: int = 0) -> list[str]:
+    """The physical disks under a device: an LVM volume gives the disks of its slaves (partitions -> disk)."""
+    b = _block(name)
+    if b is None or _depth > 4:
+        return []
+    try:
+        slaves = sorted(p.name for p in (SYS_BLOCK / b / "slaves").iterdir())
+    except OSError:
+        slaves = []
+    if not slaves:
+        return [b]
+    out: list[str] = []
+    for s in slaves:
+        for d in phys_disks(s, _depth + 1):
+            if d not in out:
+                out.append(d)
+    return out
+
+
+def scheduler(disk: str) -> str | None:
+    """The active IO scheduler of a disk ('none', 'mq-deadline', 'bfq'), from /sys/block/<disk>/queue/scheduler."""
+    try:
+        text = (SYS_BLOCK / disk / "queue" / "scheduler").read_text()
+    except OSError:
+        return None
+    for w in text.split():
+        if w.startswith("[") and w.endswith("]"):
+            return w[1:-1]
+    return text.strip() or None
+
+
+def user_io_delegated(uid: int | None = None) -> bool:
+    """True if the io controller is delegated to user@UID.service: only then do IO limits on user units work."""
+    uid = os.getuid() if uid is None else uid
+    try:
+        ctl = (CG_ROOT / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service" / "cgroup.controllers").read_text()
+    except OSError:
+        return False
+    return "io" in ctl.split()
+
+
+def io_advice(devices) -> str:
+    """How to limit the IO of a job on these devices; the advice depends on the IO scheduler of each disk.
+
+    Only bfq honours the IO classes (ionice) and IO weights (IOWeight, --blkio-weight). With none or
+    mq-deadline only absolute limits, fewer jobs and smaller batches work."""
+    disks: list[str] = []
+    for name in devices:
+        for d in phys_disks(name):
+            if d not in disks:
+                disks.append(d)
+    sched = {d: scheduler(d) for d in disks}
+    bfq = [d for d in disks if sched[d] == "bfq"]
+    other = [d for d in disks if sched[d] != "bfq"]
+    parts = ["Ask for one large read or copy at a time, run under `heavy` (one slot), fewer parallel readers, "
+             "or smaller batches."]
+    if other or not disks:
+        dev = f"/dev/{other[0]}" if other else "/dev/<disk>"
+        named = ", ".join(f"{d} [{sched[d] or '?'}]" for d in other)
+        parts.append((f"IO scheduler {named}: " if named else "")
+                     + "ionice, IOWeight and --blkio-weight have no effect there; do not ask for them. "
+                     f"A fixed limit works: in a container, at `docker run` only (`docker update` can not change it), "
+                     f"`--device-read-bps {dev}:30mb --device-write-bps {dev}:30mb`.")
+        if user_io_delegated():
+            parts.append(f"For a user unit: `systemd-run --user -p IOReadBandwidthMax=\"{dev} 30M\" -p "
+                         f"IOWriteBandwidthMax=\"{dev} 30M\" <command>`, or `systemctl --user set-property <unit> "
+                         f"IOReadBandwidthMax=\"{dev} 30M\"`.")
+        else:
+            parts.append("IO limits on user units (IOReadBandwidthMax) have no effect here: the io controller "
+                         "is not delegated to user@UID.service.")
+    if bfq:
+        parts.append(f"On {', '.join(bfq)} [bfq] the idle IO class works: `ionice -c3 <command>` "
+                     "(in a container: `docker exec <c> ionice -c3 <command>`).")
+    return " ".join(parts)
+
+
+def stall_devices(state: dict) -> list[str]:
+    """The devices of a disk stall: the busy disks and the devices of the top IO users."""
+    out: list[str] = []
+    for name in [d.get("device") for d in state.get("disks", [])] + [u.get("device") for u in state.get("top_io", [])]:
+        if name and name != "?" and name not in out:
+            out.append(name)
+    return out

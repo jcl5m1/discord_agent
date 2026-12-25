@@ -1071,8 +1071,13 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   2 x `HEALTH_WARN_PCT` (20%) of RAM is available, the cause is `io`: the reasons say "disk stall",
   the alert and the health agent's order list the top IO users (MB/s read and write, device, owner,
   command) and the busy disks, and the health agent asks the owner to stop or limit the job (one large
-  read at a time, under `heavy`, `ionice -c3`). The monitor takes no memory action then (no stop, no
-  restart). Under 2 x `HEALTH_WARN_PCT` available, the cause is memory, as before.
+  read at a time, under `heavy`, fewer parallel readers). The IO limit in the advice depends on the IO
+  scheduler of the physical disk (`/sys/block/<disk>/queue/scheduler`; an LVM volume gives the disks
+  under it): only `bfq` honours `ionice` classes, `IOWeight` and `--blkio-weight`. With `none` or
+  `mq-deadline` (the NVMe and `sda` here) the advice names a fixed limit, `docker run --device-read-bps
+  /dev/<disk>:30mb` (not changeable by `docker update`), and `IOReadBandwidthMax` for user units only
+  if the io controller is delegated to `user@UID.service` (here it is not). The monitor takes no
+  memory action then (no stop, no restart). Under 2 x `HEALTH_WARN_PCT` available, the cause is memory, as before.
 - **The monitor acts at `critical`** (cause memory). It stops the biggest process (at least
   1 GB) that is safe to stop: SIGTERM, then SIGKILL after 15 s. It never stops the agents, the harness,
   the desktop, sshd, databases or container daemons. Each action is a

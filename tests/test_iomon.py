@@ -184,3 +184,72 @@ class DiskStallAlertTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IoAdviceTests(unittest.TestCase):
+    """The disk-stall advice depends on the IO scheduler of the physical disk (fake sysfs)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        self.blk, self.cg = d / "block", d / "cg"
+        for disk, sched in (("sda", "none [mq-deadline]"), ("nvme0n1", "[none] mq-deadline"),
+                            ("sdb", "mq-deadline [bfq] none")):
+            (self.blk / disk / "queue").mkdir(parents=True)
+            (self.blk / disk / "queue" / "scheduler").write_text(sched + "\n")
+        (self.blk / "sda" / "sda3").mkdir()
+        (self.blk / "nvme0n1" / "nvme0n1p3").mkdir()
+        for dm, name, slaves in (("dm-1", "hdd12t-data", ("sda2", "sda3")), ("dm-0", "ubuntu--vg-ubuntu--lv", ("nvme0n1p3",))):
+            (self.blk / dm / "dm").mkdir(parents=True)
+            (self.blk / dm / "dm" / "name").write_text(name + "\n")
+            (self.blk / dm / "slaves").mkdir()
+            for s in slaves:
+                (self.blk / dm / "slaves" / s).mkdir()
+        (self.blk / "sda" / "sda2").mkdir()
+        self.ctl = self.cg / "user.slice" / "user-1000.slice" / "user@1000.service"
+        self.ctl.mkdir(parents=True)
+        (self.ctl / "cgroup.controllers").write_text("cpu memory pids\n")
+        for p in (mock.patch.object(iomon, "SYS_BLOCK", self.blk), mock.patch.object(iomon, "CG_ROOT", self.cg),
+                  mock.patch.object(iomon.os, "getuid", return_value=1000)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_lvm_volume_and_partition_map_to_the_physical_disk(self):
+        self.assertEqual(iomon.phys_disks("hdd12t-data"), ["sda"])
+        self.assertEqual(iomon.phys_disks("dm-0"), ["nvme0n1"])
+        self.assertEqual(iomon.phys_disks("sda3"), ["sda"])
+        self.assertEqual(iomon.phys_disks("nope"), [])
+        self.assertEqual(iomon.scheduler("sda"), "mq-deadline")
+        self.assertEqual(iomon.scheduler("nvme0n1"), "none")
+
+    def test_none_and_mq_deadline_get_fixed_limits_not_ionice(self):
+        text = iomon.io_advice(["hdd12t-data", "ubuntu--vg-ubuntu--lv"])
+        self.assertIn("sda [mq-deadline], nvme0n1 [none]", text)
+        self.assertIn("have no effect", text)
+        self.assertNotIn("ionice -c3", text)
+        self.assertIn("`heavy`", text)
+        self.assertIn("--device-read-bps /dev/sda:30mb", text)
+        self.assertIn("docker update", text)
+        self.assertIn("not delegated", text)
+        self.assertNotIn("systemd-run", text)
+
+    def test_delegated_io_controller_adds_the_user_unit_limit(self):
+        (self.ctl / "cgroup.controllers").write_text("cpu io memory pids\n")
+        text = iomon.io_advice(["nvme0n1"])
+        self.assertIn('systemd-run --user -p IOReadBandwidthMax="/dev/nvme0n1 30M"', text)
+        self.assertNotIn("not delegated", text)
+
+    def test_bfq_disk_keeps_ionice(self):
+        text = iomon.io_advice(["sdb"])
+        self.assertIn("ionice -c3", text)
+        self.assertNotIn("have no effect", text)
+        self.assertNotIn("--device-read-bps", text)
+
+    def test_stall_devices_and_orders(self):
+        from harness import bot
+        state = {"disks": [{"device": "hdd12t-data"}], "top_io": [{"device": "hdd12t-data"}, {"device": "nvme0n1"}]}
+        self.assertEqual(iomon.stall_devices(state), ["hdd12t-data", "nvme0n1"])
+        orders = bot._IO_ORDERS.format(advice=iomon.io_advice(iomon.stall_devices(state)))
+        self.assertNotIn("ionice -c3", orders)
+        self.assertIn("/dev/sda:30mb", orders)
