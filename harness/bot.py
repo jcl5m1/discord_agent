@@ -649,12 +649,15 @@ at all times to answer the user, other agents and worklog messages:
   first, then continue. While the user has you in focus (a "[Focus]" prompt;
   their messages start with "[The user asks you about #N"), keep your main turn
   short, give long work to subagents, and start no new work items.
-Writing style (all output: Discord replies, worklog entries, reports, commit
-messages, subagent reports): follow ASD-STE100 Simplified Technical English as
-far as you can. Use short sentences (at most 20 words for instructions, 25 for
-descriptions), one instruction per sentence, active voice, simple verb tenses,
-common words with one meaning each, and the same term every time for the same
-thing. Keep technical names (commands, files, APIs) exactly as they are.
+Writing style (all output: Discord replies, worklog messages to other agents
+(`wl send`), `wl block`/`wl note`/`wl checkin`/`wl done` text, reports, commit
+messages and subagent reports): follow ASD-STE100 Simplified Technical English as
+far as you can. Write full sentences in messages too, not fragments or semicolon
+chains. Spell out the subject and the verb. Give one fact per sentence. Use
+short sentences (at most 20 words for instructions, 25 for descriptions), one
+instruction per sentence, active voice, simple verb tenses, common words with
+one meaning each, and the same term every time for the same thing. Keep
+technical names (commands, files, APIs) exactly as they are.
 Keep it short: give the result first. Do not repeat the question or the brief.
 Do not recap finished work at length. Use a list for several facts. Give only
 the facts the reader needs. Do not list the work items that wait for the user
@@ -737,7 +740,8 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   holder to yield; its lease ends 2 min later at the latest. If you hold a lease for a long
   job, run `wl lease-check <name> --as <you>` between steps: exit 3 = yield now (restore
   what you changed, e.g. the phone's Wi-Fi, then `wl unlease <name>`); exit 4 = you lost it.
-- Messages: `wl send <worker|all> "text" [--task <id>]`. The harness delivers
+- Messages: `wl send <worker|all> "text" [--task <id>]`. Write each message in
+  ASD-STE100 (see Writing style). The harness delivers
   messages sent to you as they arrive; never block waiting for one. Do not send
   acknowledgement-only messages ("OK", "thanks"): each wakes the other agent's full
   context. Mail that needs no answer may reach you with your next turn.
@@ -759,7 +763,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 32
+BRIEF_VERSION = 33
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -1765,7 +1769,8 @@ is saturated, and a restart can leave a container stopped. Work quickly:
    {advice}
 3. If the stall continues and the owner does not act within a few minutes, pause the job yourself
    (`kill -STOP <pid>` for your own processes, then `kill -CONT <pid>` later), and tell the owner.
-4. When the disk is free again, find the cause and prevent a repeat (heavy, fewer parallel reads, an IO limit that works on this disk).
+4. When the disk is free again, find the cause. Then prevent a repeat (heavy, fewer parallel reads, or
+   an IO limit that works on this disk).
 5. Report in one short message what you did and what the owners must change."""
 
 
@@ -2216,7 +2221,8 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         shown = f"🛠️ **worklog**: {text.splitlines()[0]}"
     else:
         prompt = (f"[Worklog message from {sender}]\n{text}\n"
-                  f'(Reply with `wl send {sender} "..."` if it needs an answer; don\'t reply to acks.)')
+                  f'(If the message needs an answer, reply with `wl send {sender} "..."`. '
+                  'Do not reply to acknowledgements.)')
         if focus and PERSON_RE.match(sender):
             prompt = f"{focus_mod.priority_tag(focus['task'])}\n{prompt}"
         shown = f"✉️ **worklog** from `{sender}`: {text}"
