@@ -3,6 +3,7 @@
     .venv/bin/python -m unittest tests.test_usage
 """
 
+import asyncio
 import json
 import tempfile
 import types
@@ -219,6 +220,40 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("['usage', 'leases', 'history']", html)
         self.assertNotIn('id="side-workers"', html)  # the charts over time replace the old panel
         self.assertLess(html.index('id="side-usage"'), html.index('id="side-leases"'))
+
+
+class StallWaitTests(unittest.TestCase):
+    """While the disks stall, the usage sample waits, at most STALL_MAX_WAIT (#2112)."""
+
+    def test_waits_during_a_stall_up_to_the_limit(self):
+        now = 1_000_000.0
+        self.assertFalse(usage.wait_for_stall(False, None, now))
+        self.assertTrue(usage.wait_for_stall(True, None, now))
+        self.assertTrue(usage.wait_for_stall(True, now - 600, now))
+        self.assertFalse(usage.wait_for_stall(True, now - usage.STALL_MAX_WAIT, now))
+
+
+class UsageLoopTests(unittest.IsolatedAsyncioTestCase):
+    async def test_loop_does_not_sample_while_stalled(self):
+        sleeps = []
+
+        async def sleep(s):
+            sleeps.append(s)
+            if len(sleeps) >= 2:
+                raise asyncio.CancelledError
+
+        provider = mock.Mock()
+        provider.usage = mock.AsyncMock(return_value="x")
+        with mock.patch("harness.iomon.stalled", side_effect=[True, False]), \
+                mock.patch.object(bot, "_usage_providers", return_value=["claude"]), \
+                mock.patch.object(bot, "get_provider", return_value=provider), \
+                mock.patch.object(usage, "record") as rec, \
+                mock.patch.object(bot.asyncio, "sleep", side_effect=sleep):
+            with self.assertRaises(asyncio.CancelledError):
+                await bot._usage_loop()
+        self.assertEqual(sleeps[0], 60)  # waited once, then sampled
+        provider.usage.assert_awaited_once()
+        rec.assert_called_once_with("claude", "x")
 
 
 if __name__ == "__main__":

@@ -24,6 +24,13 @@ PATH = config.DATA_DIR / "usage_samples.jsonl"
 KEEP = 7 * 86400  # samples older than this are dropped on the next write
 WINDOW = 24 * 3600  # the estimate uses samples this recent
 RAW_MAX = 2000  # raw report kept per sample, for unparsed output
+# While the disks stall, a sample waits (`claude -p /usage` reads up to 1.3 GB, #2112), but at most this long.
+STALL_MAX_WAIT = 3600
+
+
+def wait_for_stall(stalled: bool, waiting_since: float | None, now: float) -> bool:
+    """True if the sample should wait: the disks stall, and it has waited less than STALL_MAX_WAIT."""
+    return stalled and (waiting_since is None or now - waiting_since < STALL_MAX_WAIT)
 
 # A quota line, as the CLIs report it:
 # "Current week (all models): 87% used · resets Dec 3, 3pm (America/Los_Angeles)"

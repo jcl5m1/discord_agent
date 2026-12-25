@@ -15,6 +15,7 @@ from unittest import mock
 from harness import config, diskcare
 
 OLD = time.time() - 30 * 86400
+REAL_STALLED = diskcare._stalled  # setUp patches it
 
 
 def make(path: Path, size: int = 2048, old: bool = True) -> None:
@@ -34,6 +35,7 @@ class DiskCareTests(unittest.TestCase):
         for p in (mock.patch.object(diskcare, "HOME", self.home), mock.patch.object(diskcare, "OFFLOAD_MIN_GB", 1e-6),
                   mock.patch.object(diskcare, "ACTIONS_PATH", Path(tmp.name) / "actions.jsonl"),
                   mock.patch.object(diskcare, "_open_paths", return_value=set()),
+                  mock.patch.object(diskcare, "_stalled", return_value=False),
                   mock.patch.object(diskcare, "USE_CTIME", False)):  # a test can't set ctime back
             p.start()
             self.addCleanup(p.stop)
@@ -89,6 +91,54 @@ class DiskCareTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in off.call_args_list], ["/a", "/b"])  # stopped under 80%
         self.assertEqual(state["level"], "ok")
         self.assertTrue(any(a["text"].startswith("cleaned") for a in state["actions"]))
+
+
+    def _step(self, state, usage=(86.0, 50 * 1024 ** 3), stalled=False, now=None):
+        """Run one step with a fixed disk usage; returns (new state, clean mock, scan mock)."""
+        with mock.patch.object(diskcare.disk, "usage", return_value=usage), \
+                mock.patch.object(diskcare, "_stalled", return_value=stalled), \
+                mock.patch.object(diskcare, "clean", return_value=["total freed: 0 B"]) as cl, \
+                mock.patch.object(diskcare, "scan", return_value=[]) as sc, \
+                mock.patch.object(config, "DISK_OFFLOAD_TO", ""):
+            return diskcare.step(dict(state), now or time.time()), cl, sc
+
+    def test_clean_that_freed_little_waits_6h(self):
+        now = time.time()
+        _, cl, _ = self._step({"cleaned": now - 2 * 3600, "clean_freed": 10 << 20, "scanned": now}, now=now)
+        cl.assert_not_called()
+        _, cl, _ = self._step({"cleaned": now - 7 * 3600, "clean_freed": 10 << 20, "scanned": now}, now=now)
+        cl.assert_called_once()
+        state, cl, _ = self._step({"cleaned": now - 2 * 3600, "clean_freed": 500 << 20, "scanned": now}, now=now)
+        cl.assert_called_once()
+        self.assertEqual(state["clean_freed"], 0)  # the fixed usage frees nothing
+        _, cl, _ = self._step({"cleaned": now - 2 * 3600, "clean_freed": 0, "scanned": now},
+                              usage=(96.0, 20 * 1024 ** 3), now=now)
+        cl.assert_called_once()  # critical: every hour
+
+    def test_no_rescan_at_warn_after_an_empty_scan(self):
+        now, warn = time.time(), (91.0, 40 * 1024 ** 3)
+        state, _, sc = self._step({"cleaned": now, "scanned": now - 3600}, usage=warn, now=now)
+        sc.assert_called_once()  # no record of the last result: scan once
+        self.assertEqual(state["scan_found"], 0)
+        state, _, sc = self._step(state, usage=warn, now=now + 600)
+        sc.assert_not_called()
+        _, _, sc = self._step(state, usage=warn, now=now + diskcare.SCAN_EVERY + 1)
+        sc.assert_called_once()  # SCAN_EVERY still applies
+
+    def test_stall_defers_clean_and_scan_unless_critical(self):
+        state, cl, sc = self._step({}, usage=(91.0, 40 * 1024 ** 3), stalled=True)
+        cl.assert_not_called()
+        sc.assert_not_called()
+        self.assertEqual((state["level"], state["pct"]), ("warn", 91.0))
+        _, cl, sc = self._step({}, usage=(96.0, 20 * 1024 ** 3), stalled=True)
+        cl.assert_called_once()
+        sc.assert_called_once()
+
+    def test_stalled_reads_io_pressure(self):
+        for some, want in ((55.0, True), (40.0, True), (12.0, False), (None, False)):
+            with mock.patch("harness.iomon.psi", return_value=(some, None)), \
+                    mock.patch.object(config, "IO_STALL_PSI_PCT", 40.0):
+                self.assertEqual(REAL_STALLED(), want, some)
 
 
 if __name__ == "__main__":

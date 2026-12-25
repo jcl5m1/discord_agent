@@ -269,8 +269,17 @@ _usage_failures: dict[str, str] = {}
 
 async def _usage_loop() -> None:
     """Sample each provider's quota report, so the dashboard can show usage and
-    estimate when a limit is hit (harness/usage.py)."""
+    estimate when a limit is hit (harness/usage.py). While the disks stall, the sample waits (#2112)."""
+    from . import iomon
+    waiting_since: float | None = None
     while True:
+        if usage.wait_for_stall(iomon.stalled(), waiting_since, time.time()):
+            if waiting_since is None:
+                waiting_since = time.time()
+                log.info("usage sample waits: the disks stall (IO pressure %.0f%%+)", config.IO_STALL_PSI_PCT)
+            await asyncio.sleep(60)
+            continue
+        waiting_since = None
         for name in _usage_providers():
             try:
                 text = await get_provider(name).usage()

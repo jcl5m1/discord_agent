@@ -85,7 +85,11 @@ HEARTBEAT_INTERVAL: int = int(os.environ.get("HEARTBEAT_INTERVAL", "30"))
 HEARTBEAT_PATH: Path = DATA_DIR / "heartbeat.json"
 # The bot samples each provider's quota report this often, for the dashboard's
 # "Models & usage" section and its time-to-limit estimate (harness/usage.py).
-USAGE_SAMPLE_EVERY: int = int(os.environ.get("USAGE_SAMPLE_EVERY", "600"))
+# One `claude -p /usage` read 1.3 GB from the disk on 12-24 (#2112): sample at most every 30 min.
+USAGE_SAMPLE_EVERY: int = int(os.environ.get("USAGE_SAMPLE_EVERY", "1800"))
+# IO pressure (PSI some avg10, %) that counts as a disk stall: periodic disk-heavy work (the usage sample,
+# disk care's clean, scan and offload) waits while it lasts (#2112).
+IO_STALL_PSI_PCT: float = float(os.environ.get("IO_STALL_PSI_PCT", "40"))
 # Watchdog: check cadence, when the harness counts as down, when a silent turn
 # counts as stalled.
 WATCHDOG_CHECK_INTERVAL: int = int(os.environ.get("WATCHDOG_CHECK_INTERVAL", "60"))

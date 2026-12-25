@@ -805,8 +805,8 @@ provides it, so sessions don't each build their own.
   panel lists each instance's active provider and model — with a 🔀 and the secondary
   model while a Claude usage limit has switched the instance to it — and each provider's
   quota windows: percent used, when the window resets, and an estimate of when it reaches
-  its limit. The bot samples each provider's quota report every 10 minutes
-  (`USAGE_SAMPLE_EVERY`) into `data/usage_samples.jsonl`; the estimate extrapolates the
+  its limit. The bot samples each provider's quota report every 30 minutes
+  (`USAGE_SAMPLE_EVERY`; while the disks stall, `IO_STALL_PSI_PCT`, the sample waits up to 1 h) into `data/usage_samples.jsonl`; the estimate extrapolates the
   last 24 hours of samples. **Live updates:**
   the page listens on a server-sent event stream (`events`) and, after each worklog
   change, gets the new state and changes only the parts that changed. It never moves

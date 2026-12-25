@@ -45,6 +45,13 @@ def psi() -> tuple[float | None, float | None]:
     return vals[0], vals[1]
 
 
+def stalled() -> bool:
+    """True while the disks stall: IO pressure (some avg10) at config.IO_STALL_PSI_PCT or more."""
+    from . import config
+    some, _full = psi()
+    return some is not None and some >= config.IO_STALL_PSI_PCT
+
+
 def dev_name(majmin: str) -> str:
     """sda, nvme0n1, or the LVM name (hdd12t-data) of a major:minor."""
     if majmin not in _names:

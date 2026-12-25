@@ -45,6 +45,11 @@ OFFLOAD_MIN_GB = 1.0
 OFFLOAD_COLD_DAYS = 14
 TMP_OLD_DAYS = 2
 SCAN_SECONDS = 300.0  # time limit for one scan of the home folder
+CLEAN_EVERY = 3600.0
+# A clean that freed less than CLEAN_MIN_FREED waits CLEAN_IDLE_EVERY before the next one (#2112): on
+# 12-23/24 it ran every hour at 85% and freed 0-55 MB each time.
+CLEAN_MIN_FREED = 100 * 1024 ** 2
+CLEAN_IDLE_EVERY = 6 * 3600.0
 # Count a file's ctime too: data copied in recently with old file times (rsync -a, tar) is not cold.
 USE_CTIME = True
 HOME = Path.home()
@@ -309,21 +314,41 @@ def _write_state(state: dict) -> None:
         pass
 
 
+def _stalled() -> bool:
+    """True while the disks stall (config.IO_STALL_PSI_PCT): the walks and copies would make it worse (#2112)."""
+    from . import iomon
+    return iomon.stalled()
+
+
 def step(state: dict, now: float, scan_now: bool = False) -> dict:
-    """One check: clean and offload as the levels say; returns the new state."""
+    """One check: clean and offload as the levels say; returns the new state.
+    While the disks stall, clean, scan and offload wait, unless the disk is critical or full."""
     pct, free = disk.usage(HOME)
     level = disk.level(pct, free, state.get("level", "ok"))
     actions = list(state.get("actions", []))[-20:]
-    if pct >= config.DISK_CLEAN_PCT and now - state.get("cleaned", 0) > 3600:
+    urgent = disk.LEVELS.index(level) >= disk.LEVELS.index("critical")
+    if not urgent and _stalled():
+        log.info("disk care: the disks stall (IO pressure %.0f%%+): clean, scan and offload wait",
+                 config.IO_STALL_PSI_PCT)
+        return {**state, "ts": now, "path": str(HOME), "level": level, "pct": round(pct, 1), "free": free,
+                "actions": actions[-20:], "deferred": now}
+    every = CLEAN_EVERY if urgent or state.get("clean_freed", CLEAN_MIN_FREED) >= CLEAN_MIN_FREED \
+        else CLEAN_IDLE_EVERY
+    if pct >= config.DISK_CLEAN_PCT and now - state.get("cleaned", 0) > every:
         lines = clean()
         _record("clean", "; ".join(lines))
         actions.append({"ts": now, "text": "cleaned: " + "; ".join(lines)})
         state["cleaned"] = now
+        before = free
         pct, free = disk.usage(HOME)
+        state["clean_freed"] = max(0, free - before)
     candidates = state.get("candidates", [])
-    if scan_now or now - state.get("scanned", 0) > SCAN_EVERY or (pct >= config.DISK_WARN_PCT and not candidates):
+    # At warn with no candidates, scan again only if the last scan found some (they were moved since).
+    if scan_now or now - state.get("scanned", 0) > SCAN_EVERY or (
+            pct >= config.DISK_WARN_PCT and not candidates and state.get("scan_found", 1)):
         candidates = scan()
         state["scanned"] = now
+        state["scan_found"] = len(candidates)
     if config.DISK_OFFLOAD_TO and pct >= config.DISK_OFFLOAD_PCT:
         for c in list(candidates):
             if pct < config.DISK_OFFLOAD_TARGET:
