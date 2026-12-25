@@ -25,6 +25,10 @@ class MemmonTests(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_sample_write_and_report(self):
+        # Keep every busy process: on a loaded machine this test process is not in the top TOP_N by CPU (#2120).
+        p = mock.patch.object(memmon, "TOP_N", 1_000_000)
+        p.start()
+        self.addCleanup(p.stop)
         rec = memmon.Recorder()
         rec.processes()
         end = time.time() + 0.3

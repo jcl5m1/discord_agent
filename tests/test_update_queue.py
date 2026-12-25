@@ -129,7 +129,8 @@ class QueueRecordTests(Base):
 
 class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_dispatch_and_no_offers_while_an_update_is_pending(self):
-        svc = NS(_check_claims=mock.AsyncMock(), _dispatch_work=mock.AsyncMock(),
+        svc = NS(coordinated=lambda: False,  # no worklog coordinator covers this machine (#1811)
+                 _check_claims=mock.AsyncMock(), _dispatch_work=mock.AsyncMock(),
                  _offer_work=mock.AsyncMock(), hold_work=lambda: True, sync_lease_flags=mock.Mock(),
                  _tell_lease_waiters=mock.AsyncMock())
         with mock.patch.object(config, "WORKLOG_DISPATCH", True), \
