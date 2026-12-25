@@ -100,6 +100,28 @@ class AdmissionTests(unittest.TestCase):
         jobs = [job(f"heavy-gpu-{i}", 1000, 1.0) for i in range(1, 5)]
         self.assertEqual(verdicts(snap(20, jobs=jobs, waiters=[waiter(9, 1, 9000)]))[9]["verdict"], "wait")
 
+    def test_no_extra_slot_while_a_build_uses_the_gpu(self):  # #2140
+        hold = {"slot": "gpu.0", "name": "hold: big reconstruction 1e94e1a0 (8118 images, up to 15 GiB)", "pid": 1,
+                "gpu_gib": 4.5}
+        job_ = {"slot": "gpu.1", "name": "floorplan-7be23128-segment", "pid": 2, "prio": "normal"}
+        with mock.patch.object(heavy, "waiting", return_value=[]):
+            why = G.extra_slot_blocked("gpu", {"prio": "normal"}, held=[hold, job_])
+            self.assertIn("big reconstruction 1e94e1a0", why)
+            self.assertTrue(why.startswith("GPU memory fits, but"))  # heavy counts it as a "slot" wait
+            self.assertIsNone(G.extra_slot_blocked("gpu", {"prio": "prod"}, held=[hold, job_]))
+            self.assertIsNone(G.extra_slot_blocked("gpu-short", {"prio": "normal"}, held=[hold, job_]))
+            self.assertIsNone(G.extra_slot_blocked("gpu", {"prio": "normal"}, held=[job_]))
+        # a hold that waits for a gpu slot (all taken) is in its GPU stage too
+        with mock.patch.object(heavy, "waiting", return_value=[{"pid": 1, "class": "gpu", "name": hold["name"]}]):
+            self.assertIsNotNone(G.extra_slot_blocked("gpu", {"prio": "low"}, held=[job_]))
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.object(heavy, "holders", return_value=[hold]), \
+                mock.patch.object(heavy, "waiting", return_value=[]):
+            self.assertIsNone(G.take_extra_slot("gpu", {"pid": 3, "prio": "normal"}))
+            sl = G.take_extra_slot("gpu", {"pid": 4, "prio": "prod"})
+            self.assertIsNotNone(sl)
+            sl.release()
+
     def test_protected_and_unknown_holders(self):
         procs = [{"pid": 1, "gib": 4.0, "unit": None, "container": "pf-edge-gpu", "cgroup": ""},
                  {"pid": 2, "gib": 3.0, "unit": "heavy-ingest-9", "container": None, "cgroup": ""},

@@ -913,9 +913,33 @@ class admit_lock:
         self.f.close()
 
 
+def build_hold(cls: str, held: list[dict] | None = None) -> dict | None:
+    """#2140: the hold of a big build in a GPU stage (features, matching) that holds or waits for a slot of cls."""
+    for h in H.gpu_holds(held):
+        if (str(h.get("slot") or "").split(".")[0] or h.get("class")) == cls:
+            return h
+    return None
+
+
+def extra_slot_blocked(cls: str, info: dict, held: list[dict] | None = None) -> str | None:
+    """#2140: why a job gets no extra slot now (None: it may take one). While a build holds a slot of the class (its
+    GPU stage), only prod jobs take extra slots: the measured memory fits, but the GPU time is shared, and 4 GPU jobs
+    made the matching of a user build 3.6x slower (build 1e94e1a0, 12-25). The class's own slots stay."""
+    if info.get("prio") == "prod":
+        return None
+    h = build_hold(cls, held)
+    if h is None:
+        return None
+    reason = (h.get("name") or "hold").removeprefix("hold: ")
+    return (f"GPU memory fits, but {reason} is in a GPU stage: only the normal {cls} slots, no extra slots "
+            f"(HEAVY_GPU_MAX_JOBS) while a build uses the GPU (#2140)")
+
+
 def take_extra_slot(cls: str, info: dict) -> "H.Slot | None":
     """Mode on: a GPU job that fits by measured memory takes a slot after the normal and idle-GPU ones, up to
-    HEAVY_GPU_MAX_JOBS jobs of the class."""
+    HEAVY_GPU_MAX_JOBS jobs of the class. Not while a build is in a GPU stage (extra_slot_blocked, #2140)."""
+    if extra_slot_blocked(cls, info):
+        return None
     n0 = H.slots().get(cls, H.slots()["default"])
     for n in range(n0, max(n0, cfg()["max_jobs"]) + H.gpu_idle_slots()):
         sl = H.Slot(cls, n)

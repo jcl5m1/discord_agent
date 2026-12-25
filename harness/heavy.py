@@ -127,7 +127,8 @@ Every agent on the machine shares it, so jobs stop colliding:
   admit a GPU job when the MEASURED free GPU memory is enough; pause a job that grows when memory runs low; at most
   one paused job. on: a job of a GPU class starts when max(--gpu-mem, learned peak) + HEAVY_GPU_SCHED_MARGIN_GIB fits
   in free GPU memory - production reserve - the ramp of new jobs (need until HEAVY_GPU_RAMP_S) - low water - the
-  head-of-queue reservation, up to HEAVY_GPU_MAX_JOBS jobs per class (extra slots); one admission at a time.
+  head-of-queue reservation, up to HEAVY_GPU_MAX_JOBS jobs per class (extra slots; #2140: no extra slot for a
+  non-prod job while a build hold is in a GPU stage, as the GPU time is shared); one admission at a time.
   A 1 Hz monitor (in a heavy process) pauses a --pausable grower (cuda-checkpoint + SIGSTOP) or requeues the youngest
   job (stop, rerun later) below HEAVY_GPU_LOW_WATER_GIB; heavy-gpu-check.timer (`heavy gpu-check`) writes the health
   state each minute. Holds: --until (end), --block-classes (scope). shadow: logs what it would do, no change.
@@ -1691,7 +1692,8 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                         _say_wait(info, cls, None)
                         _count_wait(waits, last)
                         return slot
-                    why = ram_late[0] or f"GPU memory fits, but all {cls} slots are in use (HEAVY_GPU_MAX_JOBS)"
+                    why = ram_late[0] or heavy_gpu.extra_slot_blocked(cls, info) or \
+                        f"GPU memory fits, but all {cls} slots are in use (HEAVY_GPU_MAX_JOBS)"
             blocked = None if ram_late[0] else "gpu-mem" if why and not why.startswith("GPU memory fits, but") else "slot"
         elif why is None:
             why = gpu_room(cls, gpu_mem, prio)
