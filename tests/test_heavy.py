@@ -35,6 +35,13 @@ def setUpModule():
     files = mock.patch.object(heavy, "override_file", return_value=ROOT / "tests" / "absent-overrides.json")
     files.start()
     unittest.addModuleCleanup(files.stop)
+    # the old RAM rules in these tests (MeasuredRamTests set HEAVY_RAM_ADMIT); decisions never go to the machine's data
+    ram = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(ram.cleanup)
+    for p in (mock.patch.object(config, "HEAVY_RAM_ADMIT", "off"),
+              mock.patch.object(heavy, "ram_dir", return_value=Path(ram.name))):
+        p.start()
+        unittest.addModuleCleanup(p.stop)
 
 ROOT = Path(__file__).resolve().parent.parent
 heavy_mod = heavy  # (RunTests has a method named heavy)
@@ -783,6 +790,190 @@ class PagingTests(unittest.TestCase):
                 mock.patch.object(heavy.time, "monotonic", side_effect=[100.0, 101.0]):
             self.assertAlmostEqual(heavy.swap_rate(), 104.8576, places=3)
         self.assertIsNotNone(heavy._swap_pages())  # this machine has /proc/vmstat
+
+
+class MeasuredRamTests(unittest.TestCase):
+    """#2102 (user 12-24): admit big jobs by measured free RAM + learned peaks, not by the sum of declared --mem."""
+    G = 1024 ** 3
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.peaks = {}
+        heavy._ram_last.clear()
+        for p in (mock.patch.object(heavy, "CGROUP_ROOT", self.root / "cg"),
+                  mock.patch.object(heavy, "_containers", lambda: {}),
+                  mock.patch.object(heavy, "ram_dir", return_value=self.root / "ram"),
+                  mock.patch.object(heavy, "swap_rate", return_value=0.0),
+                  mock.patch.object(heavy, "mem_total", return_value=int(30.4 * self.G)),
+                  mock.patch("harness.heavy_gpu.peaks", lambda: self.peaks),
+                  mock.patch.dict(os.environ, {"HEAVY_RAM_MAX_FRACTION": "0.9"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def read(self, avail, swap_used=0.4, psi=0.5):  # fake /proc/meminfo + /proc/pressure/memory
+        return {"MemAvailable": int(avail * self.G), "SwapTotal": 32 * self.G,
+                "SwapFree": int(32 * self.G * (1 - swap_used)), "psi_full": psi}
+
+    def job(self, unit, mem, sig, anon_gib=0.0, pid=1):
+        cg = self.root / "cg/user.slice/user-1000.slice/user@1000.service/app.slice" / f"{unit}.scope"
+        cg.mkdir(parents=True)
+        (cg / "memory.stat").write_text(f"anon {int(anon_gib * self.G)}\nfile 999999999\n")
+        (cg / "memory.current").write_text(str(int((anon_gib + 1) * self.G)))
+        return {"pid": pid, "unit": unit, "who": "a", "name": "", "mem": mem, "sig": sig, "slot": "gpu.0"}
+
+    def room(self, mode, mem, held, avail, sig="gpu:vlm", **kw):
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": mode}):
+            return heavy.room("gpu", mem, held, avail=int(avail * self.G), info={"pid": 99, "sig": sig, "name": "vlm"},
+                              readings=self.read(avail, **kw))
+
+    def test_expected_peak(self):
+        c = {**heavy.ram_cfg(), "factor": 1.2, "nohist_cap": 0.0}
+        self.peaks["gpu:a"] = {"ram_all": [1024, 5120, 2048]}  # MiB: the max of the runs counts
+        self.assertEqual(heavy.ram_expect("gpu:a", "13G", c)[0], int(6 * self.G))
+        self.assertEqual(heavy.ram_expect("gpu:a", "4G", c), (4 * self.G, "learned peak 5.0 GiB x 1.2, at most --mem 4G"))
+        self.assertEqual(heavy.ram_expect("gpu:new", "13G", c), (13 * self.G, "no history: --mem 13G"))
+        self.assertEqual(heavy.ram_expect("gpu:new", "infinity", c)[0], heavy.parse_mem(config.HEAVY_MEM))
+        self.assertEqual(heavy.ram_expect("gpu:new", "13G", {**c, "nohist_cap": 8})[0], 8 * self.G)
+
+    def test_the_1906_case_old_rule_waits_new_rule_admits(self):
+        # #1906 shadow day: 15 of 30.4 GiB used, but the declared --mem of running jobs filled the 90 % cap
+        self.peaks.update({"gpu:vlm": {"ram_all": [1200]}, "gpu:ocr": {"ram_all": [1700]}, "gpu:seg": {"ram_all": [1130]}})
+        held = [self.job("heavy-gpu-1", "13G", "gpu:ocr", 1.6, pid=1), self.job("heavy-gpu-2", "13G", "gpu:seg", 1.1, pid=2)]
+        self.assertIn("RAM rule", self.room("off", "13G", held, avail=15.4))  # 13 + max(15, 26) > 27.4
+        self.assertIsNone(self.room("on", "13G", held, avail=15.4))  # 1.44 <= 15.4 - 4 - 0.6
+
+    def test_floor_and_jobs_that_have_not_reached_their_peak(self):
+        self.peaks.update({"gpu:vlm": {"ram_all": [4096]}, "gpu:big": {"ram_all": [8192]}})
+        new = [self.job("heavy-gpu-1", "16G", "gpu:big", anon_gib=0.5)]  # started, 0.5 of its 9.6 GiB yet
+        why = self.room("on", "13G", new, avail=18)  # 4.8 <= 18 - 4 - 9.1 = 4.9: fits
+        self.assertIsNone(why)
+        why = self.room("on", "13G", new, avail=17.5)  # 4.8 > 17.5 - 4 - 9.1 = 4.4
+        self.assertIn("RAM (measured, #2102): this job needs 4.8 GiB (learned peak 4.0 GiB x 1.2)", why)
+        self.assertIn("4 floor (HEAVY_RAM_FLOOR_GIB) - 9.1 for running jobs to reach their peaks (heavy-gpu-1 9.1)", why)
+        self.assertEqual(heavy.wait_reason(why, None), "ram")
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_FLOOR_GIB": "6"}):
+            self.assertIsNotNone(self.room("on", "13G", new, avail=18))
+        no_hist = [self.job("heavy-gpu-2", "13G", "gpu:unknown", anon_gib=1.0, pid=2)]  # no history: its --mem
+        self.assertIsNotNone(self.room("on", "13G", no_hist, avail=20))  # 4.8 > 20 - 4 - 12
+        self.assertIsNone(self.room("on", "13G", no_hist, avail=21))
+
+    def test_declared_holds_and_holds_without_peak_still_count(self):
+        self.peaks["gpu:vlm"] = {"ram_all": [2048]}
+        self.assertIn("for holds", self.room("on", "8G", [HOLD], avail=25))  # 2.4 > 25 - 4 - 21
+        self.assertIsNone(self.room("on", "8G", [HOLD], avail=28))
+        big = {"pid": 7, "who": "x", "name": "hold: big build"}
+        self.assertIn("no declared peak", self.room("on", "8G", [big], avail=28))
+
+    def test_pressure_and_swap_stop_admission(self):
+        self.peaks["gpu:vlm"] = {"ram_all": [1024]}
+        why = self.room("on", "8G", [], avail=20, psi=12.0)
+        self.assertIn("memory pressure full 12% >= 10% (HEAVY_RAM_PSI_FULL_MAX)", why)
+        why = self.room("on", "8G", [], avail=20, swap_used=0.85)
+        self.assertIn("swap 85% used", why)
+        self.assertEqual(heavy.wait_reason(why, None), "paging")
+        self.assertIsNone(self.room("on", "8G", [], avail=20, swap_used=0.7, psi=6.0))  # tonight's levels
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_PSI_FULL_MAX": "0"}):
+            self.assertIsNone(self.room("on", "8G", [], avail=20, psi=50.0))  # 0: off
+
+    def test_paging_still_applies_in_mode_on(self):
+        self.peaks["gpu:vlm"] = {"ram_all": [1024]}
+        with mock.patch.object(heavy, "swap_rate", return_value=190.0), \
+                mock.patch.dict(os.environ, {"HEAVY_SWAP_MBS_MAX": "32", "HEAVY_SWAP_HEADROOM_GIB": "8"}):
+            self.assertIn("the machine pages", self.room("on", "8G", [], avail=10))
+
+    def test_small_jobs_are_not_checked(self):
+        self.assertIsNone(self.room("on", "2G", [], avail=1))
+
+    def test_shadow_returns_the_old_verdict_and_logs_changes(self):
+        self.peaks.update({"gpu:vlm": {"ram_all": [1200]}, "gpu:ocr": {"ram_all": [1700]}})
+        held = [self.job("heavy-gpu-1", "13G", "gpu:ocr", 1.6), self.job("heavy-gpu-2", "13G", "gpu:ocr", 1.6, pid=2)]
+        for _ in range(3):  # one line per change, not per poll
+            self.assertIn("RAM rule", self.room("shadow", "13G", held, avail=15.4))
+        self.assertIsNone(self.room("shadow", "13G", [], avail=28))  # the jobs ended, both admit: a new line
+        lines = [json.loads(x) for f in (self.root / "ram").glob("decisions-*.jsonl") for x in f.read_text().splitlines()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual((lines[0]["mode"], lines[0]["pid"], lines[0]["new"]), ("shadow", 99, None))
+        self.assertIn("RAM rule", lines[0]["old"])
+        self.assertEqual((lines[0]["need"], lines[0]["avail"], lines[0]["floor"]), (1.41, 15.4, 4.0))
+        self.assertIsNone(lines[1]["old"])
+
+    def test_a_broken_reading_falls_back_to_the_old_rule(self):
+        with mock.patch.object(heavy, "ram_jobs", side_effect=ValueError("bad")), mock.patch("sys.stderr"):
+            self.assertIn("RAM rule", self.room("on", "13G", [], avail=10))
+
+    def test_mode_from_override_env_and_config(self):
+        self.assertEqual(heavy.ram_mode(), "off")  # setUpModule: config "off"
+        with mock.patch.object(config, "HEAVY_RAM_ADMIT", "shadow"):
+            self.assertEqual(heavy.ram_mode(), "shadow")
+            with mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "on"}):
+                self.assertEqual(heavy.ram_mode(), "on")
+                f = self.root / "overrides.json"
+                f.write_text(json.dumps({"settings": {"HEAVY_RAM_ADMIT": "off"}}))
+                with mock.patch.object(heavy, "override_file", return_value=f):
+                    self.assertEqual(heavy.ram_mode(), "off")
+            with mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "nonsense"}):
+                self.assertEqual(heavy.ram_mode(), "off")
+
+    def test_readings_of_this_machine(self):
+        r = heavy.ram_readings()
+        self.assertGreater(r["MemAvailable"], 0)
+        self.assertIn("SwapTotal", r)
+
+
+class LearnedRamTests(unittest.TestCase):
+    def test_learned_peaks_from_the_peaks_file(self):
+        from harness import heavy_gpu
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)):
+            heavy_gpu.learn("gpu:x", ram_mib=10, ram_all_mib=3000)  # the job's memory is in its container
+            heavy_gpu.learn("gpu:x", ram_mib=10, ram_all_mib=2000)
+            self.assertEqual(heavy.learned_ram("gpu:x"), 3000 * 1024 ** 2)
+            heavy_gpu.learn("gpu:old", ram_mib=10)  # only the scope's peak (before #2102): no history
+            self.assertIsNone(heavy.learned_ram("gpu:old"))
+            self.assertIsNone(heavy.learned_ram("gpu:none"))
+
+
+class MeasuredRamLockTests(unittest.TestCase):
+    """#2102: in mode on the measured rule is checked again under the admission lock, just before the slot take."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(heavy, "ram_dir", return_value=self.data / "heavy" / "ram"),
+                  mock.patch.object(config, "HEAVY_SLOTS", "default=1"),
+                  mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "gate", return_value=None),
+                  mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "on"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_recheck_under_the_lock_stops_the_take(self):
+        calls = []
+
+        def room(cls, mem, *a, paging=True, **kw):
+            calls.append(paging)
+            return None if paging else "RAM (measured, #2102): this job needs 5.0 GiB; room 1.0 GiB"
+
+        info = {"pid": os.getpid(), "unit": "heavy-default-1", "who": "t", "name": "t", "cmd": "true", "mem": "8G"}
+        with mock.patch.object(heavy, "room", room), mock.patch("sys.stderr"):
+            slot = heavy._wait_slot("default", info, "8G", 0.2, False, "normal", None)
+        self.assertIsNone(slot)  # gave up: the re-check said no each time
+        self.assertIn(False, calls)  # the re-check (no paging check) ran
+        self.assertEqual(heavy.holders("default"), [])  # no slot taken
+        with mock.patch.object(heavy, "room", return_value=None), mock.patch("sys.stderr"):
+            slot = heavy._wait_slot("default", info, "8G", 5, False, "normal", None)
+        self.assertIsNotNone(slot)
+        slot.release()
+
+    def test_small_jobs_take_no_lock(self):
+        with mock.patch.object(heavy, "ram_admit_lock", side_effect=AssertionError("lock")), \
+                mock.patch.object(heavy, "room", return_value=None), mock.patch("sys.stderr"):
+            info = {"pid": os.getpid(), "unit": "heavy-default-1", "who": "t", "name": "t", "cmd": "true", "mem": "1G"}
+            slot = heavy._wait_slot("default", info, "1G", 5, False, "normal", None)
+        self.assertIsNotNone(slot)
+        slot.release()
 
 
 class GpuBuildReserveTests(unittest.TestCase):

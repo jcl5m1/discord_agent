@@ -305,6 +305,15 @@ HEAVY_MEM: str = os.environ.get("HEAVY_MEM", "8G")
 # Memory kept for one class that build holds cannot take (placeframe #728: the ingest part of an upload runs while a
 # big reconstruction holds the machine). "class=GiB,..."; "" for none.
 HEAVY_RESERVE: str = os.environ.get("HEAVY_RESERVE", "ingest=6")
+# Measured RAM admission of big heavy jobs (#2102, harness/heavy.py ram_measured). heavy reads these at each check;
+# data/heavy/overrides.json and the environment win over these defaults. off | shadow (log only, the old RAM rule
+# decides) | on (the measured rule decides).
+HEAVY_RAM_ADMIT: str = "shadow"
+HEAVY_RAM_FLOOR_GIB: float = 4.0  # MemAvailable kept free below every admission (health warn is at 10 % = 3 GiB)
+HEAVY_RAM_PEAK_FACTOR: float = 1.2  # learned RAM peak x this (the peak is sampled every 5 s)
+HEAVY_RAM_PSI_FULL_MAX: float = 10.0  # memory PSI full avg10 % at which big jobs wait (12-17..12-24: p99 9 %); 0: off
+HEAVY_RAM_SWAP_MAX_PCT: float = 80.0  # swap used % at which big jobs wait (12-17..12-24: p99 58 %); 0: off
+HEAVY_RAM_NOHIST_CAP_GIB: float = 0.0  # a job with no learned peak counts at most this (0: its full --mem)
 # Disk space alerts (harness/disk.py): % used for warn and critical, MB free for full, % used to clear.
 DISK_WARN_PCT: float = float(os.environ.get("DISK_WARN_PCT", "90"))
 DISK_CRIT_PCT: float = float(os.environ.get("DISK_CRIT_PCT", "95"))

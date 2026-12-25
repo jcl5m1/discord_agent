@@ -132,6 +132,17 @@ Every agent on the machine shares it, so jobs stop colliding:
   job (stop, rerun later) below HEAVY_GPU_LOW_WATER_GIB; heavy-gpu-check.timer (`heavy gpu-check`) writes the health
   state each minute. Holds: --until (end), --block-classes (scope). shadow: logs what it would do, no change.
   `heavy gpu-report [hours]`: the numbers of a period. Flags: --pausable, --preempt requeue|never.
+- Measured RAM admission (#2102, user 12-24; HEAVY_RAM_ADMIT = off | shadow (default: log only) | on, read at each
+  check from data/heavy/overrides.json, the environment, then harness/config.py). on: a big job starts when its expected
+  peak (learned RAM peak x HEAVY_RAM_PEAK_FACTOR 1.2, at most --mem; no history: --mem, capped by
+  HEAVY_RAM_NOHIST_CAP_GIB if set) <= MemAvailable - HEAVY_RAM_FLOOR_GIB (4) - what running heavy jobs still need to
+  reach their expected peaks (expected peak - anon used now) - the declared peaks of holds (less their use). It waits
+  while memory PSI full avg10 >= HEAVY_RAM_PSI_FULL_MAX (10 %) or swap >= HEAVY_RAM_SWAP_MAX_PCT (80 %) used; paging
+  (HEAVY_SWAP_MBS_MAX, #1975) still applies. This replaces the RAM rule and the margin rule; holds without a declared
+  peak, --block-prio, the class reserve and --mem as MemoryMax stay. The check and the slot take run under one lock
+  (data/heavy/ram/admit.lock), so two waiters do not both take the same room. Learned peaks: data/heavy/gpu/peaks.json
+  "ram_all" (anon peak of the scope + its labelled containers; written from this change on). Each change of a waiter's verdicts (old rule, measured
+  rule) is a line in data/heavy/ram/decisions-DAY.jsonl.
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 76 if the job
 can never fit on the GPU (#1906, HEAVY_GPU_SCHED=on); 2 for a usage error.
@@ -482,13 +493,13 @@ def _current(rel: str) -> int:
         return 0
 
 
-def running(held: list[dict] | None = None) -> list[dict]:
+def running(held: list[dict] | None = None, ctrs: dict[str, list[str]] | None = None) -> list[dict]:
     """The running big heavy jobs (--mem >= 4G or no limit): {unit, limit, used}. limit None: no limit.
-    "Used" is the memory.current of the job's scope plus that of its labelled containers."""
+    "Used" is the memory.current of the job's scope plus that of its labelled containers. ctrs: _containers()."""
     jobs = [h for h in (holders() if held is None else held)
             if h.get("unit") and h.get("mem") and not (h.get("name") or "").startswith("hold:")]
     jobs = [h for h in jobs if parse_mem(h["mem"]) is None or parse_mem(h["mem"]) >= BIG_MEM]
-    ctrs = _containers() if jobs else {}
+    ctrs = (_containers() if jobs else {}) if ctrs is None else ctrs
     out = []
     for h in jobs:
         unit = h["unit"]
@@ -534,11 +545,19 @@ def passes(h: dict, kind: str | None, prio: str | None) -> bool:
     return bool((kind and kind in h.get("pass_kinds", [])) or (prio and prio in h.get("pass_prio", [])))
 
 
+def is_big(cls: str, mem: str) -> bool:
+    """A big job: --mem >= 4G, no --mem limit, or a class of BIG_CLASSES. Only big jobs are checked for RAM."""
+    need = parse_mem(mem)
+    return cls in BIG_CLASSES or need is None or need >= BIG_MEM
+
+
 def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None = None,
-         kind: str | None = None, prio: str | None = None, paging_s: float = 0.0) -> str | None:
+         kind: str | None = None, prio: str | None = None, paging_s: float = 0.0, info: dict | None = None,
+         paging: bool = True, readings: dict | None = None) -> str | None:
     """Why a job of --mem cannot start now next to the active holds and the running big jobs (None: it fits).
     A small job waits only for a hold whose --block-prio has its priority. paging_s: how long since paging first
-    stopped this job (#1975)."""
+    stopped this job (#1975). info: the job's slot info (pid, name, sig: its learned RAM peak, #2102). paging=False:
+    no paging check (the re-check under the RAM admission lock). readings: /proc values for ram_measured (tests)."""
     need = parse_mem(mem)
     held = holders() if held is None else held
     hs = [h for h in holds(held) if not passes(h, kind, prio)]
@@ -553,13 +572,16 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
             if sched_on and not heavy_gpu.hold_blocks(h, cls, prio):
                 continue
             return f"{h['reason']} holds the machine; {prio} jobs wait (pass: kinds {h['pass_kinds'] or '-'}, prio {h['pass_prio'] or '-'})"
-    if not (cls in BIG_CLASSES or need is None or need >= BIG_MEM):
+    if not is_big(cls, mem):
         return None  # a small job: the health gate is enough
     declared = [h for h in hs if h["peak"] is not None]
     for h in hs:
         if h["peak"] is None and "big" in h["reason"].lower():
             return f"{h['reason']} holds the machine (no declared peak); this job is big (--mem {mem})"
-    jobs = running(held)
+    mode = ram_mode()
+    ctrs = None if mode == "off" else (
+        _containers() if any(h.get("unit") and not (h.get("name") or "").startswith("hold:") for h in held) else {})
+    jobs = running(held) if ctrs is None else running(held, ctrs)
     kept, in_reserve = reserve().get(cls), False
     if kept and need is not None:
         same = [h for h in held if h.get("unit", "").startswith(f"heavy-{cls}-") and parse_mem(h.get("mem") or "")]
@@ -567,8 +589,31 @@ def room(cls: str, mem: str, held: list[dict] | None = None, avail: int | None =
             declared = []  # the reserve: the holds' kept room does not count for this class
             in_reserve = bool(hs)  # the job itself must still fit in the free memory now (below)
     frac = ram_max_fraction()
+    pg = paging_room(mem, avail=avail, paging_s=paging_s) if paging and (frac is not None or mode != "off") else None
+    new, nums = None, {}
+    if mode != "off":  # #2102: the measured rule (decides in mode on, logged in mode shadow)
+        try:
+            new, nums = ram_measured(cls, mem, held, declared, ctrs, avail=avail, info=info, readings=readings)
+        except Exception as e:  # noqa: BLE001  the new rule must never break a wait; the old rule decides
+            print(f"heavy: measured RAM rule failed ({e!r}); the old RAM rule decides (#2102)", file=sys.stderr,
+                  flush=True)
+            mode = "off"
     if frac is not None:  # the RAM rule: every big job, with or without running jobs and holds
-        return paging_room(mem, avail=avail, paging_s=paging_s) or _room_fraction(frac, cls, mem, need, jobs, declared, avail)
+        old = pg or _room_fraction(frac, cls, mem, need, jobs, declared, avail)
+    else:
+        old = _room_margin(cls, mem, need, jobs, declared, in_reserve, kept, avail)
+    if mode != "off":
+        try:
+            _ram_decision(mode, cls, mem, info, old, pg or new, nums)
+        except Exception:  # noqa: BLE001  a log line must never break a wait
+            pass
+    return (pg or new) if mode == "on" else old
+
+
+def _room_margin(cls: str, mem: str, need: int | None, jobs: list[dict], declared: list[dict], in_reserve: bool,
+                 kept: int | None, avail: int | None) -> str | None:
+    """The margin rule (HEAVY_RAM_MAX_FRACTION unset): --mem + what running big jobs may still take up to their cap
+    + the declared peaks of the holds (less their use) <= MemAvailable - HEAVY_MEM_MARGIN_GIB."""
     if not declared and not jobs and not in_reserve:
         return None
     avail = mem_available() if avail is None else avail
@@ -618,6 +663,202 @@ def _room_fraction(frac: float, cls: str, mem: str, need: int | None, jobs: list
         return None
     return (f"RAM rule: this job needs {mem} + max(used now {used / GIB:.1f}, reserved by running jobs and holds "
             f"{reserved / GIB:.1f}) GiB > {frac:.0%} of {total / GIB:.1f} GiB ({cap / GIB:.1f} GiB)")
+
+
+# ------------------------------------------------------------- measured RAM admission (#2102)
+# User decision 12-24 (#1906 decision 2). The RAM rules above add the DECLARED --mem of running jobs: in the 24 h shadow
+# day of #1906 they kept the GPU idle 20,353 of 22,603 idle-wait seconds (ram + paging) while the machine used 15 of
+# 30.4 GiB. The measured rule admits a big job when its expected peak (learned RAM peak x HEAVY_RAM_PEAK_FACTOR, else
+# --mem) fits in MemAvailable - HEAVY_RAM_FLOOR_GIB - what running heavy jobs still need to reach their expected peak -
+# the declared peaks of holds (less their use). It waits while memory PSI full avg10 >= HEAVY_RAM_PSI_FULL_MAX or swap
+# is HEAVY_RAM_SWAP_MAX_PCT used. Paging (HEAVY_SWAP_MBS_MAX) still applies. --mem stays the scope's MemoryMax.
+# HEAVY_RAM_ADMIT: off | shadow (log only; the old rule decides) | on. Log: data/heavy/ram/decisions-DAY.jsonl.
+MIB = 1024 ** 2
+
+
+def ram_mode() -> str:
+    """HEAVY_RAM_ADMIT (#2102): the override file wins over the environment, which wins over config.py."""
+    v = (override("HEAVY_RAM_ADMIT") or os.environ.get("HEAVY_RAM_ADMIT") or config.HEAVY_RAM_ADMIT).strip().lower()
+    return v if v in ("shadow", "on") else "off"
+
+
+def ram_cfg() -> dict:
+    return {"floor": _num("HEAVY_RAM_FLOOR_GIB", config.HEAVY_RAM_FLOOR_GIB),
+            "factor": max(1.0, _num("HEAVY_RAM_PEAK_FACTOR", config.HEAVY_RAM_PEAK_FACTOR)),
+            "psi_full_max": _num("HEAVY_RAM_PSI_FULL_MAX", config.HEAVY_RAM_PSI_FULL_MAX),
+            "swap_max_pct": _num("HEAVY_RAM_SWAP_MAX_PCT", config.HEAVY_RAM_SWAP_MAX_PCT),
+            "nohist_cap": _num("HEAVY_RAM_NOHIST_CAP_GIB", config.HEAVY_RAM_NOHIST_CAP_GIB)}
+
+
+def ram_readings() -> dict:
+    """MemAvailable, SwapTotal, SwapFree (bytes) of /proc/meminfo and the memory PSI "full avg10" (%)."""
+    out: dict = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, _, v = line.partition(":")
+            if k in ("MemAvailable", "SwapTotal", "SwapFree"):
+                out[k] = int(v.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        for line in Path("/proc/pressure/memory").read_text().splitlines():
+            if line.startswith("full"):
+                out["psi_full"] = float(dict(x.split("=", 1) for x in line.split()[1:])["avg10"])
+    except (OSError, ValueError, KeyError):
+        pass
+    return out
+
+
+def learned_ram(sig: str | None, pk: dict | None = None) -> int | None:
+    """The learned RAM peak of a job signature (bytes): the max of its last 10 runs (data/heavy/gpu/peaks.json
+    "ram_all", MiB: the anon peak of the scope and its labelled containers). None: no history. The older "ram" key
+    (the scope only, since #1906) is not used: a job whose memory is in its containers had a few MiB there."""
+    if not sig:
+        return None
+    if pk is None:
+        from . import heavy_gpu
+        pk = heavy_gpu.peaks()
+    runs = [r for r in ((pk.get(sig) or {}).get("ram_all") or []) if isinstance(r, (int, float)) and r > 0]
+    return int(max(runs) * MIB) if runs else None
+
+
+def ram_expect(sig: str | None, mem: str, c: dict, pk: dict | None = None) -> tuple[int, str]:
+    """(bytes, source) of the RAM a job is expected to use at its peak: learned peak x factor, at most --mem;
+    without history --mem (with no limit: HEAVY_MEM, at least 4 GiB), at most HEAVY_RAM_NOHIST_CAP_GIB if set."""
+    limit = parse_mem(mem)
+    learned = learned_ram(sig, pk)
+    if learned:
+        b, src = int(learned * c["factor"]), f"learned peak {learned / GIB:.1f} GiB x {c['factor']:g}"
+        if limit is not None and b > limit:
+            b, src = limit, src + f", at most --mem {mem}"
+        return b, src
+    if limit is None:
+        return max(BIG_MEM, parse_mem(config.HEAVY_MEM) or BIG_MEM), f"no history, no limit: {config.HEAVY_MEM}"
+    if c["nohist_cap"] > 0 and limit > c["nohist_cap"] * GIB:
+        return int(c["nohist_cap"] * GIB), f"no history: --mem {mem}, capped at {c['nohist_cap']:g} GiB"
+    return limit, f"no history: --mem {mem}"
+
+
+def _anon(rel: str) -> int:
+    """The anon bytes (memory.stat) of a cgroup: the job's own memory, without the file cache."""
+    try:
+        for line in (CGROUP_ROOT / rel.lstrip("/") / "memory.stat").read_text().splitlines():
+            if line.startswith("anon "):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def ram_jobs(held: list[dict], c: dict, ctrs: dict[str, list[str]] | None = None, pk: dict | None = None,
+             exclude_pid: int | None = None) -> list[dict]:
+    """All running heavy jobs (not holds; small ones too), one per unit: {unit, name, expect, src, used, pending}.
+    used: anon of the scope + its labelled containers; pending: what it still needs to reach its expected peak."""
+    from . import heavy_gpu
+    pk = heavy_gpu.peaks() if pk is None else pk
+    jobs = [h for h in held if h.get("unit") and not (h.get("name") or "").startswith("hold:")
+            and (exclude_pid is None or h.get("pid") != exclude_pid)]
+    ctrs = (_containers() if jobs else {}) if ctrs is None else ctrs
+    out, seen = [], set()
+    for h in jobs:
+        unit = h["unit"]
+        if unit in seen:
+            continue
+        seen.add(unit)
+        cls = str(h.get("slot") or "").split(".")[0] or unit.removeprefix("heavy-").rpartition("-")[0]
+        sig = h.get("sig") or heavy_gpu.signature(cls, h.get("name") or "", h.get("cmd") or "")
+        expect, src = ram_expect(sig, h.get("mem") or "", c, pk)
+        used = sum(_anon(str(cg.relative_to(CGROUP_ROOT)))
+                   for cg in CGROUP_ROOT.glob(f"user.slice/user-*.slice/user@*.service/app.slice/{unit}.scope"))
+        used += sum(_anon(x) for x in ctrs.get(unit, []))
+        out.append({"unit": unit, "name": h.get("name") or (h.get("cmd") or "")[:60], "expect": expect, "src": src,
+                    "used": used, "pending": max(0, expect - used)})
+    return out
+
+
+def ram_measured(cls: str, mem: str, held: list[dict], declared: list[dict], ctrs: dict | None = None,
+                 avail: int | None = None, info: dict | None = None, readings: dict | None = None,
+                 pk: dict | None = None) -> tuple[str | None, dict]:
+    """The measured RAM rule (#2102): (why the big job waits, or None; the numbers in GiB for the log)."""
+    c = ram_cfg()
+    r = ram_readings() if readings is None else readings
+    avail = r.get("MemAvailable") if avail is None else avail
+    if avail is None:
+        return None, {}  # no /proc/meminfo: do not block
+    info = info or {}
+    from . import heavy_gpu
+    pk = heavy_gpu.peaks() if pk is None else pk
+    sig = info.get("sig") or heavy_gpu.signature(cls, info.get("name") or "", info.get("cmd") or "")
+    need, src = ram_expect(sig, mem, c, pk)
+    jobs = ram_jobs(held, c, ctrs, pk, exclude_pid=info.get("pid"))
+    for_jobs = sum(j["pending"] for j in jobs)
+    for_holds = sum(max(0, h["peak"] - h["used"]) for h in declared)
+    floor = c["floor"] * GIB
+    left = avail - floor - for_jobs - for_holds
+    swap_total, swap_free = r.get("SwapTotal") or 0, r.get("SwapFree")
+    swap_pct = 100.0 * (swap_total - swap_free) / swap_total if swap_total and swap_free is not None else None
+    psi = r.get("psi_full")
+    g = lambda b: round(b / GIB, 2)  # noqa: E731
+    nums = {"need": g(need), "src": src, "avail": g(avail), "floor": c["floor"], "for_jobs": g(for_jobs),
+            "for_holds": g(for_holds), "room": g(left), "psi_full": psi,
+            "swap_pct": None if swap_pct is None else round(swap_pct, 1), "jobs": len(jobs)}
+    if psi is not None and c["psi_full_max"] > 0 and psi >= c["psi_full_max"]:
+        return (f"RAM (measured, #2102): memory pressure full {psi:.0f}% >= {c['psi_full_max']:g}% "
+                f"(HEAVY_RAM_PSI_FULL_MAX)"), nums
+    if swap_pct is not None and c["swap_max_pct"] > 0 and swap_pct >= c["swap_max_pct"]:
+        return (f"RAM (measured, #2102): swap {swap_pct:.0f}% used >= {c['swap_max_pct']:g}% "
+                f"(HEAVY_RAM_SWAP_MAX_PCT)"), nums
+    if need <= left:
+        return None, nums
+    growing = sorted((j for j in jobs if j["pending"] > 0), key=lambda j: -j["pending"])[:3]
+    return (f"RAM (measured, #2102): this job needs {need / GIB:.1f} GiB ({src}); room {left / GIB:.1f} GiB = "
+            f"{avail / GIB:.1f} available - {c['floor']:g} floor (HEAVY_RAM_FLOOR_GIB) - {for_jobs / GIB:.1f} for "
+            f"running jobs to reach their peaks"
+            + (" (" + ", ".join(f"{j['unit']} {j['pending'] / GIB:.1f}" for j in growing) + ")" if growing else "")
+            + f" - {for_holds / GIB:.1f} for holds"), nums
+
+
+def ram_dir() -> Path:
+    return DIR / "ram"
+
+
+_ram_last: dict = {}  # pid -> (old waits, new waits) of the last logged decision (one waiter per heavy process)
+
+
+def _ram_decision(mode: str, cls: str, mem: str, info: dict | None, old: str | None, new: str | None,
+                  nums: dict) -> None:
+    """Log a change of the (old rule, measured rule) verdicts of a waiting big job (ram/decisions-DAY.jsonl). In
+    shadow mode a line with old waiting and new None is a job the measured rule would have started then."""
+    info = info or {}
+    pid = info.get("pid")
+    key = (old is not None, new is not None)
+    if pid is None or _ram_last.get(pid) == key:
+        return
+    _ram_last[pid] = key
+    now = time.time()
+    rec = {"t": round(now, 1), "mode": mode, "pid": pid, "cls": cls, "mem": mem, "name": info.get("name") or
+           (info.get("cmd") or "")[:80], "sig": info.get("sig"), "prio": info.get("prio"), "old": old, "new": new,
+           **nums}
+    try:
+        ram_dir().mkdir(parents=True, exist_ok=True)
+        with (ram_dir() / f"decisions-{time.strftime('%Y%m%d', time.gmtime(now))}.jsonl").open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
+
+
+class ram_admit_lock:
+    """One RAM admission at a time (mode on): the measured re-check and the slot take run under this flock, so the
+    next waiter sees the new job (its expected peak counts as pending) before it checks."""
+
+    def __enter__(self):
+        ram_dir().mkdir(parents=True, exist_ok=True)
+        self.f = open(ram_dir() / "admit.lock", "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        self.f.close()
 
 
 def swap_mbs_max() -> float:
@@ -1402,12 +1643,23 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
     seen_since: float | None = None
     paging_since: float | None = None  # #1975: when paging first stopped this job
     paging_said = False
+    big = is_big(cls, mem)
+    ram_late: list = [None]
+
+    def take(fn):  # #2102: in mode on the measured RAM rule is checked again under one lock with the slot take
+        ram_late[0] = None
+        if not (big and ram_mode() == "on"):
+            return fn()
+        with ram_admit_lock():
+            ram_late[0] = room(cls, mem, kind=info.get("kind"), prio=prio, info=info, paging=False)
+            return None if ram_late[0] else fn()
+
     while True:
         blocked = None
         why = None if force else gate()
         if why is None:
             paging_s = time.time() - paging_since if paging_since else 0.0
-            why = room(cls, mem, kind=info.get("kind"), prio=prio, paging_s=paging_s)  # checked before the slot, so a waiting job does not keep a slot
+            why = room(cls, mem, kind=info.get("kind"), prio=prio, paging_s=paging_s, info=info)  # checked before the slot, so a waiting job does not keep a slot
             if why and wait_reason(why, None) == "paging":
                 paging_since = paging_since or time.time()
             elif paging_since and not paging_said and paging_s >= swap_wait_max_s() > 0:
@@ -1433,14 +1685,14 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                     fits_since = None
                 if ok:
                     run_info = {**info, "run_since": time.time()}
-                    slot = take_slot(cls, run_info) or heavy_gpu.take_extra_slot(cls, run_info)
+                    slot = take(lambda: take_slot(cls, run_info) or heavy_gpu.take_extra_slot(cls, run_info))
                     if slot is not None:
                         print(f"heavy: GPU memory fits ({why}): the job starts (#1906)", file=sys.stderr, flush=True)
                         _say_wait(info, cls, None)
                         _count_wait(waits, last)
                         return slot
-                    why = f"GPU memory fits, but all {cls} slots are in use (HEAVY_GPU_MAX_JOBS)"
-            blocked = "gpu-mem" if why and not why.startswith("GPU memory fits, but") else "slot"
+                    why = ram_late[0] or f"GPU memory fits, but all {cls} slots are in use (HEAVY_GPU_MAX_JOBS)"
+            blocked = None if ram_late[0] else "gpu-mem" if why and not why.startswith("GPU memory fits, but") else "slot"
         elif why is None:
             why = gpu_room(cls, gpu_mem, prio)
             blocked = "gpu-mem" if why else None
@@ -1459,15 +1711,15 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
             seen_since = seen_since or now
             utils = [s for s in utils if now - s[0] <= gpu_idle_s()] + [(now, util)]
         if why is None:
-            slot, idle_note = take_slot(cls, {**info, "run_since": time.time()}), ""
+            slot, idle_note = take(lambda: take_slot(cls, {**info, "run_since": time.time()})), ""
             if slot is None and on and cls in GPU_CLASSES and gpu_idle_slots() > 0 and seen_since is not None \
                     and gpu_quiet(utils, seen_since, now):
                 pending, pending_why = gpu_pending_gib() if gpu_idle_mean_pct() is not None else (0.0, "")
                 if pending > 0 and gpu_room(cls, gpu_mem, prio, extra=pending) is not None:
                     idle_note = (f"; the GPU is idle, but an idle-GPU slot also waits for the GPU memory that running "
                                  f"jobs declared and do not use yet ({pending_why})")
-                else:
-                    slot = take_idle_slot(cls, info)
+                elif not ram_late[0]:
+                    slot = take(lambda: take_idle_slot(cls, info))
                 if slot is not None:
                     mean = sum(u for _, u in utils) / len(utils)
                     print(f"heavy: the GPU is idle (mean {mean:.0f} % over {now - utils[0][0]:.0f} s): this job "
@@ -1480,6 +1732,8 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                              for h in holders(cls)) or "?"
             why = f"all {slots().get(cls, slots()['default'])} {cls} slots are in use: {busy}{idle_note}"
             blocked = "slot"
+            if ram_late[0]:  # the measured RAM rule said no under the lock (another job started meanwhile)
+                why, blocked = ram_late[0], None
         if on:
             _count_wait(waits, last)
             last = (time.time(), wait_reason(why, blocked), util)
@@ -1649,9 +1903,12 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         yields += 1
         level = 1 if time.time() - t_run >= yield_reset_s() else level + 1
     gpu_peak = heavy_gpu.live_peak(unit) if cls in GPU_CLASSES else 0.0
-    if gpu_peak or use.get("anon"):
+    # #2102: ram_all is the anon peak of the scope plus that of its labelled containers (they run outside the scope)
+    ram_all = use.get("anon", 0) + sum(c.get("anon", 0) for c in ctrs.values())
+    if gpu_peak or ram_all:
         try:
-            heavy_gpu.learn(info["sig"], gpu_gib=gpu_peak or None, ram_mib=use.get("anon", 0) // 1048576 or None)
+            heavy_gpu.learn(info["sig"], gpu_gib=gpu_peak or None, ram_mib=use.get("anon", 0) // 1048576 or None,
+                            ram_all_mib=ram_all // 1048576 or None)
         except OSError:
             pass
     stopped = _take_stop_mark(info["pid"])
@@ -1922,6 +2179,7 @@ def status() -> str:
                          + (" [idle-GPU slot, #1181]" if h.get("idle_slot") else "")
                          + f": {h.get('name') or h.get('cmd', '')[:100]}")
     lines += gpu_status()
+    lines.append(f"RAM admission (#2102, HEAVY_RAM_ADMIT): {ram_mode()}")
     if _gpu_mode() != "off":  # #1906
         try:
             from . import heavy_gpu

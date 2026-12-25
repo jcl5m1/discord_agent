@@ -142,10 +142,11 @@ def peaks() -> dict:
         return {}
 
 
-def learn(sig: str, gpu_gib: float | None = None, ram_mib: int | None = None) -> None:
+def learn(sig: str, gpu_gib: float | None = None, ram_mib: int | None = None, ram_all_mib: int | None = None) -> None:
     """Fold a measured peak into the signature's learned peak (the max of the last runs, newest first wins after 10:
-    a job that got smaller is learned smaller after 10 runs)."""
-    if not gpu_gib and not ram_mib:
+    a job that got smaller is learned smaller after 10 runs). ram: the anon peak of the job's scope; ram_all (#2102):
+    the scope's plus that of its labelled containers (the measured RAM admission uses only ram_all)."""
+    if not gpu_gib and not ram_mib and not ram_all_mib:
         return
     gdir().mkdir(parents=True, exist_ok=True)
     with open(gdir() / "peaks.lock", "a") as lk:
@@ -156,6 +157,8 @@ def learn(sig: str, gpu_gib: float | None = None, ram_mib: int | None = None) ->
             rec["gpu"] = ([round(float(gpu_gib), 2)] + list(rec.get("gpu") or []))[:10]
         if ram_mib:
             rec["ram"] = ([int(ram_mib)] + list(rec.get("ram") or []))[:10]
+        if ram_all_mib:
+            rec["ram_all"] = ([int(ram_all_mib)] + list(rec.get("ram_all") or []))[:10]
         rec["t"] = time.time()
         d[sig] = rec
         tmp = gdir() / "peaks.json.tmp"
