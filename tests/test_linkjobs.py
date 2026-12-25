@@ -124,6 +124,43 @@ class ProbeTests(unittest.TestCase):
             self.assertTrue(linkjobs.probe_job(str(job), T0)["ended"])  # an absolute job folder works too
             self.assertEqual(linkjobs.probe_job("nope", T0)["fp"], "missing")
 
+    def test_rented_part_progress_from_lease_ticket(self):
+        """#2118: job.json "queued" and no local log.txt while the ingest part runs on a rented host: the leased
+        ticket's log_tail is progress; a lease renewal with the same log_tail is not."""
+        job = self.dir / "jobs" / "c2266c99f507-r6"
+        job.mkdir(parents=True)
+        (job / "job.json").write_text(json.dumps({"state": "queued"}))
+        lease = self.dir / "leases" / f"ingest-{job.name}"
+        lease.mkdir(parents=True)
+        tf = lease / "ticket.json"
+        ticket = {"state": "leased", "part": "ingest", "dir": job.name, "stage": "calibrate",
+                  "lease": {"host": "vast-1", "until": T0 + 600}, "log_tail": ["step R", "     stitched 12000/41776"]}
+        tf.write_text(json.dumps(ticket))
+        os.utime(tf, (T0 - 30, T0 - 30))
+        with mock.patch.object(config, "IDLEMON_JOB_DIRS", [str(self.dir / "jobs")]):
+            p = linkjobs.probe_job(job.name, T0)
+            self.assertFalse(p["ended"] or p.get("missing"))
+            self.assertIn("ingest part leased on vast-1 (stage calibrate)", p["evidence"])
+            self.assertIn("stitched 12000/41776", p["evidence"])
+            self.assertNotIn("; no log.txt", p["evidence"])
+            ticket["lease"]["until"] = T0 + 1200  # a renewal, no new log line: no change
+            tf.write_text(json.dumps(ticket))
+            self.assertEqual(linkjobs.probe_job(job.name, T0 + 60)["fp"], p["fp"])
+            ticket["log_tail"].append("     stitched 12500/41776")  # new remote log output: a change
+            tf.write_text(json.dumps(ticket))
+            q = linkjobs.probe_job(job.name, T0 + 60)
+            self.assertNotEqual(q["fp"], p["fp"])
+            self.assertIn("lease EXPIRED", linkjobs.probe_job(job.name, T0 + 3600)["evidence"])
+            # The ticket ended (the work tar is back): only the job folder counts again.
+            tf.write_text(json.dumps(dict(ticket, state="succeeded", lease=None)))
+            r = linkjobs.probe_job(job.name, T0 + 60)
+            self.assertNotIn("leased", r["evidence"])
+            self.assertIn("; no log.txt", r["evidence"])
+            # A job that has ended does not read its ticket.
+            tf.write_text(json.dumps(ticket))
+            (job / "job.json").write_text(json.dumps({"state": "done"}))
+            self.assertNotIn("leased", linkjobs.probe_job(job.name, T0 + 60)["evidence"])
+
     def _redo(self, ticket: dict | None = None):
         """A redo job folder as a leased part makes it (#938): log.txt and work/, no job.json."""
         jobs = self.dir / "jobs"

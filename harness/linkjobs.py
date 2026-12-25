@@ -16,6 +16,10 @@ on this machine:
   machine while the map updater and its job.json are on the VPS): the newest mtime of log.txt and of the
   entries of work/ (top level only) is its progress, and its lease ticket (<jobs dir>/../leases/<id> or
   <part>-<id>, ticket.json "state", "part") gives its state.
+  #2118: a part that runs on a rented host writes nothing to the job folder until its work tar returns (job.json
+  stays "queued"). While the job's lease ticket is "leased", the ticket is progress too: a new log_tail (the
+  worker sends it with each lease renewal; /api/jobs shows its last line as "progress"), a new stage or part.
+  A renewal with the same log_tail is not progress (a hung worker still renews); an expired lease is said.
 - watch: the size and the last line of the file (a stage or progress line). A new last line or a new
   size is a change; only a new mtime is not (a "touch" is not progress).
 
@@ -31,6 +35,7 @@ Only the state files and the newest log/journal line are read.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -261,12 +266,17 @@ def _mtime(p: Path) -> float:
 def _lease(d: Path) -> dict | None:
     """The newest lease ticket of a job folder: <jobs dir>/../leases/<id> or <part>-<id> (ticket.json, whose "dir"
     is the job folder's name). Only the names of the leases folder and the matching tickets are read."""
+    return _lease_at(d)[0]
+
+
+def _lease_at(d: Path) -> tuple[dict | None, float]:
+    """_lease() and the mtime of its ticket.json (the last write: a lease renewal, a new state)."""
     leases = d.parent.parent / "leases"
     best, best_at = None, -1.0
     try:
         names = [x.name for x in leases.iterdir() if x.name == d.name or x.name.endswith("-" + d.name)]
     except OSError:
-        return None
+        return None, 0.0
     for name in names:
         f = leases / name / "ticket.json"
         try:
@@ -278,7 +288,28 @@ def _lease(d: Path) -> dict | None:
         at = _mtime(f)
         if at > best_at:
             best, best_at = t, at
-    return best
+    return best, max(best_at, 0.0)
+
+
+def _leased(t: dict | None, at: float, now: float) -> tuple[str, str, str]:
+    """#2118: (fingerprint, stage, evidence) of a "leased" ticket; ("", "", "") for no ticket or another state.
+    The fingerprint holds the part, the stage and the log_tail, not the renewal time: a renewal with no new log
+    line is not progress."""
+    if not t or t.get("state") != "leased":
+        return "", "", ""
+    tail = [str(x).strip() for x in (t.get("log_tail") or []) if str(x).strip()]
+    lease = t.get("lease") if isinstance(t.get("lease"), dict) else {}
+    part, stage, host = str(t.get("part") or ""), str(t.get("stage") or ""), str(lease.get("host") or "?")
+    until = lease.get("until")
+    expired = isinstance(until, (int, float)) and until < now
+    digest = hashlib.sha1("\n".join(tail).encode(errors="replace")).hexdigest()[:12]
+    fp = f"leased|{part}|{stage}|{digest}|{'expired' if expired else ''}"
+    what = f"{part + ' ' if part else ''}part leased on {host}" + (f" (stage {stage})" if stage else "")
+    ev = f"; ticket ({host}) updated {_ago(at, now)}" if at else f"; ticket ({host})"
+    if expired:
+        ev += f", lease EXPIRED {_ago(float(until), now)}"
+    ev += f"; ticket log: {tail[-1][:200]}" if tail else "; no ticket log yet"
+    return fp, what, ev
 
 
 def _probe_no_json(d: Path, now: float, done: list[str], done_stage: str) -> dict:
@@ -296,7 +327,8 @@ def _probe_no_json(d: Path, now: float, done: list[str], done_stage: str) -> dic
         return {"fp": "missing", "ended": False, "missing": True, "stage": "cannot be read",
                 "evidence": f"job {d.name}: no job.json, and neither log.txt nor work/ can be read"}
     newest = max(log_at, work_at)
-    t = _lease(d)
+    t, t_at = _lease_at(d)
+    lfp, _, lev = _leased(t, t_at, now)
     lstate = str(t.get("state") or "?") if t else ""
     part = str(t.get("part") or "") if t else ""
     if t:
@@ -310,8 +342,8 @@ def _probe_no_json(d: Path, now: float, done: list[str], done_stage: str) -> dic
     ended = (lstate in LEASE_DONE and not (lstate == "succeeded" and part == "ingest")
              and now - newest >= LOG_QUIET)
     log = f"; log {_ago(log_at, now)}: {line[:200]}" if size >= 0 else "; no log.txt"
-    return {"fp": f"nojson|{lstate}|{part}|{','.join(done)}|{newest:.0f}", "ended": ended, "stage": stage,
-            "evidence": f"job {d.name}: {stage}; last change (log.txt, work/) {_ago(newest, now)}{log}"}
+    return {"fp": f"nojson|{lstate}|{part}|{','.join(done)}|{newest:.0f}|{lfp}", "ended": ended, "stage": stage,
+            "evidence": f"job {d.name}: {stage}; last change (log.txt, work/) {_ago(newest, now)}{log}{lev}"}
 
 
 def probe_job(target: str, now: float) -> dict:
@@ -342,11 +374,18 @@ def probe_job(target: str, now: float) -> dict:
     last_stage = max(done, key=lambda s: done_at[s]) if done else ""
     stage = f"{state}, {len(done)} stage(s) done" + (f" (last: {last_stage})" if last_stage else "")
     log = f"; log {_ago(log_at, now)}: {line[:200]}" if log_at else "; no log.txt"
+    # #2118: job.json stays "queued" while a part runs on a worker (often a rented host that writes nothing here
+    # until its work tar returns): the leased ticket's log_tail is the progress.
+    lfp, lstage, lev = _leased(*_lease_at(d), now) if state in RUNNING_JOB else ("", "", "")
+    if lfp:
+        stage += f", {lstage}"
+        if not log_at:
+            log = "; no local log.txt (the part runs on its worker)"
     # A manual run in the job folder (a rerun of a failed job) writes log.txt while job.json still says "failed":
     # the job has ended only when its log is quiet too.
     ended = state not in RUNNING_JOB and state != "?" and now - log_at >= LOG_QUIET
-    return {"fp": f"{state}|{','.join(done)}|{size}", "ended": ended,
-            "stage": stage, "evidence": f"job {d.name}: {stage}{log}"}
+    return {"fp": f"{state}|{','.join(done)}|{size}" + (f"|{lfp}" if lfp else ""), "ended": ended,
+            "stage": stage, "evidence": f"job {d.name}: {stage}{log}{lev}"}
 
 
 def probe_watch(target: str, now: float) -> dict:
