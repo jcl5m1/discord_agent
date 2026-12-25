@@ -314,6 +314,18 @@ HEAVY_RAM_PEAK_FACTOR: float = 1.2  # learned RAM peak x this (the peak is sampl
 HEAVY_RAM_PSI_FULL_MAX: float = 10.0  # memory PSI full avg10 % at which big jobs wait (12-17..12-24: p99 9 %); 0: off
 HEAVY_RAM_SWAP_MAX_PCT: float = 80.0  # swap used % at which big jobs wait (12-17..12-24: p99 58 %); 0: off
 HEAVY_RAM_NOHIST_CAP_GIB: float = 0.0  # a job with no learned peak counts at most this (0: its full --mem)
+# #2141: the measured rule checks every job (not only big ones); a job whose expected peak is below this always starts
+HEAVY_RAM_MIN_GIB: float = 0.5
+# #2141: a RUNNING job with no learned peak (of its signature or its script) counts min(--mem, max(anon used now +
+# margin, fallback)) as its expected peak, not its full --mem (#2115: median 15 GiB kept for such jobs, 160 false waits)
+HEAVY_RAM_NOHIST_MARGIN_GIB: float = 1.0
+HEAVY_RAM_NOHIST_FALLBACK_GIB: float = 2.0
+# #2141: after this many minutes of a measured RAM wait, a job starts if MemAvailable - floor covers its own expected
+# peak (the reserves of the running jobs and holds do not count); 0: no limit
+HEAVY_RAM_WAIT_MAX_MIN: float = 30.0
+# #2141: jobs of these --prio need only MemAvailable - floor >= their expected peak (no reserves): no starvation by
+# smaller jobs
+HEAVY_RAM_URGENT_PRIOS: str = "prod,user-test"
 # Disk space alerts (harness/disk.py): % used for warn and critical, MB free for full, % used to clear.
 DISK_WARN_PCT: float = float(os.environ.get("DISK_WARN_PCT", "90"))
 DISK_CRIT_PCT: float = float(os.environ.get("DISK_CRIT_PCT", "95"))

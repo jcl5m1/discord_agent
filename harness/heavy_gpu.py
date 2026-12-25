@@ -135,6 +135,35 @@ def signature(cls: str, name: str, cmd: str = "") -> str:
     return f"{cls}:{base}"
 
 
+_INTERP = {"bash", "sh", "zsh", "dash", "env", "nice", "ionice", "taskset", "nohup", "exec", "timeout", "stdbuf",
+           "uv", "run", "node", "java", "sudo", "time", "chrt", "xvfb-run"}
+
+
+def coarse_signature(cls: str, cmd: str) -> str | None:
+    """#2141: class + the script of the command without its arguments ("gpu:~/home/.../devs1.sh"): the argument
+    variants of one wrapper script (devs1.sh ft 3, devs1.sh c_g4 7) share this RAM history. None: no command."""
+    words = str(cmd or "").split()
+    cands: list[str] = []
+    for i, w in enumerate(words):
+        if w == "-m" and i + 1 < len(words):
+            script = "-m " + words[i + 1]
+            break
+        base = os.path.basename(w)
+        if w.startswith("-") or ("=" in w and "/" not in w.split("=", 1)[0]) or base in _INTERP \
+                or re.fullmatch(r"python[\d.]*|pypy[\d.]*|\d+(\.\d+)?[smhd]?", base):
+            continue
+        cands.append(w)
+        if "/" in w or re.search(r"\.(sh|py|js|rb|pl)$", w):
+            script = w
+            break
+    else:
+        script = cands[0] if cands else (words[0] if words else "")
+    if not script:
+        return None
+    script = re.sub(r"\d+", "#", script.strip().lower())
+    return f"{cls}:~{script}"
+
+
 def peaks() -> dict:
     try:
         return json.loads((gdir() / "peaks.json").read_text())

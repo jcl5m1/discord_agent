@@ -816,6 +816,7 @@ class MeasuredRamTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.peaks = {}
         heavy._ram_last.clear()
+        heavy._ram_wait_since.clear()
         for p in (mock.patch.object(heavy, "CGROUP_ROOT", self.root / "cg"),
                   mock.patch.object(heavy, "_containers", lambda: {}),
                   mock.patch.object(heavy, "ram_dir", return_value=self.root / "ram"),
@@ -869,9 +870,37 @@ class MeasuredRamTests(unittest.TestCase):
         self.assertEqual(heavy.wait_reason(why, None), "ram")
         with mock.patch.dict(os.environ, {"HEAVY_RAM_FLOOR_GIB": "6"}):
             self.assertIsNotNone(self.room("on", "13G", new, avail=18))
-        no_hist = [self.job("heavy-gpu-2", "13G", "gpu:unknown", anon_gib=1.0, pid=2)]  # no history: its --mem
-        self.assertIsNotNone(self.room("on", "13G", no_hist, avail=20))  # 4.8 > 20 - 4 - 12
-        self.assertIsNone(self.room("on", "13G", no_hist, avail=21))
+        no_hist = [self.job("heavy-gpu-2", "13G", "gpu:unknown", anon_gib=1.0, pid=2)]
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_NOHIST_FALLBACK_GIB": "0"}):  # before #2141: its full --mem
+            self.assertIsNotNone(self.room("on", "13G", no_hist, avail=20))  # 4.8 > 20 - 4 - 12
+            self.assertIsNone(self.room("on", "13G", no_hist, avail=21))
+        self.assertIsNone(self.room("on", "13G", no_hist, avail=10))  # #2141: max(1 + 1, 2) - 1 = 1 pending
+
+    def test_running_job_without_history_keeps_its_use_plus_a_margin(self):  # #2141
+        c = heavy.ram_cfg()
+        self.assertEqual(heavy.ram_expect("gpu:new", "13G", c, used=int(0.2 * self.G))[0], 2 * self.G)  # fallback
+        self.assertEqual(heavy.ram_expect("gpu:new", "13G", c, used=5 * self.G)[0], 6 * self.G)  # used + 1
+        self.assertEqual(heavy.ram_expect("gpu:new", "13G", c, used=12.5 * self.G)[0], 13 * self.G)  # at most --mem
+        self.assertEqual(heavy.ram_expect("gpu:new", "13G", c)[0], 13 * self.G)  # a new job: its --mem
+        self.peaks["gpu:new"] = {"ram_all": [8192]}  # history wins over the use now
+        self.assertEqual(heavy.ram_expect("gpu:new", "13G", c, used=self.G)[0], int(9.6 * self.G))
+
+    def test_script_history_for_an_argument_variant(self):  # #2141: devs1.sh ft 3 vs devs1.sh c_G4 7
+        from harness import heavy_gpu
+        a = heavy_gpu.coarse_signature("gpu", "bash /home/u/x/devs1.sh ft 3")
+        self.assertEqual(a, heavy_gpu.coarse_signature("gpu", "bash /home/u/x/devs1.sh c_G4 7"))
+        self.assertEqual(a, "gpu:~/home/u/x/devs#.sh")
+        self.assertEqual(heavy_gpu.coarse_signature("ml-cpu", "/v/.venv/bin/python -m eval.real_eval --game x"),
+                         "ml-cpu:~-m eval.real_eval")
+        self.assertEqual(heavy_gpu.coarse_signature("io", "/usr/bin/ionice -c3 /v/bin/python3 -u ops/s.py --x 1"),
+                         "io:~ops/s.py")
+        self.assertIsNone(heavy_gpu.coarse_signature("gpu", ""))
+        self.peaks[a] = {"ram_all": [2048]}
+        c = heavy.ram_cfg()
+        b, src = heavy.ram_expect("gpu:devs1 c_g#", "3900M", c, coarse=a)
+        self.assertEqual((b, src), (int(2.4 * self.G), "learned peak of the script 2.0 GiB x 1.2"))
+        self.peaks["gpu:devs1 c_g#"] = {"ram_all": [1024]}  # the exact signature wins
+        self.assertEqual(heavy.ram_expect("gpu:devs1 c_g#", "3900M", c, coarse=a)[0], int(1.2 * self.G))
 
     def test_declared_holds_and_holds_without_peak_still_count(self):
         self.peaks["gpu:vlm"] = {"ram_all": [2048]}
@@ -897,8 +926,47 @@ class MeasuredRamTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"HEAVY_SWAP_MBS_MAX": "32", "HEAVY_SWAP_HEADROOM_GIB": "8"}):
             self.assertIn("the machine pages", self.room("on", "8G", [], avail=10))
 
-    def test_small_jobs_are_not_checked(self):
-        self.assertIsNone(self.room("on", "2G", [], avail=1))
+    def test_small_jobs_are_checked_in_mode_on_only(self):  # #2141
+        self.assertIsNone(self.room("off", "2G", [], avail=1))
+        self.assertIsNone(self.room("shadow", "2G", [], avail=1))  # the old rule decides
+        self.assertIn("this job needs 2.0 GiB", self.room("on", "2G", [], avail=1))
+        self.assertIsNone(self.room("on", "400M", [], avail=1))  # below HEAVY_RAM_MIN_GIB: always
+        self.assertIsNone(self.room("on", "2G", [], avail=7))
+
+    def test_the_10_54_incident_small_jobs_next_to_a_build_hold(self):  # #2141, 12-25 10:54 PST
+        hold = {"pid": 5, "who": "pf", "name": "hold: reconstruct 1e94e1a0 (up to 12 GiB)", "peak_gib": 12}
+        self.peaks["gpu:vlm"] = {"ram_all": [2400]}  # a devs1.sh eval: 2.8 GiB expected
+        why = self.room("on", "3900M", [hold], avail=14)  # 2.8 > 14 - 4 - 12
+        self.assertIn("- 12.0 for holds", why)
+        self.assertIsNone(self.room("on", "3900M", [hold], avail=19))
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "on"}):  # prod: MemAvailable - floor only
+            self.assertIsNone(heavy.room("gpu", "3900M", [hold], avail=int(14 * self.G), prio="prod",
+                                         info={"pid": 98, "sig": "gpu:vlm"}, readings=self.read(14)))
+
+    def test_wait_limit(self):  # #2141: after HEAVY_RAM_WAIT_MAX_MIN, the reserves of running jobs do not count
+        self.peaks.update({"gpu:vlm": {"ram_all": [2048]}, "gpu:big": {"ram_all": [8192]}})
+        held = [self.job("heavy-gpu-1", "16G", "gpu:big", anon_gib=0.5)]  # 9.1 pending
+        self.assertIsNotNone(self.room("on", "8G", held, avail=12))  # 2.4 > 12 - 4 - 9.1
+        with mock.patch.object(heavy.time, "time", return_value=time.time() + 31 * 60):
+            self.assertIsNone(self.room("on", "8G", held, avail=12))  # 2.4 <= 12 - 4
+            self.assertIsNotNone(self.room("on", "8G", held, avail=6))  # 2.4 > 6 - 4: waits still
+        heavy._ram_wait_since.clear()
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_WAIT_MAX_MIN": "0"}):
+            self.assertIsNotNone(self.room("on", "8G", held, avail=12))
+            with mock.patch.object(heavy.time, "time", return_value=time.time() + 31 * 60):
+                self.assertIsNotNone(self.room("on", "8G", held, avail=12))  # 0: no limit
+        lines = [json.loads(x) for f in (self.root / "ram").glob("decisions-*.jsonl") for x in f.read_text().splitlines()]
+        self.assertIn("wait-limit", [x["branch"] for x in lines])
+
+    def test_prod_skips_the_reserves(self):  # #2141: small jobs can not starve a prod job
+        self.peaks.update({"gpu:vlm": {"ram_all": [2048]}, "gpu:big": {"ram_all": [8192]}})
+        held = [self.job("heavy-gpu-1", "16G", "gpu:big", anon_gib=0.5)]
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "on"}):
+            r = lambda prio, avail: heavy.room("gpu", "8G", held, avail=int(avail * self.G), prio=prio,  # noqa: E731
+                                               info={"pid": 97, "sig": "gpu:vlm"}, readings=self.read(avail))
+            self.assertIsNotNone(r("normal", 12))
+            self.assertIsNone(r("prod", 12))
+            self.assertIn("this prod job needs 2.4 GiB", r("prod", 6))
 
     def test_shadow_returns_the_old_verdict_and_logs_changes(self):
         self.peaks.update({"gpu:vlm": {"ram_all": [1200]}, "gpu:ocr": {"ram_all": [1700]}})
@@ -981,8 +1049,9 @@ class MeasuredRamLockTests(unittest.TestCase):
         self.assertIsNotNone(slot)
         slot.release()
 
-    def test_small_jobs_take_no_lock(self):
-        with mock.patch.object(heavy, "ram_admit_lock", side_effect=AssertionError("lock")), \
+    def test_no_lock_outside_mode_on(self):
+        with mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "shadow"}), \
+                mock.patch.object(heavy, "ram_admit_lock", side_effect=AssertionError("lock")), \
                 mock.patch.object(heavy, "room", return_value=None), mock.patch("sys.stderr"):
             info = {"pid": os.getpid(), "unit": "heavy-default-1", "who": "t", "name": "t", "cmd": "true", "mem": "1G"}
             slot = heavy._wait_slot("default", info, "1G", 5, False, "normal", None)
