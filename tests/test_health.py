@@ -14,6 +14,16 @@ from unittest import mock
 
 from harness import health
 
+HEAVY_VIEW, NEED_MIB = health.heavy_view, health.need_mib  # the real ones, for their own tests
+
+
+def setUpModule():
+    # #2142: act() reads the heavy jobs and holds; a test must never see (or stop) the live jobs.
+    for name, value in (("heavy_view", lambda: {"jobs": [], "holds": [], "labels": {}}), ("need_mib", lambda: 0)):
+        p = mock.patch.object(health, name, value)
+        p.start()
+        unittest.addModuleCleanup(p.stop)
+
 
 class ClassifyTests(unittest.TestCase):
     def test_levels(self):
@@ -383,3 +393,156 @@ class ContainerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+RECON = "d" * 64
+RECON_CG = f"system.slice/docker-{RECON}.scope"
+BUILD_HOLD = {"unit": "pf-build-hold-1e94e1a0", "reason": "big reconstruction 1e94e1a0 (9000 images, up to 15 GiB)",
+              "cgroup": RECON_CG, "peak_mib": 15 * 1024, "used_mib": 12600}
+
+
+def job(unit, mib, prio="normal", name="job"):
+    return {"unit": unit, "prio": prio, "cls": unit.split("-")[1], "who": "harness-2@m", "name": name,
+            "size_mib": mib, "job": {"unit": unit, "state": "running"}}
+
+
+class HoldVictimTests(unittest.TestCase):
+    """#2142, 12-25 10:54: at critical the monitor restarted the reconstructor container (12.3 GiB) that ran a user
+    build inside a heavy hold (declared peak 15 GiB), while non-prod heavy jobs ran next to it."""
+
+    RECON_P = {"pid": 5001, "rss_mib": 12300, "swap_mib": 0, "cmd": "colmap mapper",
+               "owner": "container placeframe-reconstructor-cuda-1"}
+
+    def setUp(self):
+        self.events = []
+        self.actor = health.Actor(lambda ev, **kw: self.events.append((ev, kw)), alert=mock.Mock(), sleep=lambda s: None)
+        self.cgroups = {5001: RECON_CG, 6001: "user.slice/user-1000.slice/user@1000.service/app.slice/heavy-gpu-6001.scope",
+                        7001: "user.slice/user-1000.slice/user@1000.service/app.slice/heavy-ingest-7001.scope",
+                        8001: "user.slice/user-1000.slice/session-3.scope"}
+        for p in (mock.patch.object(health, "proc_cgroup", side_effect=lambda pid: self.cgroups.get(pid, "")),
+                  mock.patch.object(health, "protected", return_value=False),
+                  mock.patch.object(health, "_uid", side_effect=lambda pid: 0 if pid == 5001 else os.getuid()),
+                  mock.patch.object(health, "container_of", side_effect=lambda pid: RECON if pid == 5001 else None),
+                  mock.patch.object(health, "container_memory", return_value={"current": 12600, "max": None,
+                                                                             "max_events": 0, "oom": 0, "psi_full": 0.0}),
+                  mock.patch.object(health.shutil, "which", return_value="/usr/bin/docker")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def act(self, jobs, holds=(BUILD_HOLD,), top=None, need=4000):
+        self.actor.view = lambda: {"jobs": list(jobs), "holds": list(holds), "labels": {}}
+        self.actor.need = lambda: need
+        with mock.patch.object(health.threading, "Thread") as thread, mock.patch.object(health.os, "kill") as kill:
+            line = self.actor.act(top or [self.RECON_P])
+        return line, thread, kill
+
+    def test_non_prod_jobs_go_first_and_the_build_is_spared(self):
+        jobs = [job("heavy-ml-cpu-9001", 4000, "prod", "map-updater ingest"), job("heavy-default-9003", 3500, name="floorplan segment"),
+                job("heavy-gpu-9002", 2000), job("heavy-gpu-9004", 2000)]
+        line, thread, kill = self.act(jobs)
+        self.assertTrue(line.startswith("heavy stop heavy-default-9003 (3500 MiB"), line)
+        self.assertIn("heavy-gpu-9002", line)
+        self.assertNotIn("heavy-gpu-9004", line)  # 3500 + 2000 MiB free the 4000 MiB needed
+        self.assertNotIn("heavy-ml-cpu-9001", line)  # prod
+        self.assertIn("non-prod heavy jobs first", line)
+        self.assertIn("spares container placeframe-reconstructor-cuda-1 (12300 MiB) in hold pf-build-hold-1e94e1a0", line)
+        self.assertIn("declared peak 15.0 GiB >= use now 12.3 GiB", line)
+        batch = thread.call_args.kwargs["args"][0]
+        self.assertEqual([j["unit"] for j in batch], ["heavy-default-9003", "heavy-gpu-9002"])
+        self.assertEqual(thread.call_args.kwargs["target"], self.actor.stop_jobs)
+        kill.assert_not_called()
+        self.assertEqual(self.events[-1][1]["action"], "heavy stop")
+        # The next critical sample (after KILL_AFTER) takes the next job, not the stopped ones or the build.
+        self.actor.last_action = 0
+        line, _, _ = self.act(jobs)
+        self.assertTrue(line.startswith("heavy stop heavy-gpu-9004"), line)
+
+    def test_the_hold_container_is_the_last_choice(self):
+        line, thread, _ = self.act([job("heavy-ml-cpu-9001", 4000, "prod")])
+        self.assertIn("restart container pid 5001", line)
+        self.assertIn("last choice: in hold pf-build-hold-1e94e1a0", line)
+        self.assertIn("nothing else is safe to stop", line)
+        self.assertEqual(thread.call_args.kwargs["args"], (RECON, "placeframe-reconstructor-cuda-1"))
+        self.assertIn("last choice", self.events[-1][1]["why"])
+
+    def test_other_and_prod_processes_go_before_the_hold(self):
+        other = {"pid": 8001, "rss_mib": 1500, "swap_mib": 0, "cmd": "python big.py", "owner": "a terminal or SSH session"}
+        prod = {"pid": 7001, "rss_mib": 3000, "swap_mib": 0, "cmd": "convert", "owner": "heavy ingest job of x"}
+        jobs = [job("heavy-ingest-7001", 3000, "prod")]
+        line, _, kill = self.act(jobs, top=[self.RECON_P, prod, other])
+        self.assertIn("stop pid 8001", line)
+        self.assertIn("the biggest process that is safe to stop", line)
+        self.actor.pending.clear()
+        self.actor.last_action = 0
+        line, _, _ = self.act(jobs, top=[self.RECON_P, prod])
+        self.assertIn("stop pid 7001", line)
+        self.assertIn("a prod heavy job", line)
+
+    def test_a_runaway_bigger_than_the_jobs_goes_first(self):
+        runaway = {"pid": 8001, "rss_mib": 9000, "swap_mib": 0, "cmd": "python leak.py", "owner": "agent a"}
+        line, _, _ = self.act([job("heavy-gpu-9002", 2000)], top=[self.RECON_P, runaway], need=6000)
+        self.assertIn("stop pid 8001", line)
+        self.assertIn("the non-prod heavy jobs free only 2000 of 6000 MiB needed", line)
+
+    def test_a_hold_over_its_peak_or_without_a_peak_does_not_cover(self):
+        over = dict(BUILD_HOLD, used_mib=16 * 1024)
+        line, _, _ = self.act([], holds=[over])
+        self.assertIn("restart container pid 5001", line)
+        self.assertIn("the biggest process that is safe to stop", line)
+        self.assertIn("over its declared peak 15360 MiB: not covered", line)
+        p = health.link(dict(self.RECON_P), {"holds": [dict(BUILD_HOLD, peak_mib=None)], "labels": {}})
+        self.assertNotIn("hold", p)
+        self.assertIn("no declared peak", p["hold_note"])
+
+    def test_a_hold_without_cgroup_links_by_the_heavy_unit_label(self):
+        hold = dict(BUILD_HOLD, cgroup="", used_mib=None)
+        p = health.link(dict(self.RECON_P), {"holds": [hold], "labels": {RECON: "pf-build-hold-1e94e1a0"}})
+        self.assertEqual(p["hold"]["use_mib"], 12600)  # the container's memory.current
+        self.assertEqual(p["unit"], "pf-build-hold-1e94e1a0")
+        self.assertNotIn("hold", health.link(dict(self.RECON_P), {"holds": [hold], "labels": {}}))
+
+    def test_stop_jobs_uses_heavy_stop(self):
+        from harness import heavy
+        with mock.patch.object(heavy, "stop_job", return_value="stopped heavy-gpu-9002.scope and its labelled containers") as stop:
+            self.actor.stop_jobs([job("heavy-gpu-9002", 2000)], "why")
+        self.assertEqual(stop.call_args.args[0], {"unit": "heavy-gpu-9002", "state": "running"})
+        self.assertEqual(stop.call_args.args[1], "health monitor")
+        self.assertIn("heavy stop heavy-gpu-9002: stopped", self.actor.drain()[0])
+        self.assertEqual(self.events[-1][0], "heavy_stop")
+
+
+class HeavyViewTests(unittest.TestCase):
+    def test_reads_jobs_and_holds(self):
+        uid = os.getuid()
+        held = [{"slot": "hold.0", "pid": 1, "unit": "pf-build-hold-1e94e1a0", "cgroup": "/" + RECON_CG,
+                 "name": "hold: big reconstruction 1e94e1a0 (9000 images, up to 15 GiB)"},
+                {"slot": "gpu.0", "pid": 1, "unit": "pf-build-hold-1e94e1a0", "cgroup": "/" + RECON_CG,
+                 "name": "hold: big reconstruction 1e94e1a0 (9000 images, up to 15 GiB)"},
+                {"slot": "gpu.1", "pid": 2, "unit": "heavy-gpu-2", "name": "", "cmd": "python train.py", "prio": "normal"},
+                {"slot": "ingest.0", "pid": 3, "unit": "heavy-ingest-3", "name": "ingest", "prio": "prod"},
+                {"slot": "default.0", "pid": 4, "unit": "heavy-default-4", "name": "not ours"}]
+        with tempfile.TemporaryDirectory() as d:
+            for rel, mib in ((RECON_CG, 12600), (f"system.slice/docker-{'e' * 64}.scope", 1000),
+                             (f"user.slice/user-{uid}.slice/user@{uid}.service/app.slice/heavy-gpu-2.scope", 2000),
+                             (f"user.slice/user-{uid}.slice/user@{uid}.service/app.slice/heavy-ingest-3.scope", 4000)):
+                Path(d, rel).mkdir(parents=True)
+                Path(d, rel, "memory.current").write_text(str(mib << 20))
+            from harness import heavy
+            with mock.patch.object(health, "CG_ROOT", Path(d)), mock.patch.object(heavy, "holders", return_value=held), \
+                    mock.patch.object(health, "_unit_labels", return_value={"e" * 64: "heavy-gpu-2"}):
+                v = HEAVY_VIEW()
+        self.assertEqual(v["holds"], [{"unit": "pf-build-hold-1e94e1a0", "reason": held[0]["name"][6:], "cgroup": RECON_CG,
+                                       "peak_mib": 15360, "used_mib": 12600}])
+        self.assertEqual([(j["unit"], j["prio"], j["size_mib"]) for j in v["jobs"]],
+                         [("heavy-ingest-3", "prod", 4000), ("heavy-gpu-2", "normal", 3000)])
+        self.assertEqual(v["jobs"][1]["job"]["state"], "running")
+        self.assertEqual(v["jobs"][1]["job"]["class"], "gpu")
+
+    def test_need_mib(self):
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d, "meminfo")
+            m.write_text("MemTotal:       65536000 kB\nMemFree: 1 kB\nMemAvailable:    2621440 kB\n")
+            with mock.patch.object(health.config, "HEALTH_WARN_PCT", 10.0):
+                self.assertEqual(NEED_MIB(m), 3840)
+            m.write_text("garbage")
+            self.assertEqual(NEED_MIB(m), 0)

@@ -5,8 +5,8 @@ swap, the machine thrashes, and it freezes. Three parts work together:
 
 - The process recorder (memmon, in the uptime monitor) samples memory every 10 s
   (every 2 s when not ok), classifies it here, and writes data/health.json.
-  At `critical` it acts at once (act()): it stops the biggest process that is
-  safe to stop, because an agent would be too slow then.
+  At `critical` it acts at once (act()): it stops a process or job that is
+  safe to stop, because an agent would be too slow then. The order (#2142) is below.
 - The watchdog posts a Discord alert when the level rises.
 - The bot tells the health agent (HEALTH_AGENT, default: the instance that works
   in the harness repo) to take preventive measures at `warn`, before it is
@@ -28,6 +28,25 @@ HEALTH_WARN_PCT, is a false alarm if the stall is brief (PSI some avg300 < BRIEF
 hot cgroup with its own memory limit: a heavy job's scope or a capped container reclaims at its own
 limit). Then the level stays ok, the state has "quiet" (with the cgroup's owner), and the monitor only
 logs it. If that cgroup is near its cap and is a heavy job, the bot tells the job's owner (worklog send).
+
+Victim order (Actor.act, #2142):
+  1. Non-prod heavy jobs (prio not prod; holds are not jobs), biggest first, with the `heavy stop`
+     semantic (the job's scope and its labelled containers; heavy logs the stop and the rerun command).
+     One action stops as many as are needed to free enough (need_mib: MemAvailable back to
+     HEALTH_WARN_PCT), but they are taken only if they free enough or are bigger than the biggest
+     other target (else a runaway process is the better choice).
+  2. The biggest other process that is safe to stop (the old rule).
+  3. Processes of prod heavy jobs.
+  4. Last: a process whose memory is covered by an active heavy hold with a declared peak >= the
+     memory that the hold's cgroup uses now (e.g. the reconstructor container that runs a user build in
+     "hold: big reconstruction ... up to 15 GiB"; on 12-25 the monitor restarted it and the build was lost).
+  The link from a process to a hold: the process's cgroup is in the hold's "cgroup" (slot info; the map
+  updater writes the reconstructor container's cgroup). Else, if the hold has no cgroup, its "unit" is
+  the process's heavy unit or the heavy.unit label of its container. A hold without a declared peak, or
+  that uses more than its peak, does not cover the process. Limit: a hold that records neither a cgroup
+  nor a unit that its container carries as heavy.unit cannot be linked; its container is then an
+  ordinary target. The action line and event say why the target was chosen.
+  The harness, the agents, the desktop, sshd and the databases are never targets (protected()).
 
 Containers (Actor): the monitor restarts a container only if it grows (a capped container that is
 flat is skipped: reclaim at its own limit is not a runaway). After the restart it verifies that the
@@ -68,6 +87,8 @@ PROTECTED_NAMES = {
 }
 PROTECTED_CMD = re.compile(r"-m harness\.(bot|uptime|watchdog)\b|harness/(bot|uptime|watchdog)\.py")
 CONTAINER = re.compile(r"docker[-/]([0-9a-f]{64})")
+HEAVY_UNIT = re.compile(r"\b(heavy-[a-z0-9-]+-\d+)\.scope\b")  # a heavy job's own scope heavy-<class>-<pid>
+RESTOP_S = 120.0  # seconds a heavy job that the monitor stopped is not chosen again
 CG_ROOT = Path("/sys/fs/cgroup")
 GROW_WINDOW = 300.0  # seconds of memory history used to tell if a container grows
 GROW_MIB = 512  # a container that grew less than this in GROW_WINDOW is flat
@@ -399,8 +420,125 @@ def post_alert(text: str) -> None:
         log.exception("health: could not post the alert")
 
 
+def need_mib(meminfo: Path = Path("/proc/meminfo")) -> int:
+    """MiB to free so that MemAvailable is HEALTH_WARN_PCT of RAM again (0 if unknown)."""
+    try:
+        m = {k: int(v.split()[0]) for k, v in (ln.split(":", 1) for ln in meminfo.read_text().splitlines() if ":" in ln)}
+        return max(0, int((m["MemTotal"] * config.HEALTH_WARN_PCT / 100 - m["MemAvailable"]) / 1024))
+    except (OSError, ValueError, KeyError, IndexError):
+        return 0
+
+
+def proc_cgroup(pid: int) -> str:
+    """The cgroup v2 path of a process, without the leading "/" ("" if unknown)."""
+    try:
+        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+            if line.startswith("0::"):
+                return line[3:].strip().lstrip("/")
+    except OSError:
+        pass
+    return ""
+
+
+def _cg_mib(rel: str) -> int | None:
+    return _mib(_read(CG_ROOT / rel.lstrip("/") / "memory.current")) if rel else None
+
+
+def _unit_labels() -> dict[str, str]:
+    """container id -> its heavy.unit label (one docker call)."""
+    if not shutil.which("docker"):
+        return {}
+    try:
+        out = subprocess.run(["docker", "ps", "--no-trunc", "--filter", "label=heavy.unit",
+                              "--format", '{{.ID}} {{.Label "heavy.unit"}}'],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return {cid: unit.strip() for cid, _, unit in (ln.partition(" ") for ln in out.splitlines()) if cid and unit.strip()}
+
+
+def heavy_view() -> dict:
+    """What act() needs from heavy (read only): {"jobs": running heavy jobs of this user (not holds), biggest first,
+    {unit, prio, cls, who, name, size_mib, job}; "holds": [{unit, reason, cgroup, peak_mib, used_mib}];
+    "labels": container id -> heavy.unit}. size_mib: memory.current of the job's scope + its labelled containers."""
+    from . import heavy
+    held = heavy.holders()
+    labels = _unit_labels() if held else {}
+    by_unit: dict[str, list[str]] = {}
+    for cid, unit in labels.items():
+        by_unit.setdefault(unit, []).append(cid)
+    jobs, holds, seen = [], [], set()
+    for h in held:
+        name, unit = str(h.get("name") or ""), str(h.get("unit") or "")
+        if name.startswith("hold:"):
+            key = (h.get("pid"), name)
+            if key in seen:
+                continue
+            seen.add(key)
+            peak = h.get("peak_gib")
+            if peak is None:
+                m = re.search(r"up to (\d+(?:\.\d+)?)\s*GiB", name, re.I)
+                peak = m.group(1) if m else None
+            try:
+                peak_mib = None if peak is None else int(float(peak) * 1024)
+            except (TypeError, ValueError):
+                peak_mib = None
+            cg = str(h.get("cgroup") or "").lstrip("/")
+            holds.append({"unit": unit, "reason": name.removeprefix("hold:").strip(), "cgroup": cg,
+                          "peak_mib": peak_mib, "used_mib": _cg_mib(cg)})
+            continue
+        if not re.fullmatch(r"heavy-[a-z0-9-]+-\d+", unit) or unit in {j["unit"] for j in jobs}:
+            continue
+        scopes = list(CG_ROOT.glob(f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service/app.slice/{unit}.scope"))
+        ctrs = by_unit.get(unit, [])
+        if not scopes and not ctrs:  # not ours (another user's job), or it ended
+            continue
+        size = sum(_mib(_read(s / "memory.current")) or 0 for s in scopes)
+        size += sum(_cg_mib(f"system.slice/docker-{cid}.scope") or 0 for cid in ctrs)
+        jobs.append({"unit": unit, "prio": str(h.get("prio") or "normal"), "cls": str(h.get("slot", "")).split(".")[0],
+                     "who": h.get("who"), "name": name or str(h.get("cmd") or "")[:60], "size_mib": size,
+                     "job": {**h, "state": "running", "class": str(h.get("slot", "")).split(".")[0], "hold": False}})
+    jobs.sort(key=lambda j: -j["size_mib"])
+    return {"jobs": jobs, "holds": holds, "labels": labels}
+
+
+def link(p: dict, view: dict) -> dict:
+    """Mark a top_mem process with its heavy job unit ("unit") and the hold that covers it ("hold": the hold, with
+    "use_mib"), see the module doc (victim order). A hold covers it only with a declared peak >= the use now."""
+    cg = proc_cgroup(p["pid"])
+    cid = (CONTAINER.search(cg) or [None, None])[1] if cg else container_of(p["pid"])
+    m = HEAVY_UNIT.search(cg)
+    unit = m.group(1) if m else (view["labels"].get(cid) if cid else None)
+    p["unit"] = unit
+    for h in view["holds"]:
+        if h["cgroup"]:
+            if not (cg == h["cgroup"] or cg.startswith(h["cgroup"] + "/")):
+                continue
+            use = h["used_mib"]
+        elif h["unit"] and h["unit"] in (unit, view["labels"].get(cid) if cid else None):
+            use = container_memory(cid)["current"] if cid else None
+        else:
+            continue
+        use = use if use is not None else p.get("rss_mib", 0) + p.get("swap_mib", 0)
+        if h["peak_mib"] is None:
+            p["hold_note"] = f"in hold {h['reason']} (no declared peak: not covered)"
+        elif h["peak_mib"] < use:
+            p["hold_note"] = (f"in hold {h['reason']}, but it uses {use} MiB, over its declared peak "
+                              f"{h['peak_mib']} MiB: not covered")
+        else:
+            p["hold"] = {**h, "use_mib": use}
+            break
+    return p
+
+
+def _hold_text(h: dict) -> str:
+    return (f"hold {h['unit'] or '?'} ({h['reason']}; declared peak {h['peak_mib'] / 1024:.1f} GiB "
+            f">= use now {h['use_mib'] / 1024:.1f} GiB)")
+
+
 class Actor:
-    """The last-resort action at `critical`: stop the biggest process that is safe to stop.
+    """The last-resort action at `critical`: stop non-prod heavy jobs, else the biggest process that is safe to
+    stop; a process covered by a heavy hold is the last choice (see the module doc, victim order).
 
     No action while the cause is a disk stall ("io"). A container is restarted only if it grows;
     a thread then verifies that it runs again (see restart_container)."""
@@ -417,6 +555,9 @@ class Actor:
         self.lock = threading.Lock()
         self.io_noted = False
         self.skip_noted = 0.0
+        self.stopped: dict[str, float] = {}  # heavy unit -> when the monitor stopped it
+        self.view = heavy_view  # tests replace these
+        self.need = need_mib
 
     def observe(self, top_mem: list[dict], now: float | None = None) -> None:
         """Record the memory of the containers in the top list (to tell if they grow)."""
@@ -488,7 +629,45 @@ class Actor:
         if self.pending or now - self.last_action < KILL_AFTER:
             return None
         top = [dict(p) for p in top_mem]
-        target = pick_target(top, extra_protected, self._skip)
+        try:
+            view = self.view()
+        except Exception:
+            log.exception("health: could not read the heavy jobs and holds")
+            view = {"jobs": [], "holds": [], "labels": {}}
+        if view["jobs"] or view["holds"]:
+            for p in top:
+                link(p, view)
+        self.stopped = {u: t for u, t in self.stopped.items() if now - t < RESTOP_S}
+        units = {j["unit"]: j for j in view["jobs"]}
+        nonprod = [j for j in view["jobs"] if j["prio"] != "prod" and j["size_mib"] >= MIN_TARGET_MIB
+                   and j["unit"] not in self.stopped]
+        need = self.need()
+        batch, freed = [], 0
+        for j in nonprod:  # biggest first, until they free enough
+            batch.append(j)
+            freed += j["size_mib"]
+            if freed >= need:
+                break
+        own = [p for p in top if not p.get("hold") and p.get("unit") not in units]
+        prod = [p for p in top if not p.get("hold") and p.get("unit") in units and units[p["unit"]]["prio"] == "prod"]
+        held = [p for p in top if p.get("hold")]
+        other = pick_target(own, extra_protected, self._skip)
+        spared = "".join(f"; spares {p.get('owner') or 'pid ' + str(p['pid'])} ({p.get('rss_mib', 0) + p.get('swap_mib', 0)} MiB) "
+                         f"in {_hold_text(p['hold'])}" for p in held[:1])
+        if batch and (freed >= need or other is None or other["size_mib"] <= freed):
+            self.last_action = now
+            why = (f"non-prod heavy jobs first, biggest first: they free {freed} MiB of {need} MiB needed" + spared)
+            return self._stop_jobs(batch, freed, why, now)
+        target, why = other, "the biggest process that is safe to stop"
+        if target is not None and batch:
+            why += f" (the non-prod heavy jobs free only {freed} of {need} MiB needed)"
+        if target is None:
+            target = pick_target(prod, extra_protected, self._skip)
+            why = "a prod heavy job: no non-prod heavy job or other process is safe to stop"
+        if target is None:
+            target = pick_target(held, extra_protected, self._skip)
+            if target is not None:
+                why = f"last choice: in {_hold_text(target['hold'])}; nothing else is safe to stop"
         if target is None:
             skipped = [f"pid {p['pid']} [{p.get('owner', '?')}]: {p['skipped']}" for p in top if p.get("skipped")]
             if skipped and now - self.skip_noted >= 300:
@@ -499,13 +678,15 @@ class Actor:
                     self.append_event("health_action", action="none", result=line[:500])
                 return line
             return None
+        if target.get("hold_note"):
+            why += f"; {target['hold_note']}"
         self.last_action = now
         pid, cmd, size = target["pid"], target.get("cmd", ""), target["size_mib"]
         if _uid(pid) == os.getuid():
             result = self._signal(pid, signal.SIGTERM)
             if result == "ok":
                 self.pending[pid] = now
-            return self._record("stop", pid, cmd, size, result)
+            return self._record("stop", pid, cmd, size, result, why=why)
         cid = container_of(pid)
         if cid and shutil.which("docker"):
             m = re.match(r"container (\S+)", target.get("owner") or "")
@@ -514,8 +695,37 @@ class Actor:
             threading.Thread(target=self.restart_container, args=(cid, name), daemon=True,
                              name=f"restart-{name}").start()
             return self._record("restart container", pid, cmd, size, "started; verified in the background",
-                                container=cid[:12], name=name)
-        return self._record("none", pid, cmd, size, "not ours to stop (another user); earlyoom or the kernel must")
+                                why=why, container=cid[:12], name=name)
+        return self._record("none", pid, cmd, size, "not ours to stop (another user); earlyoom or the kernel must",
+                            why=why)
+
+    def _stop_jobs(self, batch: list[dict], freed: int, why: str, now: float) -> str:
+        """Stop non-prod heavy jobs as `heavy stop` does, in a thread (systemctl and docker can stall)."""
+        for j in batch:
+            self.stopped[j["unit"]] = now
+        names = ", ".join(f"{j['unit']} ({j['size_mib']} MiB, {j['prio']}, {j['who']}: {j['name'][:40]})" for j in batch)
+        line = f"heavy stop {names}: started; result in the background (why: {why})"
+        log.warning("health: %s", line)
+        if self.append_event:
+            self.append_event("health_action", action="heavy stop", units=[j["unit"] for j in batch], size_mib=freed,
+                              result="started", why=why)
+        threading.Thread(target=self.stop_jobs, args=(batch, why), daemon=True, name="heavy-stop").start()
+        return line
+
+    def stop_jobs(self, batch: list[dict], why: str) -> None:
+        from . import heavy
+        for j in batch:
+            try:
+                done = heavy.stop_job(j["job"], "health monitor", f"memory critical: {why}"[:300])
+            except Exception as e:  # noqa: BLE001
+                log.exception("health: heavy stop of %s failed", j["unit"])
+                done = f"failed: {e}"
+            line = f"heavy stop {j['unit']}: {done}"
+            log.warning("health: %s", line)
+            with self.lock:
+                self.notes.append(line)
+            if self.append_event:
+                self.append_event("heavy_stop", unit=j["unit"], prio=j["prio"], who=j["who"], result=done)
 
     def _wait_running(self, cid: str, seconds: float) -> str:
         """Poll the state until it is running or seconds pass; the last state."""
@@ -578,6 +788,8 @@ class Actor:
     def _record(self, action: str, pid: int, cmd: str, size: int, result: str, **extra) -> str:
         line = (f"{action} pid {pid} ({size} MiB) {cmd[:120]}: {result}" if action != "kill"
                 else f"kill pid {pid} (still there {KILL_AFTER:.0f}s after the stop request): {result}")
+        if extra.get("why"):
+            line += f" (why: {extra['why']})"
         log.warning("health: %s", line)
         if self.append_event:
             self.append_event("health_action", action=action, pid=pid, size_mib=size, cmd=cmd[:200],
