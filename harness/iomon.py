@@ -409,7 +409,9 @@ def io_advice(devices) -> str:
         parts.append((f"IO scheduler {named}: " if named else "")
                      + "ionice, IOWeight and --blkio-weight have no effect there; do not ask for them. "
                      f"A fixed limit works: in a container, at `docker run` only (`docker update` can not change it), "
-                     f"`--device-read-bps {dev}:30mb --device-write-bps {dev}:30mb`.")
+                     f"`--device-read-bps {dev}:30mb --device-write-bps {dev}:30mb --memory 1g`. "
+                     "The write limit holds only with a small `--memory` limit (for example 1g for a copy job). "
+                     "Without it, writes go to the page cache, and the kernel flushes them at full speed.")
         if user_io_delegated():
             parts.append(f"For a user unit: `systemd-run --user -p IOReadBandwidthMax=\"{dev} 30M\" -p "
                          f"IOWriteBandwidthMax=\"{dev} 30M\" <command>`, or `systemctl --user set-property <unit> "

@@ -1770,7 +1770,7 @@ is saturated, and a restart can leave a container stopped. Work quickly:
 3. If the stall continues and the owner does not act within a few minutes, pause the job yourself
    (`kill -STOP <pid>` for your own processes, then `kill -CONT <pid>` later), and tell the owner.
 4. When the disk is free again, find the cause. Then prevent a repeat (heavy, fewer parallel reads, or
-   an IO limit that works on this disk).
+   an IO limit that works on this disk; for a container, also a small `--memory` limit).
 5. Report in one short message what you did and what the owners must change."""
 
 

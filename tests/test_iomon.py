@@ -277,6 +277,8 @@ class IoAdviceTests(unittest.TestCase):
         self.assertNotIn("ionice -c3", text)
         self.assertIn("`heavy`", text)
         self.assertIn("--device-read-bps /dev/sda:30mb", text)
+        self.assertIn("--device-write-bps /dev/sda:30mb --memory 1g", text)
+        self.assertIn("page cache", text)
         self.assertIn("docker update", text)
         self.assertIn("not delegated", text)
         self.assertNotIn("systemd-run", text)

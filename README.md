@@ -1075,7 +1075,9 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   scheduler of the physical disk (`/sys/block/<disk>/queue/scheduler`; an LVM volume gives the disks
   under it): only `bfq` honours `ionice` classes, `IOWeight` and `--blkio-weight`. With `none` or
   `mq-deadline` (the NVMe and `sda` here) the advice names a fixed limit, `docker run --device-read-bps
-  /dev/<disk>:30mb` (not changeable by `docker update`), and `IOReadBandwidthMax` for user units only
+  /dev/<disk>:30mb --device-write-bps /dev/<disk>:30mb --memory 1g` (not changeable by `docker update`).
+  The write limit holds only with a small `--memory` limit: without it, writes go to the page cache,
+  and the kernel flushes them later at full speed (measured in placeframe #2170). The advice also names `IOReadBandwidthMax` for user units only
   if the io controller is delegated to `user@UID.service` (here it is not). The monitor takes no
   memory action then (no stop, no restart). Under 2 x `HEALTH_WARN_PCT` available, the cause is memory, as before.
 - **The monitor acts at `critical`** (cause memory). It stops the biggest process (at least
