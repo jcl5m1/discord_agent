@@ -163,7 +163,8 @@ class SweepTests(unittest.TestCase):
         stopped = []
         with mock.patch.object(heavy.subprocess, "run", return_value=mock.Mock(stdout=listing)), \
                 mock.patch.object(heavy.Path, "read_bytes", read_bytes), \
-                mock.patch.object(heavy, "_stop_unit", side_effect=lambda u: stopped.append(u) or True):
+                mock.patch.object(heavy, "_stop_unit", side_effect=lambda u: stopped.append(u) or True), \
+                mock.patch("harness.heavy_colab.sweep", return_value=[]):  # a live Colab record must not matter
             heavy.sweep()
         self.assertEqual(stopped, ["heavy-gpu-222"])  # 111's heavy runs; 'odd' isn't heavy's name
 
