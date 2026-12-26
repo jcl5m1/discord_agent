@@ -150,7 +150,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   big ones; an expected peak below HEAVY_RAM_MIN_GIB 0.5 always starts). A running job with no history (of its
   signature, or of its script without arguments: "class:~script") keeps min(--mem, max(anon now +
   HEAVY_RAM_NOHIST_MARGIN_GIB 1, HEAVY_RAM_NOHIST_FALLBACK_GIB 2)). After HEAVY_RAM_WAIT_MAX_MIN (30) of a measured RAM
-  wait, a job starts if MemAvailable - floor - holds covers its peak. HEAVY_RAM_URGENT_PRIOS (prod) jobs need only
+  wait, a job starts if MemAvailable - floor - what running jobs still need - at most HEAVY_RAM_HOLD_WAIT_GIB (2) of
+  the holds' growth covers its peak (#2221). A job that ends before its first usage sample (< 1 s) learns a 1 MiB
+  peak, so it is below HEAVY_RAM_MIN_GIB next time (#2221). HEAVY_RAM_URGENT_PRIOS (prod) jobs need only
   MemAvailable - floor. The log has "branch" (small, psi, swap, urgent, room, wait-limit).
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 76 if the job
@@ -745,6 +747,7 @@ def ram_cfg() -> dict:
             "nohist_margin": _num("HEAVY_RAM_NOHIST_MARGIN_GIB", config.HEAVY_RAM_NOHIST_MARGIN_GIB),
             "nohist_fallback": _num("HEAVY_RAM_NOHIST_FALLBACK_GIB", config.HEAVY_RAM_NOHIST_FALLBACK_GIB),
             "wait_max_min": _num("HEAVY_RAM_WAIT_MAX_MIN", config.HEAVY_RAM_WAIT_MAX_MIN),
+            "hold_wait": _num("HEAVY_RAM_HOLD_WAIT_GIB", config.HEAVY_RAM_HOLD_WAIT_GIB),
             "urgent": {p.strip().lower() for p in (override("HEAVY_RAM_URGENT_PRIOS") or os.environ.get(
                 "HEAVY_RAM_URGENT_PRIOS") or config.HEAVY_RAM_URGENT_PRIOS).split(",") if p.strip()}}
 
@@ -853,7 +856,8 @@ def ram_measured(cls: str, mem: str, held: list[dict], declared: list[dict], ctr
     """The measured RAM rule (#2102): (why the job waits, or None; the numbers in GiB for the log). nums["branch"]
     (#2141): what decided: small (expected peak < HEAVY_RAM_MIN_GIB), psi, swap, urgent (a HEAVY_RAM_URGENT_PRIOS job:
     MemAvailable - floor only), room (the full rule), wait-limit (after HEAVY_RAM_WAIT_MAX_MIN minutes of a RAM
-    wait: MemAvailable - floor - holds only). wait_s: how long the measured rule has said wait for this job."""
+    wait: MemAvailable - floor - running jobs - at most HEAVY_RAM_HOLD_WAIT_GIB for holds, #2221). wait_s: how long
+    the measured rule has said wait for this job."""
     c = ram_cfg()
     r = ram_readings() if readings is None else readings
     avail = r.get("MemAvailable") if avail is None else avail
@@ -896,8 +900,14 @@ def ram_measured(cls: str, mem: str, held: list[dict], declared: list[dict], ctr
                 f"{avail / GIB:.1f} available - {c['floor']:g} floor (HEAVY_RAM_FLOOR_GIB)"), nums
     if need <= left:
         return None, nums
-    if c["wait_max_min"] > 0 and wait_s >= c["wait_max_min"] * 60 and need <= avail - floor - for_holds:
-        nums["branch"] = "wait-limit"  # #2141: the reserves of running jobs are estimates; the holds' peaks stay
+    # #2221: after the wait limit the running jobs still count (12-26 04:17: two 3.4 GiB GPU jobs would start while
+    # running jobs needed 5-11 GiB more; CRITICAL at 04:28). A hold counts at most HEAVY_RAM_HOLD_WAIT_GIB of what
+    # it may still grow: 360 of 387 jobs that started next to a build hold while this rule said wait kept
+    # MemAvailable >= 6 GiB for their whole run.
+    hold_wait = min(for_holds, int(max(0.0, c["hold_wait"]) * GIB))
+    if c["wait_max_min"] > 0 and wait_s >= c["wait_max_min"] * 60 and need <= avail - floor - for_jobs - hold_wait:
+        nums["branch"] = "wait-limit"
+        nums["for_holds_wait"] = g(hold_wait)
         return None, nums
     growing = sorted((j for j in jobs if j["pending"] > 0), key=lambda j: -j["pending"])[:3]
     return (f"RAM (measured, #2102): this job needs {need / GIB:.1f} GiB ({src}); room {left / GIB:.1f} GiB = "
@@ -2048,6 +2058,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                               flush=True)
                         break
         finally:
+            ran_s = time.time() - t_run
             if proc.poll() is None:
                 stuck = not _stop_unit(unit)
                 rc = _reap(proc, unit)
@@ -2077,13 +2088,18 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     gpu_peak = heavy_gpu.live_peak(unit) if cls in GPU_CLASSES else 0.0
     # #2102: ram_all is the anon peak of the scope plus that of its labelled containers (they run outside the scope)
     ram_all = use.get("anon", 0) + sum(c.get("anon", 0) for c in ctrs.values())
-    if gpu_peak or ram_all:
+    # #2221: a job measured below 1 MiB, or one that ended before its first sample (< 1 s; no usage), learns 1 MiB.
+    # Without it the placeframe "test 1879" probes (sh -c 'exit 3', --mem 1G) never had a history and waited for
+    # 1 GiB: 160 of 470 false waits in the #2115 shadow day.
+    measured = "anon" in use or (not use and rc is not None and ran_s < 2 and not ctrs)
+    ram_all_mib = max(1, ram_all // 1048576) if measured else ram_all // 1048576 or None
+    if gpu_peak or ram_all_mib:
         try:
             heavy_gpu.learn(info["sig"], gpu_gib=gpu_peak or None, ram_mib=use.get("anon", 0) // 1048576 or None,
-                            ram_all_mib=ram_all // 1048576 or None)
+                            ram_all_mib=ram_all_mib)
             coarse = heavy_gpu.coarse_signature(cls, info.get("cmd") or "")
-            if ram_all and coarse:  # #2141: the RAM history of the script, for its other argument variants
-                heavy_gpu.learn(coarse, ram_all_mib=ram_all // 1048576 or None)
+            if ram_all_mib and coarse:  # #2141: the RAM history of the script, for its other argument variants
+                heavy_gpu.learn(coarse, ram_all_mib=ram_all_mib)
         except OSError:
             pass
     stopped = _take_stop_mark(info["pid"])
