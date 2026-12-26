@@ -1214,6 +1214,14 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
 - **Limits:** the job runs in its own systemd scope `heavy-<class>-<pid>` with
   `MemoryMax`/`MemorySwapMax` (and `CPUQuota` with `--cpus`): over the limit, the
   kernel stops the job, not the machine.
+- **CPU next to a big build (#2189, placeframe #2183):** while a hold whose reason has `HEAVY_BUILD_CPU_MATCH`
+  (default `big reconstruction`) is active, the scopes of all running non-prod heavy jobs share at most
+  `HEAVY_BUILD_CPU_CORES` cores together (default 8; 0: off; env or `data/heavy/overrides.json`). Each such job sets
+  `CPUQuota` = cores / n (n: such jobs now, at most its own `--cpus`) on its own scope every 5 s
+  (`systemctl --user set-property --runtime`). After the hold, the job sets its `--cpus` limit (or none) again. The
+  production reconstructor container in `system.slice` then gets more CPU (`user.slice` and `system.slice` have the
+  same `cpu.weight`). Jobs of `HEAVY_BUILD_CPU_EXEMPT_PRIOS` (`prod,user-test`) and holds are not limited.
+  Containers that a job starts run outside its scope and are not limited.
   A stop of the scope that takes over 60 s (disk stalls) gets a SIGKILL of the scope; a GPU yield then reruns the job
   as usual. A scope that still does not stop: no rerun, exit 71 (#1889).
 - **Room for big jobs:** a big job (`--mem` 4G or more) starts only if its `--mem`, plus

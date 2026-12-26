@@ -1737,6 +1737,16 @@ class YieldBackoffTests(unittest.TestCase):
         self.assertEqual(round(rec["waits"]["backoff"]), 420)
         self.assertEqual(len(list((self.data / "heavy" / "wait").glob("*.json"))), 0)  # no wait file left
 
+    def test_poll_loop_applies_the_build_cpu_limit(self):
+        """#2189: the job's poll loop sets the CPUQuota of its scope next to a big build hold."""
+        with mock.patch.object(heavy, "gpu_room", return_value=None), \
+                mock.patch.object(heavy, "build_cpu_step", return_value=4.0) as step:
+            self.run_job([100, 0])  # one run of 100 s (5 s polls), then a short one
+        self.assertTrue(step.called)
+        unit, prio, cpus, cores = step.call_args_list[0].args
+        self.assertEqual((prio, cpus, cores), ("low", None, None))
+        self.assertEqual(step.call_args_list[-1].args[3], 4.0)  # the next check knows the value set
+
     def test_a_long_run_resets_the_back_off(self):
         with mock.patch.dict(os.environ, {"HEAVY_YIELD_STEADY_S": "0"}), \
                 mock.patch.object(heavy, "gpu_room", return_value=None):
@@ -1905,6 +1915,78 @@ class StopTimeoutTests(unittest.TestCase):
                 mock.patch.object(heavy, "_is_heavy", return_value=False):
             done = heavy.stop_job({"state": "running", "unit": "heavy-gpu-4242", "pid": 4242, "class": "gpu"}, "t", "")
         self.assertEqual(done, "not stopped: heavy-gpu-4242.scope is still live after SIGKILL (#1889)")
+
+
+
+class BuildCpuTests(unittest.TestCase):
+    """#2189 (placeframe #2183): while a "big reconstruction" hold is active, non-prod scopes share a joint CPU budget."""
+
+    HOLD = {"pid": 1, "name": "hold: big reconstruction 6d515cee (15252 images, up to 21 GiB)", "slot": "gpu.0"}
+
+    def job(self, n, prio="normal"):
+        return {"pid": 100 + n, "unit": f"heavy-default-{100 + n}", "name": f"j{n}", "mem": "2G", "prio": prio}
+
+    def test_share_of_the_joint_budget_only_during_a_big_build_hold(self):
+        jobs = [self.job(1), self.job(2), self.job(3, "prod"), self.job(4, "low")]
+        self.assertEqual(heavy.build_cpu_cores(), 8.0)
+        self.assertIsNone(heavy.build_cpu_quota(jobs, "normal", None))  # no hold: no limit
+        self.assertEqual(heavy.build_cpu_quota(jobs, "normal", 4), 4)  # no hold: its --cpus
+        held = [self.HOLD, *jobs]
+        self.assertAlmostEqual(heavy.build_cpu_quota(held, "normal", None), 8 / 3)  # prod and the hold do not count
+        self.assertEqual(heavy.build_cpu_quota(held, "normal", 2), 2)  # never more than its own --cpus
+        self.assertIsNone(heavy.build_cpu_quota(held, "prod", None))  # prod keeps its limit
+        self.assertIsNone(heavy.build_cpu_quota(held, "user-test", None))
+        other = [{**self.HOLD, "name": "hold: big demo mode (#1119)"}, *jobs]
+        self.assertIsNone(heavy.build_cpu_quota(other, "normal", None))  # another hold: no limit
+        expired = [{**self.HOLD, "until": time.time() - 10}, *jobs]
+        self.assertIsNone(heavy.build_cpu_quota(expired, "normal", None))
+        with mock.patch.dict(os.environ, {"HEAVY_BUILD_CPU_CORES": "0"}):
+            self.assertIsNone(heavy.build_cpu_quota(held, "normal", None))  # off
+        with mock.patch.dict(os.environ, {"HEAVY_BUILD_CPU_CORES": "12"}):
+            self.assertEqual(heavy.build_cpu_quota(held, "normal", None), 4)
+
+    def test_step_sets_the_quota_on_change_and_restores_it_after_the_hold(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        jobs = [self.job(1), self.job(2)]
+        unit = jobs[0]["unit"]
+        with mock.patch.object(heavy.subprocess, "run", side_effect=fake_run), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            cores = heavy.build_cpu_step(unit, "normal", None, None, held=jobs)
+            self.assertIsNone(cores)
+            self.assertEqual(calls, [])  # no hold: no systemctl call
+            cores = heavy.build_cpu_step(unit, "normal", None, cores, held=[self.HOLD, *jobs])
+            self.assertEqual(cores, 4)
+            cores = heavy.build_cpu_step(unit, "normal", None, cores, held=[self.HOLD, *jobs])  # no change: no call
+            cores = heavy.build_cpu_step(unit, "normal", None, cores, held=[self.HOLD, jobs[0]])  # the other ended
+            self.assertEqual(cores, 8)
+            cores = heavy.build_cpu_step(unit, "normal", None, cores, held=jobs)  # the hold ended
+            self.assertIsNone(cores)
+            heavy.build_cpu_step(unit, "prod", None, None, held=[self.HOLD, *jobs])  # prod: never touched
+        self.assertEqual([c[-1] for c in calls], ["CPUQuota=400%", "CPUQuota=800%", "CPUQuota="])
+        self.assertEqual(calls[0][:5], ["systemctl", "--user", "set-property", "--runtime", f"{unit}.scope"])
+        self.assertIn("at most 4 cores", err.getvalue())
+        self.assertIn("own CPU limit again (none", err.getvalue())
+
+    def test_step_restores_the_own_cpus_limit_and_keeps_the_old_value_on_a_failure(self):
+        jobs = [self.job(1), self.job(2), self.job(3)]
+        unit = jobs[0]["unit"]
+        ok = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(heavy.subprocess, "run", return_value=ok) as run, \
+                contextlib.redirect_stderr(io.StringIO()):
+            cores = heavy.build_cpu_step(unit, "low", 6, 6, held=[self.HOLD, *jobs])
+            self.assertAlmostEqual(cores, 8 / 3)
+            self.assertEqual(heavy.build_cpu_step(unit, "low", 6, cores, held=jobs), 6)
+            self.assertEqual(run.call_args_list[-1].args[0][-1], "CPUQuota=600%")
+        bad = subprocess.CompletedProcess([], 1, "", "Unit not loaded")
+        with mock.patch.object(heavy.subprocess, "run", return_value=bad), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(heavy.build_cpu_step(unit, "low", 6, 6, held=[self.HOLD, *jobs]), 6)
+        self.assertIn("Unit not loaded", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -326,6 +326,12 @@ HEAVY_RAM_WAIT_MAX_MIN: float = 30.0
 # #2141: jobs of these --prio need only MemAvailable - floor >= their expected peak (no reserves): no starvation by
 # smaller jobs
 HEAVY_RAM_URGENT_PRIOS: str = "prod,user-test"
+# #2189 (placeframe #2183): while a hold whose reason has HEAVY_BUILD_CPU_MATCH is active, the scopes of all running
+# non-prod heavy jobs share at most this many cores together (CPUQuota, each scope budget/n). The production
+# reconstructor (system.slice) then gets more of the CPU. 0: off. Jobs of HEAVY_BUILD_CPU_EXEMPT_PRIOS keep their limit.
+HEAVY_BUILD_CPU_CORES: float = 8.0
+HEAVY_BUILD_CPU_MATCH: str = "big reconstruction"
+HEAVY_BUILD_CPU_EXEMPT_PRIOS: str = "prod,user-test"
 # Disk space alerts (harness/disk.py): % used for warn and critical, MB free for full, % used to clear.
 DISK_WARN_PCT: float = float(os.environ.get("DISK_WARN_PCT", "90"))
 DISK_CRIT_PCT: float = float(os.environ.get("DISK_CRIT_PCT", "95"))

@@ -47,6 +47,9 @@ Every agent on the machine shares it, so jobs stop colliding:
 - Limits: the job runs in its own systemd scope (systemd-run --user --scope) with MemoryMax (--mem),
   MemorySwapMax (--swap) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
   machine. The scope is named heavy-<class>-<pid>; HEAVY_UNIT holds the name.
+- CPU next to a big build (#2189): while a hold whose reason has HEAVY_BUILD_CPU_MATCH ("big reconstruction") is
+  active, the scopes of all running non-prod jobs share HEAVY_BUILD_CPU_CORES cores (default 8; 0: off): each job
+  sets CPUQuota = cores / n on its own scope in its poll loop, and its --cpus limit (or none) again after the hold.
 - Exit code: the job's own exit code. A job ended by a signal (the kernel's OOM kill at MemoryMax: SIGKILL) gives
   128 + the signal number, as a shell does (137 for SIGKILL, 143 for SIGTERM; #1879: it was 256 - N, e.g. 247).
   systemd-run gets --expand-environment=no (systemd >= 254): a $ in the job's arguments stays as it is.
@@ -1406,6 +1409,86 @@ def _scope_state(unit: str) -> str | None:
         return None
 
 
+# ------------------------------------------------------------- CPU next to a big build (#2189)
+# placeframe #2183: user.slice and system.slice have the same cpu.weight, so the production reconstructor container
+# (system.slice) got about half of the 16 cores while non-prod heavy jobs ran. While a hold whose reason has
+# HEAVY_BUILD_CPU_MATCH ("big reconstruction") is active, the scopes of all running non-prod heavy jobs share at most
+# HEAVY_BUILD_CPU_CORES cores together: each scope gets CPUQuota = cores / n (n: such jobs now), never more than its
+# own --cpus. Each job sets its own scope in its poll loop (every POLL s), so the shares follow when jobs start or
+# end, and the job sets its --cpus limit (or none) again when the hold ends. Containers that a job starts run outside
+# its scope and are not limited.
+
+
+def build_cpu_cores() -> float:
+    """The joint CPU budget (cores) of non-prod jobs next to a big build; 0: off."""
+    return _num("HEAVY_BUILD_CPU_CORES", config.HEAVY_BUILD_CPU_CORES)
+
+
+def build_cpu_exempt(prio: str | None) -> bool:
+    """Jobs of these priorities keep their own CPU limit (prod, user-test)."""
+    v = os.environ.get("HEAVY_BUILD_CPU_EXEMPT_PRIOS") or config.HEAVY_BUILD_CPU_EXEMPT_PRIOS
+    return str(prio or "normal").lower() in {x.strip().lower() for x in v.split(",") if x.strip()}
+
+
+def build_cpu_hold(held: list[dict], now: float | None = None) -> dict | None:
+    """The active hold whose reason has HEAVY_BUILD_CPU_MATCH (an expired --until does not count); None: none."""
+    match = (os.environ.get("HEAVY_BUILD_CPU_MATCH") or config.HEAVY_BUILD_CPU_MATCH).strip().lower()
+    now = time.time() if now is None else now
+    for h in holds(held):
+        if match and match in h["reason"].lower() and not (h.get("until") and float(h["until"]) < now):
+            return h
+    return None
+
+
+def build_cpu_quota(held: list[dict], prio: str, cpus: float | None) -> float | None:
+    """The cores for the scope of this job now: its share of the joint budget while a big build hold is active, else
+    its --cpus. None: no limit."""
+    cpus, budget = cpus or None, build_cpu_cores()
+    if budget <= 0 or build_cpu_exempt(prio) or build_cpu_hold(held) is None:
+        return cpus
+    units = {h["unit"] for h in held if h.get("unit") and not (h.get("name") or "").startswith("hold:")
+             and not build_cpu_exempt(h.get("prio"))}
+    share = budget / max(1, len(units))
+    return share if cpus is None else min(cpus, share)
+
+
+def set_cpu_quota(unit: str, cores: float | None) -> bool:
+    """CPUQuota of the job's scope now (--runtime: not kept after the scope ends). None: no limit. True: it was set."""
+    value = "" if cores is None else f"{max(1, round(cores * 100))}%"
+    try:
+        r = subprocess.run(["systemctl", "--user", "set-property", "--runtime", f"{unit}.scope", f"CPUQuota={value}"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as e:
+        _err(f"systemctl --user set-property {unit}.scope CPUQuota={value}: {_why(e)}")
+        return False
+    if r.returncode != 0:
+        _err(f"systemctl --user set-property {unit}.scope CPUQuota={value}: {r.stderr.strip()[:200]}")
+    return r.returncode == 0
+
+
+def build_cpu_step(unit: str, prio: str, cpus: float | None, now_cores: float | None,
+                   held: list[dict] | None = None) -> float | None:
+    """One check of the poll loop: set the scope's CPUQuota if its target changed. Returns the cores now set."""
+    if build_cpu_exempt(prio):
+        return now_cores
+    try:
+        want = build_cpu_quota(holders() if held is None else held, prio, cpus)
+    except OSError:
+        return now_cores
+    cpus = cpus or None
+    if want == now_cores or (want is not None and now_cores is not None and abs(want - now_cores) < 0.01):
+        return now_cores
+    if not set_cpu_quota(unit, want):
+        return now_cores
+    if want != cpus:
+        print(f"heavy: a big build holds the machine; this job gets at most {want:g} cores (CPUQuota; non-prod "
+              f"jobs share {build_cpu_cores():g} cores, HEAVY_BUILD_CPU_CORES, #2189)", file=sys.stderr, flush=True)
+    else:
+        print(f"heavy: the big build hold ended; this job has its own CPU limit again "
+              f"({f'{cpus:g} cores' if cpus else 'none'}, #2189)", file=sys.stderr, flush=True)
+    return want
+
+
 def _kill_unit(unit: str, wait_s: float = KILL_WAIT_S) -> bool:
     """SIGKILL to all processes of the scope, then wait up to wait_s until it is not live (#1889). True: it stopped."""
     try:
@@ -1936,6 +2019,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                                  *no_expand(), *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
         old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
         yielded, t_run = None, time.time()
+        cores = cpus or None  # #2189: the CPUQuota of the scope now (None: no limit)
         try:
             t0 = time.monotonic()
             while True:
@@ -1947,6 +2031,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                     now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
                     use = {k: max(v, use.get(k, 0)) for k, v in now.items()} or use
                     _ctr_usage(unit, ctrs)
+                    if not name.startswith("hold:"):  # #2189: never a hold's own scope
+                        cores = build_cpu_step(unit, prio, cpus, cores)
                     w = yield_to(cls, prio, info["pid"])
                     if w:
                         yielded = (f"yielding the {cls} slot to the prod job {w.get('who')} "
