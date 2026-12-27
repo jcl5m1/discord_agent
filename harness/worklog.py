@@ -27,6 +27,8 @@ import time
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 
+from .progress import LinkSpan, spans_since
+
 CHECKIN_EVERY = 30 * 60  # seconds a claim stays valid without a check-in
 CHECKIN_WORDS = 10
 GONE_AFTER = 3 * 86400  # status hides an agent not seen this long (and holding no claim)
@@ -50,6 +52,8 @@ COORD_COVER_RE = re.compile(r"\b(act|shadow) on ([\w.,-]+)")
 # code refuses the "link" event (unknown event).
 LINK_KINDS = ("unit", "job", "watch")
 LINK_MAX = 10  # linked jobs per work item
+# The events that can start or end a link span (Worklog.link_history, #2328): link, and the status changes.
+LINK_SPAN_OPS = frozenset({"link", "done", "drop", "reopen", "release", "block", "claim"})
 # A "not before" time of a work item (`wl defer N --until DATE`, `wl add --until DATE`): until then
 # the item is not ready (dispatch, offers, `wl next`, the idle monitor skip it). A bot with older code
 # refuses the "defer" event (unknown event) and ignores the "until" field of an "add" event.
@@ -396,6 +400,9 @@ class Worklog:
         # The agent view of each machine's bot ("agents" events, #1811): machine -> {"at", "by", "agents", "working",
         # "jobs", "hold"}. Only the latest view per machine.
         self.machine_views: dict[str, dict] = {}
+        # The spans of each `wl link` (#2328, harness/progress.py): also of done items and removed links.
+        self.link_history: list[LinkSpan] = []
+        self._open_links: dict[tuple[int, str, str], LinkSpan] = {}
         self.last_id = 0
         self._event_id = 0
         self._parts: dict[tuple[str, str], dict[int, str]] = {}  # (by, group) -> {k: text}
@@ -418,11 +425,32 @@ class Worklog:
         if op in INLINE_FIELDS and ev.get("group"):
             ev = self._join_inline(by, op, ev)
         ok, text = getattr(self, f"_op_{op}")(by, t, ev)
+        if ok and op in LINK_SPAN_OPS:
+            task = self._task(ev)
+            if task is not None:
+                self._sync_links(task, t)
         if ok and is_activity(ev):
             w.active = max(w.active, t)
         if ok and op != "part":
             self.history.append((t, by, text))
         return self._done(event_id, ok, text)
+
+    def _sync_links(self, task: Task, t: float) -> None:
+        """Keep link_history in step with the item's links: a link that is gone (`--off`), or all links of a done or
+        dropped item, end at t; a link with no open span (a new link, or a reopen) starts one at t."""
+        live = {} if task.status in ("done", "dropped") else {(task.num, x["kind"], x["target"]): x for x in task.links}
+        for k in [k for k in self._open_links if k[0] == task.num and k not in live]:
+            self._open_links.pop(k).end = t
+        for k, x in live.items():
+            if k not in self._open_links:
+                span = LinkSpan(task.num, x["kind"], x["target"], str(x.get("machine", "")), str(x.get("by", "")), t)
+                self._open_links[k] = span
+                self.link_history.append(span)
+
+    def links_since(self, since: float = 0.0, kind: str = "", task: int | None = None,
+                    target: str = "") -> list[LinkSpan]:
+        """The link spans live at or after `since` (progress.spans_since)."""
+        return spans_since(self.link_history, since, kind, task, target)
 
     def _done(self, event_id: int, ok: bool, text: str) -> tuple[bool, str]:
         self.results[event_id] = (ok, text)
@@ -1179,6 +1207,10 @@ def _parser() -> _Parser:
     sub("pass", num, lambda sp: sp.add_argument("text"))
     sub("link", num, lambda sp: sp.add_argument("--unit", default=""), lambda sp: sp.add_argument("--job", default=""),
         lambda sp: sp.add_argument("--watch", default=""), lambda sp: sp.add_argument("--off", action="store_true"))
+    sub("links", lambda sp: sp.add_argument("--kind", default="", choices=("",) + LINK_KINDS),
+        lambda sp: sp.add_argument("--item", type=int, default=None), lambda sp: sp.add_argument("--target", default=""),
+        lambda sp: sp.add_argument("--hours", type=float, default=24.0),
+        lambda sp: sp.add_argument("--json", action="store_true"))
     sub("next")
     # The "area" names are the old names of the "topic" commands; they keep working.
     for name in ("topics", "areas"):
@@ -1245,6 +1277,9 @@ HELP = f"""wl — the shared worklog for every agent on this Discord server (all
   wl link N --unit U | --job ID | --watch /abs/file   link a long job to N: its progress (unit state and
                                     journal, map updater job stage and log, the file's last line) is progress
                                     on your claim; a stalled job is flagged. `wl link N` lists; --off [..] removes
+  wl links [--kind unit|job|watch] [--item N] [--target T] [--hours H] [--json]
+                                    the link history (#2328): each link with its start and end time (`--off`, or
+                                    the item done or dropped), also of done items; live in the last H h (24)
   wl claim N ["what you're starting, ≤{CHECKIN_WORDS} words"]
   wl checkin N "progress, ≤{CHECKIN_WORDS} words"     at least every {CHECKIN_EVERY // 60} min while you hold N
   wl note N "longer progress, commits, findings"
@@ -1356,6 +1391,13 @@ def run_command(state: Worklog, argv: list[str] | str, worker: str, read: set[in
                 f"or `wl defer {a.task} --until YYYY-MM-DD[THH:MM]` (it waits for a time). "
                 "If the user did not pause it, say why you do not take it in other words.")
         return "", {"op": "pass", "by": who, "task": a.task, "text": a.text}, []
+    if cmd == "links":
+        spans = state.links_since(now - max(0.0, a.hours) * 3600, a.kind, a.item, a.target.strip())
+        if a.json:
+            return json.dumps([x.to_dict() for x in spans]), None, []
+        return ("\n".join(f"#{x.task} {x.kind} {x.target}" + (f" on {x.machine}" if x.machine else "")
+                           + f" {fmt_time(x.start)} - " + (fmt_time(x.end) if x.end is not None else "now")
+                           for x in spans) or f"no linked jobs in the last {a.hours:g} h"), None, []
     if cmd == "link":
         given = [(k, v) for k, v in (("unit", a.unit), ("job", a.job), ("watch", a.watch)) if v.strip()]
         if not given and not a.off:

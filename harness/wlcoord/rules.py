@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import asdict, dataclass, field
 
+from ..progress import item_ref_list
 from ..worklog import HEARTBEAT_TEXT, WAIT_RE, machine_key, same_agent
 from .settings import Settings
 from .snapshot import AgentView, Snapshot, matches, project_of
@@ -264,7 +265,6 @@ def dedupe(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
 # ------------------------------------------------------------------ dependencies, dates, blocks
 
 DATE = re.compile(r"\b(20\d\d-\d\d-\d\d)(?:[T ](\d\d:\d\d))?")
-REF = re.compile(r"#(\d{1,5})\b")
 BLOCK_WAIT = re.compile(r"\b(wait|waits|waiting|until|after|once|revisit|tabled|parked|later|depends on|"
                         r"blocked (on|by))\b", re.I)
 
@@ -293,7 +293,7 @@ def deps_and_blocks(snap: Snapshot, st: CoordState) -> list[Action]:
         if any(n in tasks and tasks[n].status not in ("done", "dropped") for n in t.after):
             continue  # it waits for open work: `wl depends` keeps it out of the pool, that is right
         text = t.result or ""
-        refs = [int(n) for n in REF.findall(text) if int(n) in tasks and int(n) != t.num]
+        refs = [n for n in item_ref_list(text) if n in tasks and n != t.num]
         ended = [n for n in set(refs + list(t.after)) if n in tasks and tasks[n].status in ("done", "dropped")]
         key = f"block|{t.num}|{t.updated}"
         if key in st.flagged:

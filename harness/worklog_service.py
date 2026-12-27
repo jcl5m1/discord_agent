@@ -41,7 +41,7 @@ from typing import Awaitable, Callable
 import discord
 from aiohttp import web
 
-from . import config, coordinator, feed, idlemon, linkjobs, tokenuse, worklog_dashboard
+from . import config, coordinator, feed, idlemon, linkjobs, progress, tokenuse, worklog_dashboard
 from .access_log import RedactingAccessLogger
 from .worklog import (CANON, CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
                       Worklog, decode, encode, fmt_time, harness_release, is_activity, machine_key, no_progress,
@@ -1018,7 +1018,7 @@ class WorklogService:
             return
         grace = config.WORKLOG_STALL_GRACE_MIN * 60
         mine = self.my_workers()
-        jobs = linkjobs.progress(now)
+        jobs = progress.load_job_progress(str(linkjobs.DIR / linkjobs.STATE), now)  # one rule (#2328)
         prompts: dict[str, list[str]] = {}
         notes: list[str] = []
         live: set[tuple[int, str, int]] = set()

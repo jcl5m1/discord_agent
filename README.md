@@ -1422,6 +1422,12 @@ wl link N --watch /abs/path/progress.txt    # a file with a stage or progress li
 wl link N                                   # list the linked jobs; wl link N --off [--unit U] removes
 ```
 
+`wl links [--kind unit] [--item N] [--target T] [--hours 24] [--json]` shows the link history (#2328): each
+link with its start and end time, also for done items and removed links. A link ends at `wl link N --off`, or
+when the item is done or dropped; a reopen starts a new span for the links the item still has (a release does
+not end a link). A consumer can ask "was unit U linked to item N at time T" after the link is gone
+(`harness/progress.py` `linked_at`; the placeframe waste monitor uses `wl links --kind unit --json`).
+
 The link is a worklog event ("link"; `wl show N` lists it). It records the machine: the idle
 monitor of that machine polls the job each minute (`harness/linkjobs.py`; state in
 `data/idle/linkjobs.json`) while the work item is claimed:
@@ -1449,8 +1455,11 @@ newest 200 job folders are read). A linked job that is not found later (its fold
 progress, and the idle monitor tells the agent at once (one message), not after the stall limit. A job
 that cannot be read (a probe error) is told the same way, never as a stall.
 
-A change is progress. While a linked job runs and changed less than its stall limit ago, the claim
-is not idle (also for the worklog's `WORKLOG_STALL_HOURS` check). A running job with no change for
+A change is progress. While a linked job is active, the claim is not idle: the idle monitor, the
+worklog's `WORKLOG_STALL_HOURS` check and the worklog coordinator use one rule (`harness/progress.py`, #2328).
+Active: not ended, not missing, and not a stalled watch (a watched file has no end state). A quiet unit (a
+deploy that waits for the deploy lock) is active. An ended job, or a stalled watch, counts at its last change.
+A running job with no change for
 its limit (`IDLEMON_LINK_STALL_UNIT_MIN` 30, `IDLEMON_LINK_STALL_JOB_MIN` 60,
 `IDLEMON_LINK_STALL_WATCH_MIN` 30) is stalled: the idle monitor flags it once (per last change)
 with the job's own evidence: a note on the work item, a message to the agent, and an alert. The

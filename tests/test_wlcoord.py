@@ -624,7 +624,7 @@ class WorktreeProgressTests(unittest.TestCase):
     def test_commit_names_item_as_work_item(self):
         self.assertEqual(snapshot.item_refs("Rentals: rolling 24 h cap (work item 2302)"), {2302})
         self.assertEqual(snapshot.item_refs("fix (#2313): x; Work items 77"), {2313, 77})
-        self.assertEqual(snapshot.item_refs("network item 55, item 66, #7"), set())
+        self.assertEqual(snapshot.item_refs("network item 55, item 66, #7b"), set())
 
     def test_worktree_names(self):
         with tempfile.TemporaryDirectory() as d:

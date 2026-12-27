@@ -23,9 +23,10 @@ on this machine:
 - watch: the size and the last line of the file (a stage or progress line). A new last line or a new
   size is a change; only a new mtime is not (a "touch" is not progress).
 
-A change is progress on the claim: while a linked job runs and changed less than its stall limit ago
-(IDLEMON_LINK_STALL_<KIND>_MIN), the claim is not idle (idlemon.measure and the worklog's stalled-claims
-check read progress()). A running job with no change for its limit is stalled: the idle monitor flags it
+A change is progress on the claim. What counts as progress (an active job is progress now, also when it is
+quiet; an ended job counts at its last change) is defined once in harness/progress.py (#2328): the idle monitor
+(idlemon.measure), the worklog's stalled-claims check and the worklog coordinator read the poll state through it.
+A running job with no change for its limit (IDLEMON_LINK_STALL_<KIND>_MIN) is stalled: the idle monitor flags it
 ONCE (per last change) with the job's own evidence. A `--job` link whose job folder is not found (#850) is
 no progress and is flagged at once (one message to the claim holder); so is a job that cannot be read
 (never a stall). A job that ends (unit inactive or failed, job state
@@ -40,14 +41,13 @@ import json
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
-from . import config
+from . import config, progress
 
 DIR: Path = config.DATA_DIR / "idle"
 STATE = "linkjobs.json"
-FRESH = 10 * 60  # progress() uses the poll state while it is this new
+FRESH = progress.JOBS_FRESH  # the poll state says "active now" while it is this new
 TAIL = 4096  # bytes read at the end of a log or watched file
 KINDS = ("unit", "job", "watch")
 RUNNING_JOB = {"running", "queued"}  # other map updater job states have ended
@@ -478,32 +478,6 @@ class Poller:
         tmp = self.dir / (STATE + ".tmp")
         tmp.write_text(json.dumps({"t": now, "jobs": self.jobs}))
         tmp.replace(self.dir / STATE)
-
-
-def claim_progress(jobs: dict[str, dict], now: float) -> dict[int, float]:
-    """Per work item: the time of the last progress of its linked jobs. A running job that changed less than
-    its stall limit ago counts as progress now (it works); else its last change counts."""
-    out: dict[int, float] = {}
-    for rec in jobs.values():
-        if rec.get("missing"):
-            continue  # a link to nothing (no job folder) is no progress
-        at = rec.get("changed", 0.0)
-        if not rec.get("ended") and not rec.get("stalled") and stall_limit(rec.get("kind", "")):
-            at = now
-        out[rec["task"]] = max(out.get(rec["task"], 0.0), at)
-    return out
-
-
-def progress(now: float | None = None, d: Path | None = None) -> dict[int, float]:
-    """claim_progress() from the last poll (data/idle/linkjobs.json) while it is fresh; else {}."""
-    now = time.time() if now is None else now
-    try:
-        s = json.loads(((d or DIR) / STATE).read_text())
-    except (OSError, ValueError):
-        return {}
-    if now - s.get("t", 0) > FRESH:
-        return {}
-    return claim_progress(s.get("jobs", {}), now)
 
 
 def by_task(d: Path | None = None) -> dict[int, list[dict]]:

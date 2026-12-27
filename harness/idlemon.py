@@ -21,8 +21,9 @@ MEASURE (each minute, from the bot's health loop; the result is data/idle/idlemo
 - idle_s of a claim (claimed but idle): seconds since the last real progress on that work item
   (worklog.no_progress: a note, a new check-in that does not say it waits). When the holder holds
   only this one claim, the holder's own activity counts as progress too. A linked job of the work item
-  (`wl link N --unit U | --job ID | --watch FILE`, harness/linkjobs.py) that runs and changed less than
-  its stall limit ago is progress now; a linked job that ended or stalled counts from its last change.
+  (`wl link N --unit U | --job ID | --watch FILE`, harness/linkjobs.py) that is active is progress now;
+  a linked job that ended (or a watched file that stalled) counts from its last change (harness/progress.py,
+  the rule that the worklog coordinator and the worklog stall check use too, #2328).
 
 ACT (IDLEMON on; the limits are in config.py, IDLEMON_*):
 1. A claim of this bot's agent (or its subagent) idle for IDLEMON_CLAIM_IDLE_MIN: one prompt to the
@@ -92,7 +93,7 @@ import re
 import time
 from pathlib import Path
 
-from . import config, linkjobs
+from . import config, linkjobs, progress
 from .worklog import (CHECKIN_EVERY, GONE_AFTER_SUB, PERSON_RE, WAIT_RE, Worklog, harness_release, no_progress,  # noqa: F401
                       topic_keys, topic_matches)
 from .worklog_dashboard import _blocked_at, user_ask
@@ -220,7 +221,7 @@ def measure(state: Worklog, agents: list[dict], now: float, root: Path = TASKS_R
     (coordinator idle seconds or None), "last_event" (provider output of a foreground turn),
     "turn_end", "session", "bg_ok"}. jobs: the linked jobs' poll state (linkjobs.Poller.jobs)."""
     jobs = jobs or {}
-    job_progress = linkjobs.claim_progress(jobs, now)
+    job_progress = progress.claim_progress(jobs, now)  # the one linked-job rule (#2328)
     job_rows: dict[int, list[dict]] = {}
     for rec in jobs.values():
         job_rows.setdefault(rec["task"], []).append(
@@ -343,7 +344,7 @@ def agent_view(snap: dict, jobs: dict[str, dict] | None, now: float, hold: bool 
     """This machine's agents for the worklog coordinator on another machine (#1811; the "agents" event): per agent
     its state (busy, background and idle are all "idle": the coordinator dispatches to each of them), whether its
     CLI runs background subagents, and its working subagents (the part after "/"); the items that a working subagent
-    has; the last progress of each claim's linked jobs (linkjobs.claim_progress); and "hold" while a harness update is
+    has; the last progress of each claim's linked jobs (progress.claim_progress); and "hold" while a harness update is
     pending here (no new work then)."""
     agents = []
     for a in snap.get("agents", []):
@@ -359,7 +360,7 @@ def agent_view(snap: dict, jobs: dict[str, dict] | None, now: float, hold: bool 
     working = sorted({x["item"] for x in snap.get("subagents", [])
                       if x.get("state") == "working" and isinstance(x.get("item"), int)})
     view = {"agents": agents, "working": working,
-            "jobs": {str(n): int(t) for n, t in sorted(linkjobs.claim_progress(jobs or {}, now).items())}}
+            "jobs": {str(n): int(t) for n, t in sorted(progress.claim_progress(jobs or {}, now).items())}}
     if hold:
         view["hold"] = 1
     # One Discord message: long subagent lists become placeholders of the same count, then old jobs go.
@@ -815,14 +816,14 @@ class Monitor:
                             self.events.append((f"unclaimed:{reason}", line))
                         continue
                     owners = self._owners(service, snap, task, self.asked.get(key), plan.fallback.get(task.num))
-                    progress = self._progress(service, snap, owners, now, wait)
+                    prog = self._progress(service, snap, owners, now, wait)
                     remind_x = config.IDLEMON_CAPACITY_REMIND_X
-                    if progress and (remind_x <= 0 or over < remind_x):
+                    if prog and (remind_x <= 0 or over < remind_x):
                         continue  # the agents work through their queue: normal back-pressure
                     if not owners:
                         self.reminded[key] = now  # no agent to remind: the health agent at the further limit
                         continue
-                    reminders.setdefault(owners[0], []).append((key, o, progress))
+                    reminders.setdefault(owners[0], []).append((key, o, prog))
                     continue
                 targets = self._targets(service, snap, task, now, plan.fallback.get(task.num))
                 if not targets:

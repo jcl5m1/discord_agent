@@ -210,11 +210,14 @@ numbers>` (the attention_watch key), `waste:<pattern>`, `idlemon:<pattern>`, `gi
 - a file change in a local worktree of the item (`<root>/<repo>-wt-<N>`, also with a suffix; roots
   `COORD_WORKTREE_ROOTS`, default `~/github`), after the claim: the newest mtime of the files that `git status` shows
   (ignored build output does not count), only for claims of this machine;
-- a linked job (`wl link`: unit, job or file): an active job (not ended, not missing) is progress now, also when it is
-  quiet (a deploy that waits for the deploy lock); an ended job counts at its end;
+- a linked job (`wl link`: unit, job or file): an active job (not ended, not missing, not a stalled watch) is progress
+  now, also when it is quiet (a deploy that waits for the deploy lock); an ended job counts at its end;
 - a working subagent on the item (the idle monitor's task-file writes). The coordinator keeps the last time it saw
   one (`state.json` `working_seen`), so the clock runs from then and not from the claim when the subagent stops
   writing.
+
+The item-reference pattern (`#N`, `work item N`), the worktree names and the active-job rule are in one module,
+`harness/progress.py` (#2328); the idle monitor and the worklog stall check use the same module.
 
 Never progress: an automatic heartbeat, a check-in that only says it waits, the same check-in line again, a message
 (`wl send`), the harness's or the coordinator's own events.
@@ -723,3 +726,14 @@ subagent showed as working at each tick before it.
 - No claim on 12-27 was really idle: all five live releases were wrong.
 
 Tests: `tests/test_wlcoord.py` WorktreeProgressTests (10).
+
+Refactor (#2328): the progress definition was in three places (the coordinator snapshot, `linkjobs.claim_progress`
+for the idle monitor and the agent views, and the worklog stall check with `linkjobs.progress`), each with its own
+item-reference pattern and linked-job rule. Now one module, `harness/progress.py`: `item_refs` (`#N` or `work item
+N`, also for the block reasons of section 2.4), `worktree_item`, `job_active` / `job_time` / `claim_progress` /
+`load_job_progress`, and the link history (`Worklog.link_history`, `linked_at`, `wl links`). The replay `--sources`
+uses `job_active` too. One rule change for the idle monitor and the stall check: a quiet (stalled) unit or job is
+active, as in the coordinator since #2313; a stalled watch is not active anywhere. Shadow replay 12-27 00:00-04:52
+(`replay --sources`, step 300 s): 93 actions with the #2313 code, 93 with #2328, all the same (warn 18, park 5, nudge
+40, orphan 6, dispatch 12, release 12). The live progress times (linked jobs of 19 items, commits of 86 items) are
+the same too.

@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 import subprocess
 import time
 from dataclasses import dataclass, field
 
+from ..progress import item_refs, load_job_progress, worktree_item
 from ..worklog import (DISPATCHED_TEXT, HEARTBEAT_TEXT, WAIT_RE, Worklog, event_time, is_activity, machine_key,
                        same_agent, topic_keys, topic_matches)
 
@@ -235,31 +235,11 @@ def matches(task, agent: AgentView, wl: Worklog, prefixes: tuple[str, ...] = ())
 # ------------------------------------------------------------------ other progress sources
 
 def linked_job_changes(path: str, now: float | None = None) -> dict[int, float]:
-    """item -> the progress time of its linked jobs (harness/linkjobs.py state, data/idle/linkjobs.json).
-    A job that is active (not ended, not missing) counts as progress now, also when it is quiet: a deploy that
-    waits in a queue or for a lock writes nothing for a long time (#2313: #2272 waited 90 min). An ended job
-    counts at its end time; a link to nothing (missing) is no progress."""
-    try:
-        with open(path) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    now = time.time() if now is None else now
-    if now - float(data.get("t") or 0) > LINKJOBS_FRESH:
-        now = 0.0  # an old poll: it cannot say that a job is active now; only the change times count
-    out: dict[int, float] = {}
-    for job in data.get("jobs", {}).values():
-        n = job.get("task")
-        if not isinstance(n, int) or job.get("missing"):
-            continue
-        at = float(job.get("changed") or 0)
-        if not job.get("ended"):
-            at = max(at, now)
-        out[n] = max(out.get(n, 0), at)
-    return out
+    """item -> the progress time of its linked jobs (data/idle/linkjobs.json): the one rule of harness/progress.py
+    (#2328). An active job counts as progress now, also when it is quiet (a deploy that waits in a queue or for a
+    lock, #2313); an ended job counts at its end time; a link to nothing (missing) is no progress."""
+    return load_job_progress(path, now)
 
-
-LINKJOBS_FRESH = 10 * 60  # seconds: as linkjobs.FRESH
 
 
 def working_items(snap_json: dict, now: float) -> dict[int, float]:
@@ -268,16 +248,8 @@ def working_items(snap_json: dict, now: float) -> dict[int, float]:
             if s.get("state") == "working" and isinstance(s.get("item"), int)}
 
 
-# A commit names its item as "#N" or "work item N" (a subject must not start with "#": the agents write
-# "(work item N)", #2313).
-_REF = re.compile(r"(?:#|\bwork items? )(\d{2,5})\b", re.I)
-# A worktree of one item: <repo>-wt-<N>, also with a suffix (-server, -dl, b) or "sub-" (pf-wt-sub-1117).
-WT_RE = re.compile(r"-wt-(?:sub-?)?(\d{2,5})(?:[a-z]|[-_.].*)?$")
-
-
-def item_refs(text: str) -> set[int]:
-    return {int(n) for n in _REF.findall(text)}
-
+# A commit names its item as "#N" or "work item N" (item_refs), a worktree folder is <repo>-wt-<N> (worktree_item):
+# harness/progress.py, the one definition (#2328).
 
 def worktrees(roots: list[str]) -> dict[int, list[str]]:
     """item -> the folders <root>/*-wt-<N>* that are git worktrees or checkouts (they have .git)."""
@@ -289,10 +261,10 @@ def worktrees(roots: list[str]) -> dict[int, list[str]]:
         except OSError:
             continue
         for name in names:
-            m = WT_RE.search(name)
+            n = worktree_item(name)
             path = os.path.join(root, name)
-            if m and os.path.exists(os.path.join(path, ".git")):
-                out.setdefault(int(m.group(1)), []).append(path)
+            if n is not None and os.path.exists(os.path.join(path, ".git")):
+                out.setdefault(n, []).append(path)
     return out
 
 

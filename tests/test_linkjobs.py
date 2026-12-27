@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import config, idlemon, linkjobs
+from harness import config, idlemon, linkjobs, progress
 from harness.worklog import CommandError, Worklog, run_command
 from tests.test_idlemon import MIN, T0, A, Base, agent_row
 
@@ -236,7 +236,7 @@ class ProbeTests(unittest.TestCase):
                         kinds.append(e["kind"])
                         poller.mark(e)
             self.assertEqual(kinds, ["missing"])
-            self.assertEqual(linkjobs.claim_progress(poller.jobs, T0), {})
+            self.assertEqual(progress.claim_progress(poller.jobs, T0), {})
 
     def test_watch_touch_is_not_progress(self):
         f = self.dir / "progress.txt"
@@ -363,7 +363,7 @@ class MonitorTests(Base):
             await self.tick(k * 10 * MIN, agents)
             self.assertEqual(self.claim(k)["idle_s"], 0)
         self.assertEqual([d for d in self.svc.delivered if "#1" in d[1]], [])  # no idle-claim prompt
-        self.assertEqual(linkjobs.progress(self.svc.now, self.dir / "idle"), {1: self.svc.now})
+        self.assertEqual(progress.load_job_progress(str(self.dir / "idle" / linkjobs.STATE), self.svc.now), {1: self.svc.now})
         self.assertIn("Linked jobs", idlemon.text(json.loads((self.dir / "idle" / idlemon.SNAPSHOT).read_text())))
         # No change for 30 min: stalled; flagged once with the file's evidence.
         alerts = []
@@ -415,7 +415,7 @@ class MonitorTests(Base):
         self.assertEqual(told[0][0], A)
         self.assertIn("job 47683ac6", told[0][1])
         self.assertEqual(self.claim(0)["jobs"][0]["state"], "not found")
-        self.assertEqual(linkjobs.claim_progress(self.monitor.poller.jobs, self.svc.now), {})
+        self.assertEqual(progress.claim_progress(self.monitor.poller.jobs, self.svc.now), {})
         self.assertGreaterEqual(self.claim(0)["idle_s"], 5 * MIN)
 
     async def test_other_machine_does_not_poll(self):

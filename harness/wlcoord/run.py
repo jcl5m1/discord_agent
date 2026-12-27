@@ -24,6 +24,7 @@ import urllib.request
 from pathlib import Path
 
 from .. import config
+from ..progress import job_active
 from ..worklog import COORD_LEASE, DISPATCHED_TEXT, event_time, machine_key
 from . import rules
 from .settings import SETTINGS, Settings
@@ -265,10 +266,10 @@ class Sources:
             if ev.get("op") == "link" and isinstance(ev.get("task"), int):
                 linked.setdefault(f"{ev['task']}|{ev.get('kind')}|{ev.get('target')}", event_time(eid))
         self.jobs: list[tuple[int, float, float]] = []  # (item, linked at, ended at or inf)
-        for k, rec in jobs.items():
+        for k, rec in jobs.items():  # the one active-job rule (harness/progress.py, #2328)
             if k in linked and not rec.get("missing"):
-                self.jobs.append((rec["task"], linked[k], float(rec.get("changed") or 0) if rec.get("ended")
-                                  else float("inf")))
+                self.jobs.append((rec["task"], linked[k], float("inf") if job_active(rec)
+                                  else float(rec.get("changed") or 0)))
 
     def at(self, t: float) -> dict:
         files = {}
