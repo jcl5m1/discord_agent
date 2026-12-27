@@ -73,7 +73,11 @@ DEADLOCKS = {
     14: "admission race: one admission at a time (gpu/admit.lock); a new job counts at its need for the ramp",
     15: "jobs wait on the RAM gate with the GPU idle: the idle-wait alarm, with the reason",
     16: "non-restartable job (--preempt never): admitted only on its full peak; never paused or requeued",
+    17: "prod job waits behind a long low-priority job (#2357): after HEAVY_GPU_PROD_PREEMPT_MIN the lowest-priority "
+        "--resumable job that frees enough is stopped and goes back into the queue at once; a job that cannot resume "
+        "is never stopped for this",
 }
+PROD_PREEMPT = 17
 
 
 # ------------------------------------------------------------------ settings
@@ -118,7 +122,80 @@ def cfg() -> dict:
             "head_s": _f("HEAVY_GPU_HEAD_S", 600.0), "max_jobs": int(_f("HEAVY_GPU_MAX_JOBS", 4)),
             "default_gib": _f("HEAVY_GPU_MEM_GIB", 4.5), "requeue_max": int(_f("HEAVY_GPU_REQUEUE_MAX", 2)),
             "unknown_gib": _f("HEAVY_GPU_UNKNOWN_GIB", 2.0), "unknown_s": _f("HEAVY_GPU_UNKNOWN_S", 600.0),
-            "alarm_s": _f("HEAVY_GPU_IDLE_ALARM_S", 600.0), "grow_gib": 0.1, "near_oom_gib": 0.25}
+            "alarm_s": _f("HEAVY_GPU_IDLE_ALARM_S", 600.0), "grow_gib": 0.1, "near_oom_gib": 0.25,
+            # #2357: a prod GPU job that waited this long for GPU memory stops a resumable lower-priority job (0: off)
+            "prod_preempt_s": _f("HEAVY_GPU_PROD_PREEMPT_MIN", 10.0) * 60,
+            "preempt_gap_s": 60.0}  # at most one preemption for one waiter in this time (the memory frees slowly)
+
+
+# ------------------------------------------------------------------ production build reserve (#2357)
+# 12-27: heavy kept 4.5 GiB of a fixed 5 GiB reserve for production builds that used 0.5 GiB, and a prod job waited
+# 32 min. Now the reserve is the builds' measured peak over a window + a margin, at least a floor, at most the
+# configured HEAVY_GPU_BUILD_RESERVE_GIB. The monitor records the builds' use per hour in gpu/build_use.json.
+def reserve_cfg() -> dict:
+    return {"cap": H.gpu_build_reserve_gib(), "floor": _f("HEAVY_GPU_BUILD_RESERVE_FLOOR_GIB", 1.0),
+            "margin": _f("HEAVY_GPU_BUILD_RESERVE_MARGIN_GIB", 0.5),
+            "window_h": _f("HEAVY_GPU_BUILD_RESERVE_WINDOW_H", 12.0)}
+
+
+def _build_use_file() -> Path:
+    return gdir() / "build_use.json"
+
+
+def record_build_use(gib: float, now: float | None = None) -> None:
+    """Keep the builds' peak GPU use of each hour (8 days); "since": the first record (the history's start)."""
+    now = time.time() if now is None else now
+    f = _build_use_file()
+    try:
+        d = json.loads(f.read_text())
+    except (OSError, ValueError):
+        d = {}
+    hours = d.get("hours") or {}
+    h = str(int(now // 3600))
+    if h in hours and hours[h] >= round(gib, 2) and d.get("since"):
+        return
+    hours[h] = max(hours.get(h, 0.0), round(gib, 2))
+    cut = int(now // 3600) - 8 * 24
+    d = {"since": d.get("since") or now, "hours": {k: v for k, v in hours.items() if int(k) >= cut}}
+    try:
+        gdir().mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d))
+        tmp.replace(f)
+    except OSError:
+        pass
+
+
+_reserve_cache: tuple[float, tuple[float, str]] = (0.0, (0.0, ""))
+
+
+def build_reserve(now: float | None = None, use_cache: bool = True) -> tuple[float, str]:
+    """(GiB kept for production builds, why) = min(cap, max(floor, measured peak over the window + margin)). The cap
+    (the configured reserve) while the history is shorter than the window or has a record for less than 90 % of
+    its hours (heavy-gpu-check.timer records each minute, the monitor every 10 s)."""
+    global _reserve_cache
+    now = time.time() if now is None else now
+    if use_cache and now - _reserve_cache[0] < 30:
+        return _reserve_cache[1]
+    c = reserve_cfg()
+    cap = c["cap"]
+    try:
+        d = json.loads(_build_use_file().read_text())
+    except (OSError, ValueError):
+        d = {}
+    hours = {int(k): float(v) for k, v in (d.get("hours") or {}).items()}
+    t0 = now - c["window_h"] * 3600
+    if c["window_h"] <= 0 or not d.get("since") or float(d["since"]) > t0:
+        out = (cap, f"the configured {cap:g} GiB: the builds' GPU use is measured for less than {c['window_h']:g} h")
+    elif len([h for h in hours if (h + 1) * 3600 > t0]) < 0.9 * c["window_h"]:
+        out = (cap, f"the configured {cap:g} GiB: the builds' GPU use has gaps in the last {c['window_h']:g} h")
+    else:
+        peak = max([v for h, v in hours.items() if (h + 1) * 3600 > t0] or [0.0])
+        val = min(cap, max(c["floor"], peak + c["margin"]))
+        out = (val, f"builds' peak {peak:.1f} GiB in {c['window_h']:g} h + {c['margin']:g}, floor {c['floor']:g}, "
+                    f"cap {cap:g}")
+    _reserve_cache = (now, out)
+    return out
 
 
 def gdir() -> Path:
@@ -282,6 +359,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
                      "since": float(h.get("run_since") or h.get("since") or now), "declared": declared,
                      "need": max(declared, learned_gib(sig, pk)), "use": use.get(h["unit"], 0.0),
                      "pausable": bool(h.get("pausable")) and h["unit"] not in ctr_units,
+                     "resumable": bool(h.get("resumable")), "preempts": int(h.get("preempts") or 0),
                      "preempt": h.get("preempt") or ("never" if h.get("prio") == "prod" else "requeue"),
                      "requeues": int(h.get("requeues") or 0), "sig": sig, "name": h.get("name") or h.get("cmd", "")[:60],
                      "paused": h["unit"] in paused, "limit": limit, "container": h["unit"] in ctr_units})
@@ -310,7 +388,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
                and not any(str(h.get("cgroup") or "~").rstrip("/") in (p.get("cgroup") or "") for h in holds)]
     return {"t": now, **totals, "jobs": jobs, "waiters": wl, "holds": holds, "paused": list(paused.values()),
             "kept": kept, "reserve": need_reserve, "protected": protected, "unknown": unknown,
-            "mem_avail": _mem_avail()}
+            "mem_avail": _mem_avail(), "build_used": H.build_gpu_used(procs, held)}
 
 
 # ------------------------------------------------------------------ admission (plan)
@@ -456,6 +534,57 @@ def low_water(s: dict, prev: dict | None, c: dict | None = None) -> list[dict]:
                      "why": why + ("; the youngest job that may be requeued" if v else
                                    "; no job may be paused or requeued (prod, --preempt never, or requeued 2 times)")})
     return acts
+
+
+# ------------------------------------------------------------------ prod preemption (#2357)
+def prod_preempt(s: dict, verdicts: list[dict], c: dict | None = None, now: float | None = None) -> list[dict]:
+    """17: the oldest prod GPU waiter that waited prod_preempt_s and does not fit by GPU memory. Stop the
+    lowest-priority running --resumable job (not prod, not --preempt never) whose GPU use frees enough; of those, the
+    one that uses the least. A job that cannot resume is never stopped for this. [] or one requeue action."""
+    c = cfg() if c is None else c
+    now = s["t"] if now is None else now
+    if c["prod_preempt_s"] <= 0:
+        return []
+    by_pid = {v["pid"]: v for v in verdicts}
+    pending = sum(ramp_pending(j, now, c) for j in s["jobs"])
+    room = s["free"] - s["kept"] - pending - c["low"]
+    for w in sorted(s["waiters"], key=lambda w: w["since"]):
+        v = by_pid.get(w["pid"]) or {}
+        if w["prio"] != "prod" or now - w["since"] < c["prod_preempt_s"] or v.get("verdict") != "wait":
+            continue
+        if not (v.get("scenario") == 4 or str(v.get("why", "")).startswith("GPU memory")):
+            continue  # it waits for something else (a hold, the RAM, a paused job): a stop would not help
+        short = w["need"] + c["margin"] - room
+        if short <= 0:
+            continue
+        cands = [j for j in s["jobs"] if j.get("resumable") and j["prio"] != "prod" and j["preempt"] != "never"
+                 and not j["paused"] and j["use"] >= short]
+        if not cands:
+            return [{"action": "none", "unit": None, "scenario": PROD_PREEMPT, "waiter": w["pid"],
+                     "why": f"prod job {w['name']} waited {(now - w['since']) / 60:.0f} min for {short:.1f} GiB more; "
+                            "no resumable lower-priority job frees enough"}]
+        j = min(cands, key=lambda j: (H.PRIOS.get(j["prio"], 1), j["use"], -j["since"]))
+        return [{"action": "requeue", "unit": j["unit"], "scenario": PROD_PREEMPT, "waiter": w["pid"],
+                 "victim": j["name"], "victim_prio": j["prio"], "victim_gib": round(j["use"], 2),
+                 "why": f"prod job {w['name']} waited {(now - w['since']) / 60:.0f} min for GPU memory "
+                        f"({short:.1f} GiB short); this {j['prio']} --resumable job frees {j['use']:.1f} GiB and "
+                        "goes back into the queue at once"}]
+    return []
+
+
+def log_preempt_stop(a: dict, held: list[dict] | None = None) -> None:
+    """A preemption in heavy's stops log (stops.jsonl, `heavy status`), as a `heavy stop` would write it."""
+    h = next((h for h in (H.holders() if held is None else held) if h.get("unit") == a["unit"]), {})
+    rec = {"ts": time.time(), "by": "heavy gpu scheduler (#2357)", "why": a["why"], "unit": a["unit"],
+           "pid": h.get("pid"), "class": str(h.get("slot", "")).split(".")[0] or None, "prio": h.get("prio"),
+           "who": h.get("who"), "name": h.get("name"), "cmd": h.get("cmd"), "state": "running",
+           "rerun": "automatic: back in the queue at once (resumable)", "scenario": PROD_PREEMPT}
+    try:
+        H.DIR.mkdir(parents=True, exist_ok=True)
+        with H._stops().open("a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except OSError:
+        pass
 
 
 # ------------------------------------------------------------------ actions (mode on)
@@ -620,6 +749,7 @@ class Monitor:
         self.seen: dict = {}
         self.unknown_since: dict = {}
         self.events_seen: dict = {}
+        self.preempted: dict = {}  # #2357: waiter pid -> time of its last preemption
 
     @staticmethod
     def _zero() -> dict:
@@ -655,6 +785,19 @@ class Monitor:
                 self.virtual.pop(pid)
         virt = sum(v["need"] for v in self.virtual.values())
         acts = low_water(s, prev, c)
+        if not any(a["action"] != "none" for a in acts):  # #2357: no low-water action this tick
+            pre = [a for a in prod_preempt(s, verdicts, c, now)
+                   if now - self.preempted.get(a["waiter"], 0) >= c["preempt_gap_s"]]
+            if pre and pre[0]["action"] == "requeue" and m == "on" and now - self.last_act >= 5.0:
+                self.preempted[pre[0]["waiter"]] = now
+                log_preempt_stop(pre[0])
+            if pre and pre[0]["action"] == "none":
+                self._event("no_preempt_victim", pre[0], key=f"no-preempt-{pre[0]['waiter']}", every=600)
+                pre = []
+            elif pre and m != "on":
+                self._event("would_preempt", pre[0], key=f"preempt-{pre[0]['unit']}", every=300)
+                pre = []
+            acts = acts + pre
         if m == "on":
             if now - self.last_act >= 5.0 and acts:  # an action needs a few seconds to show in the free memory
                 self.last_act = now
@@ -733,6 +876,7 @@ class Monitor:
         a["free_min"] = s["free"] if a["free_min"] is None else min(a["free_min"], s["free"])
         a["idle_s"] += idle
         a["jobs_max"] = max(a["jobs_max"], len(s["jobs"]))
+        a["build_max"] = max(a.get("build_max", 0.0), float(s.get("build_used") or 0.0))
         w = s["waiters"]
         a["waiters"] = max(a["waiters"], len(w))
         if w:
@@ -771,7 +915,9 @@ class Monitor:
                "holds": [{"name": h.get("name"), "until": h.get("until"), "block_prio": h.get("block_prio"),
                           "block_classes": h.get("block_classes")} for h in s["holds"]],
                "monitor": os.getpid()}
+        rec["build_gib_max"] = round(a.get("build_max", 0.0), 2)
         _append("ticks", rec)
+        record_build_use(a.get("build_max", 0.0), now)  # #2357: the measured production build reserve
         self.acc = self._zero()
         try:  # a unit stays 10 min after it was last seen: its heavy process reads it at the job's end
             for j in s["jobs"]:
@@ -1075,6 +1221,10 @@ def check(now: float | None = None, act: bool = True) -> dict:
          f"a hold blocked GPU jobs with the GPU idle {agg['hold_block_idle_s']} s")
     expired = [h for h in H.holds() if h.get("block_prio") and hold_expired(h, now)]
     actions = []
+    if act and H.gpu_build_reserve_gib() > 0:  # #2357: one measurement each minute, also when no monitor runs
+        procs = H.gpu_procs()
+        if procs is not None:
+            record_build_use(H.build_gpu_used(procs), now)
     if act and mode() == "on":
         actions = _recover_paused(paused, now, c)
     if act:
@@ -1142,6 +1292,13 @@ def _recover_paused(paused: list[dict], now: float, c: dict) -> list[str]:
 def status_lines() -> list[str]:
     """heavy status: the scheduler mode, the paused job, the health rules that fire."""
     out = [f"gpu scheduler (#1906): {mode()}" + ("" if monitor_alive() else "; no monitor runs now")]
+    if H.gpu_build_reserve_gib() > 0:
+        gib, why = build_reserve()
+        out.append(f"  production build reserve (#2357): {gib:.1f} GiB ({why})")
+    pre = [r for r in H.recent_stops() if r.get("scenario") == PROD_PREEMPT]
+    if pre:
+        out.append(f"  preemptions for prod GPU jobs in 24 h (#2357): {len(pre)}; last: {pre[-1].get('unit')} "
+                   f"{pre[-1].get('name') or ''}: {pre[-1].get('why')}")
     now = time.time()
     for p in _paused():
         out.append(f"  paused {now - float(p.get('t') or now):.0f} s ({p.get('method')}): {p['unit']}: {p.get('why')}")

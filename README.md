@@ -1233,6 +1233,9 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   below it, the lowest-priority, newest gpu job that uses GPU memory is stopped and runs again from the
   start later (not paused: a paused CUDA process keeps its memory). `heavy status` lists the GPU memory of
   every process. Run research and test GPU jobs with `--prio low`, and make them safe to restart.
+  The reserve is measured (#2357): the builds' peak GPU use over `HEAVY_GPU_BUILD_RESERVE_WINDOW_H` (12 h) plus
+  `HEAVY_GPU_BUILD_RESERVE_MARGIN_GIB` (0.5), at least `HEAVY_GPU_BUILD_RESERVE_FLOOR_GIB` (1), at most
+  `HEAVY_GPU_BUILD_RESERVE_GIB`. With a short or gappy history the configured value stays. `heavy status` shows it.
 - **Yield back-off (#1842):** a job that yielded (to a prod job or for production GPU memory) waits before its
   rerun: 60 s after yield 1, doubling per yield, up to 15 min (`HEAVY_YIELD_BACKOFF_S`, `HEAVY_YIELD_BACKOFF_MAX_S`;
   0: off). A run of 30 min or more before a yield starts the count again (`HEAVY_YIELD_RESET_S`). Then a GPU job
@@ -1250,6 +1253,12 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     job; no new GPU job starts while one is paused. A pause ends after `HEAVY_GPU_PAUSE_MAX_S` (900 s) with a requeue.
     Never paused or requeued: prod jobs, `--preempt never`, jobs requeued 2 times. `--pausable` only for jobs without
     live network streams, cross-job locks or docker. The checkpoint copy needs host RAM and room under `--mem`.
+  - Prod preemption (on, #2357): when a prod GPU job has waited `HEAVY_GPU_PROD_PREEMPT_MIN` (10; 0: off) for GPU
+    memory, the monitor stops the lowest-priority `--resumable` job (not prod, not `--preempt never`) that frees
+    enough. Its heavy process puts it back into the queue at once, with no back-off. A job without `--resumable` is
+    never stopped for this. Give `--resumable` only to jobs that skip the work they already did when they run again
+    (for example placeframe signage VLM, which reads its output jsonl). The stop is in `data/heavy/stops.jsonl` and
+    `heavy status`.
   - Holds: `--until` (end; default 12 h when on, `HEAVY_HOLD_DEFAULT_H`) and `--block-classes` (scope). When on,
     `--block-prio` blocks a GPU job only if `--block-classes` names its class; expired holds drop.
   - Health: `heavy-gpu-check.timer` runs `heavy gpu-check` each minute: GPU use and waits over 10 min in

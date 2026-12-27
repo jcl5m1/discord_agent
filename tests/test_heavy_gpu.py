@@ -33,13 +33,14 @@ def setUpModule():
 def C(**kw):
     c = {"low": 1.0, "margin": 1.0, "ramp_s": 120.0, "pause_max_s": 900.0, "head_s": 600.0, "max_jobs": 4,
          "default_gib": 4.5, "requeue_max": 2, "unknown_gib": 2.0, "unknown_s": 600.0, "alarm_s": 600.0,
-         "grow_gib": 0.1, "near_oom_gib": 0.25}
+         "grow_gib": 0.1, "near_oom_gib": 0.25, "prod_preempt_s": 600.0, "preempt_gap_s": 60.0}
     c.update(kw)
     return c
 
 
-def job(unit, since, use, need=4.0, pausable=False, prio="low", preempt="requeue", requeues=0, paused=False):
-    return {"unit": unit, "pid": int(unit.rsplit("-", 1)[-1]), "cls": "gpu", "prio": prio, "since": since,
+def job(unit, since, use, need=4.0, pausable=False, prio="low", preempt="requeue", requeues=0, paused=False,
+        resumable=False):
+    return {"resumable": resumable, "unit": unit, "pid": int(unit.rsplit("-", 1)[-1]), "cls": "gpu", "prio": prio, "since": since,
             "declared": need, "need": need, "use": use, "pausable": pausable, "preempt": preempt,
             "requeues": requeues, "sig": "gpu:x", "name": unit, "paused": paused, "limit": None, "container": False,
             "scope_room": None}
@@ -352,6 +353,153 @@ class DeadlockTests(unittest.TestCase):
         prev = snap(2.0, t=9995, jobs=[dict(g, use=4.0)])
         a = G.low_water(snap(0.5, jobs=[g]), prev, C())
         self.assertEqual([x["action"] for x in a], ["none"])
+
+
+class ProdPreemptTests(unittest.TestCase):
+    """#2357 (scenario 17): 12-27 a prod person-mask job waited 32 min behind a low signage VLM job of 402 min."""
+
+    def incident(self, waited_s=32 * 60, resumable=True, prio="low", preempt="requeue", use=11.5, t=10_000.0):
+        vlm = job("heavy-gpu-1792637", t - 402 * 60, use, need=11.5, prio=prio, preempt=preempt, resumable=resumable)
+        w = dict(waiter(7, 6.0, t - waited_s, reason="gpu-mem", prio="prod"), cls="gpu-short")
+        return snap(3.0, t=t, jobs=[vlm], waiters=[w], kept=4.5)
+
+    def acts(self, s, c=None):
+        c = c or C()
+        return G.prod_preempt(s, G.plan(s, c), c)
+
+    def test_17_resumable_low_job_is_stopped_for_a_waiting_prod_job(self):
+        a = self.acts(self.incident())
+        self.assertEqual([(x["action"], x["unit"], x["scenario"]) for x in a],
+                         [("requeue", "heavy-gpu-1792637", G.PROD_PREEMPT)])
+        self.assertIn("--resumable", a[0]["why"])
+
+    def test_17_job_that_cannot_resume_is_never_stopped(self):
+        a = self.acts(self.incident(resumable=False))
+        self.assertEqual([x["action"] for x in a], ["none"])
+
+    def test_17_not_before_the_wait_limit(self):
+        self.assertEqual(self.acts(self.incident(waited_s=5 * 60)), [])
+        self.assertEqual(self.acts(self.incident(), C(prod_preempt_s=0)), [])  # 0: off
+
+    def test_17_never_prod_or_preempt_never(self):
+        self.assertEqual([x["action"] for x in self.acts(self.incident(prio="prod"))], ["none"])
+        self.assertEqual([x["action"] for x in self.acts(self.incident(preempt="never"))], ["none"])
+
+    def test_17_only_a_job_that_frees_enough(self):
+        self.assertEqual([x["action"] for x in self.acts(self.incident(use=2.0))], ["none"])
+
+    def test_17_lowest_priority_first_then_the_smallest_that_frees_enough(self):
+        s = self.incident()
+        s["jobs"] += [job("heavy-gpu-2", 9000, 10.0, prio="normal", resumable=True),
+                      job("heavy-gpu-3", 9500, 20.0, prio="low", resumable=True)]
+        self.assertEqual(self.acts(s)[0]["unit"], "heavy-gpu-1792637")  # low, 11.5 < 20 frees enough
+
+    def test_17_a_non_prod_waiter_does_not_preempt(self):
+        s = self.incident()
+        s["waiters"][0]["prio"] = "normal"
+        self.assertEqual(self.acts(s), [])
+
+    def test_17_monitor_stops_logs_and_waits_before_the_next(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "on", "HARNESS_NO_DOTENV": "1"}), \
+                mock.patch.object(G, "_scope_room", return_value=None), \
+                mock.patch.object(heavy, "holders", return_value=[{"unit": "heavy-gpu-1792637", "pid": 1792637,
+                                                                    "slot": "gpu.0", "prio": "low",
+                                                                    "name": "signage vlm"}]), \
+                mock.patch.object(G, "requeue") as rq:
+            m = G.Monitor()
+            now = time.time()
+            m.tick(self.incident(t=now))
+            rq.assert_called_once()
+            self.assertEqual(rq.call_args[0][:2], ("heavy-gpu-1792637", 1792637))
+            self.assertEqual(rq.call_args[0][3], G.PROD_PREEMPT)
+            stops = [json.loads(x) for x in (Path(d) / "stops.jsonl").read_text().splitlines()]
+            self.assertEqual((stops[0]["unit"], stops[0]["scenario"]), ("heavy-gpu-1792637", G.PROD_PREEMPT))
+            self.assertEqual(heavy.recent_stops()[0]["unit"], "heavy-gpu-1792637")
+            m.tick(self.incident(t=now + 10))  # the memory frees slowly: no second stop for this waiter in 60 s
+            rq.assert_called_once()
+            with mock.patch.object(heavy, "gpu_build_reserve_gib", return_value=0.0):
+                self.assertTrue(any("preemptions for prod GPU jobs" in x for x in G.status_lines()))
+
+    def test_17_shadow_only_logs(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow", "HARNESS_NO_DOTENV": "1"}), \
+                mock.patch.object(G, "_scope_room", return_value=None), mock.patch.object(G, "requeue") as rq:
+            G.Monitor().tick(self.incident(t=time.time()))
+            rq.assert_not_called()
+            self.assertFalse((Path(d) / "stops.jsonl").exists())
+            evs = G.read_lines("events", 0, time.time() + 10)
+            self.assertEqual([e["event"] for e in evs if e.get("scenario") == G.PROD_PREEMPT], ["would_preempt"])
+
+
+class BuildReserveTests(unittest.TestCase):
+    """#2357: the production build reserve is the measured peak + margin, at least the floor, at most the configured."""
+
+    def setUp(self):
+        self.d = tempfile.TemporaryDirectory()
+        self.addCleanup(self.d.cleanup)
+        for p in (mock.patch.object(heavy, "DIR", Path(self.d.name)),
+                  mock.patch.dict(os.environ, {"HEAVY_GPU_BUILD_RESERVE_GIB": "5"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fill(self, now, gib, hours=13):
+        for h in range(hours, -1, -1):
+            G.record_build_use(gib, now - h * 3600)
+
+    def test_measured_peak_plus_margin(self):
+        now = 1_800_000_000.0
+        self.fill(now, 0.5)
+        gib, why = G.build_reserve(now, use_cache=False)
+        self.assertEqual(gib, 1.0)  # max(floor 1.0, 0.5 + 0.5)
+        G.record_build_use(3.2, now)
+        self.assertAlmostEqual(G.build_reserve(now, use_cache=False)[0], 3.7)
+
+    def test_cap_is_the_configured_reserve(self):
+        now = 1_800_000_000.0
+        self.fill(now, 4.9)
+        self.assertEqual(G.build_reserve(now, use_cache=False)[0], 5.0)
+
+    def test_short_or_gappy_history_keeps_the_configured_reserve(self):
+        now = 1_800_000_000.0
+        self.fill(now, 0.5, hours=3)
+        gib, why = G.build_reserve(now, use_cache=False)
+        self.assertEqual(gib, 5.0)
+        self.assertIn("less than", why)
+        G.record_build_use(0.5, now - 20 * 3600)  # an old start, but hours 4-12 have no record
+        f = G._build_use_file()
+        d = json.loads(f.read_text())
+        d["since"] = now - 20 * 3600
+        f.write_text(json.dumps(d))
+        self.assertIn("gaps", G.build_reserve(now, use_cache=False)[1])
+
+    def test_peaks_older_than_the_window_do_not_count(self):
+        now = 1_800_000_000.0
+        G.record_build_use(4.5, now - 20 * 3600)
+        self.fill(now, 0.5)
+        self.assertEqual(G.build_reserve(now, use_cache=False)[0], 1.0)
+
+    def test_kept_uses_the_measured_reserve(self):
+        now = time.time()
+        self.fill(now, 0.5)
+        G._reserve_cache = (0.0, (0.0, ""))
+        procs = [{"pid": 1, "gib": 0.5, "container": "rec", "unit": None}]
+        with mock.patch.dict(os.environ, {"HEAVY_GPU_PROD_CONTAINERS": "rec"}), \
+                mock.patch.object(heavy, "holders", return_value=[]), mock.patch.object(heavy, "waiting", return_value=[]):
+            kept, why = heavy.build_gpu_kept(procs, [])
+        G._reserve_cache = (0.0, (0.0, ""))
+        self.assertAlmostEqual(kept, 0.5)  # 12-27: 4.5 GiB kept for builds that used 0.5; now 1.0 - 0.5
+        self.assertIn("builds' peak", why)
+
+    def test_holds_still_declare_more(self):
+        now = time.time()
+        self.fill(now, 0.5)
+        G._reserve_cache = (0.0, (0.0, ""))
+        hold = {"name": "hold: build", "slot": "gpu.0", "pid": 5, "gpu_gib": 4.5}
+        with mock.patch.object(heavy, "waiting", return_value=[]):
+            kept, _ = heavy.build_gpu_kept([], [hold])
+        G._reserve_cache = (0.0, (0.0, ""))
+        self.assertEqual(kept, 4.5)
 
 
 class ShadowTests(unittest.TestCase):

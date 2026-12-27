@@ -113,6 +113,10 @@ Every agent on the machine shares it, so jobs stop colliding:
   the start when there is room (as a yield for a slot; the log line has "yielded"). Not paused: a paused (SIGSTOP)
   CUDA process keeps its GPU memory. So a low job must be safe to run again from the start (research and test jobs).
   heavy status lists the GPU memory of every process (heavy jobs, containers, others).
+  #2357: the reserve is measured: min(HEAVY_GPU_BUILD_RESERVE_GIB, max(HEAVY_GPU_BUILD_RESERVE_FLOOR_GIB (1),
+  the builds' peak GPU use over HEAVY_GPU_BUILD_RESERVE_WINDOW_H (12 h) + HEAVY_GPU_BUILD_RESERVE_MARGIN_GIB (0.5))).
+  heavy-gpu-check.timer and the GPU monitor record the builds' use per hour (data/heavy/gpu/build_use.json). With a
+  history shorter than the window or with gaps, the configured value stays (12-27: 4.5 GiB kept for builds at 0.5).
 - Placeframe #1181 (on from the Unix time HEAVY_ADMISSION_1181_FROM, a number or "<toml>:<key>": central config
   home.heavy_admission_1181_from; unset: off). On 12-08 gpu jobs waited 23,824 s with the GPU idle.
   * Holds of one container count once: two build holds with the same "cgroup" (one reconstructor container builds one
@@ -137,7 +141,12 @@ Every agent on the machine shares it, so jobs stop colliding:
   A 1 Hz monitor (in a heavy process) pauses a --pausable grower (cuda-checkpoint + SIGSTOP) or requeues the youngest
   job (stop, rerun later) below HEAVY_GPU_LOW_WATER_GIB; heavy-gpu-check.timer (`heavy gpu-check`) writes the health
   state each minute. Holds: --until (end), --block-classes (scope). shadow: logs what it would do, no change.
-  `heavy gpu-report [hours]`: the numbers of a period. Flags: --pausable, --preempt requeue|never.
+  `heavy gpu-report [hours]`: the numbers of a period. Flags: --pausable, --preempt requeue|never, --resumable.
+- Prod preemption (#2357, scenario 17; HEAVY_GPU_SCHED=on): when a prod GPU job has waited HEAVY_GPU_PROD_PREEMPT_MIN
+  (10; 0: off) for GPU memory, the monitor stops the lowest-priority running --resumable job (not prod, not --preempt
+  never) whose GPU use frees enough (of those, the smallest). Its heavy process puts it back into the queue at once
+  (no back-off; "preempts" in the job log). A job without --resumable is never stopped for this. Each preemption goes
+  to data/heavy/stops.jsonl and heavy status. 12-27: a prod person-mask job waited 32 min behind a low signage VLM job.
 - Measured RAM admission (#2102, user 12-24; HEAVY_RAM_ADMIT = off | shadow (default: log only) | on, read at each
   check from data/heavy/overrides.json, the environment, then harness/config.py). on: a big job starts when its expected
   peak (learned RAM peak x HEAVY_RAM_PEAK_FACTOR 1.2, at most --mem; no history: --mem, capped by
@@ -1270,23 +1279,35 @@ def gpu_holds(held: list[dict] | None = None) -> list[dict]:
     return list(out.values())
 
 
+def build_gpu_used(procs: list[dict] | None, held: list[dict] | None = None) -> float:
+    """GiB of GPU memory that the production builds use now: the processes of HEAVY_GPU_PROD_CONTAINERS and of the
+    "cgroup" of the holds in a GPU stage."""
+    ctrs = set(prod_containers())
+    cgs = [str(h["cgroup"]).rstrip("/") for h in gpu_holds(held) if h.get("cgroup")]
+    return sum(p["gib"] for p in procs or []
+               if p.get("container") in ctrs or any(p.get("cgroup", "").startswith(c) for c in cgs))
+
+
 def build_gpu_kept(procs: list[dict] | None = None, held: list[dict] | None = None) -> tuple[float, str]:
-    """(GiB of GPU memory kept free for production builds now, why). need = max(the reserve, "gpu_gib" of the holds
-    in a GPU stage); kept = max(0, need - what the builds' processes use now)."""
-    reserve = gpu_build_reserve_gib()
+    """(GiB of GPU memory kept free for production builds now, why). need = max(the measured reserve, "gpu_gib" of
+    the holds in a GPU stage); kept = max(0, need - what the builds' processes use now). #2357: the reserve is the
+    builds' measured peak + margin, at least the floor, at most HEAVY_GPU_BUILD_RESERVE_GIB (heavy_gpu.build_reserve)."""
+    if gpu_build_reserve_gib() <= 0:
+        reserve, rwhy = 0.0, ""
+    else:
+        from . import heavy_gpu
+        reserve, rwhy = heavy_gpu.build_reserve()
     hs = gpu_holds(held)
     declared = [float(h["gpu_gib"]) for h in hs if isinstance(h.get("gpu_gib"), (int, float))]
     need = max([reserve, *declared])
     if need <= 0:
         return 0.0, ""
     procs = gpu_procs() if procs is None else procs
-    ctrs = set(prod_containers())
-    cgs = [str(h["cgroup"]).rstrip("/") for h in hs if h.get("cgroup")]
-    used = sum(p["gib"] for p in procs or []
-               if p.get("container") in ctrs or any(p.get("cgroup", "").startswith(c) for c in cgs))
+    used = build_gpu_used(procs, held)
     kept = max(0.0, need - used)
-    why = (f"need {need:.1f} GiB" + (f" (reserve {reserve:g}" + (f", holds {max(declared):.1f}" if declared else "")
-                                     + ")") + f", the builds use {used:.1f} GiB now")
+    why = (f"need {need:.1f} GiB" + (f" (reserve {reserve:.1f}: {rwhy}" + (f"; holds {max(declared):.1f}" if declared
+                                                                         else "") + ")")
+           + f", the builds use {used:.1f} GiB now")
     return kept, why
 
 
@@ -1958,10 +1979,11 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         force: bool, name: str = "", given_inputs: list[str] | None = None, prio: str | None = None,
         gpu_mem: float | None = None, kind: str | None = None, pass_kinds: str = "", pass_prio: str = "",
         block_prio: str = "", pausable: bool = False, preempt: str | None = None, until: float | None = None,
-        block_classes: str = "") -> int:
+        block_classes: str = "", resumable: bool = False) -> int:
     cls = _cls(cls)
     from . import heavy_gpu
     pausable = pausable or os.environ.get("HEAVY_PAUSABLE", "") == "1"
+    resumable = resumable or os.environ.get("HEAVY_RESUMABLE", "") == "1"
     kind = kind or os.environ.get("HEAVY_KIND") or None
     lists = {k: [x.strip() for x in v.split(",") if x.strip()]
              for k, v in (("pass_kinds", pass_kinds), ("pass_prio", pass_prio), ("block_prio", block_prio),
@@ -1973,6 +1995,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
              + (["--cpus", f"{cpus:g}"] if cpus else []) + (["--name", name] if name else [])
              + (["--prio", prio] if prio != "normal" else []) + (["--gpu-mem", f"{gpu_mem:g}"] if gpu_mem is not None else [])
              + (["--kind", kind] if kind else []) + (["--pausable"] if pausable else [])
+             + (["--resumable"] if resumable else [])
              + (["--preempt", preempt] if preempt else [])
              + [x for k, v in lists.items() if v for x in (f"--{k.replace('_', '-')}", ",".join(v))]
              + ["--", *cmd])
@@ -1982,7 +2005,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             **{k: v for k, v in lists.items() if v},
             # #1906: the job's signature (learned peaks), pause and requeue flags, the hold's end
             "sig": heavy_gpu.signature(cls, name, " ".join(cmd)), **({"pausable": True} if pausable else {}),
-            **({"preempt": preempt} if preempt else {}), **({"until": until} if until is not None else {})}
+            **({"preempt": preempt} if preempt else {}), **({"until": until} if until is not None else {}),
+            **({"resumable": True} if resumable else {})}  # #2357: a prod GPU job that waits may stop it
     if name.startswith("hold:") and until is None and _gpu_mode() == "on":
         info["until"] = info["since"] + heavy_gpu.hold_default_s()
         print(f"heavy: a hold needs an end (--until); this one ends in {heavy_gpu.hold_default_s() / 3600:g} h "
@@ -2072,10 +2096,17 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             for sig, h in old_handlers.items():  # a signal while it waits again stops heavy, as before the run
                 signal.signal(sig, h)
         mark = heavy_gpu.take_requeue_mark(info["pid"]) if cls in GPU_CLASSES else None
+        preempted = False
         if mark and not yielded and rc not in (0, None) and not _stop_mark(info["pid"]).exists():  # #1906: the GPU scheduler requeued it
             yielded = f"requeued by the GPU scheduler (scenario {mark.get('scenario')}): {mark.get('why')}"
-            print(f"heavy: {yielded}; this job runs again later", file=sys.stderr, flush=True)
-            info["requeues"] = int(info.get("requeues") or 0) + 1
+            preempted = mark.get("scenario") == heavy_gpu.PROD_PREEMPT
+            if preempted:  # #2357: a resumable job stopped for a prod GPU job goes back into the queue at once
+                info["preempts"] = int(info.get("preempts") or 0) + 1
+                print(f"heavy: {yielded}; this job resumes when there is room (no back-off)", file=sys.stderr,
+                      flush=True)
+            else:
+                print(f"heavy: {yielded}; this job runs again later", file=sys.stderr, flush=True)
+                info["requeues"] = int(info.get("requeues") or 0) + 1
         if stuck and (yielded or rc is None):  # #1889: no rerun while the old run still lives
             _err(f"{unit}.scope did not stop (systemctl stop timed out or failed, then SIGKILL); "
                  + ("the job does not run again; " if yielded else "")
@@ -2086,7 +2117,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         if not yielded:
             break
         yields += 1
-        level = 1 if time.time() - t_run >= yield_reset_s() else level + 1
+        level = 0 if preempted else 1 if time.time() - t_run >= yield_reset_s() else level + 1
     gpu_peak = heavy_gpu.live_peak(unit) if cls in GPU_CLASSES else 0.0
     # #2102: ram_all is the anon peak of the scope plus that of its labelled containers (they run outside the scope)
     ram_all = use.get("anon", 0) + sum(c.get("anon", 0) for c in ctrs.values())
@@ -2116,6 +2147,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
           "written_mib": use.get("written", 0) // 1048576, "inputs": ins,
           **({"yielded": yields} if yields else {}), **({"gpu_peak_gib": gpu_peak} if gpu_peak else {}),
           **({"requeues": info["requeues"]} if info.get("requeues") else {}),
+          **({"preempts": info["preempts"]} if info.get("preempts") else {}),
           **{k: {r: round(v) for r, v in d.items() if round(v)} for k, d in waits.items() if any(round(v) for v in d.values())},
           **({"ctr_cpu_s": round(sum(c.get("cpu_s", 0) for c in ctrs.values()), 1),
               "ctr_peak_mib": max(c.get("peak", 0) for c in ctrs.values()) // 1048576,
@@ -2473,6 +2505,9 @@ def main(argv: list[str] | None = None) -> int:
                     "(with HEAVY_GPU_SCHED=on a GPU job waits for --block-prio only if its class is named here)")
     ap.add_argument("--until", default="", help="hold only (#1906): the hold's end, a Unix time or a duration "
                     "(90m, 6h, 2d); default HEAVY_HOLD_DEFAULT_H (12 h) when HEAVY_GPU_SCHED=on")
+    ap.add_argument("--resumable", action="store_true", help="GPU job (#2357): the job resumes its work when it runs "
+                    "again (e.g. it skips the outputs it has): a prod GPU job that waited HEAVY_GPU_PROD_PREEMPT_MIN for "
+                    "GPU memory may stop it, and it goes back into the queue at once (default: $HEAVY_RESUMABLE=1)")
     ap.add_argument("--pausable", action="store_true", help="GPU job (#1906): the job tolerates a pause (CUDA "
                     "checkpoint + SIGSTOP) when the GPU memory runs low: no live network streams, no cross-job "
                     "locks, no docker (default: $HEAVY_PAUSABLE=1)")
@@ -2504,7 +2539,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input, a.prio,
                a.gpu_mem, a.kind, a.pass_kinds, a.pass_prio, a.block_prio, a.pausable, a.preempt, until,
-               a.block_classes)
+               a.block_classes, a.resumable)
 
 
 if __name__ == "__main__":

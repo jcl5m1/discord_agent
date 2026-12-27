@@ -1265,6 +1265,43 @@ class GpuBuildReserveTests(unittest.TestCase):
         self.assertEqual((rec["yielded"], rec["gpu_mem"]), (1, 6.0))
         self.assertIn("yielding GPU memory", "".join(c.args[0] for c in err.write.call_args_list))
 
+    def test_preempted_resumable_job_goes_back_into_the_queue_at_once(self):
+        """#2357: the GPU scheduler stopped this --resumable job for a prod job (scenario 17): no back-off, the
+        preemption counts in "preempts" (not "requeues": no head-of-queue reservation for it)."""
+        started, marks = [], iter([{"scenario": 17, "why": "prod job waited"}])
+
+        class Proc:
+            pid = 1
+
+            def __init__(self):
+                self.rc = -15 if not started else 0
+
+            def wait(self, timeout=None):
+                return self.rc
+
+            def poll(self):
+                return self.rc
+
+        def popen(args, **kw):
+            p = Proc()
+            started.append(args)
+            return p
+
+        with mock.patch.object(heavy.subprocess, "Popen", popen), mock.patch.object(heavy, "_stop_unit",
+                                                                                    return_value=True), \
+                mock.patch("harness.heavy_gpu.take_requeue_mark", side_effect=lambda pid: next(marks, None)), \
+                mock.patch.object(heavy, "_backoff_wait") as backoff, \
+                mock.patch.object(heavy, "gpu_room", return_value=None), mock.patch.object(heavy, "_unit_gone"), \
+                mock.patch.object(heavy, "_usage", return_value={}), mock.patch.object(heavy, "_ctr_usage"), \
+                mock.patch("sys.stderr") as err:
+            rc = heavy.run("gpu", ["true"], "1G", "0", None, max_wait=30, force=False, prio="low", gpu_mem=6.0,
+                           resumable=True)
+        self.assertEqual((rc, len(started)), (0, 2))
+        backoff.assert_not_called()
+        rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((rec.get("preempts"), rec.get("requeues")), (1, None))
+        self.assertIn("no back-off", "".join(c.args[0] for c in err.write.call_args_list))
+
     def test_status_lists_gpu_memory_by_owner(self):
         self.running(11, "low", 100, "heavy-gpu-11")
         procs = [self.proc(10.5, unit="heavy-gpu-11"), self.proc(3.7, container="placeframe-localizer-cuda-1"),
