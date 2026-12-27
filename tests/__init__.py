@@ -6,6 +6,7 @@ import atexit
 import os
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 
@@ -45,6 +46,19 @@ def _isolate_from_dotenv() -> None:
 _KEEP = {"PATH", "HOME", "USER", "XDG_CONFIG_HOME", "INVOCATION_ID", "HARNESS_NO_DOTENV"}
 
 _isolate_from_dotenv()
+
+
+def _drop_early_harness_imports() -> None:
+    """Import the harness again after the isolation (#2362).
+
+    A bare `python -m unittest` discovers from the repo root: it imports harness.providers (a package)
+    before this package, so harness.config already read the shell's settings. No test holds those
+    modules yet, so they are removed and the next import reads the isolated environment."""
+    for name in [n for n in sys.modules if n == "harness" or n.startswith("harness.")]:
+        del sys.modules[name]
+
+
+_drop_early_harness_imports()
 
 from harness import logfile, update_queue  # noqa: E402
 
