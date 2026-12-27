@@ -251,6 +251,56 @@ class TargetTests(unittest.TestCase):
         self.assertEqual([kw["action"] for _, kw in events], ["stop", "kill"])
 
 
+def _status(nspid: str, sigcgt: str = "0000000000000000") -> str:
+    return f"Name:\tosmium\nNSpid:\t{nspid}\nSigCgt:\t{sigcgt}\n"
+
+
+class NamespaceInitTests(unittest.TestCase):
+    """12-27: SIGTERM did not stop `osmium extract`, PID 1 in its container (#2322)."""
+
+    def check(self, status: str | None, pid: int = 1803686) -> bool:
+        def read_text(path):
+            if status is None:
+                raise FileNotFoundError(path)
+            return status
+        with mock.patch.object(health.Path, "read_text", lambda self: read_text(str(self))):
+            return health.ns_init_without_term(pid)
+
+    def test_detects_namespace_init_without_handler(self):
+        self.assertTrue(self.check(_status("1803686 1")))
+        self.assertTrue(self.check(_status("1803686 40 1")))  # nested namespaces
+        self.assertFalse(self.check(_status("1803686")))  # a host process
+        self.assertFalse(self.check(_status("1803686 7")))  # not PID 1 in the container
+        self.assertFalse(self.check(_status("1803686 1", "0000000000004000")))  # it handles SIGTERM (e.g. tini)
+        self.assertFalse(self.check(_status("1"), pid=1))  # the host init
+        self.assertFalse(self.check(None))  # gone
+
+    def act(self, ns_init: bool):
+        events = []
+        actor = health.Actor(lambda ev, **kw: events.append((ev, kw)), alert=mock.Mock())
+        top = [{"pid": 1803686, "rss_mib": 9000, "swap_mib": 0, "cmd": "osmium extract", "owner": "agent a"}]
+        with mock.patch.object(health, "protected", return_value=False), \
+                mock.patch.object(health, "_uid", return_value=os.getuid()), \
+                mock.patch.object(health, "ns_init_without_term", return_value=ns_init), \
+                mock.patch.object(health.os, "kill") as kill:
+            line = actor.act(top)
+        return actor, line, kill, events
+
+    def test_namespace_init_gets_sigkill_at_once(self):
+        actor, line, kill, events = self.act(True)
+        kill.assert_called_once_with(1803686, health.signal.SIGKILL)
+        self.assertIn("stop pid 1803686", line)
+        self.assertIn("SIGKILL at once", line)
+        self.assertEqual(actor.pending, {})  # no SIGTERM follow-up is waiting
+        self.assertEqual(events[0][1]["action"], "stop")
+
+    def test_normal_process_still_gets_sigterm_first(self):
+        actor, line, kill, _ = self.act(False)
+        kill.assert_called_once_with(1803686, health.signal.SIGTERM)
+        self.assertIn(1803686, actor.pending)
+        self.assertNotIn("SIGKILL", line)
+
+
 CID = "c" * 64
 CAPPED_FLAT = {"current": 10200, "max": 10240, "max_events": 900, "oom": 0, "psi_full": 35.0}
 

@@ -77,7 +77,8 @@ log = logging.getLogger("health")
 STATE_PATH: Path = config.DATA_DIR / "health.json"
 LEVELS = ("ok", "warn", "critical")
 MIN_TARGET_MIB = 1024  # never act on a process smaller than this
-KILL_AFTER = 15.0  # seconds after SIGTERM before SIGKILL, if memory is still critical
+KILL_AFTER = 15.0  # seconds after SIGTERM before SIGKILL, if memory is still critical (a namespace PID 1
+# without a SIGTERM handler gets SIGKILL at once: see ns_init_without_term)
 # Never stopped by the harness: the agents, the desktop, remote access, databases, container daemons.
 PROTECTED_NAMES = {
     "claude", "kimi", "muse", "node", "systemd", "sshd", "sshd-session", "dbus-daemon", "dbus-broker",
@@ -337,6 +338,25 @@ def container_of(pid: int) -> str | None:
     except OSError:
         return None
     return m.group(1) if m else None
+
+
+def ns_init_without_term(pid: int) -> bool:
+    """True if pid is PID 1 in its own PID namespace (e.g. a container's main process) and has no SIGTERM handler.
+
+    The kernel drops SIGTERM to such a process (12-27: `osmium extract` as a container's PID 1 stayed up);
+    only SIGKILL stops it. The host init (pid 1) is never this case."""
+    if pid == 1:
+        return False
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return False
+    m = re.search(r"^NSpid:\s*(.+)$", status, re.M)
+    ids = m.group(1).split() if m else []
+    if len(ids) < 2 or ids[-1] != "1":
+        return False
+    caught = re.search(r"^SigCgt:\s*([0-9a-fA-F]+)$", status, re.M)
+    return not (caught and int(caught.group(1), 16) & (1 << (signal.SIGTERM - 1)))
 
 
 def protected(pid: int, cmd: str, extra: set[int] = frozenset()) -> bool:
@@ -683,6 +703,10 @@ class Actor:
         self.last_action = now
         pid, cmd, size = target["pid"], target.get("cmd", ""), target["size_mib"]
         if _uid(pid) == os.getuid():
+            if ns_init_without_term(pid):  # SIGTERM does nothing to it: SIGKILL at once, no follow-up needed
+                result = (self._signal(pid, signal.SIGKILL) + " (SIGKILL at once: it is PID 1 in its PID namespace "
+                          "and has no SIGTERM handler, so it ignores SIGTERM)")
+                return self._record("stop", pid, cmd, size, result, why=why)
             result = self._signal(pid, signal.SIGTERM)
             if result == "ok":
                 self.pending[pid] = now
