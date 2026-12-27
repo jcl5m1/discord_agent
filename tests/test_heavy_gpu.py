@@ -502,6 +502,34 @@ class BuildReserveTests(unittest.TestCase):
         self.assertEqual(kept, 4.5)
 
 
+class MonitorHandoffTests(unittest.TestCase):
+    """#2366: a monitor whose heavy code is older than the checkout gives up its role; its job runs on."""
+
+    def test_old_code_never_takes_the_lock(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.object(G, "code_changed", return_value=True), mock.patch.object(G, "Monitor") as mon:
+            G._monitor_loop()
+            mon.assert_not_called()
+            self.assertFalse(G.monitor_alive())
+
+    def test_code_change_hands_the_lock_over(self):
+        changed = iter([False, False, True])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.object(G, "code_changed", side_effect=lambda: next(changed, True)), \
+                mock.patch.object(G, "CODE_CHECK_S", 0.0), mock.patch.object(G, "mode_live", return_value="on"), \
+                mock.patch.object(G, "mode", return_value="on"), mock.patch.object(G, "snapshot", return_value=None), \
+                mock.patch.object(G.time, "sleep"):
+            G._monitor_loop()
+            self.assertFalse(G.monitor_alive())  # the lock is free for a process with the new code
+            evs = G.read_lines("events", 0, time.time() + 10)
+            self.assertEqual([e["event"] for e in evs], ["monitor_handoff"])
+
+    def test_code_stamp_sees_a_change(self):
+        self.assertFalse(G.code_changed())
+        with mock.patch.object(G, "_CODE", ()):
+            self.assertTrue(G.code_changed())
+
+
 class ShadowTests(unittest.TestCase):
     def test_12_timer_starts_a_monitor_when_none_runs(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \

@@ -1265,6 +1265,13 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     `data/heavy/gpu/health.json`; placeframe `ops/watchdog.py` files a dashboard incident for each rule that fires.
     `heavy gpu-report [hours]` gives the numbers of a period. In shadow mode all of this runs and only logs.
   - The deadlock table and the rule for each row: `heavy_gpu.DEADLOCKS`.
+  - Code updates (#2366): the monitor runs in a long-lived process. When `heavy.py` or `heavy_gpu.py` changes on
+    disk, a monitor with older code gives up the role within 30 s (event `monitor_handoff`). Its job runs on. A
+    process with the new code takes the role: a new GPU job, or the monitor unit that `heavy-gpu-check.timer` starts.
+- **In-process slots (#2359):** `heavy.Lease(cls, name, prio=, max_wait_s=, kind=)` takes one slot of a class inside
+  a Python process and gives it back (`with heavy.Lease(...) as lease: if lease.got: ...`). It follows the same rules
+  as a bin/heavy job: jobs of a higher priority that wait go first, and its wait file makes jobs of a lower priority
+  wait. After `max_wait_s` it gives up (`got` stays False). Placeframe `ops/hdd_pace.HddSlot` uses it.
 - **Stops with its caller:** stopping heavy stops the scope and the Docker
   containers labelled `heavy.unit=$HEAVY_UNIT`; the uptime monitor sweeps up what a
   hard-killed heavy left.

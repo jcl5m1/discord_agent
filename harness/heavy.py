@@ -270,6 +270,86 @@ def take_slot(cls: str, info: dict) -> Slot | None:
     return None
 
 
+class Lease:
+    """Public in-process slot API (#2359): take one slot of a class in this process, with a priority and a wait limit,
+    and give it back. For work that runs inside a Python process, not as a bin/heavy job:
+
+        with heavy.Lease("hdd-io", "copy x", prio="prod", max_wait_s=600) as lease:
+            if lease.got: ...           # held; lease.release() gives it back early
+
+    Rules (as a bin/heavy job): it does not take the slot while a job of a higher priority waits for the class
+    (ahead()); while it waits, its wait file says so, so jobs of a lower priority wait behind it (prio prod first).
+    No running job is stopped for it. After max_wait_s it gives up: got stays False (0: one try). The slot file holds
+    the info (heavy status lists it) with unit "" (heavy stop and the GPU monitor act only on heavy-* scopes).
+    Attributes after take(): got, waited (s), why (the last wait reason), said (it waited and called on_wait);
+    held_s after release(). on_wait(why) is called once, at the first wait. One wait file per process: one Lease
+    waits at a time in a process. The wait file is removed when take() returns or raises."""
+
+    def __init__(self, cls: str, name: str, prio: str = "normal", max_wait_s: float = 0.0, kind: str | None = None,
+                 blocked: str = "slot", poll_s: float = 5.0, on_wait=None, clock=time.monotonic, sleep=time.sleep):
+        if prio not in PRIOS:
+            raise ValueError(f"prio {prio!r}: one of {', '.join(PRIOS)}")
+        self.cls, self.name, self.prio, self.max_wait_s = _cls(cls), name, prio, float(max_wait_s)
+        self.kind, self.blocked, self.poll_s, self.on_wait = kind, blocked, float(poll_s), on_wait
+        self.clock, self.sleep = clock, sleep
+        self.slot: Slot | None = None
+        self.got, self.said, self.waited, self.held_s, self.why = False, False, 0.0, 0.0, ""
+        self._t_got = 0.0
+
+    def __enter__(self) -> "Lease":
+        self.take()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+    def info(self) -> dict:
+        return {"pid": os.getpid(), "unit": "", "who": os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?"),
+                "name": self.name, "cmd": " ".join(sys.argv)[:300], "prio": self.prio,
+                **({"kind": self.kind} if self.kind else {}), "since": time.time()}
+
+    def take(self) -> bool:
+        """Wait for the slot (at most max_wait_s); True when held. A second take() while held returns True."""
+        if self.slot is not None:
+            return True
+        info = self.info()
+        t0 = self.clock()
+        try:
+            while True:
+                why = ahead(self.cls, self.prio, info["pid"])
+                if why is None:
+                    slot = take_slot(self.cls, {**info, "run_since": time.time()})
+                    if slot is not None:
+                        self.slot, self.got, self._t_got = slot, True, self.clock()
+                        self.waited = self._t_got - t0
+                        return True
+                    busy = ", ".join(str(x.get("name") or x.get("cmd", ""))[:60] for x in holders(self.cls)) or "?"
+                    why = f"the {self.cls} slot is in use: {busy}"
+                self.why = why
+                waited = self.clock() - t0
+                if waited >= self.max_wait_s:
+                    self.waited = waited
+                    return False
+                if not self.said:
+                    self.said = True
+                    if self.on_wait:
+                        self.on_wait(why)
+                _say_wait({**info, "blocked": self.blocked, "reason": "slot"}, self.cls, why)
+                self.sleep(max(0.0, min(self.poll_s, self.max_wait_s - waited)))
+        finally:
+            if self.said:
+                _say_wait(info, self.cls, None)
+
+    def release(self) -> None:
+        """Give the slot back (no-op when not held)."""
+        if self.slot is not None:
+            try:
+                self.slot.release()
+            finally:
+                self.slot = None
+                self.held_s += self.clock() - self._t_got
+
+
 # ------------------------------------------------------------- the gate
 def gate() -> str | None:
     """Why a job must wait now (None: it may start)."""

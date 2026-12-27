@@ -970,7 +970,33 @@ def start_monitor() -> None:
     threading.Thread(target=_monitor_loop, name="heavy-gpu-monitor", daemon=True).start()
 
 
+def _code_stamp() -> tuple:
+    """(path, mtime_ns, size) of heavy.py and heavy_gpu.py on disk (#2366)."""
+    out = []
+    for f in (Path(H.__file__), Path(__file__)):
+        try:
+            st = f.stat()
+            out.append((str(f), st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append((str(f), None, None))
+    return tuple(out)
+
+
+_CODE = _code_stamp()  # the code this process runs (read at import)
+CODE_CHECK_S = 30.0
+
+
+def code_changed() -> bool:
+    """#2366: heavy.py or heavy_gpu.py changed on disk since this process imported them (a harness update)."""
+    return _code_stamp() != _CODE
+
+
 def _monitor_loop(idle_exit_s: float | None = None) -> None:
+    """#2366: a process whose heavy code is older than the checkout gives up the monitor role (it never takes the
+    lock, or it frees it within CODE_CHECK_S). Its job runs on. A process with the new code (a new heavy GPU job, or
+    the heavy-gpu-monitor unit that heavy-gpu-check.timer starts) takes the lock."""
+    if code_changed():
+        return
     try:
         gdir().mkdir(parents=True, exist_ok=True)
         fd = os.open(gdir() / "monitor.lock", os.O_RDWR | os.O_CREAT, 0o644)
@@ -982,16 +1008,31 @@ def _monitor_loop(idle_exit_s: float | None = None) -> None:
             break
         except OSError:
             time.sleep(5.0)
+            if code_changed():
+                os.close(fd)
+                return
+    if code_changed():  # the code changed while it waited
+        os.close(fd)
+        return
     os.ftruncate(fd, 0)
     os.write(fd, str(os.getpid()).encode())
     mon = Monitor()
     _prune()
-    last_sweep = last_busy = time.time()
+    last_sweep = last_busy = last_code = time.time()
     while True:
         t0 = time.time()
         if idle_exit_s is not None and t0 - last_busy > idle_exit_s:
             os.close(fd)
             return
+        if t0 - last_code >= CODE_CHECK_S:
+            last_code = t0
+            if code_changed():
+                try:
+                    event({"event": "monitor_handoff", "pid": os.getpid(),
+                           "why": "heavy code changed on disk: a process with the new code takes the monitor (#2366)"})
+                finally:
+                    os.close(fd)
+                return
         try:
             if mode_live() == "off":
                 time.sleep(5.0)

@@ -2108,5 +2108,79 @@ class UserBusEnvTests(unittest.TestCase):
         self.assertIn(f"/run/user/{uid} unix:path=/run/user/{uid}/bus", out.stdout, out.stderr)
 
 
+class LeaseTests(unittest.TestCase):
+    """#2359: the public in-process slot API heavy.Lease."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for p in (mock.patch.object(heavy, "DIR", Path(self.tmp.name)),
+                  mock.patch.object(heavy, "slots", lambda: {"default": 3, "hdd-io": 1})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.t = 0.0
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+    def lease(self, **kw):
+        return heavy.Lease("hdd-io", "copy x", clock=self.clock, sleep=self.sleep, **kw)
+
+    def test_take_and_give_back(self):
+        with self.lease(prio="prod", kind="reredact") as a:
+            self.assertTrue(a.got)
+            (h,) = heavy.holders("hdd-io")
+            self.assertEqual((h["prio"], h["kind"], h["unit"], h["name"]), ("prod", "reredact", "", "copy x"))
+            a.release()
+            a.release()  # idempotent
+            self.assertEqual(heavy.holders("hdd-io"), [])
+        self.assertEqual(heavy.holders("hdd-io"), [])
+
+    def test_busy_slot_waits_until_the_limit_then_gives_up(self):
+        seen = []
+        with self.lease() as a:
+            b = self.lease(max_wait_s=12, poll_s=5, on_wait=seen.append)
+            self.assertFalse(b.take())
+            self.assertEqual((b.got, b.waited, b.said), (False, 12.0, True))
+            self.assertIn("the hdd-io slot is in use: copy x", b.why)
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(heavy.waiting(), [])  # the wait file is gone after take()
+            self.assertTrue(a.got)
+
+    def test_zero_wait_is_one_try_without_a_wait_file(self):
+        with self.lease():
+            b = self.lease(max_wait_s=0, on_wait=mock.Mock())
+            self.assertFalse(b.take())
+            b.on_wait.assert_not_called()
+
+    def test_a_higher_priority_waiter_goes_first(self):
+        heavy._say_wait({"pid": os.getppid(), "prio": "prod", "name": "redo", "who": "x"}, "hdd-io", "waits")
+        self.addCleanup(heavy._say_wait, {"pid": os.getppid()}, "hdd-io", None)
+        b = self.lease(prio="normal", max_wait_s=0)
+        self.assertFalse(b.take())
+        self.assertIn("a prod job waits for the hdd-io class first", b.why)
+        self.assertTrue(self.lease(prio="prod").take())
+
+    def test_the_wait_file_tells_lower_jobs_to_wait(self):
+        files = []
+
+        def sleep(s):
+            files.extend(heavy.waiting())
+            self.t += s
+
+        with self.lease():
+            b = heavy.Lease("hdd-io", "redo", prio="prod", max_wait_s=5, poll_s=5, blocked="hdd-slot",
+                            clock=self.clock, sleep=sleep)
+            b.take()
+        self.assertEqual((files[0]["prio"], files[0]["blocked"], files[0]["class"]), ("prod", "hdd-slot", "hdd-io"))
+
+    def test_unknown_prio_is_refused(self):
+        with self.assertRaises(ValueError):
+            heavy.Lease("hdd-io", "x", prio="urgent")
+
+
 if __name__ == "__main__":
     unittest.main()
