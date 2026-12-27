@@ -2031,5 +2031,45 @@ class BuildCpuTests(unittest.TestCase):
         self.assertIn("Unit not loaded", err.getvalue())
 
 
+class UserBusEnvTests(unittest.TestCase):
+    """#2341: cron callers have no user bus env; heavy sets defaults and keeps values that are set."""
+
+    def test_defaults_when_unset(self):
+        env = heavy.user_bus_env({"HOME": "/h"})
+        self.assertEqual(env["XDG_RUNTIME_DIR"], f"/run/user/{os.getuid()}")
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], f"unix:path=/run/user/{os.getuid()}/bus")
+
+    def test_empty_counts_as_unset(self):
+        env = heavy.user_bus_env({"XDG_RUNTIME_DIR": "", "DBUS_SESSION_BUS_ADDRESS": ""})
+        self.assertEqual(env["XDG_RUNTIME_DIR"], f"/run/user/{os.getuid()}")
+
+    def test_set_values_stay(self):
+        env = heavy.user_bus_env({"XDG_RUNTIME_DIR": "/x", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/y"})
+        self.assertEqual(env, {"XDG_RUNTIME_DIR": "/x", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/y"})
+
+    def test_bus_follows_set_runtime_dir(self):
+        env = heavy.user_bus_env({"XDG_RUNTIME_DIR": "/x"})
+        self.assertEqual(env["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/x/bus")
+
+    def test_main_sets_os_environ(self):
+        with mock.patch.dict(os.environ, clear=False):
+            os.environ.pop("XDG_RUNTIME_DIR", None)
+            os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            with mock.patch.object(heavy, "status", return_value="ok"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(heavy.main(["status"]), 0)
+            self.assertEqual(os.environ["XDG_RUNTIME_DIR"], f"/run/user/{os.getuid()}")
+            self.assertIn("DBUS_SESSION_BUS_ADDRESS", os.environ)
+
+    def test_cron_like_subprocess(self):
+        """A real `env -i` child: heavy's main gives the env to its children (systemd-run is mocked out)."""
+        code = ("import os, sys; sys.path.insert(0, sys.argv[1]); from harness import heavy; "
+                "heavy.status = lambda: 'ok'; heavy.main(['status']); "
+                "print(os.environ['XDG_RUNTIME_DIR'], os.environ['DBUS_SESSION_BUS_ADDRESS'])")
+        out = subprocess.run(["env", "-i", "PATH=/usr/bin:/bin", sys.executable, "-c", code, str(ROOT)],
+                             capture_output=True, text=True, timeout=60)
+        uid = os.getuid()
+        self.assertIn(f"/run/user/{uid} unix:path=/run/user/{uid}/bus", out.stdout, out.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

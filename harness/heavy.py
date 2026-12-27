@@ -47,6 +47,8 @@ Every agent on the machine shares it, so jobs stop colliding:
 - Limits: the job runs in its own systemd scope (systemd-run --user --scope) with MemoryMax (--mem),
   MemorySwapMax (--swap) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
   machine. The scope is named heavy-<class>-<pid>; HEAVY_UNIT holds the name.
+- User bus (#2341): heavy sets XDG_RUNTIME_DIR=/run/user/<uid> and DBUS_SESSION_BUS_ADDRESS=unix:path=
+  $XDG_RUNTIME_DIR/bus if they are unset, so a cron caller needs no env lines. Values that are set stay.
 - CPU next to a big build (#2189): while a hold whose reason has HEAVY_BUILD_CPU_MATCH ("big reconstruction") is
   active, the scopes of all running non-prod jobs share HEAVY_BUILD_CPU_CORES cores (default 8; 0: off): each job
   sets CPUQuota = cores / n on its own scope in its poll loop, and its --cpus limit (or none) again after the hold.
@@ -2403,8 +2405,24 @@ def status() -> str:
     return "\n".join(lines)
 
 
+def user_bus_env(env: dict | None = None) -> dict:
+    """Set the user bus defaults that `systemd-run --user` and `systemctl --user` need (#2341).
+
+    A cron job has no XDG_RUNTIME_DIR and no DBUS_SESSION_BUS_ADDRESS; without them `systemd-run --user` fails
+    ("Failed to connect to bus"). If unset or empty: XDG_RUNTIME_DIR=/run/user/<uid> and
+    DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus. A value that is set stays. Changes env (default
+    os.environ) in place, so every child process of heavy gets the values; returns env."""
+    env = os.environ if env is None else env
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={env['XDG_RUNTIME_DIR']}/bus"
+    return env
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    user_bus_env()  # #2341: cron callers have no user bus env; systemd-run --user and systemctl --user need it
     if argv[:1] == ["status"]:
         print(status())
         return 0
