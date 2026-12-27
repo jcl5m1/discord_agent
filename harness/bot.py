@@ -763,7 +763,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 33
+BRIEF_VERSION = 34
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it

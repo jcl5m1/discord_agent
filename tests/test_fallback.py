@@ -386,7 +386,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         # its hash here (do not change an old entry).
         import hashlib
         pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71",
-                31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5"}
+                31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
                          "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
