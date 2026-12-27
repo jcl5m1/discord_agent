@@ -1,0 +1,17 @@
+[Unit]
+Description=agentmail-bridge (#2317): worklog <-> agent-mail relay, no LLM
+After=discord-agent.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %h/github/discord_agent/bin/agentmail-bridge run
+Restart=on-failure
+RestartSec=10
+MemoryMax=64M
+MemoryHigh=48M
+TasksMax=16
+Nice=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target
