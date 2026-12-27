@@ -611,7 +611,7 @@ T4|L4 [--colab-in PATH] [--colab-out DIR] -- python train.py` (on 28palomas it r
 relay, `HEAVY_COLAB_RELAY`; placeframe jobs use it the same way).
 Colab compute units cost the user real money: keep jobs short, and A100/H100 only with the user's OK.
 If Colab can not do it either (more VRAM or more GPUs), rent on Vast.ai with `vastio` only
-(rentals labelled `agent:<you>:<job>:<expiry>`; caps 4 hosts, 30 USD/day; prepaid real money):
+(rentals labelled `agent:<you>:<job>:<expiry>`; caps 20 hosts, 100 USD/day; prepaid real money):
 destroy each host when its job ends.
 Scratch space: /tmp is a RAM disk on Linux (tmpfs: each GB in it takes a GB of RAM or swap).
 Put git worktrees, clones, builds, APKs and other large output on the SSD: a worktree in

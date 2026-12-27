@@ -1689,7 +1689,7 @@ Projects (`vastio projects`; config `~/.config/vastio/vastio.toml`):
 
 | Project | Type | Label prefix | Caps |
 |---|---|---|---|
-| `agents` (default) | expiring-jobs | `agent:` | 4 hosts, 30 USD/day |
+| `agents` (default) | expiring-jobs | `agent:` | 20 hosts, 100 USD/day (user 12-26) |
 | `llm` | llm | `llm-` (pool `llm-sls`) | 1 host, 20 USD/day |
 | `placeframe`, `beacon` | external | `pf-`, `beacon:` | never touched |
 
