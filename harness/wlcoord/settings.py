@@ -36,6 +36,13 @@ class Settings:
     # and dispatched again. Heartbeats and "waits" check-ins are never progress.
     nudge_min: dict[int, float] = field(default_factory=lambda: _prio("COORD_NUDGE", 20, 45, 90))
     release_min: dict[int, float] = field(default_factory=lambda: _prio("COORD_RELEASE", 40, 90, 180))
+    # Before a release for no progress, the claimant gets one warning (wl send) and has WARN minutes to show progress
+    # (#2313: 12-27, #2302, #2304, #2272 were released while their subagents worked). 0: release at once.
+    warn_min: float = _f("COORD_WARN_MIN", 15)
+    # Local worktrees of an item (<root>/<repo>-wt-<N>, also -wt-<N>-suffix): their file changes (git status) are
+    # progress on a claim of this machine (#2313). Their repositories' commits are read too.
+    worktree_roots: tuple[str, ...] = tuple(
+        r for r in os.environ.get("COORD_WORKTREE_ROOTS", "~/github").split(",") if r)
     # A claim whose check-ins only say that it waits, for PARK minutes: it must become `wl depends`,
     # `wl defer` or `wl link` (a parked claim hides the item from the pool).
     park_min: float = _f("COORD_PARK_MIN", 60)

@@ -6,7 +6,9 @@
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -69,8 +71,9 @@ class ProgressTests(unittest.TestCase):
         snap = snap_at(h, 200)
         at, src = rules.progress_at(snap.wl.tasks[1], snap)
         self.assertEqual((at, src), (T0 + 60, "claim"))
-        acts = rules.claims(snap, rules.CoordState(), S)
-        self.assertEqual([a.kind for a in acts], ["release"])
+        st = rules.CoordState()
+        self.assertEqual([a.kind for a in rules.claims(snap, st, S)], ["warn"])  # #2313: first a warning
+        self.assertEqual([a.kind for a in rules.claims(snap_at(h, 215), st, S)], ["release"])
 
     def test_note_commit_and_linked_job_are_progress(self):
         h = History().register().add(0).ev(1, op="claim", by=f"{MAIN}/sub-1", task=1, text="start")
@@ -98,7 +101,9 @@ class ProgressTests(unittest.TestCase):
             h.ev(m, op="claim", by=f"{MAIN}/sub-1", task=1, text="go")
             h.ev(m + 95, op="release", by="harness@m1", task=1, harness=True, text="no check-in")
         h.ev(300, op="claim", by=f"{MAIN}/sub-1", task=1, text="go")
-        acts = rules.claims(snap_at(h, 400), rules.CoordState(), S)
+        st = rules.CoordState()
+        self.assertEqual([a.kind for a in rules.claims(snap_at(h, 400), st, S)], ["warn"])
+        acts = rules.claims(snap_at(h, 415), st, S)
         self.assertEqual([a.kind for a in acts], ["release", "escalate"])
 
 
@@ -339,6 +344,15 @@ class DedupeTests(unittest.TestCase):
         acts, _ = rules.decide(snap_at(h, 11), st, S)
         self.assertEqual(sorted(n for a in acts if a.kind == "dispatch" for n in a.tasks), [1, 4])
 
+    def test_different_source_keys_are_not_duplicates(self):
+        # #2310 was dropped as a duplicate of #2309: two waste items with different tags and like titles.
+        h = History().register()
+        h.add(0, title="[waste:cpu:colmap-matcher] Long CPU-bound run: move feature matching to the GPU")
+        h.add(1, title="[waste:cpu:colmap-mapper] Long CPU-bound run: move feature matching to the GPU")
+        h.add(2, title="Long CPU-bound run: move feature matching to the GPU")  # no key: the title check runs
+        acts = rules.dedupe(snap_at(h, 5), rules.CoordState(), S)
+        self.assertEqual([(a.kind, a.task, a.tasks) for a in acts], [("dup_flag", 3, [1])])
+
     def test_source_keys(self):
         h = History().register().add(0, title="[waste:read:floorplan] Repeated work").add(
             0, title="[upstream] Answer bob on outernet-foundation/placeframe#12")
@@ -471,7 +485,7 @@ class MachinesTests(unittest.TestCase):
         subs = [{"name": f"{MAIN}/sub-{i}", "parent": MAIN, "state": "working"} for i in range(idle_subs)]
         (self.data / "idle" / "idlemon.json").write_text(json.dumps(
             {"t": now, "agents": [{"name": MAIN, "raw": "idle", "bg_ok": True}], "subagents": subs}))
-        s = Settings(machines=machines)
+        s = Settings(machines=machines, worktree_roots=())
         with mock.patch.object(run, "DATA", self.data), mock.patch.object(run, "MACHINE", "m1"), \
                 mock.patch.object(run, "REPOS", []):
             return run.live_snapshot(now, s), s
@@ -544,16 +558,16 @@ class MachinesTests(unittest.TestCase):
         return [(a.kind, a.mode) for a in rules.claims(snap, rules.CoordState(), s)]
 
     def test_claim_clock_per_machine(self):
-        # p2: release after 90 min with no progress.
+        # p2: release after 90 min with no progress (first the warning, #2313).
         h = self.claim_history(95)
         self.assertEqual(self.kinds(*self.live(h, 100, {})), [])  # not covered, online: its bot's 30-min clock
-        self.assertEqual(self.kinds(*self.live(h, 100, {"m2": "act"})), [("release", "")])
+        self.assertEqual(self.kinds(*self.live(h, 100, {"m2": "act"})), [("warn", "")])
         snap, s = self.live(h, 100, {"m2": "shadow"})
         acts = rules.claims(snap, rules.CoordState(), s)
         rules.tag_shadow(acts, snap, s)
-        self.assertEqual([(a.kind, a.mode) for a in acts], [("release", "shadow")])
+        self.assertEqual([(a.kind, a.mode) for a in acts], [("warn", "shadow")])
         # Offline (no event from m2 for 2 h): its bot runs no clock, so the coordinator releases its dead claims.
-        self.assertEqual(self.kinds(*self.live(self.claim_history(10), 300, {})), [("release", "")])
+        self.assertEqual(self.kinds(*self.live(self.claim_history(10), 300, {})), [("warn", "")])
         # A linked job on m2 that changed (from its view) is progress.
         h = self.claim_history(95, jobs={"1": int(T0 + 94 * 60)})
         self.assertEqual(self.kinds(*self.live(h, 100, {"m2": "act"})), [])
@@ -597,6 +611,132 @@ class MachinesTests(unittest.TestCase):
         self.assertEqual(posts, [])
         self.assertEqual([r["mode"] for r in res["actions"]], ["passive"])
         self.assertIn("coordinator@m9", res["metrics"]["passive"])
+
+
+class WorktreeProgressTests(unittest.TestCase):
+    """#2313: 12-27, #2302, #2304 and #2272 were released after 94-142 min while their subagents worked: their
+    commits said "(work item N)", a working subagent was forgotten when it stopped writing, and a quiet linked job
+    was no progress."""
+
+    def claim(self, prio=2):
+        return History().register().add(0, prio=prio).ev(1, op="claim", by=f"{MAIN}/sub-1", task=1, text="start")
+
+    def test_commit_names_item_as_work_item(self):
+        self.assertEqual(snapshot.item_refs("Rentals: rolling 24 h cap (work item 2302)"), {2302})
+        self.assertEqual(snapshot.item_refs("fix (#2313): x; Work items 77"), {2313, 77})
+        self.assertEqual(snapshot.item_refs("network item 55, item 66, #7"), set())
+
+    def test_worktree_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name in ("placeframe-nav-wt-2272", "placeframe-nav-wt-2025-server", "pf-wt-sub-1117",
+                         "jcl5m1-wt-1115b", "pf-wt-1012-build.log", "placeframe-nav", "x-wt-99"):
+                os.makedirs(os.path.join(d, name))
+            for name in ("placeframe-nav-wt-2272", "placeframe-nav-wt-2025-server", "pf-wt-sub-1117",
+                         "jcl5m1-wt-1115b", "placeframe-nav"):
+                Path(d, name, ".git").write_text("gitdir: x")  # x-wt-99 has no .git: not a worktree
+            got = {n: [os.path.basename(p) for p in ps] for n, ps in snapshot.worktrees([d]).items()}
+            self.assertEqual(got, {2272: ["placeframe-nav-wt-2272"], 2025: ["placeframe-nav-wt-2025-server"],
+                                   1117: ["pf-wt-sub-1117"], 1115: ["jcl5m1-wt-1115b"]})
+
+    def test_commits_and_files_in_a_worktree(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, wt = os.path.join(d, "repo"), os.path.join(d, "repo-wt-77")
+
+            def git(*a, cwd=repo):
+                env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@x", GIT_COMMITTER_NAME="t",
+                           GIT_COMMITTER_EMAIL="t@x")
+                subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, env=env)
+            os.makedirs(repo)
+            git("init", "-q", "-b", "main")
+            Path(repo, ".gitignore").write_text("build/\n")
+            git("add", ".gitignore")
+            git("commit", "-q", "-m", "start")
+            git("worktree", "add", "-q", "--detach", wt)
+            Path(wt, "a.py").write_text("x = 1\n")
+            git("add", "a.py", cwd=wt)
+            git("commit", "-q", "-m", "Fix the thing (work item 77)", cwd=wt)  # a detached HEAD: no branch
+            refs = snapshot.commit_refs([repo, wt])
+            self.assertEqual(list(refs), [77])
+            self.assertLess(abs(refs[77] - time.time()), 120)
+            now = time.time()
+            self.assertEqual(snapshot.worktree_changes({77}, [d], now), {})  # nothing changed
+            os.makedirs(os.path.join(wt, "build"))
+            Path(wt, "build", "out.bin").write_text("x")  # ignored: not progress
+            self.assertEqual(snapshot.worktree_changes({77}, [d], now), {})
+            Path(wt, "a.py").write_text("x = 2\n")
+            os.utime(os.path.join(wt, "a.py"), (now - 300, now - 300))
+            self.assertEqual(snapshot.worktree_changes({77}, [d], now), {77: now - 300})
+            self.assertEqual(snapshot.worktree_changes({78}, [d], now), {})  # only the items asked for
+
+    def test_worktree_files_after_the_claim_are_progress(self):
+        h = self.claim()
+        snap = snap_at(h, 100, files={1: T0 + 80 * 60})
+        self.assertEqual(rules.progress_at(snap.wl.tasks[1], snap), (T0 + 80 * 60, "worktree files"))
+        snap = snap_at(h, 100, files={1: T0 - 60})  # an old change from before the claim
+        self.assertEqual(rules.progress_at(snap.wl.tasks[1], snap)[1], "claim")
+
+    def test_warning_then_release(self):
+        h = self.claim()
+        st = rules.CoordState()
+        acts = rules.claims(snap_at(h, 92), st, S)
+        self.assertEqual([(a.kind, a.agent) for a in acts], [("warn", f"{MAIN}/sub-1")])
+        self.assertIn("releases it in 15 min", acts[0].why)
+        self.assertEqual(rules.claims(snap_at(h, 100), st, S), [])  # one warning, then it waits
+        acts = rules.claims(snap_at(h, 107), st, S)
+        self.assertEqual([a.kind for a in acts], ["release"])
+        self.assertIn("warned 15 min ago", acts[0].why)
+        self.assertEqual(rules.claims(snap_at(h, 108), st, S), [])  # once
+
+    def test_progress_after_the_warning_keeps_the_claim(self):
+        h = self.claim()
+        st = rules.CoordState()
+        self.assertEqual([a.kind for a in rules.claims(snap_at(h, 92), st, S)], ["warn"])
+        snap = snap_at(h, 107, commits={1: T0 + 100 * 60})  # it commits after the warning
+        self.assertEqual(rules.claims(snap, st, S), [])
+        # A new clock: the next warning comes 90 min after that commit, not a release at once.
+        snap = snap_at(h, 192, commits={1: T0 + 100 * 60})
+        self.assertEqual([a.kind for a in rules.claims(snap, st, S)], ["warn"])
+
+    def test_warn_min_zero_releases_at_once(self):
+        acts = rules.claims(snap_at(self.claim(), 92), rules.CoordState(), Settings(warn_min=0))
+        self.assertEqual([a.kind for a in acts], ["release"])
+
+    def test_warn_is_sent_to_the_claimant(self):
+        snap = snap_at(self.claim(), 92)
+        a = rules.claims(snap, rules.CoordState(), S)[0]
+        argv = run.to_wl(a, snap)[0]
+        self.assertEqual(argv[:2], ["send", f"{MAIN}/sub-1"])
+        self.assertIn("work item 1", argv[2])
+
+    def test_working_subagent_is_remembered(self):
+        # 12-27 #2302: the idle monitor showed a working subagent, then it stopped writing (waited for a deploy).
+        h = self.claim()
+        st = rules.CoordState()
+        agents = {MAIN: AgentView(MAIN, "background", {"placeframe"})}
+        rules.decide(snap_at(h, 60, agents, working={1: T0 + 60 * 60}), st, S)
+        acts, _ = rules.decide(snap_at(h, 95, agents), st, S)
+        self.assertEqual([a.kind for a in acts if a.task == 1], [])  # 35 min since the subagent worked
+        acts, _ = rules.decide(snap_at(h, 106, agents), st, S)
+        self.assertEqual([(a.kind, a.why) for a in acts if a.task == 1],
+                         [("nudge", "no progress for 46 min (last: working subagent)")])
+        st2 = rules.CoordState.from_dict(json.loads(json.dumps(st.to_dict())))  # kept in state.json
+        self.assertEqual(st2.working_seen, {1: T0 + 60 * 60})
+
+    def test_active_linked_job_is_progress_now(self):
+        now = T0 + 200 * 60
+        jobs = {"jobs": {
+            "1|unit|deploy": {"task": 1, "kind": "unit", "changed": T0, "ended": False, "stalled": True},
+            "2|unit|tests": {"task": 2, "kind": "unit", "changed": T0 + 60, "ended": True},
+            "3|job|gone": {"task": 3, "kind": "job", "changed": T0 + 120, "ended": False, "missing": True}}}
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "linkjobs.json")
+            Path(path).write_text(json.dumps({"t": now - 60, **jobs}))
+            self.assertEqual(snapshot.linked_job_changes(path, now), {1: now, 2: T0 + 60})
+            Path(path).write_text(json.dumps({"t": now - 3600, **jobs}))  # an old poll: change times only
+            self.assertEqual(snapshot.linked_job_changes(path, now), {1: T0, 2: T0 + 60})
+        h = self.claim(prio=1)
+        snap = snap_at(h, 300, jobs={1: T0 + 300 * 60})  # a quiet deploy in a queue for 5 h
+        self.assertEqual(rules.claims(snap, rules.CoordState(), S), [])
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ class Snapshot:
     releases: dict[int, list[float]]  # item -> times of harness releases
     jobs: dict[int, float] = field(default_factory=dict)  # item -> last change of a linked job
     commits: dict[int, float] = field(default_factory=dict)  # item -> last commit that names it
+    files: dict[int, float] = field(default_factory=dict)  # item -> last file change in its local worktrees (#2313)
     working: dict[int, float] = field(default_factory=dict)  # item -> a subagent works on it now (idle monitor)
     last_worker: dict[int, tuple[float, str]] = field(default_factory=dict)  # item -> (time, who) of the last agent
     #                                                                         work on it (no pass, no source script)
@@ -233,20 +234,32 @@ def matches(task, agent: AgentView, wl: Worklog, prefixes: tuple[str, ...] = ())
 
 # ------------------------------------------------------------------ other progress sources
 
-def linked_job_changes(path: str) -> dict[int, float]:
-    """item -> the last change of its running linked job (harness/linkjobs.py state, data/idle/linkjobs.json).
-    An ended job counts at its end time."""
+def linked_job_changes(path: str, now: float | None = None) -> dict[int, float]:
+    """item -> the progress time of its linked jobs (harness/linkjobs.py state, data/idle/linkjobs.json).
+    A job that is active (not ended, not missing) counts as progress now, also when it is quiet: a deploy that
+    waits in a queue or for a lock writes nothing for a long time (#2313: #2272 waited 90 min). An ended job
+    counts at its end time; a link to nothing (missing) is no progress."""
     try:
         with open(path) as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
+    now = time.time() if now is None else now
+    if now - float(data.get("t") or 0) > LINKJOBS_FRESH:
+        now = 0.0  # an old poll: it cannot say that a job is active now; only the change times count
     out: dict[int, float] = {}
     for job in data.get("jobs", {}).values():
-        n, changed = job.get("task"), float(job.get("changed") or 0)
-        if isinstance(n, int) and changed > out.get(n, 0):
-            out[n] = changed
+        n = job.get("task")
+        if not isinstance(n, int) or job.get("missing"):
+            continue
+        at = float(job.get("changed") or 0)
+        if not job.get("ended"):
+            at = max(at, now)
+        out[n] = max(out.get(n, 0), at)
     return out
+
+
+LINKJOBS_FRESH = 10 * 60  # seconds: as linkjobs.FRESH
 
 
 def working_items(snap_json: dict, now: float) -> dict[int, float]:
@@ -255,22 +268,119 @@ def working_items(snap_json: dict, now: float) -> dict[int, float]:
             if s.get("state") == "working" and isinstance(s.get("item"), int)}
 
 
-_REF = re.compile(r"#(\d{2,5})\b")
+# A commit names its item as "#N" or "work item N" (a subject must not start with "#": the agents write
+# "(work item N)", #2313).
+_REF = re.compile(r"(?:#|\bwork items? )(\d{2,5})\b", re.I)
+# A worktree of one item: <repo>-wt-<N>, also with a suffix (-server, -dl, b) or "sub-" (pf-wt-sub-1117).
+WT_RE = re.compile(r"-wt-(?:sub-?)?(\d{2,5})(?:[a-z]|[-_.].*)?$")
+
+
+def item_refs(text: str) -> set[int]:
+    return {int(n) for n in _REF.findall(text)}
+
+
+def worktrees(roots: list[str]) -> dict[int, list[str]]:
+    """item -> the folders <root>/*-wt-<N>* that are git worktrees or checkouts (they have .git)."""
+    out: dict[int, list[str]] = {}
+    for root in roots:
+        root = os.path.expanduser(root)
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for name in names:
+            m = WT_RE.search(name)
+            path = os.path.join(root, name)
+            if m and os.path.exists(os.path.join(path, ".git")):
+                out.setdefault(int(m.group(1)), []).append(path)
+    return out
+
+
+def _git(args: list[str], timeout: float = 20) -> str:
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def commit_log(repos: list[str], since_h: float = 24) -> list[tuple[float, int]]:
+    """(commit time, item) of each commit (any branch, the HEAD of each worktree and the reflogs: `git log --all
+    --reflog`) whose subject names the item, in these repos and worktrees. Worktrees of one repo share its history: each
+    repository is read once."""
+    seen: set[str] = set()
+    out: list[tuple[float, int]] = []
+    for repo in repos:
+        repo = os.path.expanduser(repo)
+        common = _git(["-C", repo, "rev-parse", "--path-format=absolute", "--git-common-dir"], 5).strip()
+        if not common or common in seen:
+            continue
+        seen.add(common)
+        # --reflog: a commit that a rebase replaced is still work at its time (#2313: 908505eb of #2302).
+        log = _git(["-C", repo, "log", "--all", "--reflog", f"--since={int(since_h * 3600)} seconds ago",
+                    "--format=%ct %s"])
+        for line in log.splitlines():
+            ts, _, subject = line.partition(" ")
+            try:
+                t = float(ts)
+            except ValueError:
+                continue
+            out += [(t, n) for n in item_refs(subject)]
+    out.sort()
+    return out
+
+
+def commits_upto(log: list[tuple[float, int]], t: float) -> dict[int, float]:
+    """item -> the newest commit in the log at or before t."""
+    out: dict[int, float] = {}
+    for at, n in log:
+        if at <= t and at > out.get(n, 0):
+            out[n] = at
+    return out
 
 
 def commit_refs(repos: list[str], since_h: float = 24) -> dict[int, float]:
-    """item -> the time of the newest commit (any branch) whose message names #N, in these repos."""
-    out: dict[int, float] = {}
-    for repo in repos:
-        try:
-            log = subprocess.run(["git", "-C", os.path.expanduser(repo), "log", "--all", f"--since={since_h} hours ago",
-                                  "--format=%ct %s"], capture_output=True, text=True, timeout=20).stdout
-        except (OSError, subprocess.SubprocessError):
+    """item -> the time of the newest commit that names it (commit_log)."""
+    return commits_upto(commit_log(repos, since_h), float("inf"))
+
+
+def worktree_file_times(path: str) -> list[float]:
+    """The mtimes of the changed and untracked files of a worktree (`git status`: ignored files such as build output
+    do not count)."""
+    raw = _git(["-C", path, "status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+    out: list[float] = []
+    entries = raw.split("\0")
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4:
             continue
-        for line in log.splitlines():
-            ts, _, subject = line.partition(" ")
-            for n in _REF.findall(subject):
-                out[int(n)] = max(out.get(int(n), 0), float(ts))
+        if e[0] in "RC":
+            i += 1  # a rename or copy has the old path after it
+        try:
+            out.append(os.lstat(os.path.join(path, e[3:])).st_mtime)
+        except OSError:
+            continue
+    return out
+
+
+def worktree_mtime(path: str, now: float) -> float:
+    """The newest file change of a worktree (worktree_file_times) not after now; 0 when nothing is changed (a file
+    with a time in the future counts as now)."""
+    return max((min(t, now) for t in worktree_file_times(path) if t <= now + 60), default=0.0)
+
+
+def worktree_changes(items: set[int], roots: list[str], now: float) -> dict[int, float]:
+    """item -> the newest file change in its local worktrees (worktrees(), worktree_mtime()), for these items only
+    (the claims on this machine: a git status per worktree)."""
+    out: dict[int, float] = {}
+    for n, paths in worktrees(roots).items():
+        if n not in items:
+            continue
+        for p in paths:
+            t = worktree_mtime(p, now)
+            if t > out.get(n, 0):
+                out[n] = t
     return out
 
 
@@ -280,5 +390,6 @@ def heartbeat_or_wait(text: str) -> bool:
 
 __all__ = ["AgentView", "Snapshot", "Feed", "load_events", "agents_from_idlemon", "agents_elsewhere", "agents_from_sample",
            "agents_from_views", "machines_seen", "machine_key", "matches",
-           "linked_job_changes", "working_items", "commit_refs", "real_activity", "same_agent", "DISPATCHED_TEXT",
+           "linked_job_changes", "working_items", "commit_refs", "commit_log", "commits_upto", "item_refs",
+           "worktrees", "worktree_changes", "real_activity", "same_agent", "DISPATCHED_TEXT",
            "time"]

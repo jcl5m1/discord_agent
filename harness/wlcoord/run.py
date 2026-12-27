@@ -28,12 +28,14 @@ from ..worklog import COORD_LEASE, DISPATCHED_TEXT, event_time, machine_key
 from . import rules
 from .settings import SETTINGS, Settings
 from .snapshot import (Feed, Snapshot, agents_elsewhere, agents_from_idlemon, agents_from_sample, agents_from_views,
-                       commit_refs, linked_job_changes, load_events, machines_seen, working_items)
+                       commit_log, commit_refs, commits_upto, linked_job_changes, load_events, machines_seen,
+                       working_items, worktree_changes, worktree_file_times, worktrees)
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("COORD_DATA", ROOT / "data"))
 OUT = Path(os.environ.get("COORD_OUT", DATA / "wlcoord"))
 REPOS = [r for r in os.environ.get("COORD_REPOS", "~/github/placeframe-nav,~/github/placeframe,"
+                                                    "~/github/placeframe-nav-app,~/github/placeframe-insta360,"
                                                     "~/github/jcl5m1/discord_agent").split(",") if r]
 MACHINE = socket.gethostname()
 FRESH = 180  # seconds: the idle monitor's snapshot is used while it is this new
@@ -71,7 +73,7 @@ def live_snapshot(now: float | None = None, s: Settings = SETTINGS) -> Snapshot:
     if now - idle.get("t", 0) > FRESH:
         idle = {}  # stale: no agents (the coordinator dispatches nothing on old facts)
     agents = agents_from_idlemon(idle, feed.wl, config.WORKLOG_TOPIC_ALIASES)
-    jobs = linked_job_changes(str(DATA / "idle" / "linkjobs.json"))
+    jobs = linked_job_changes(str(DATA / "idle" / "linkjobs.json"), now)
     working = working_items(idle, now)
     # The covered machines' agents, linked jobs and working subagents, from their bots' "agents" events (#1811).
     # A view older than remote_fresh_min: the machine is offline (its agents get no dispatch).
@@ -85,9 +87,16 @@ def live_snapshot(now: float | None = None, s: Settings = SETTINGS) -> Snapshot:
             jobs[n] = max(jobs.get(n, 0), t)
         for n in v["working"]:
             working[n] = now
+    # Commits that name an item: the known repositories and the repositories of all local worktrees; file changes:
+    # the worktrees of the items claimed on this machine (#2313).
+    wts = worktrees(list(s.worktree_roots))
+    repos = REPOS + [p for paths in wts.values() for p in paths]
+    mine = {t.num for t in feed.wl.tasks.values() if t.status == "claimed" and t.owner
+            and machine_key(feed.wl.machine_of(t.owner) or MACHINE) == local}
     return Snapshot(now, feed.wl, agents,
                     feed.last_real, feed.first_real, feed.worker_real, feed.releases,
-                    jobs=jobs, commits=commit_refs(REPOS), working=working, last_worker=feed.last_worker,
+                    jobs=jobs, commits=commit_refs(repos), working=working, last_worker=feed.last_worker,
+                    files=worktree_changes(mine, list(s.worktree_roots), now),
                     remote=agents_elsewhere(feed.wl, agents, MACHINE, now, s.remote_seen_h * 3600,
                                             config.WORKLOG_TOPIC_ALIASES),
                     machine=local, views=views, machine_seen=machines_seen(feed.wl))
@@ -141,8 +150,9 @@ def dispatch_text(nums: list[int], snap: Snapshot, agent: str) -> str:
     for n in nums:
         t = snap.wl.tasks[n]
         lines.append(f"- #{n} (p{t.prio}) {t.title[:160]}")
-    lines.append("Progress is notes, real check-ins, commits that name #N, or a linked job (`wl link`); heartbeats "
-                 "are not progress. Not yours: `wl pass N \"why\"`.")
+    lines.append("Progress is notes, real check-ins, commits that name #N or \"work item N\", file changes in a "
+                 "worktree <repo>-wt-N, or a linked job (`wl link`); heartbeats are not progress. Not yours: "
+                 "`wl pass N \"why\"`.")
     return "\n".join(lines)
 
 
@@ -153,6 +163,10 @@ def to_wl(a: rules.Action, snap: Snapshot) -> list[list[str]]:
         return [["send", a.agent, dispatch_text(a.tasks or [a.task], snap, a.agent), "--task", n]]
     if a.kind == "nudge":
         return [["send", a.agent, f"#{n}: {a.why}. Note what you did (wl note {n} ...) or release it.", "--task", n]]
+    if a.kind == "warn":
+        return [["send", a.agent, f"#{n}: {a.why}. To keep it: note what you did (wl note {n} ...), commit with "
+                                  f"'work item {n}' in the subject, or link the job you wait for (wl link {n} ...). "
+                                  f"Not working on it: release it.", "--task", n]]
     if a.kind == "park":
         return [["send", a.agent, f"#{n}: {a.why}.", "--task", n]]
     if a.kind == "release":
@@ -232,12 +246,52 @@ def tick(mode: str, s: Settings = SETTINGS) -> dict:
     return {"actions": rows, "metrics": m, "posted": posted}
 
 
-def replay(days: float, step: float, s: Settings = SETTINGS, end: float | None = None) -> dict:
+class Sources:
+    """The other progress sources at a past time, for the replay (#2313): commits that name an item (commit time),
+    file changes in the local worktrees (the mtimes of today's changed files: a file changed again later shows
+    only its last change, so this is on the safe side) and linked jobs (active from the link event to the end
+    that data/idle/linkjobs.json shows). The working subagents of the past are not known (no history)."""
+
+    def __init__(self, events: list[tuple[int, dict]], start: float, end: float, s: Settings):
+        wts = worktrees(list(s.worktree_roots))
+        self.log = commit_log(REPOS + [p for paths in wts.values() for p in paths], (end - start) / 3600 + 24)
+        self.ftimes = {n: sorted(t for p in paths for t in worktree_file_times(p)) for n, paths in wts.items()}
+        try:
+            jobs = json.loads((DATA / "idle" / "linkjobs.json").read_text()).get("jobs", {})
+        except (OSError, ValueError):
+            jobs = {}
+        linked: dict[str, float] = {}
+        for eid, ev in events:
+            if ev.get("op") == "link" and isinstance(ev.get("task"), int):
+                linked.setdefault(f"{ev['task']}|{ev.get('kind')}|{ev.get('target')}", event_time(eid))
+        self.jobs: list[tuple[int, float, float]] = []  # (item, linked at, ended at or inf)
+        for k, rec in jobs.items():
+            if k in linked and not rec.get("missing"):
+                self.jobs.append((rec["task"], linked[k], float(rec.get("changed") or 0) if rec.get("ended")
+                                  else float("inf")))
+
+    def at(self, t: float) -> dict:
+        files = {}
+        for n, times in self.ftimes.items():
+            past = [x for x in times if x <= t]
+            if past:
+                files[n] = past[-1]
+        jobs: dict[int, float] = {}
+        for n, a, b in self.jobs:
+            if a <= t:
+                jobs[n] = max(jobs.get(n, 0.0), min(t, b))
+        return {"commits": commits_upto(self.log, t), "files": files, "jobs": jobs}
+
+
+def replay(days: float, step: float, s: Settings = SETTINGS, end: float | None = None,
+           sources: bool = False) -> dict:
     """The rules over the worklog history: a tick each `step` seconds, agents from the idle-check samples.
-    No effects: what the coordinator would have done, and when, next to what happened."""
+    No effects: what the coordinator would have done, and when, next to what happened. sources=True: also the
+    commits, worktree file changes and linked jobs of that time (Sources)."""
     end = time.time() if end is None else end
     start = end - days * 86400
     events = load_events(str(DATA / "worklog.db"))
+    src = Sources(events, start, end, s) if sources else None
     samples = []
     for path in sorted(glob.glob(str(DATA / "idle" / "20*.jsonl"))):
         with open(path) as f:
@@ -263,7 +317,7 @@ def replay(days: float, step: float, s: Settings = SETTINGS, end: float | None =
         snap = Snapshot(t, feed.wl, agents_from_sample(sample, feed.wl, feed.worker_real, t, s.busy_s,
                                                        config.WORKLOG_TOPIC_ALIASES),
                         feed.last_real, feed.first_real, feed.worker_real, feed.releases,
-                        last_worker=feed.last_worker)
+                        last_worker=feed.last_worker, **(src.at(t) if src else {}))
         actions, cap = rules.decide(snap, st, s, followups=False)
         for a in actions:
             counts[a.kind] += 1
@@ -341,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--days", type=float, default=4)
     r.add_argument("--step", type=float, default=300)
     r.add_argument("--json")
+    r.add_argument("--sources", action="store_true", help="also commits, worktree file changes and linked jobs")
     c = sub.add_parser("compare")
     c.add_argument("--hours", type=float, default=24)
     a = ap.parse_args(argv)
@@ -350,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
         for row in res["actions"]:
             print(json.dumps(row)[:300])
     elif a.cmd == "replay":
-        res = replay(a.days, a.step)
+        res = replay(a.days, a.step, sources=a.sources)
         if a.json:
             Path(a.json).write_text(json.dumps(res, indent=1))
         print(json.dumps({k: v for k, v in res.items() if k != "rows"}, indent=1))

@@ -20,7 +20,7 @@ DAY = 86400.0
 
 @dataclass
 class Action:
-    kind: str  # dispatch | resend | reassign | nudge | park | release | escalate | duplicate | dup_flag |
+    kind: str  # dispatch | resend | reassign | nudge | park | warn | release | escalate | duplicate | dup_flag |
     #            dep_missing | unblock | block_no_ask | orphan
     task: int | None
     agent: str = ""
@@ -41,6 +41,10 @@ class CoordState:
     escalated: dict[str, float] = field(default_factory=dict)  # "task|reason" -> when
     flagged: dict[str, float] = field(default_factory=dict)  # one-time findings (dedupe, deps, blocks, parks)
     acks: list[tuple[int, float]] = field(default_factory=list)  # (item, seconds from first dispatch to ack)
+    # item -> the last time the idle monitor showed a working subagent on it. The snapshot shows "working" only
+    # while it is so; without this memory, the progress age jumped from 0 to the age of the claim when the subagent
+    # stopped writing (for example while it waited for a deploy), and the claim was released with no nudge (#2313).
+    working_seen: dict[int, float] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, d: dict) -> CoordState:
@@ -50,16 +54,27 @@ class CoordState:
         st.escalated = dict(d.get("escalated", {}))
         st.flagged = dict(d.get("flagged", {}))
         st.acks = [tuple(x) for x in d.get("acks", [])][-500:]
+        st.working_seen = {int(k): float(v) for k, v in d.get("working_seen", {}).items()}
         return st
 
     def to_dict(self) -> dict:
         return {"assigned": self.assigned, "nudged": self.nudged, "escalated": self.escalated,
-                "flagged": self.flagged, "acks": self.acks[-500:]}
+                "flagged": self.flagged, "acks": self.acks[-500:], "working_seen": self.working_seen}
 
     def prune(self, now: float) -> None:
         for d in (self.nudged, self.escalated, self.flagged):
             for k in [k for k, t in d.items() if now - t > 3 * DAY]:
                 del d[k]
+        for k in [k for k, t in self.working_seen.items() if now - t > 3 * DAY]:
+            del self.working_seen[k]
+
+    def remember_working(self, snap: Snapshot) -> None:
+        """Keep the last time of each working subagent, and give the snapshot the remembered times (#2313)."""
+        for n, t in snap.working.items():
+            self.working_seen[n] = max(self.working_seen.get(n, 0.0), t)
+        for n, t in self.working_seen.items():
+            if t > snap.working.get(n, 0.0):
+                snap.working[n] = t
 
 
 # ------------------------------------------------------------------ machines (#1811)
@@ -93,7 +108,7 @@ def tag_shadow(actions: list, snap: Snapshot, s: Settings) -> None:
     for a in actions:
         if not a.agent or a.kind == "escalate":
             continue
-        if a.kind in ("nudge", "park", "release"):
+        if a.kind in ("nudge", "park", "warn", "release"):
             shadow = claim_mode(a.agent, snap, s) == "shadow"
         else:
             shadow = machine_mode(snap, s, snap.wl.machine_of(a.agent)) == "shadow"
@@ -123,16 +138,18 @@ def check_views(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
 
 def progress_at(task, snap: Snapshot) -> tuple[float, str]:
     """(time of the last real progress on a claimed item, its source). Progress: the claim itself, a note or a
-    real check-in by the owner's agent or subagent, done/block, a commit that names the item after the claim,
-    a change of a linked job, a working subagent on it (idle monitor). Never a heartbeat or a check-in that only
-    says it waits."""
+    real check-in by the owner's agent or subagent, done/block, a commit that names the item ("#N" or "work item
+    N", any branch or worktree) after the claim, a linked job (an active job is progress now), a working subagent
+    on it (idle monitor; CoordState keeps its last time), a file change in a local worktree of the item
+    (<repo>-wt-<N>, after the claim; #2313). Never a heartbeat or a check-in that only says it waits."""
     best, src = task.claimed_at or task.checkin_at, "claim"
     last = snap.last_real.get(task.num)
     if last and same_agent(last[1], task.owner) and last[0] > best:
         best, src = last[0], "activity"
     for t, name in ((snap.jobs.get(task.num, 0), "linked job"), (snap.commits.get(task.num, 0), "commit"),
-                    (snap.working.get(task.num, 0), "working subagent")):
-        if t > best and (name != "commit" or t >= (task.claimed_at or 0)):
+                    (snap.working.get(task.num, 0), "working subagent"),
+                    (snap.files.get(task.num, 0), "worktree files")):
+        if t > best and (name not in ("commit", "worktree files") or t >= (task.claimed_at or 0)):
             best, src = t, name
     return best, src
 
@@ -227,6 +244,8 @@ def dedupe(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
         for o in older:
             if o.num >= t.num or o.topic != t.topic:
                 continue
+            if k and source_key(o):
+                continue  # both have a source key and the keys differ: not the same item (#2310 vs #2309, #2313)
             j = likeness(o.title, t.title)
             if j < s.dup_flag:
                 continue
@@ -333,9 +352,22 @@ def claims(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
             key = f"rel|{t.num}|{t.owner}|{int(at)}"
             if key in st.flagged:
                 continue  # shadow and replay: the release was decided already (act mode: it happened)
+            # One warning to the claimant, then warn_min to show progress (a note, a commit that names the item, a
+            # linked job, a file change in its worktree): new progress starts a new clock (#2313).
+            wkey = f"warn|{t.num}|{t.owner}|{int(at)}"
+            if s.warn_min > 0 and wkey not in st.flagged:
+                st.flagged[wkey] = now
+                out.append(Action("warn", t.num, t.owner,
+                                  why=f"no progress for {age / 60:.0f} min (last: {src}): the coordinator releases "
+                                      f"it in {s.warn_min:.0f} min"))
+                continue
+            if s.warn_min > 0 and now - st.flagged[wkey] < s.warn_min * 60:
+                continue
             st.flagged[key] = now
             loops = [r for r in snap.releases.get(t.num, []) if now - r < DAY]
-            out.append(Action("release", t.num, t.owner, why=f"no progress for {age / 60:.0f} min (last: {src})"))
+            warned = f", warned {(now - st.flagged[wkey]) / 60:.0f} min ago" if wkey in st.flagged else ""
+            out.append(Action("release", t.num, t.owner,
+                              why=f"no progress for {age / 60:.0f} min (last: {src}{warned})"))
             if len(loops) + 1 >= s.loop_releases:
                 out += escalate(st, now, s, t.num, "loop", f"#{t.num} released {len(loops) + 1} times in 24 h",
                                 to=escalation_target(t, snap, s))
@@ -575,6 +607,7 @@ def decide(snap: Snapshot, st: CoordState, s: Settings, followups: bool = True) 
     followups=False (the replay over history): a dispatch waits for its ack with no resend or reassign,
     because the history cannot answer a dispatch that was never sent."""
     st.prune(snap.now)
+    st.remember_working(snap)
     eligible = [g for g in snap.agents.values() if g.eligible(s.wake_dormant, s.wake_dormant_prefixes)]
     if followups:
         actions = follow_up(snap, st, s, eligible)

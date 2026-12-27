@@ -204,9 +204,17 @@ numbers>` (the attention_watch key), `waste:<pattern>`, `idlemon:<pattern>`, `gi
 - the claim itself;
 - a note, done or block by the owner's agent or subagent;
 - a check-in whose line is new and does not say it waits;
-- a commit (any branch) whose message names #N, after the claim;
-- a change of a linked job (`wl link`: unit, job or file);
-- a working subagent on the item (the idle monitor's task-file writes).
+- a commit whose subject names `#N` or `work item N`, after the claim: any branch, the HEAD of each worktree and the
+  reflogs (`git log --all --reflog`; a commit that a rebase replaced counts at its time), in `COORD_REPOS` and in the
+  repositories of all local worktrees;
+- a file change in a local worktree of the item (`<root>/<repo>-wt-<N>`, also with a suffix; roots
+  `COORD_WORKTREE_ROOTS`, default `~/github`), after the claim: the newest mtime of the files that `git status` shows
+  (ignored build output does not count), only for claims of this machine;
+- a linked job (`wl link`: unit, job or file): an active job (not ended, not missing) is progress now, also when it is
+  quiet (a deploy that waits for the deploy lock); an ended job counts at its end;
+- a working subagent on the item (the idle monitor's task-file writes). The coordinator keeps the last time it saw
+  one (`state.json` `working_seen`), so the clock runs from then and not from the claim when the subagent stops
+  writing.
 
 Never progress: an automatic heartbeat, a check-in that only says it waits, the same check-in line again, a message
 (`wl send`), the harness's or the coordinator's own events.
@@ -218,6 +226,10 @@ Never progress: an automatic heartbeat, a check-in that only says it waits, the 
 | p1 | 20 min | 40 min |
 | p2 | 45 min | 90 min |
 | p3 | 90 min | 180 min |
+
+- **Warning before a release** (#2313): at the release time the claimant gets one message (`wl send`, kind `warn`):
+  "the coordinator releases it in 15 min" (`COORD_WARN_MIN`, 0 = release at once). New progress in that time starts a
+  new clock; with no progress the release follows `COORD_WARN_MIN` after the warning.
 
 - **Parked claim**: check-ins only say it waits for 60 min: one message, "use `wl depends`, `wl defer` or
   `wl link`, or release it". A parked claim hides the item and holds a slot.
@@ -271,6 +283,9 @@ work, and stall hours, plus a table of the agents' capacity (migration step 4).
 - It cannot start a subagent itself. It asks the agent's main session, and checks the ack. An agent that does not
   answer is the retry and escalation path, not a silent stall.
 - The replay has no linked-job, commit or task-file data for the past, so its release count is an upper bound.
+  `replay --sources` adds commits (commit times), worktree file changes (today's mtimes) and linked jobs (link event
+  to the end in `linkjobs.json`; a job run again under the same name shows only its last run). Working subagents of
+  the past stay unknown.
 
 ## 3. Build and shadow mode
 
@@ -666,3 +681,45 @@ posted and rate-limited; dispatch, offers and the claim clock stand down and com
 `agents` event only from the bot of its machine. `tests/test_idlemon.py` CoordinatedTests (3): stand-down of actions
 1 and 2 and the view; the old logic without a coordinator; the view's content and size.
 
+
+## 11. Claims released while the subagents worked (#2313, 12-27)
+
+On 12-27 the coordinator released five claims for "no progress" (#2302, #2304 at 02:08, #2272 at 03:04, #2280 at 03:08,
+#2307 at 03:25 PST), 94-142 min after the claim, and dispatched the items again. All five subagents worked: each had
+commits that name the item, and #2302, #2304, #2272 wrote notes soon after.
+
+Causes:
+
+1. The commit rule read only `#N`. The agents write `(work item N)` in the subject (a subject must not start with
+   `#`). `placeframe-nav-app` and `placeframe-insta360` were not in `COORD_REPOS`; a rebased commit was lost.
+2. A working subagent was progress only while the idle monitor showed it. No release came at 40 or 90 min, and no
+   nudge came before the release: the subagent showed as working at each tick, then it stopped writing (it waited
+   for a deploy). Then the age went from 0 to the age of the claim in one tick, and the release came at once.
+3. A local linked job counted at its last change, not as active. A deploy that waits for the deploy lock writes
+   nothing (12-27: about 20 deploys in the queue), so it did not stop a release. The views of other machines already
+   used `linkjobs.claim_progress`.
+
+Fix (rules, no LLM, in the one coordinator): section 2.6 (commits `#N` or `work item N` with `--reflog` in all
+repositories with a local worktree; worktree file changes; an active linked job is progress now; the last working
+time is kept) and section 2.7 (one warning, then 15 min).
+
+Shadow run over 12-26 20:00 to 12-27 03:35 (`replay --sources`, step 60 s; counts from 12-27 00:00). The working
+subagents of the five items come from the live record: a release long after the release time means that the
+subagent showed as working at each tick before it.
+
+| 12-27 00:00-03:35 | Live (old rules) | Shadow: new rules | New rules, `COORD_WARN_MIN=0` | New rules, no working data |
+|---|---|---|---|---|
+| Releases of the five items at the live times | 5 | 0 | 0 | 0 |
+| All releases for no progress | 5 | 4 | 6 | 7 |
+| Warnings | - | 6 | - | 9 |
+| Warnings followed by progress (claim kept) | - | 3 (#2267, #2303, #2293) | - | 3 |
+
+- The shadow releases (#2242, #2287, #2293, #2304) are claims with only "waits" check-ins and no source that the
+  replay can see for 55-106 min. Live, their subagents showed as working (the idle monitor at 03:34 shows sub-2242
+  and sub-2304 as working; #2287 and #2293 were done at 03:01 and 02:59), so the live coordinator did not release
+  them. The replay cannot see past working subagents: its release count is an upper bound.
+- With no working data, the new rules release 4 of the five items, each 15 min after a warning. This shows that a
+  claim with no progress source is still released.
+- No claim on 12-27 was really idle: all five live releases were wrong.
+
+Tests: `tests/test_wlcoord.py` WorktreeProgressTests (10).
