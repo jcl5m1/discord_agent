@@ -316,6 +316,30 @@ class PageTests(unittest.TestCase):
         self.assertNotIn("innerHTML", self.html)
 
 
+class PartialTaskPageTests(unittest.TestCase):
+    """#2403: the page loads the full text of a finished ("partial") work item when the user opens it, and
+    the server searches the text that the light state leaves out."""
+
+    def setUp(self):
+        self.html = page()
+
+    def test_opened_partial_item_loads_its_detail(self):
+        self.assertIn("const response = await fetch('task?' + query.toString()", self.html)
+        self.assertIn("if (open && full(findTask(task.num) || {}).partial) void loadDetail(task.num);", self.html)
+        self.assertIn("if (t.el.open || task.num === previewNum) void loadDetail(task.num);", self.html)
+        self.assertIn("return d && d.key === detailKey(task) ? Object.assign({}, task, d.task, {partial: false}) : task;",
+                      self.html)
+        # taskNode and the search use the loaded detail.
+        self.assertIn("function taskNode(task) {\n    task = full(task);", self.html)
+        self.assertIn("function searchText(task) {\n    task = full(task);", self.html)
+
+    def test_search_asks_the_server_for_partial_items(self):
+        self.assertIn("const response = await fetch('search?' + params.toString()", self.html)
+        self.assertIn("(!!task.partial && serverHits.q === query && serverHits.nums.has(task.num))", self.html)
+        self.assertIn("(statusShown(task) && matches(task, query))", self.html)
+        self.assertIn("search.addEventListener('input', () => { keepView(renderTasks); searchServer(); });", self.html)
+
+
 class TodoTests(unittest.TestCase):
     def setUp(self):
         self.state = Worklog()
@@ -755,7 +779,7 @@ class TopicTests(unittest.TestCase):
                       "remember(details, 'todo:' + group.key, false,", "remember(document.getElementById('todo'), 'todo'",
                       "'side:' + name", "setOpen('new', open);"):
             self.assertIn(piece, html)
-        for piece in ("'Description', false,", "'Status report', false,", "'Activity · ' + timeline.length, false,",
+        for piece in ("'Description', false,", "'Status report', false,", "'Activity · ' + count, false,",
                       "!!drafts.get('task:' + task.num), replyForm(task)"):
             self.assertIn(piece, html)
         # A #task-N link opens and stores the work item, its topics and its reply.

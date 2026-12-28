@@ -558,6 +558,13 @@ To open it from other devices, map the port with Tailscale Serve
 login. Set `DASHBOARD_ENABLED=false` to stop and remove the
 unit on the next sync. Windows and macOS do not get the unit.
 
+The first load is small and fast also when the disk is busy (#2403). The server keeps the worklog
+state in memory and reads only the new events. It makes the state in a thread, keeps it 5 s, and
+sends it gzipped, with an ETag (304 when the page has it already). Finished work items (done,
+dropped) come without their notes and messages, and with a short description and result. When you
+open one, the page gets all of it (`<token>/task?num=N`). The search box also asks the server
+(`<token>/search?q=TEXT`), so it still finds text in the notes of finished work items.
+
 The dashboard is for the tailnet only (#1574). The code checks this, so a later config change
 cannot publish it:
 

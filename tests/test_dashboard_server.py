@@ -117,7 +117,8 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("tok", await response.text())
         gets = ("/", "/old/", "/old/state", "/old/events", "/old/file?path=/etc/passwd", "/old/history",
                 "/toke/state", "/to/state", "/tokx/state", "/TOK/state", "/state", "/events", "/x/tok/state",
-                "/%74ok/state/../../x/state", "/\u00e9/state", "/?token=wrong", "/?token=")
+                "/%74ok/state/../../x/state", "/\u00e9/state", "/?token=wrong", "/?token=",
+                "/old/task?num=1", "/old/search?q=x", "/task?num=1", "/search?q=x")
         for path in gets:
             response = await self.client.get(path, allow_redirects=False)
             self.assertEqual(response.status, 404, path)
@@ -282,6 +283,133 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
             self.assertTrue(json.loads(await response.text())["ok"])
             self.assertEqual(run.call_count, 2)
+
+
+def worklog_events(steps, start: float = 1.8e9):
+    """Event rows (id, json) for (argv, who) steps, made with the wl commands."""
+    from harness.worklog import Worklog, run_command
+    state, rows = Worklog(), []
+    for i, (argv, who) in enumerate(steps):
+        event_id = snowflake(start + i)
+        ev = run_command(state, argv, who, set())[1]
+        assert ev is not None, argv
+        state.apply(event_id, ev)
+        rows.append((event_id, json.dumps(ev)))
+    return rows
+
+
+FINISHED = [(["add", "--topic=harness", "--desc=" + "d" * 500, "Old work"], "a@m"), (["claim", "1"], "a@m"),
+            (["note", "1", "first note about nvme stalls"], "a@m"), (["send", "a@m", "a question", "--task", "1"], "human:me"),
+            (["note", "1", "second note"], "a@m"), (["done", "1", "r" * 400], "a@m"),
+            (["add", "--topic=harness", "Live work"], "a@m"), (["note", "2", "live note"], "a@m")]
+
+
+class StateTests(unittest.IsolatedAsyncioTestCase):
+    """#2403: the state is kept in memory, made in a thread, small (finished items partial), gzipped, cached."""
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "worklog.db"
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("create table events(id integer primary key, json text not null)")
+        patcher = mock.patch.object(dashboard_server, "WORKLOG_DB", self.db)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(TestServer(dashboard_server.make_app("tok")), headers=TAILNET)
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    def insert(self, rows):
+        with sqlite3.connect(self.db) as conn:
+            conn.executemany("insert into events values (?, ?)", rows)
+
+    def test_store_reads_only_new_events(self):
+        rows = worklog_events(FINISHED)
+        self.insert(rows[:3])
+        store = dashboard_server.EventStore()
+        self.assertEqual(store.read(lambda st, evs: (len(evs), sorted(st.tasks))), (3, [1]))
+        self.assertEqual(store.version, 1)
+        store.read(lambda st, evs: None)
+        self.assertEqual(store.version, 1)  # no change: no new state
+        self.insert(rows[3:])
+        with mock.patch.object(dashboard_server, "Worklog", side_effect=AssertionError("full replay")):
+            tasks = store.read(lambda st, evs: {n: t.status for n, t in st.tasks.items()})
+        self.assertEqual(tasks, {1: "done", 2: "open"})
+        self.assertEqual(store.version, 2)
+
+    def test_store_reads_all_again_after_an_out_of_order_event(self):
+        rows = worklog_events(FINISHED)
+        self.insert(rows[:2] + rows[3:])
+        store = dashboard_server.EventStore()
+        store.read(lambda st, evs: None)
+        self.insert(rows[2:3])  # an older event that came in late
+        evs = store.read(lambda st, evs: [e for e, _ in evs])
+        self.assertEqual(evs, [e for e, _ in rows])
+        replay = dashboard_server.Worklog()
+        for event_id, payload in rows:
+            replay.apply(event_id, json.loads(payload))
+        self.assertEqual(store.read(lambda st, _: st.tasks[1].notes), replay.tasks[1].notes)
+
+    def test_store_keeps_the_last_state_when_the_database_is_locked(self):
+        self.insert(worklog_events(FINISHED))
+        store = dashboard_server.EventStore()
+        store.read(lambda st, evs: None)
+        with mock.patch.object(dashboard_server.sqlite3, "connect", side_effect=sqlite3.OperationalError("locked")), \
+                self.assertLogs("discord_agent.dashboard", "WARNING"):
+            self.assertEqual(store.read(lambda st, _: sorted(st.tasks)), [1, 2])
+
+    async def test_light_state_task_and_search(self):
+        self.insert(worklog_events(FINISHED))
+        response = await self.client.get("/tok/state", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Content-Encoding"], "gzip")
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        tasks = {t["num"]: t for t in json.loads(await response.text())["tasks"]}
+        done, live = tasks[1], tasks[2]
+        self.assertTrue(done["partial"])
+        self.assertEqual((done["notes"], done["thread"], done["thread_n"]), ([], [], 1))
+        self.assertGreaterEqual(done["notes_n"], 2)
+        self.assertEqual(len(done["desc"]), dashboard_server.LIGHT_TEXT)
+        self.assertEqual(len(done["result"]), dashboard_server.LIGHT_TEXT)
+        self.assertNotIn("partial", live)
+        self.assertEqual(live["notes"][-1]["text"], "live note")
+        # The same answer again: 304 with the ETag.
+        response = await self.client.get("/tok/state", headers={"If-None-Match": response.headers["ETag"]})
+        self.assertEqual(response.status, 304)
+        # All of a finished work item.
+        response = await self.client.get("/tok/task?num=1")
+        full = json.loads(await response.text())
+        self.assertEqual(full["desc"], "d" * 500)
+        self.assertEqual(full["result"], "r" * 400)
+        self.assertEqual(full["thread"][0]["text"], "a question")
+        self.assertIn("first note about nvme stalls", [n["text"] for n in full["notes"]])
+        for bad in ("99", "x", ""):
+            response = await self.client.get(f"/tok/task?num={bad}")
+            self.assertEqual(response.status, 404, bad)
+        # The search finds the text of finished work items that the light state leaves out.
+        for query, nums in (("NVMe Stalls", [1]), ("a question", [1]), ("rrrr", [1]), ("live note", []), ("", [])):
+            response = await self.client.get("/tok/search", params={"q": query})
+            self.assertEqual(json.loads(await response.text())["nums"], nums, query)
+
+    async def test_state_is_made_again_after_a_change(self):
+        rows = worklog_events(FINISHED)
+        self.insert(rows[:1])
+        first = json.loads(await (await self.client.get("/tok/state")).text())
+        self.assertEqual([t["num"] for t in first["tasks"]], [1])
+        self.insert(rows[1:])
+        second = json.loads(await (await self.client.get("/tok/state")).text())
+        self.assertEqual([t["num"] for t in second["tasks"]], [1, 2])
+
+    def test_state_answer_is_cached_for_its_ttl(self):
+        self.insert(worklog_events(FINISHED))
+        with mock.patch.object(dashboard_server, "snapshot", wraps=dashboard_server.snapshot) as snap:
+            a = dashboard_server.state_answer(now=1000.0)
+            b = dashboard_server.state_answer(now=1000.0 + dashboard_server.STATE_TTL - 1)
+            c = dashboard_server.state_answer(now=1000.0 + dashboard_server.STATE_TTL)
+        self.assertIs(a, b)
+        self.assertIsNot(b, c)
+        self.assertEqual(snap.call_count, 2)
 
 
 class TailnetOnlyTests(unittest.IsolatedAsyncioTestCase):

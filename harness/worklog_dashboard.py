@@ -1590,6 +1590,66 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return Array.isArray(task.notes) ? task.notes : [];
   }
 
+  // A finished work item comes "partial" in the state (no messages, few notes, a short description and result:
+  // a small first load, #2403). All of it comes from the route "task" when the user opens it; it is kept here.
+  const taskDetails = new Map();  // num -> {key, task}
+  const detailPending = new Set();
+  const detailKey = task => [task.updated, task.notes_n, task.thread_n].join(':');
+
+  // The work item with its loaded notes and messages, or as it is (still partial) when they are not loaded.
+  function full(task) {
+    if (!task || !task.partial) return task;
+    const d = taskDetails.get(task.num);
+    return d && d.key === detailKey(task) ? Object.assign({}, task, d.task, {partial: false}) : task;
+  }
+
+  async function loadDetail(num) {
+    if (detailPending.has(num)) return;
+    detailPending.add(num);
+    try {
+      const query = new URLSearchParams(window.location.search);
+      query.set('num', String(num));
+      const response = await fetch('task?' + query.toString(), {headers: {'Accept': 'application/json'}});
+      if (!response.ok) return;
+      const task = await response.json();
+      const notes = Array.isArray(task.notes) ? task.notes : [];
+      const thread = Array.isArray(task.thread) ? task.thread : [];
+      taskDetails.set(num, {key: [task.updated, notes.length, thread.length].join(':'), task: {notes, thread, desc: task.desc, result: task.result}});
+    } catch (error) {
+      return;
+    } finally {
+      detailPending.delete(num);
+    }
+    keepView(() => { renderTasks(); renderPreview(); });
+  }
+
+  // The page searches the fields it has; the server searches all the text of partial work items.
+  let serverHits = {q: '', nums: new Set()};
+  let searchTimer = null;
+
+  function matches(task, query) {
+    return !query || searchText(task).includes(query) ||
+      (!!task.partial && serverHits.q === query && serverHits.nums.has(task.num));
+  }
+
+  function searchServer() {
+    window.clearTimeout(searchTimer);
+    const query = search.value.trim().toLowerCase();
+    if (!query) { serverHits = {q: '', nums: new Set()}; return; }
+    searchTimer = window.setTimeout(async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        params.set('q', query);
+        const response = await fetch('search?' + params.toString(), {headers: {'Accept': 'application/json'}});
+        if (!response.ok) return;
+        const data = await response.json();
+        if (search.value.trim().toLowerCase() !== query) return;  // the user typed on
+        serverHits = {q: query, nums: new Set(Array.isArray(data.nums) ? data.nums : [])};
+        keepView(renderTasks);
+      } catch (error) { /* the page's own search stays */ }
+    }, 300);
+  }
+
   function latestStatus(task) {
     const notes = notesFor(task);
     if (task.status === 'claimed' && task.progress) return task.progress;
@@ -1953,6 +2013,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const taskEls = new Map();  // task num -> {el, body, sig}: made once, changed only when the task changes
 
   function taskNode(task) {
+    task = full(task);
     const sig = JSON.stringify([task, todoItem(task.num), termEnabled, termBacklog.filter(entry => entry.num === task.num),
       termHostList, replyFeedback.get(task.num) || null,
       replyPending.has(task.num), dropPending.has(task.num), focusOf(task.num), activityOf(task.focus_agent)]);
@@ -1962,6 +2023,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const details = node('details', 'task');
       details.id = 'task-' + task.num;
       remember(details, 'task:' + task.num, false, open => {
+        if (open && full(findTask(task.num) || {}).partial) void loadDetail(task.num);
         // Closed: a #task-N in the address does not open it again at the next reload.
         if (!open && window.location.hash === '#task-' + task.num) {
           history.replaceState(null, '', window.location.pathname + window.location.search);
@@ -2000,7 +2062,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       .concat(threadFor(task).map(message => ({at: message.at, kind: 'message', message})))
       .sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0));
     const entries = [];
-    if (!timeline.length) {
+    const count = task.partial ? (task.notes_n || 0) + (task.thread_n || 0) : timeline.length;
+    if (task.partial) {
+      if (t.el.open || task.num === previewNum) void loadDetail(task.num);
+      entries.push(empty('Loading ' + (task.notes_n || 0) + ' log entries and ' + (task.thread_n || 0) + ' messages…'));
+    } else if (!timeline.length) {
       entries.push(empty('No notes or messages for this work item.'));
     } else {
       const list = node('ol', 'notes');
@@ -2025,7 +2091,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       });
       entries.push(list);
     }
-    sections.push(section(task, 'timeline', 'Activity · ' + timeline.length, false,
+    sections.push(section(task, 'timeline', 'Activity · ' + count, false,
       node('p', 'section-hint', 'Newest first. Log: what agents recorded on the work item (check-ins, notes, ' +
         'status changes). Message: sent between you and the agents; use Reply to add one.'),
       ...entries));
@@ -2050,6 +2116,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function searchText(task) {
+    task = full(task);
     const notes = notesFor(task).map(note => [note.by, note.text]);
     const thread = threadFor(task).map(message => [message.sender, message.to, message.text]);
     return [
@@ -2398,7 +2465,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const task = findTask(num);
     if (!task) return;
     if (STATUSES.includes(task.status) && !shownStatuses.has(task.status)) shownStatuses.add(task.status);
-    if (search.value && !searchText(task).includes(search.value.trim().toLowerCase())) search.value = '';
+    if (search.value && !matches(task, search.value.trim().toLowerCase())) search.value = '';
     // Open (and store as open) the topic list, the topic boxes, the work item and its reply.
     const ids = ['topics', 'task:' + num, 'task:' + num + ':reply'].concat(topicKeys(task).map(key => 'topic:' + key));
     changeOpen(stored => ids.forEach(id => { stored[id] = true; }));
@@ -2674,7 +2741,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const active = document.activeElement;
     const holding = num => { const t = taskEls.get(num); return num !== previewNum && !!(t && active && t.el.contains(active)); };
     const visible = tasks.filter(task => holding(task.num) ||
-      (statusShown(task) && (!query || searchText(task).includes(query))));
+      (statusShown(task) && matches(task, query)));
     const list = document.getElementById('topic-list');
     const noMatches = document.getElementById('no-matches');
     document.getElementById('visible-count').textContent = visible.length + ' of ' + tasks.length + ' shown';
@@ -3314,6 +3381,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const data = await readJson(response);
       errorBox.hidden = true;
       render(data);
+      if (search.value.trim()) searchServer();  // finished work items changed: search their notes again
     } catch (error) {
       errorBox.textContent = 'Refresh failed: ' + (error instanceof Error ? error.message : String(error));
       errorBox.hidden = false;
@@ -3582,7 +3650,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   initCharts();
   window.setInterval(saveDrafts, DRAFT_EVERY);
   window.addEventListener('beforeunload', saveDrafts);
-  search.addEventListener('input', () => keepView(renderTasks));
+  search.addEventListener('input', () => { keepView(renderTasks); searchServer(); });
   window.addEventListener('hashchange', () => { const num = hashTask(); if (num !== null) showTask(num); });
   initPreview();
   // Only while the live stream is down: get the state each minute.

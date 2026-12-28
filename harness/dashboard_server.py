@@ -6,6 +6,10 @@ port to it and adds the Tailscale-User-Login header, which names the sender of
 a reply, drop, topic note or new work item. It reads data/worklog.db directly
 and makes changes with `bin/wl`, so it runs without the bot.
 
+<token>/state gives the state as a small answer (#2403): finished work items come without their notes and
+messages and with a short description and result ("partial"); <token>/task?num=N gives one work item with all of them, and <token>/search?q=TEXT
+searches them. The state is kept in memory (EventStore reads only new events) and made in a thread.
+
 <token>/history?window=24h|7d gives the data of the "Over time" charts (harness/dashboard_history.py):
 work items from the worklog events; agents from the idle checker's samples in data/idle/; subagents
 from the worklog events and the Claude task output files (their times only).
@@ -35,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import hashlib
 import hmac
 import ipaddress
@@ -50,6 +55,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 from aiohttp import web
@@ -88,27 +94,163 @@ def sender(request) -> str:
 
 
 def load_events() -> list[tuple[int, dict]]:
-    with sqlite3.connect(WORKLOG_DB) as db:
+    with closing(sqlite3.connect(WORKLOG_DB, timeout=DB_TIMEOUT)) as db:
         return [(event_id, json.loads(payload))
                 for event_id, payload in db.execute("select id, json from events order by id")]
 
 
 def load_state() -> Worklog:
+    """A new state from all events (a full replay). The routes use STORE, which reads only new events."""
     state = Worklog()
     for event_id, ev in load_events():
         state.apply(event_id, ev)
     return state
 
 
+DB_TIMEOUT = 10  # seconds a read waits for a writer's lock (the worklog database is in rollback-journal mode)
+
+
+class EventStore:
+    """The worklog events and state in memory (#2403).
+
+    A full replay of all events took about 0.5 s per request (55,000 events, 2026-12); with a busy disk it
+    took much longer. refresh() reads only the events added since the last refresh. An event with a smaller
+    id than the newest one (it came in out of order) or a removed event makes it read all events again,
+    as WorklogService does. When the database cannot be read (locked by a writer on a stalled disk), the
+    last state stays. Requests run in threads: read() holds the lock while fn uses the state."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self._reset(None)
+
+    def _reset(self, path) -> None:
+        self.path, self.events, self.state, self.version = path, [], Worklog(), 0
+
+    def _refresh(self) -> None:
+        if self.path != WORKLOG_DB:  # tests change WORKLOG_DB
+            self._reset(WORKLOG_DB)
+        try:
+            with closing(sqlite3.connect(WORKLOG_DB, timeout=DB_TIMEOUT)) as db:
+                db.execute("begin")  # one read snapshot for the count and the rows
+                count, top = db.execute("select count(*), max(id) from events").fetchone()
+                last = self.events[-1][0] if self.events else None
+                if count == len(self.events) and top == last:
+                    return
+                rows = [] if last is None else db.execute(
+                    "select id, json from events where id > ? order by id", (last,)).fetchall()
+                full = last is None or len(self.events) + len(rows) != count
+                if full:
+                    rows = db.execute("select id, json from events order by id").fetchall()
+        except sqlite3.Error as e:
+            if not self.version:
+                raise
+            log.warning("dashboard: worklog database not read (%s); the last state stays", e)
+            return
+        if full:
+            self.events, self.state = [], Worklog()
+        for event_id, payload in rows:
+            ev = json.loads(payload)
+            self.events.append((event_id, ev))
+            self.state.apply(event_id, ev)
+        self.version += 1
+
+    def read(self, fn):
+        """fn(state, events) with the newest state, under the lock (the state is changed in place)."""
+        with self.lock:
+            self._refresh()
+            return fn(self.state, self.events)
+
+
+STORE = EventStore()
+STATE_TTL = 5  # seconds: the state answer is made again after a worklog change, else at most this often
+# Finished work items: the state answer sends all their text only on request (route "task"), so the first
+# load is small (#2403: 15 MB with it, 2026-12; see light()).
+LIGHT_STATUSES = ("done", "dropped")
+
+
+class StateAnswer:
+    """One state answer: the full data (for the server), the light JSON for the page (also gzipped), its ETag,
+    and a search text per finished work item (route "search")."""
+
+    def __init__(self, key: tuple, data: dict):
+        self.key, self.data = key, data
+        self.tasks = {task["num"]: task for task in data["tasks"]}
+        self.body = json.dumps(light(data), separators=(",", ":")).encode()
+        self.gzip = gzip.compress(self.body, compresslevel=5)
+        self.etag = '"' + hashlib.sha256(self.body).hexdigest()[:32] + '"'
+        self._search: dict[int, str] | None = None
+
+    def search(self, query: str) -> list[int]:
+        """The finished work items whose description, result, notes or messages hold the text (any case), as
+        the page's search (the light state has only a part of them)."""
+        if self._search is None:
+            self._search = {task["num"]: " ".join(
+                [task["desc"] or "", task["result"] or ""]
+                + [f"{n.get('by') or ''} {n.get('text') or ''}" for n in task["notes"]]
+                + [f"{m.get('sender') or ''} {m.get('to') or ''} {m.get('text') or ''}" for m in task["thread"]]).lower()
+                for task in self.data["tasks"] if task["status"] in LIGHT_STATUSES}
+        query = query.strip().lower()
+        return [num for num, text in self._search.items() if query and query in text]
+
+
+LIGHT_TEXT = 300  # characters of a finished work item's description and result in the light state
+
+
+def _cut(text):
+    return text[:LIGHT_TEXT - 1] + "…" if isinstance(text, str) and len(text) > LIGHT_TEXT else text
+
+
+def light(data: dict) -> dict:
+    """The state for the page. A finished work item has no messages, its description and result cut to
+    LIGHT_TEXT characters, and its last note only when it has no result (the summary line shows the result,
+    else the last note); with the counts notes_n and thread_n and "partial": true. The page gets all of it
+    with the route "task" when the user opens the work item."""
+    tasks = []
+    for task in data["tasks"]:
+        if task["status"] in LIGHT_STATUSES:
+            notes = [] if task["result"] else [{**n, "text": _cut(n["text"])} for n in task["notes"][-1:]]
+            cut = {**task, "notes": notes, "thread": [], "desc": _cut(task["desc"]), "result": _cut(task["result"])}
+            if cut != task:
+                task = {**cut, "notes_n": len(task["notes"]), "thread_n": len(task["thread"]), "partial": True}
+        tasks.append(task)
+    return {**data, "tasks": tasks}
+
+
+_state_cache: list = [None]
+_state_lock = threading.Lock()
+
+
+def state_answer(now: float | None = None) -> StateAnswer:
+    """The state answer, made again after a worklog change or after STATE_TTL seconds. Blocking: call it in
+    a thread (asyncio.to_thread), never on the event loop."""
+    now = time.time() if now is None else now
+    with _state_lock:
+        def make(state, events):
+            key = (STORE.path, STORE.version, int(now // STATE_TTL))
+            cached = _state_cache[0]
+            if cached is not None and cached.key == key:
+                return cached
+            data = snapshot(state, MACHINE, now)
+            data["agents_now"] = idlemon.view(state)
+            return StateAnswer(key, data)
+        answer = STORE.read(make)
+        _state_cache[0] = answer
+        return answer
+
+
 def current_state() -> dict:
-    state = load_state()
-    data = snapshot(state, MACHINE)
-    data["agents_now"] = idlemon.view(state)
-    return data
+    return state_answer().data
+
+
+async def find_task(num) -> dict | None:
+    """The work item (full data) from the state answer, or None."""
+    if type(num) is not int:
+        return None
+    return (await asyncio.to_thread(state_answer)).tasks.get(num)
 
 
 def last_event_id() -> int:
-    with sqlite3.connect(WORKLOG_DB) as db:
+    with closing(sqlite3.connect(WORKLOG_DB, timeout=DB_TIMEOUT)) as db:
         return db.execute("select max(id) from events").fetchone()[0] or 0
 
 
@@ -189,7 +331,8 @@ async def _body(request) -> dict:
 
 
 async def file(request):
-    status, headers, body = file_response(load_state(), MACHINE, request.query)
+    query = request.query
+    status, headers, body = await asyncio.to_thread(STORE.read, lambda state, _: file_response(state, MACHINE, query))
     if isinstance(body, Path):
         return web.FileResponse(body, headers=headers)
     return web.Response(status=status, headers=headers, text=body if status != 302 else None)
@@ -200,7 +343,40 @@ async def dashboard(request):
 
 
 async def state(request):
-    return web.json_response(current_state(), headers=NO_STORE)
+    """The light state (see light()): made in a thread and kept STATE_TTL seconds, gzipped when the browser
+    takes it, and 304 when the page has it already (ETag: the page asks at load and after each change)."""
+    answer = await asyncio.to_thread(state_answer)
+    headers = {"Cache-Control": "no-cache", "ETag": answer.etag, "Vary": "Accept-Encoding"}
+    if answer.etag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
+        return web.Response(status=304, headers=headers)
+    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
+        return web.Response(body=answer.gzip, content_type="application/json",
+                            headers={**headers, "Content-Encoding": "gzip"})
+    return web.Response(body=answer.body, content_type="application/json", headers=headers)
+
+
+async def task_detail(request):
+    """GET task?num=N: all data of one work item (also the notes and messages that the light state leaves out)."""
+    try:
+        num = int(request.query.get("num", ""))
+    except ValueError:
+        num = None
+    task = await find_task(num)
+    if task is None:
+        return web.json_response({"ok": False, "text": f"no task #{request.query.get('num', '')}"[:80]},
+                                 status=404, headers=NO_STORE)
+    response = web.json_response(task, headers=NO_STORE)
+    response.enable_compression()
+    return response
+
+
+async def search(request):
+    """GET search?q=TEXT: {"nums": [...]}: the finished work items whose description, result, notes or messages
+    hold TEXT (the light state has only a part of them; the page searches the other fields itself)."""
+    query = request.query.get("q", "")[:200]
+    answer = await asyncio.to_thread(state_answer)
+    nums = await asyncio.to_thread(answer.search, query)
+    return web.json_response({"q": query, "nums": nums}, headers=NO_STORE)
 
 
 SAMPLES = dashboard_history.SampleReader(config.DATA_DIR / "idle")
@@ -212,11 +388,11 @@ def history_data(window: str, now: float | None = None) -> dict:
     """The chart data; made again after a worklog change or once a minute (the samples are per minute)."""
     now = time.time() if now is None else now
     with _history_lock:
-        key = (last_event_id(), int(now // 60))
+        version, events = STORE.read(lambda _, evs: (STORE.version, list(evs)))
+        key = (STORE.path, version, int(now // 60))
         cached = _history_cache.get(window)
         if cached and cached[0] == key:
             return cached[1]
-        events = load_events()
         data = dashboard_history.build(events, SAMPLES, window, now, sessions=dashboard_history.sessions_of(events))
         _history_cache[window] = (key, data)
         return data
@@ -240,7 +416,7 @@ async def reply(request):
     if type(num) is not int or not 1 <= len(text) <= TEXT_MAX:
         return web.json_response({"ok": False, "text": f"task and 1-{TEXT_MAX} characters of text required"},
                                  status=400)
-    task = next((item for item in current_state()["tasks"] if item["num"] == num), None)
+    task = await find_task(num)
     if task is None:
         return web.json_response({"ok": False, "text": f"no task #{num}"}, status=400)
     who = sender(request)
@@ -272,7 +448,7 @@ async def focus(request):
     agent = body.get("agent") if isinstance(body.get("agent"), str) else ""
     num = body.get("task") if type(body.get("task")) is int else 0
     if not agent and num:
-        task = next((item for item in current_state()["tasks"] if item["num"] == num), None)
+        task = await find_task(num)
         agent = (task or {}).get("focus_agent", "")
     if not agent or not re.fullmatch(r"\w[\w.@:/-]{0,99}", agent):
         return web.json_response({"ok": False, "text": "an agent or a work item with an agent is required"},
@@ -291,7 +467,7 @@ async def drop(request):
     num = body.get("task")
     reason = body.get("reason", "")
     reason = reason.strip() if isinstance(reason, str) else ""
-    task = next((item for item in current_state()["tasks"] if item["num"] == num), None)
+    task = await find_task(num)
     if type(num) is not int or task is None:
         return web.json_response({"ok": False, "text": f"no task #{num}"}, status=400)
     if task["status"] in ("done", "dropped"):
@@ -343,12 +519,15 @@ async def events(request):
     """Server-sent events: one line after each worklog change (checked each second)."""
     response = web.StreamResponse(headers={"Content-Type": "text/event-stream", **NO_STORE})
     await response.prepare(request)
-    last, quiet = last_event_id(), 0
+    last, quiet = await asyncio.to_thread(last_event_id), 0
     try:
         await response.write(b"retry: 3000\n\n")
         while True:
             await asyncio.sleep(1)
-            now = last_event_id()
+            try:
+                now = await asyncio.to_thread(last_event_id)
+            except sqlite3.Error:  # a writer holds the lock (a stalled disk): try again in a second
+                continue
             if now != last:
                 last, quiet = now, 0
                 await response.write(f"data: {now}\n\n".encode())
@@ -385,7 +564,7 @@ async def feed(request):
         days = -1.0
     if not 0 <= days <= feed_mod.FINISHED_MAX_DAYS:  # also NaN
         return web.json_response({"error": f"days must be 0-{feed_mod.FINISHED_MAX_DAYS}"}, status=400, headers=NO_STORE)
-    data = await asyncio.to_thread(lambda: feed_mod.build(load_state(), scope, days=days, machine=MACHINE))
+    data = await asyncio.to_thread(STORE.read, lambda state, _: feed_mod.build(state, scope, days=days, machine=MACHINE))
     tag = feed_mod.etag(data)
     cache = {"Cache-Control": "no-cache", "ETag": tag}
     if tag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
@@ -501,6 +680,8 @@ def make_app(token: str) -> web.Application:
     app.router.add_get(f"/{token}/events", events)
     app.router.add_get(f"/{token}/file", file)
     app.router.add_get(f"/{token}/history", history)
+    app.router.add_get(f"/{token}/task", task_detail)
+    app.router.add_get(f"/{token}/search", search)
     for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
         app.router.add_post(f"/{token}/{name}", handler)
     web_terminal.add_routes(app, token)
