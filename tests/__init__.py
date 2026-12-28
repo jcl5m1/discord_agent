@@ -60,9 +60,10 @@ def _drop_early_harness_imports() -> None:
 
 _drop_early_harness_imports()
 
-from harness import logfile, update_queue  # noqa: E402
+from harness import delivered, logfile, update_queue  # noqa: E402
 
 _LOG_DIR = tempfile.mkdtemp(prefix="harness-test-logs-")
 logfile.LOG_DIR = Path(_LOG_DIR)
 atexit.register(shutil.rmtree, _LOG_DIR, True)
 update_queue.PATH = Path(_LOG_DIR) / "update_queue.json"
+delivered.PATH = Path(_LOG_DIR) / "delivered_messages.json"

@@ -79,6 +79,10 @@ class PendingTurns:
             return "ignored", None
         return "followup", self.add(message_id, content, edit_of=latest, channel_id=channel_id)
 
+    def queued(self, message_id: int) -> bool:
+        """A turn for this message (not an edit follow-up) waits or runs now."""
+        return any(t.edit_of is None and not t.deleted for t in self._turns.get(message_id, []))
+
     def remember(self, message_id: int, content: str) -> None:
         """Record a message the agent got without queueing (sent into a running
         turn), so a later edit still becomes a follow-up."""

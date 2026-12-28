@@ -28,7 +28,7 @@ from pathlib import Path
 import discord
 
 from . import focus as focus_mod
-from . import mailbatch, tokenuse, whatsapp_hub
+from . import delivered, mailbatch, tokenuse, whatsapp_hub
 from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, login_offer, logins, nonraw, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
@@ -1308,6 +1308,8 @@ async def _run_turn(
                             await _global_semaphore.acquire()
                             turn["slot_freed"] = False
                     if (msg := turn["steered"].pop(event.text, None)) is not None:
+                        if isinstance(msg, discord.Message):
+                            delivered.add(inst.channel_id, msg.id)  # a later catch-up skips it (#2404)
                         _wa_task(_react(msg, "✅"))
                         await new_segment(msg)  # the answer to it goes in a message of its own
                 elif event.kind == "interrupted":
@@ -2458,12 +2460,14 @@ async def _react(message: discord.Message, emoji: str) -> None:
 
 
 async def _process_user_message(
-    inst: Instance, message: discord.Message, turn: PendingTurn | None = None
+    inst: Instance, message: discord.Message, turn: PendingTurn | None = None,
+    *, catch_up: bool = False,
 ) -> None:
     """Run a turn for a Discord message (or for an edit of one, when turn is given).
 
     Registered before the first await, so an edit or delete that arrives while
-    the message waits for the channel is applied to it.
+    the message waits for the channel is applied to it. A catch-up message that
+    the agent got while it waited (e.g. in the turn it waited for) is skipped.
     """
     global _last_channel_id
     fresh = turn is None
@@ -2485,7 +2489,12 @@ async def _process_user_message(
                 if turn.deleted:
                     log.info("[%s] message %s deleted before its turn; skipped", inst.name, message.id)
                     return
+                if catch_up and delivered.seen(message.channel.id, message.id):
+                    log.info("[%s] catch-up message %s was already given to the agent; skipped",
+                             inst.name, message.id)
+                    return
                 turn.started = True
+                delivered.add(message.channel.id, message.id)
                 _running_message[message.channel.id] = (message.id, turn.content)
                 try:
                     async with message.channel.typing():
@@ -2657,6 +2666,21 @@ async def _process_whatsapp_message(inst: Instance, text: str, sender: str) -> N
         await wa.send_text(inst, "❌ harness error while running the agent (see logs)")
 
 
+def _already_taken(inst: Instance, message_id: int) -> bool:
+    """The harness already has this Discord message: given to the agent (now or before a
+    restart), queued for a turn, running as the current turn, or sent into the running turn.
+
+    The catch-up marker (last_message_id) moves only when a turn ends, so a catch-up after a
+    gateway reconnect during a long turn sees these messages again (#2404)."""
+    running = _running_message.get(inst.channel_id)
+    return bool(
+        delivered.seen(inst.channel_id, message_id)
+        or pending.queued(message_id)
+        or (running and running[0] == message_id)
+        or _steered_entry(inst, message_id)
+    )
+
+
 async def _catch_up(inst: Instance) -> None:
     """Process user messages that arrived while the harness was offline.
 
@@ -2677,7 +2701,11 @@ async def _catch_up(inst: Instance) -> None:
         ):
             if msg.type is not discord.MessageType.default or msg.author.bot:
                 continue
-            await _process_user_message(inst, msg)
+            if _already_taken(inst, msg.id):
+                log.info("[%s] catch-up: message %s was already given to the agent; skipped",
+                         inst.name, msg.id)
+                continue
+            await _process_user_message(inst, msg, catch_up=True)
     except discord.Forbidden:
         log.warning(
             "catch-up skipped for %s: bot lacks 'Read Message History' in that channel — "
