@@ -387,7 +387,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         import hashlib
         pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71",
                 31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e",
-                35: "7e03e2a759482a7d"}
+                35: "7e03e2a759482a7d", 36: "b6121fb5f9ecc7c1"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
                          "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
@@ -403,12 +403,74 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://h/agents/a/t/files/reports/<topic>.html", bot._report_link("https://h/agents/a/t/files/"))
         self.assertIn("no stable link here yet", bot._report_link(None))
 
+    def test_report_link_falls_back_to_the_tailnet_files_link(self):
+        # #2408: where PUBLIC_BASE_URL is unset (28palomas), the dashboard server serves the folder on the tailnet.
+        url = "https://m.ts.net:8100/f/<ftok>/a/"
+        text = " ".join(bot._report_link(url, tailnet=True).split())
+        self.assertIn(f"Give the user the link {url}reports/<topic>.html", text)
+        self.assertIn("tailnet devices", text)
+        self.assertIn("stable", text)
+        self.assertIn("sandbox", text)
+        served = bot._files_served(url, tailnet=True)
+        self.assertIn(f"{url}<path>", served)
+        self.assertIn("tailnet", served)
+        self.assertNotIn("display inline in Discord", served)
+        self.assertIn("display inline in Discord", bot._files_served("https://h/agents/a/t/files/"))
+        self.assertIn("give the user file paths", bot._files_served(None))
+        with mock.patch.object(bot.files, "files_dir", return_value=mock.MagicMock()), \
+                mock.patch.object(bot.store, "put"), \
+                mock.patch.object(bot.files, "link_base", return_value=(url, True)) as link_base:
+            inst = mock.MagicMock()
+            inst.name = "A"
+            inst.ensure_web_token.return_value = "t"
+            brief = " ".join(_REAL_HARNESS_BRIEF(inst).split())
+        link_base.assert_called_once_with("a", "t")
+        self.assertIn(f"{url}reports/<topic>.html", brief)
+        self.assertIn(f"served read-only at {url}<path>", brief)
+        self.assertNotIn("not served", brief)
+
+    def test_link_base_public_then_tailnet_then_none(self):
+        from harness import files
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / "dashboard_files_token"
+            with mock.patch.object(config, "DASHBOARD_FILES_TOKEN_FILE", token_file), \
+                    mock.patch.object(config, "DASHBOARD_PORT", 8100), \
+                    mock.patch.object(files, "tailnet_name", return_value="m.ts.net"):
+                with mock.patch.object(config, "PUBLIC_BASE_URL", "https://h"):
+                    self.assertEqual(files.link_base("a", "t"), ("https://h/agents/a/t/files/", False))
+                self.assertFalse(token_file.exists())  # the public link needs no files token
+                with mock.patch.object(config, "DASHBOARD_ENABLED", True):
+                    url, tailnet = files.link_base("a", "t")
+                    ftok = token_file.read_text().strip()
+                    self.assertTrue(tailnet)
+                    self.assertEqual(url, f"https://m.ts.net:8100/f/{ftok}/a/")
+                    self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+                    self.assertGreaterEqual(len(ftok), 20)
+                    self.assertEqual(files.link_base("a", "t"), (url, True))  # stable: the same token again
+                    with mock.patch.object(files, "tailnet_name", return_value=None):
+                        self.assertEqual(files.link_base("a", "t"), (None, False))
+                with mock.patch.object(config, "DASHBOARD_ENABLED", False):
+                    self.assertEqual(files.link_base("a", "t"), (None, False))
+
+    def test_tailnet_name_is_kept_and_a_failure_waits(self):
+        from harness import files
+        ok = mock.Mock(stdout='{"Self": {"DNSName": "m.tail.ts.net."}}')
+        with mock.patch.object(files, "_tailnet", [None, 0.0]), \
+                mock.patch.object(files.subprocess, "run", side_effect=[OSError("no tailscale"), ok]) as run, \
+                mock.patch.object(files.time, "time", side_effect=[1000.0, 1000.0, 1100.0, 2000.0, 2000.0]):
+            self.assertIsNone(files.tailnet_name())
+            self.assertIsNone(files.tailnet_name())  # 100 s later: no new try
+            self.assertEqual(files.tailnet_name(), "m.tail.ts.net")
+            self.assertEqual(files.tailnet_name(), "m.tail.ts.net")  # kept
+        self.assertEqual(run.call_count, 2)
+
     def test_brief_says_bind_servers_to_localhost(self):
         # #1839: http.server binds all addresses by default, which opens agent pages to the LAN.
         self.assertGreaterEqual(bot.BRIEF_VERSION, 32)
         brief = " ".join(bot._HARNESS_BRIEF.split())
         self.assertIn("Bind every server to 127.0.0.1 (or the tailnet address), never 0.0.0.0", brief)
         with mock.patch.object(bot.files, "files_dir", return_value=mock.MagicMock()), \
+                mock.patch.object(bot.files, "link_base", return_value=(None, False)), \
                 mock.patch.object(bot.store, "put"):
             inst = mock.MagicMock(name="inst")
             inst.name = "x"

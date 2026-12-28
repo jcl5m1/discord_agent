@@ -554,9 +554,7 @@ the user they can mark comments resolved in the page UI.
 Shared files for this channel: {files_dir}
 Save charts, images, logs, reports and data you want to show or keep for this
 discussion there (organise by topic in subfolders, e.g. charts/, logs/, data/).
-Everything in it is served read-only at {files_url}<path> -- a stable,
-unguessable public link; image links posted in your reply display inline in
-Discord, and the folder URL itself is a browsable index. The user can list them
+{files_served} The user can list them
 with /files. Prefer this over ad-hoc share folders or temporary servers for
 static files.
 Reports (user 12-28): an internal report (for the user and agents) is an HTML
@@ -567,7 +565,7 @@ HTML report: write one self-contained .html file (inline CSS, SVG and scripts)
 in the shared files folder, as reports/<topic>.html. It can have rich layout,
 tables, charts and interactive UI. {report_link}
 Change the same file for each revision, so the link stays the same. A live page
-on a port (see above) also gets the annotate toolbar.
+on a port (see above) also gets the annotate toolbar where it gets a public URL.
 Google Doc report: write the report as Markdown in its repo, then run
 `gdoc publish <file.md>` (subagents add `--agent <their worklog name>`) and give
 the user the Doc link it prints. A report has one Doc for good: publish again
@@ -765,7 +763,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 35
+BRIEF_VERSION = 36
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -871,12 +869,32 @@ def _with_brief(inst: Instance, prompt: str, fallback: bool = False) -> str:
     return _harness_brief(inst) + worklog_brief + "\n" + prompt
 
 
-def _report_link(files_url: str | None) -> str:
-    """How the user opens an internal HTML report, for the onboarding (#2407)."""
+def _files_served(files_url: str | None, tailnet: bool = False) -> str:
+    """Where the shared files folder is served, for the onboarding: public (PUBLIC_BASE_URL), on the tailnet
+    (the dashboard server, #2408), or not at all."""
+    if files_url and not tailnet:
+        return (f"Everything in it is served read-only at {files_url}<path> -- a stable, unguessable public link; "
+                "image links posted in your reply display inline in Discord, and the folder URL itself is a "
+                "browsable index.")
     if files_url:
+        return (f"Everything in it is served read-only at {files_url}<path> -- a stable, unguessable link that "
+                "opens only on the user's tailnet devices (Tailscale); the folder URL itself is a browsable index. "
+                "Discord can not load these links, so an image link does not display inline.")
+    return ("This host does not serve the folder (PUBLIC_BASE_URL is unset and the dashboard is off or has no "
+            "tailnet name), so give the user file paths.")
+
+
+def _report_link(files_url: str | None, tailnet: bool = False) -> str:
+    """How the user opens an internal HTML report, for the onboarding (#2407, #2408)."""
+    if files_url and not tailnet:
         return (f"Give the user the link {files_url}reports/<topic>.html. This link is "
                 "stable: it keeps working after restarts.")
-    return ("This host does not serve the shared files folder (PUBLIC_BASE_URL is unset), so an "
+    if files_url:
+        return (f"Give the user the link {files_url}reports/<topic>.html. It opens the page on the user's "
+                "tailnet devices, and it is stable: it keeps working after restarts. The page runs in a "
+                "sandbox: scripts and CDN files work, but it has no cookies or localStorage and no annotate "
+                "toolbar.")
+    return ("This host does not serve the shared files folder, so an "
             "HTML page has no stable link here yet. Give the user the file path. For a short "
             "report, also send the page as a ```html block: the harness attaches the HTML file, "
             "and the user opens it in a browser.")
@@ -887,6 +905,7 @@ def _harness_brief(inst: Instance) -> str:
     folder.mkdir(parents=True, exist_ok=True)
     token = inst.ensure_web_token()
     store.put(inst)
+    files_url, tailnet = files.link_base(_slug(inst.name), token)
     return _HARNESS_BRIEF.format(
         host_platform="Windows" if os.name == "nt" else "Linux",
         server_command=(
@@ -900,8 +919,8 @@ def _harness_brief(inst: Instance) -> str:
         port_end=config.AGENT_PORT_END,
         annotations_path=config.DATA_DIR / "annotations" / f"{_slug(inst.name)}.json",
         files_dir=folder,
-        files_url=files.files_url(_slug(inst.name), token) or "(not served: PUBLIC_BASE_URL unset) ",
-        report_link=_report_link(files.files_url(_slug(inst.name), token)),
+        files_served=_files_served(files_url, tailnet),
+        report_link=_report_link(files_url, tailnet),
         turn_max=_fmt_duration(config.AGENT_TURN_MAX) if config.AGENT_TURN_MAX > 0 else "a few hours",
     )
 
@@ -3587,7 +3606,7 @@ async def cmd_files(interaction: discord.Interaction, folder: str | None = None)
     slug = _slug(inst.name)
     token = inst.ensure_web_token()
     store.put(inst)
-    base = files.files_url(slug, token)
+    base, _ = files.link_base(slug, token)
     entries = files.listing(slug, folder or "")
     head = f"📁 `{files.files_dir(slug)}`" + (f" — index: {base}" if base else "")
     if not entries:

@@ -29,6 +29,14 @@ no Tailscale-Funnel-Request header, and a login in DASHBOARD_ALLOWED_LOGINS when
 (tailnet_refusal). The server does not start on a DASHBOARD_HOST that is not loopback. The web terminal
 (<token>/terminal/, harness/web_terminal.py) also needs a login in DASHBOARD_TERMINAL_USERS.
 
+Shared files (#2408): /f/<files token>/<channel>/<path> serves DATA_DIR/files/ read-only as real pages, so a
+host without PUBLIC_BASE_URL has a stable tailnet link for HTML reports (harness/files.py: link_base). The files
+token (config.DASHBOARD_FILES_TOKEN_FILE) is not the dashboard token, so a report page can not learn the dashboard
+token from its own URL, and these answers never set the dashboard cookie. The tailnet checks apply. No path outside
+the folder (also through a symlink) and no dotfile is served. Each answer has the header
+"Content-Security-Policy: sandbox allow-scripts allow-popups": the page runs in an opaque origin, so it can not
+read cookies or localStorage or make same-origin requests to the dashboard. A folder gives a simple index.
+
 It also serves the read-only topic feed (harness/feed.py, GET /api/feed with a key from
 `wl feed-key add`) on its own port, FEED_HOST:FEED_PORT (default 127.0.0.1:8092), and at
 /api/feed on the dashboard port (the feed key is the access check there). The feed port serves
@@ -44,9 +52,11 @@ import asyncio
 import gzip
 import hashlib
 import hmac
+import html
 import ipaddress
 import logging
 import json
+import mimetypes
 import os
 import re
 import secrets
@@ -57,12 +67,13 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from contextlib import closing
 from pathlib import Path
 
 from aiohttp import web
 
-from . import config, dashboard_history, feed as feed_mod, idlemon, web_terminal
+from . import config, dashboard_history, feed as feed_mod, files, idlemon, web_terminal
 from .access_log import RedactingAccessLogger
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
@@ -644,6 +655,97 @@ async def feed(request):
     return web.json_response(data, headers=cache)
 
 
+# Shared files (#2408). The sandbox gives the page an opaque origin: no cookies, no localStorage, no same-origin
+# requests to the dashboard. Scripts and popups (links with target=_blank) work. no-referrer: a link to another
+# site does not send the files token.
+FILE_HEADERS = {"Content-Security-Policy": "sandbox allow-scripts allow-popups", "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
+# Text files that browsers would download with their registered type: show them as text.
+PLAIN_TEXT = {".md", ".log", ".txt", ".csv", ".tsv", ".jsonl", ".py", ".sh", ".yaml", ".yml", ".toml", ".ini"}
+
+
+def shared_file_type(path: Path) -> str:
+    suffix = path.suffix.lower()
+    if suffix in (".html", ".htm"):
+        return "text/html; charset=utf-8"
+    if suffix in PLAIN_TEXT:
+        return "text/plain; charset=utf-8"
+    return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
+def shared_target(rel: str) -> Path | None:
+    """The file or folder under DATA_DIR/files/ for a request path, or None: a dotfile part (also ".." and the
+    old token file .preview_token), a path outside the folder after all symlinks are followed, or none there."""
+    parts = [part for part in rel.split("/") if part]
+    if any(part.startswith(".") or "\\" in part or "\0" in part for part in parts):
+        return None
+    root = files.FILES_DIR.resolve()
+    try:
+        target = root.joinpath(*parts).resolve(strict=True)
+    except (OSError, RuntimeError):  # missing, or a symlink loop
+        return None
+    if target != root and (not target.is_relative_to(root)
+                           or any(part.startswith(".") for part in target.relative_to(root).parts)):
+        return None
+    return target if target.is_file() or target.is_dir() else None
+
+
+def shared_index(folder: Path, rel: str) -> str:
+    """A simple index of a folder: subfolders first, then files, newest first; no dotfiles."""
+    entries = []
+    for entry in folder.iterdir():
+        if entry.name.startswith("."):
+            continue
+        try:
+            st = entry.stat()
+        except OSError:
+            continue
+        entries.append((not entry.is_dir(), -st.st_mtime, entry.name, entry.is_dir(), st))
+    rows = "".join(
+        f'<tr><td><a href="{urllib.parse.quote(name)}{"/" if is_dir else ""}">{html.escape(name)}{"/" if is_dir else ""}</a></td>'
+        f'<td>{"" if is_dir else files.human_size(st.st_size)}</td>'
+        f'<td>{time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))}</td></tr>'
+        for _, _, name, is_dir, st in sorted(entries)) or '<tr><td colspan="3">(empty)</td></tr>'
+    title = html.escape("files / " + rel.strip("/") if rel.strip("/") else "files")
+    up = '<p><a href="../">../</a></p>' if rel.strip("/") else ""
+    return (f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>{title}</title>"
+            "<style>body{font:14px system-ui;margin:2em}td{padding:2px 12px 2px 0}a{text-decoration:none}</style>"
+            f"<h2>{title}</h2>{up}<table><tr><th align=left>name</th><th align=left>size</th>"
+            f"<th align=left>modified</th></tr>{rows}</table>")
+
+
+async def shared_files(request):
+    """GET /f/<files token>/<channel>/<path>: a file of DATA_DIR/files/ with its type, or a folder index."""
+    rel = request.match_info["path"]
+    target = await asyncio.to_thread(shared_target, rel)
+    if target is None:
+        return _not_found()
+    if target.is_dir():
+        if rel and not rel.endswith("/"):
+            raise web.HTTPFound(request.rel_url.raw_path + "/", headers=NO_STORE)
+        text = await asyncio.to_thread(shared_index, target, rel)
+        return web.Response(body=text.encode(), headers={**FILE_HEADERS, "Content-Type": "text/html; charset=utf-8"})
+    # The file itself, not web.FileResponse: that also serves a sibling "<name>.gz", which could be a symlink out
+    # of the folder.
+    try:
+        handle = await asyncio.to_thread(open, target, "rb")
+    except OSError:
+        return _not_found()
+    with handle:
+        response = web.StreamResponse(headers={**FILE_HEADERS, "Content-Type": shared_file_type(target)})
+        response.content_length = os.fstat(handle.fileno()).st_size
+        await response.prepare(request)
+        if request.method != "HEAD":
+            while chunk := await asyncio.to_thread(handle.read, 256 * 1024):
+                await response.write(chunk)
+        await response.write_eof()
+    return response
+
+
+async def shared_files_root(request):
+    raise web.HTTPFound(request.rel_url.raw_path + "/", headers=NO_STORE)
+
+
 def make_feed_app() -> web.Application:
     """The feed port: GET /api/feed only (everything else is 404)."""
     app = web.Application()
@@ -715,11 +817,14 @@ def is_loopback(host: str) -> bool:
         return False
 
 
-def make_app(token: str) -> web.Application:
+def make_app(token: str, files_token: str | None = None) -> web.Application:
     """The dashboard: every request must come through Tailscale Serve (tailnet_refusal: 403), and every
-    route is under /<token>/ (else 404); both are checked in the middleware for every request."""
+    route is under /<token>/ (else 404); both are checked in the middleware for every request.
+    files_token: also serve the shared files under /f/<files_token>/ (#2408); it must not be the token."""
     if not token:
         raise ValueError("the dashboard needs a token")
+    if files_token is not None and (not files_token or _same(files_token, token)):
+        raise ValueError("the files token must be set and differ from the dashboard token")
     cookie = cookie_value(token)
 
     @web.middleware
@@ -729,6 +834,11 @@ def make_app(token: str) -> web.Application:
             return _forbidden(refusal)
         path = request.path
         if path == "/api/feed":  # the feed checks its own key
+            return await handler(request)
+        if files_token and path.startswith("/f/"):
+            # Shared files: only the files token, and never the dashboard cookie (#2408).
+            if not _same(path[3:].split("/", 1)[0], files_token):
+                return _not_found()
             return await handler(request)
         if path == "/":
             # The old link form (/?token=...), a browser that opened the token page before (cookie), or a
@@ -757,6 +867,9 @@ def make_app(token: str) -> web.Application:
     for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
         app.router.add_post(f"/{token}/{name}", handler)
     web_terminal.add_routes(app, token)
+    if files_token:
+        app.router.add_get(f"/f/{files_token}", shared_files_root)
+        app.router.add_get(f"/f/{files_token}/{{path:.*}}", shared_files)
     return app
 
 
@@ -777,7 +890,7 @@ async def serve() -> None:
     if not is_loopback(config.DASHBOARD_HOST):
         raise SystemExit(f"DASHBOARD_HOST={config.DASHBOARD_HOST!r} is not a loopback address: the dashboard "
                          "listens on 127.0.0.1 only and is published with Tailscale Serve (tailnet only).")
-    sites = [(make_app(load_token()), config.DASHBOARD_HOST, config.DASHBOARD_PORT)]
+    sites = [(make_app(load_token(), files.load_files_token()), config.DASHBOARD_HOST, config.DASHBOARD_PORT)]
     if config.FEED_PORT:
         sites.append((make_feed_app(), config.FEED_HOST, config.FEED_PORT))
     for app, host, port in sites:

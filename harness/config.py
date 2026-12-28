@@ -251,6 +251,10 @@ DASHBOARD_TOKEN_FILE: Path = Path(os.path.expanduser(
     os.environ.get("DASHBOARD_TOKEN_FILE", "") or str(DATA_DIR / "dashboard_token")))
 # Token of the earlier hand-run preview server, copied on first start so its link keeps working.
 DASHBOARD_LEGACY_TOKEN_FILE: Path = DATA_DIR / "files" / "harness-2" / "worklog" / ".preview_token"
+# The secret of the shared files link on the dashboard port (/f/<files token>/<channel>/<path>, #2408). It is not
+# the dashboard token: a report page must not learn the dashboard token from its own URL.
+DASHBOARD_FILES_TOKEN_FILE: Path = Path(os.path.expanduser(
+    os.environ.get("DASHBOARD_FILES_TOKEN_FILE", "") or str(DATA_DIR / "dashboard_files_token")))
 # Read-only topic feed (harness/feed.py) for a trusted outside computer: the dashboard server
 # also listens here and serves only GET /api/feed (Bearer key from `wl feed-key add`). Port 0: off.
 # It is a separate port so that it can be published without the dashboard (tailnet only: no Funnel, #1422).

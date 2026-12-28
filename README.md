@@ -1563,12 +1563,18 @@ Rule (user 12-28, #2407):
   folder is served read-only (see [Shared files](#shared-files-files)), so the
   link `<files URL>reports/<topic>.html` is stable across restarts. The
   onboarding gives the agent that link (`bot._report_link`).
-- **Where `PUBLIC_BASE_URL` is unset** (28palomas), the folder is not served,
-  so an HTML page has no stable link. The agent gives the file path and, for a
+- **Where `PUBLIC_BASE_URL` is unset** (28palomas) and the dashboard runs,
+  the dashboard server serves the folder on the tailnet (#2408, see
+  [Shared files](#shared-files-files)). The agent gives the link
+  `https://<tailnet name>:8100/f/<files token>/<channel>/reports/<topic>.html`.
+  It opens only on the user's tailnet devices, and it stays the same after
+  restarts. The page runs in a sandbox: scripts and CDN files work, but it has
+  no cookies, no localStorage and no annotate toolbar (the toolbar keeps its
+  comments in localStorage and posts them to the proxy, which the sandbox
+  blocks). A live page on a port 8100-8999 still gets no proxy URL there.
+- **Where neither is available**, the agent gives the file path and, for a
   short report, sends the page as a ```` ```html ```` block (the harness
-  attaches the HTML file). A live page on a port 8100-8999 also gets no proxy
-  URL there, and the reviewjs annotate toolbar is only injected through the
-  proxy.
+  attaches the HTML file).
 - **Google Docs** are for reports that people outside the team must read or
   comment on, or when the user asks for a Doc. They use `gdoc`, below.
 - **Both forms:** the "Decisions for you" block, captions on every image, no
@@ -1818,6 +1824,34 @@ data/files/<instance-slug>/<path>
 - The folder URL (`.../files/`) is a browsable index, newest first.
 - Dotfiles are hidden and not served; paths can't escape the folder.
 - `/files [folder]` in a channel lists its files with links.
+
+**On the tailnet (#2408).** Where `PUBLIC_BASE_URL` is unset and
+`DASHBOARD_ENABLED` is on, the dashboard server
+(`worklog-dashboard-preview.service`) serves the same folders:
+
+```
+data/files/<instance-slug>/<path>
+  -> https://<tailnet name>:<DASHBOARD_PORT>/f/<files token>/<instance-slug>/<path>
+```
+
+- The files token is in `data/dashboard_files_token` (`DASHBOARD_FILES_TOKEN_FILE`,
+  mode 600). The bot or the dashboard server makes it once; it is kept, so
+  the links stay the same. It is not the dashboard token: a report page can
+  not learn the dashboard token from its own URL. To change it, remove the
+  file and restart the dashboard unit and the bot.
+- The dashboard's tailnet checks apply (Tailscale login, no Funnel,
+  `DASHBOARD_ALLOWED_LOGINS`, loopback bind). A wrong token gets 404, and
+  these answers never set the dashboard cookie.
+- No path outside `data/files/` is served, also not through a symlink, and no
+  dotfile (e.g. the old `.preview_token`).
+- `.html` is `text/html; charset=utf-8`, text files (`.md`, `.log`, `.csv`, ...)
+  are `text/plain`, other files have their normal type, and a folder gives a
+  simple index. Every answer has `Content-Security-Policy: sandbox
+  allow-scripts allow-popups` (an opaque origin: no cookies, no localStorage,
+  no same-origin requests to the dashboard; also for SVG files),
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
+- The bot finds the tailnet name with `tailscale status --json`
+  (`files.link_base`). The onboarding and `/files` give this link.
 - Files are kept when an instance is stopped or deleted; remove
   `data/files/<slug>/` by hand to clean up.
 

@@ -662,3 +662,133 @@ class HistoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedFilesTests(unittest.IsolatedAsyncioTestCase):
+    """#2408: /f/<files token>/<channel>/<path> serves DATA_DIR/files/ as real pages on the tailnet."""
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.root = self.base / "files"
+        (self.root / "chan" / "reports").mkdir(parents=True)
+        (self.root / "chan" / "reports" / "r.html").write_text("<!doctype html><p>report é</p>")
+        (self.root / "chan" / "chart.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+        (self.root / "chan" / "notes.md").write_text("# notes")
+        (self.root / "chan" / "a b.png").write_bytes(b"\x89PNG")
+        (self.root / "chan" / ".secret").write_text("hidden")
+        (self.root / "harness-2" / "worklog").mkdir(parents=True)
+        (self.root / "harness-2" / "worklog" / ".preview_token").write_text("old-token")
+        (self.base / "outside.txt").write_text("outside")
+        (self.base / "outside").mkdir()
+        (self.base / "outside" / "x.html").write_text("outside")
+        (self.root / "chan" / "escape.txt").symlink_to(self.base / "outside.txt")
+        (self.root / "chan" / "escape_dir").symlink_to(self.base / "outside")
+        (self.root / "chan" / "to_dot").symlink_to(self.root / "chan" / ".secret")
+        (self.root / "chan" / "inside.html").symlink_to(self.root / "chan" / "reports" / "r.html")
+        for patcher in (mock.patch.object(dashboard_server.files, "FILES_DIR", self.root),
+                        mock.patch.object(dashboard_server, "WORKLOG_DB", self.base / "worklog.db")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with sqlite3.connect(self.base / "worklog.db") as conn:
+            conn.execute("create table events(id integer primary key, json text not null)")
+        self.client = TestClient(TestServer(dashboard_server.make_app("tok", "ftok")), headers=TAILNET)
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def get(self, path, **kw):
+        return await self.client.get(path, allow_redirects=False, **kw)
+
+    async def test_html_is_a_sandboxed_page(self):
+        response = await self.get("/f/ftok/chan/reports/r.html")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertEqual(response.headers["Content-Security-Policy"], "sandbox allow-scripts allow-popups")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+        self.assertIn("report é", await response.text())
+        self.assertNotIn("Set-Cookie", response.headers)  # never the dashboard cookie
+        response = await self.client.head("/f/ftok/chan/reports/r.html")
+        self.assertEqual(response.status, 200)
+
+    async def test_other_types(self):
+        for path, ctype in (("chart.svg", "image/svg+xml"), ("notes.md", "text/plain; charset=utf-8"),
+                            ("a%20b.png", "image/png"), ("inside.html", "text/html; charset=utf-8")):
+            response = await self.get(f"/f/ftok/chan/{path}")
+            self.assertEqual(response.status, 200, path)
+            self.assertEqual(response.headers["Content-Type"], ctype, path)
+            self.assertEqual(response.headers["Content-Security-Policy"], "sandbox allow-scripts allow-popups", path)
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff", path)
+
+    async def test_folder_index(self):
+        response = await self.get("/f/ftok/chan")
+        self.assertEqual((response.status, response.headers["Location"]), (302, "/f/ftok/chan/"))
+        response = await self.get("/f/ftok")
+        self.assertEqual((response.status, response.headers["Location"]), (302, "/f/ftok/"))
+        response = await self.get("/f/ftok/chan/")
+        self.assertEqual(response.status, 200)
+        self.assertIn("sandbox", response.headers["Content-Security-Policy"])
+        text = await response.text()
+        self.assertIn('href="reports/"', text)
+        self.assertIn('href="a%20b.png"', text)
+        self.assertNotIn(".secret", text)
+        response = await self.get("/f/ftok/")
+        self.assertIn('href="chan/"', await response.text())
+
+    async def test_no_path_outside_the_folder_and_no_dotfiles(self):
+        for path in ("/f/ftok/../outside.txt", "/f/ftok/%2e%2e/outside.txt", "/f/ftok/chan/..%2f..%2foutside.txt",
+                     "/f/ftok/chan/escape.txt", "/f/ftok/chan/escape_dir/", "/f/ftok/chan/escape_dir/x.html",
+                     "/f/ftok/chan/.secret", "/f/ftok/chan/to_dot", "/f/ftok/harness-2/worklog/.preview_token",
+                     "/f/ftok/chan/missing.html", "/f/ftok/%2Fetc/passwd", "/f/ftok//etc/passwd",
+                     "/f/ftok/chan/..%5c..%5coutside.txt"):
+            response = await self.get(path)
+            self.assertEqual(response.status, 404, path)
+            body = await response.text()
+            self.assertNotIn("outside", body, path)
+            self.assertNotIn("hidden", body, path)
+
+    async def test_tokens_are_separate(self):
+        for path in ("/f/tok/chan/reports/r.html", "/f/wrong/chan/reports/r.html", "/f/ftokx/chan/", "/f/",
+                     "/f/ftok%00/chan/", "/ftok/state", "/ftok/", "/f/FTOK/chan/"):
+            response = await self.get(path)
+            self.assertEqual(response.status, 404, path)
+            self.assertNotIn("Set-Cookie", response.headers, path)
+        response = await self.get("/tok/state")
+        self.assertEqual(response.status, 200)  # the dashboard still works
+        with self.assertRaises(ValueError):
+            dashboard_server.make_app("tok", "tok")
+        with self.assertRaises(ValueError):
+            dashboard_server.make_app("tok", "")
+        # Without a files token there is no files route.
+        client = TestClient(TestServer(dashboard_server.make_app("tok")), headers=TAILNET)
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        self.assertEqual((await client.get("/f/ftok/chan/reports/r.html")).status, 404)
+
+    async def test_tailnet_checks(self):
+        path = "/f/ftok/chan/reports/r.html"
+        for headers in ({"Tailscale-User-Login": ""}, {**TAILNET, "Tailscale-Funnel-Request": "?1"}):
+            response = await self.client.get(path, headers=headers, skip_auto_headers=())
+            self.assertEqual(response.status, 403, headers)
+        async with TestClient(TestServer(dashboard_server.make_app("tok", "ftok"))) as bare:
+            self.assertEqual((await bare.get(path)).status, 403)
+        with mock.patch.object(dashboard_server.config, "DASHBOARD_ALLOWED_LOGINS", frozenset({"boss@example.com"})):
+            self.assertEqual((await self.get(path)).status, 403)
+            self.assertEqual((await self.get(path, headers={"Tailscale-User-Login": "boss@example.com"})).status, 200)
+
+    async def test_files_token_is_redacted_in_the_access_log(self):
+        from harness.access_log import redact
+        ftok = "Q" * 32
+        self.assertEqual(redact(f"/f/{ftok}/chan/reports/r.html"), "/f/<redacted>/chan/reports/r.html")
+
+
+class FilesTokenTests(unittest.TestCase):
+    def test_made_once_and_kept(self):
+        from harness import files
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data" / "dashboard_files_token"
+            token = files.load_files_token(path)
+            self.assertGreaterEqual(len(token), 20)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(files.load_files_token(path), token)
