@@ -440,13 +440,14 @@ def post_alert(text: str) -> None:
         log.exception("health: could not post the alert")
 
 
-def need_mib(meminfo: Path = Path("/proc/meminfo")) -> int:
-    """MiB to free so that MemAvailable is HEALTH_WARN_PCT of RAM again (0 if unknown)."""
+def need_mib(meminfo: Path = Path("/proc/meminfo")) -> int | None:
+    """MiB to free so that MemAvailable is HEALTH_WARN_PCT of RAM again: 0 if it is already at or above that
+    level, None if /proc/meminfo is unreadable (then Actor.act acts as before #2396)."""
     try:
         m = {k: int(v.split()[0]) for k, v in (ln.split(":", 1) for ln in meminfo.read_text().splitlines() if ":" in ln)}
         return max(0, int((m["MemTotal"] * config.HEALTH_WARN_PCT / 100 - m["MemAvailable"]) / 1024))
     except (OSError, ValueError, KeyError, IndexError):
-        return 0
+        return None
 
 
 def proc_cgroup(pid: int) -> str:
@@ -560,7 +561,8 @@ class Actor:
     """The last-resort action at `critical`: stop non-prod heavy jobs, else the biggest process that is safe to
     stop; a process covered by a heavy hold is the last choice (see the module doc, victim order).
 
-    No action while the cause is a disk stall ("io"). A container is restarted only if it grows;
+    No action while the cause is a disk stall ("io"), and none while RAM available is at or above
+    HEALTH_WARN_PCT (need_mib() == 0, #2396); a pending SIGTERM is still escalated first. A container is restarted only if it grows;
     a thread then verifies that it runs again (see restart_container)."""
 
     def __init__(self, append_event=None, alert=post_alert, sleep=time.sleep):
@@ -574,6 +576,7 @@ class Actor:
         self.notes: list[str] = []  # lines from the restart threads, for the state's actions
         self.lock = threading.Lock()
         self.io_noted = False
+        self.mem_ok_noted = False
         self.skip_noted = 0.0
         self.stopped: dict[str, float] = {}  # heavy unit -> when the monitor stopped it
         self.view = heavy_view  # tests replace these
@@ -646,6 +649,18 @@ class Actor:
             elif now - sent >= KILL_AFTER:
                 self.pending.pop(pid)
                 return self._record("kill", pid, "", 0, self._signal(pid, signal.SIGKILL))
+        need = self.need()
+        if need == 0:  # #2396: RAM available is at or above the warn level; a stop frees nothing that is short
+            if self.mem_ok_noted:
+                return None
+            self.mem_ok_noted = True
+            line = (f"no memory action: RAM available is at or above {config.HEALTH_WARN_PCT:g}% "
+                    "(0 MiB needed); the stall has another cause")
+            log.warning("health: %s", line)
+            if self.append_event:
+                self.append_event("health_action", action="none", result=line, cause="ram_ok")
+            return line
+        self.mem_ok_noted = False
         if self.pending or now - self.last_action < KILL_AFTER:
             return None
         top = [dict(p) for p in top_mem]
@@ -661,7 +676,8 @@ class Actor:
         units = {j["unit"]: j for j in view["jobs"]}
         nonprod = [j for j in view["jobs"] if j["prio"] != "prod" and j["size_mib"] >= MIN_TARGET_MIB
                    and j["unit"] not in self.stopped]
-        need = self.need()
+        if need is None:  # /proc/meminfo unreadable: act as before #2396 (take the biggest non-prod job)
+            need = 0
         batch, freed = [], 0
         for j in nonprod:  # biggest first, until they free enough
             batch.append(j)

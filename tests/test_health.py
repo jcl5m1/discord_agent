@@ -19,7 +19,7 @@ HEAVY_VIEW, NEED_MIB = health.heavy_view, health.need_mib  # the real ones, for 
 
 def setUpModule():
     # #2142: act() reads the heavy jobs and holds; a test must never see (or stop) the live jobs.
-    for name, value in (("heavy_view", lambda: {"jobs": [], "holds": [], "labels": {}}), ("need_mib", lambda: 0)):
+    for name, value in (("heavy_view", lambda: {"jobs": [], "holds": [], "labels": {}}), ("need_mib", lambda: None)):  # None: unknown, act as before #2396
         p = mock.patch.object(health, name, value)
         p.start()
         unittest.addModuleCleanup(p.stop)
@@ -337,6 +337,38 @@ class IoIncidentTests(unittest.TestCase):
             thread.assert_not_called()
         self.assertEqual(events[0][1]["cause"], "io")
 
+    def test_no_stop_when_ram_is_above_the_warn_level(self):
+        # #2396: on 12-27 19:09 the monitor stopped a 5714 MiB low job "of 0 MiB needed" in a disk stall.
+        events = []
+        actor = health.Actor(lambda ev, **kw: events.append((ev, kw)), alert=mock.Mock())
+        actor.view = lambda: {"jobs": [{"unit": "heavy-gpu-2645798", "prio": "low", "size_mib": 5714, "who": "a",
+                                        "name": "job", "job": {}}], "holds": [], "labels": {}}
+        actor.need = lambda: 0
+        top = [{"pid": 4242, "rss_mib": 9000, "swap_mib": 0, "cmd": "python leak.py", "owner": "agent a"}]
+        with mock.patch.object(health, "protected", return_value=False), \
+                mock.patch.object(health, "_uid", return_value=os.getuid()), \
+                mock.patch.object(health.os, "kill") as kill, mock.patch.object(health.threading, "Thread") as thread:
+            self.assertIn("no memory action: RAM available is at or above", actor.act(top))
+            self.assertIsNone(actor.act(top))  # noted once
+            kill.assert_not_called()
+            thread.assert_not_called()
+            self.assertEqual([(e, kw["action"]) for e, kw in events], [("health_action", "none")])
+            actor.need = lambda: 3000  # RAM low again: it acts
+            self.assertTrue(actor.act(top).startswith("heavy stop heavy-gpu-2645798"))
+            thread.assert_called_once()
+            actor.need = lambda: 0
+            self.assertIn("no memory action", actor.act(top))  # noted again after a memory sample
+
+    def test_pending_sigterm_is_escalated_when_need_is_0(self):
+        actor = health.Actor(alert=mock.Mock())
+        actor.need = lambda: 0
+        actor.pending[4242] = time.time() - health.KILL_AFTER - 1
+        with mock.patch.object(health.Path, "exists", return_value=True), \
+                mock.patch.object(health.os, "kill") as kill:
+            line = actor.act([])
+        self.assertIn("kill pid 4242", line)
+        kill.assert_called_once_with(4242, health.signal.SIGKILL)
+
     def test_real_low_memory_still_acts(self):
         actor = health.Actor(alert=mock.Mock())
         top = [{"pid": 4242, "rss_mib": 9000, "swap_mib": 0, "cmd": "python leak.py", "owner": "agent a"}]
@@ -594,5 +626,7 @@ class HeavyViewTests(unittest.TestCase):
             m.write_text("MemTotal:       65536000 kB\nMemFree: 1 kB\nMemAvailable:    2621440 kB\n")
             with mock.patch.object(health.config, "HEALTH_WARN_PCT", 10.0):
                 self.assertEqual(NEED_MIB(m), 3840)
+                m.write_text("MemTotal:       65536000 kB\nMemAvailable:   26214400 kB\n")
+                self.assertEqual(NEED_MIB(m), 0)  # 40% available: nothing to free
             m.write_text("garbage")
-            self.assertEqual(NEED_MIB(m), 0)
+            self.assertIsNone(NEED_MIB(m))  # unknown, not 0
