@@ -544,6 +544,19 @@ class MachinesTests(unittest.TestCase):
         acts, _ = rules.decide(*self.live_st(h, 27, {"m2": "act"}, st))
         self.assertEqual(acts, [])
 
+    def test_machine_that_went_silent_is_not_escalated(self):
+        # The machine shut down or left the network: its last view is also its last event (gx10-645d, 12-28).
+        h = self.history(view_at=10)
+        st = rules.CoordState()
+        rules.decide(*self.live_st(h, 11, {"m2": "act"}, st))
+        acts, _ = rules.decide(*self.live_st(h, 40, {"m2": "act"}, st))  # view and events 30 min old: silent
+        self.assertEqual([a for a in acts if a.kind == "escalate"], [])
+        # A worker of m2 posts again but its bot posts no view: escalate.
+        h.ev(45, op="note", by=f"{SCARA}/sub-2", task=1, text="looked at it")
+        acts, _ = rules.decide(*self.live_st(h, 46, {"m2": "act"}, st))
+        self.assertEqual([a.kind for a in acts if a.kind == "escalate"], ["escalate"])
+        self.assertIn("posted no agent view", next(a.why for a in acts if a.kind == "escalate"))
+
     def live_st(self, h, minute, machines, st):
         snap, s = self.live(h, minute, machines)
         return snap, st, s

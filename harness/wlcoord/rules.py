@@ -120,13 +120,16 @@ def tag_shadow(actions: list, snap: Snapshot, s: Settings) -> None:
 def check_views(snap: Snapshot, st: CoordState, s: Settings) -> list[Action]:
     """A covered machine that is online (its workers post events) but posts no agent view: its bot runs code from
     before #1811, or the view fails. Escalate once per repeat_min, after 15 min of coverage (the first view comes a
-    minute after the lease names the machine). An offline machine is not escalated: it gets no dispatch."""
+    minute after the lease names the machine). A machine with no worker event in the last remote_fresh_min is not
+    escalated: it went silent as a whole (shut down, asleep, off the network), its view is stale for that reason, and
+    it gets no dispatch. The offline() limit (offline_min, 2 h) is for its claims, not for this check."""
     out: list[Action] = []
     for m, mode in sorted(s.machines.items()):
         if m == snap.machine:
             continue
         st.flagged.setdefault(f"cover|{m}", snap.now)
-        if m in snap.views or offline(snap, s, m) or snap.now - st.flagged[f"cover|{m}"] < 15 * 60:
+        silent = snap.now - snap.machine_seen.get(m, 0) > s.remote_fresh_min * 60
+        if m in snap.views or silent or snap.now - st.flagged[f"cover|{m}"] < 15 * 60:
             continue
         out += escalate(st, snap.now, s, None, f"view|{m}",
                         f"{m} is covered by the worklog coordinator ({mode}) but posted no agent view for "
