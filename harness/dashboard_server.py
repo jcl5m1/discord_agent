@@ -9,6 +9,8 @@ and makes changes with `bin/wl`, so it runs without the bot.
 <token>/state gives the state as a small answer (#2403): finished work items come without their notes and
 messages and with a short description and result ("partial"); <token>/task?num=N gives one work item with all of them, and <token>/search?q=TEXT
 searches them. The state is kept in memory (EventStore reads only new events) and made in a thread.
+<token>/state?statuses=open,blocked gives only the work items of the status chips that the user selected, with
+the counts of all statuses (#2406); each filter has its own cache entry and ETag.
 
 <token>/history?window=24h|7d gives the data of the "Over time" charts (harness/dashboard_history.py):
 work items from the worklog events; agents from the idle checker's samples in data/idle/; subagents
@@ -168,29 +170,95 @@ STATE_TTL = 5  # seconds: the state answer is made again after a worklog change,
 LIGHT_STATUSES = ("done", "dropped")
 
 
+# The statuses of the page's filter chips. GET state?statuses=open,blocked sends only the work items with these
+# statuses (#2406: the page asks for the chips the user selected), and the counts of all statuses.
+STATUSES = ("open", "claimed", "blocked", "done", "dropped")
+
+
+def status_filter(query) -> tuple[str, ...] | None:
+    """The statuses of a "statuses" parameter (known ones, sorted), or None for all work items (no parameter,
+    or all statuses). An empty parameter gives (): no work items, only the counts."""
+    raw = query.get("statuses")
+    if raw is None:
+        return None
+    names = tuple(sorted({name.strip().lower() for name in raw.split(",")} & set(STATUSES)))
+    return None if names == tuple(sorted(STATUSES)) else names
+
+
+def status_counts(tasks) -> dict:
+    """The number of work items per status, "other" (an unknown status), "total", and "waiting" (open items
+    that are not ready work, see worklog_dashboard.waiting()): the chips show them for all work items."""
+    counts = {status: 0 for status in STATUSES} | {"other": 0, "total": len(tasks), "waiting": 0}
+    for task in tasks:
+        counts[task["status"] if task["status"] in STATUSES else "other"] += 1
+        counts["waiting"] += task["status"] == "open" and bool(task.get("waiting"))
+    return counts
+
+
+def _search_text(task) -> str:
+    """The text the page searches in a work item (searchText() in the page), with all notes and messages."""
+    parts = [task["num"], task["title"], task["desc"], task["topic"], task["topic_path"], *(task.get("files") or []),
+             task["status"], task["owner"], task["created_by"], task["progress"], task["result"], *task["after"]]
+    parts += [f"{n.get('by') or ''} {n.get('text') or ''}" for n in task["notes"]]
+    parts += [f"{m.get('sender') or ''} {m.get('to') or ''} {m.get('text') or ''}" for m in task["thread"]]
+    return " ".join("" if part is None else str(part) for part in parts).lower()
+
+
+class Body:
+    """One JSON answer: the bytes, gzipped, and its ETag."""
+
+    def __init__(self, data: dict):
+        self.body = json.dumps(data, separators=(",", ":")).encode()
+        self.gzip = gzip.compress(self.body, compresslevel=5)
+        self.etag = '"' + hashlib.sha256(self.body).hexdigest()[:32] + '"'
+
+
 class StateAnswer:
-    """One state answer: the full data (for the server), the light JSON for the page (also gzipped), its ETag,
-    and a search text per finished work item (route "search")."""
+    """One state answer: the full data (for the server), the light JSON for the page per status filter (also
+    gzipped, with an ETag; made when first asked), and the search text of each work item (route "search")."""
 
     def __init__(self, key: tuple, data: dict):
         self.key, self.data = key, data
         self.tasks = {task["num"]: task for task in data["tasks"]}
-        self.body = json.dumps(light(data), separators=(",", ":")).encode()
-        self.gzip = gzip.compress(self.body, compresslevel=5)
-        self.etag = '"' + hashlib.sha256(self.body).hexdigest()[:32] + '"'
+        self._light = light(data)
+        self._light["counts"] = status_counts(data["tasks"])
+        self._light["statuses"] = list(STATUSES)
+        self._bodies: dict[tuple | None, Body] = {}
+        self._body_lock = threading.Lock()
         self._search: dict[int, str] | None = None
 
-    def search(self, query: str) -> list[int]:
-        """The finished work items whose description, result, notes or messages hold the text (any case), as
-        the page's search (the light state has only a part of them)."""
+    def answer(self, statuses: tuple[str, ...] | None) -> Body:
+        """The light state with the work items of these statuses (None: all). Also in it: the work items of
+        the To-do (the page opens them in the preview), "counts" (all work items), "statuses" (the statuses
+        sent) and "topic_names" (the topics of all work items, for the topic box of the new work item form)."""
+        with self._body_lock:
+            body = self._bodies.get(statuses)
+            if body is None:
+                data = self._light
+                if statuses is not None:
+                    todo = {item["num"] for group in data["todo"] for item in group.get("items", [])}
+                    data = {**data, "statuses": list(statuses),
+                            "tasks": [t for t in data["tasks"] if t["status"] in statuses or t["num"] in todo],
+                            "topic_names": sorted({t["topic_path"] or t["topic"] for t in data["tasks"] if t["topic"]})}
+                body = self._bodies[statuses] = Body(data)
+            return body
+
+    def search(self, query: str, statuses: tuple[str, ...] | None = None) -> tuple[list[int], dict]:
+        """The work items whose text holds the query (any case), as the page's search but also in the notes and
+        messages that the light state leaves out: (the nums with these statuses (None: all), {status: count}
+        of the hits with other statuses, which the page does not show)."""
         if self._search is None:
-            self._search = {task["num"]: " ".join(
-                [task["desc"] or "", task["result"] or ""]
-                + [f"{n.get('by') or ''} {n.get('text') or ''}" for n in task["notes"]]
-                + [f"{m.get('sender') or ''} {m.get('to') or ''} {m.get('text') or ''}" for m in task["thread"]]).lower()
-                for task in self.data["tasks"] if task["status"] in LIGHT_STATUSES}
+            self._search = {task["num"]: _search_text(task) for task in self.data["tasks"]}
         query = query.strip().lower()
-        return [num for num, text in self._search.items() if query and query in text]
+        nums, others = [], {}
+        for num, text in self._search.items():
+            if query and query in text:
+                status = self.tasks[num]["status"]
+                if statuses is None or status in statuses:
+                    nums.append(num)
+                else:
+                    others[status] = others.get(status, 0) + 1
+        return nums, others
 
 
 LIGHT_TEXT = 300  # characters of a finished work item's description and result in the light state
@@ -344,8 +412,10 @@ async def dashboard(request):
 
 async def state(request):
     """The light state (see light()): made in a thread and kept STATE_TTL seconds, gzipped when the browser
-    takes it, and 304 when the page has it already (ETag: the page asks at load and after each change)."""
-    answer = await asyncio.to_thread(state_answer)
+    takes it, and 304 when the page has it already (ETag: the page asks at load and after each change).
+    statuses=open,blocked: only the work items with these statuses (see StateAnswer.answer), cached per filter."""
+    statuses = status_filter(request.query)
+    answer = await asyncio.to_thread(lambda: state_answer().answer(statuses))
     headers = {"Cache-Control": "no-cache", "ETag": answer.etag, "Vary": "Accept-Encoding"}
     if answer.etag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
         return web.Response(status=304, headers=headers)
@@ -371,12 +441,14 @@ async def task_detail(request):
 
 
 async def search(request):
-    """GET search?q=TEXT: {"nums": [...]}: the finished work items whose description, result, notes or messages
-    hold TEXT (the light state has only a part of them; the page searches the other fields itself)."""
+    """GET search?q=TEXT[&statuses=open,blocked]: {"q", "nums": [...], "others": {status: count}}: the work items
+    whose text holds TEXT, also in the notes and messages that the light state leaves out. nums: those with the
+    statuses (all when none are given); others: the number of hits with the other statuses (not loaded)."""
     query = request.query.get("q", "")[:200]
+    statuses = status_filter(request.query)
     answer = await asyncio.to_thread(state_answer)
-    nums = await asyncio.to_thread(answer.search, query)
-    return web.json_response({"q": query, "nums": nums}, headers=NO_STORE)
+    nums, others = await asyncio.to_thread(answer.search, query, statuses)
+    return web.json_response({"q": query, "nums": nums, "others": others}, headers=NO_STORE)
 
 
 SAMPLES = dashboard_history.SampleReader(config.DATA_DIR / "idle")

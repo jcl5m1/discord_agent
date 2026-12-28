@@ -388,9 +388,43 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get(f"/tok/task?num={bad}")
             self.assertEqual(response.status, 404, bad)
         # The search finds the text of finished work items that the light state leaves out.
-        for query, nums in (("NVMe Stalls", [1]), ("a question", [1]), ("rrrr", [1]), ("live note", []), ("", [])):
+        for query, nums in (("NVMe Stalls", [1]), ("a question", [1]), ("rrrr", [1]), ("live note", [2]), ("", [])):
             response = await self.client.get("/tok/search", params={"q": query})
             self.assertEqual(json.loads(await response.text())["nums"], nums, query)
+
+    async def test_state_of_selected_statuses(self):
+        """#2406: statuses=... sends only those work items, the counts of all, and a cache entry per filter."""
+        self.insert(worklog_events(FINISHED + [(["add", "--topic=docs", "Blocked work"], "a@m"),
+                                               (["block", "3", "waits for a test"], "a@m")]))
+        get = lambda query, **kw: self.client.get("/tok/state" + query, headers={"Accept-Encoding": "gzip", **kw})
+        response = await get("?statuses=open,blocked")
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers["Content-Encoding"], "gzip")
+        data = json.loads(await response.text())
+        self.assertEqual(data["statuses"], ["blocked", "open"])
+        self.assertEqual(sorted(t["num"] for t in data["tasks"]), [2, 3])
+        self.assertEqual({k: data["counts"][k] for k in ("open", "blocked", "done", "dropped", "total")},
+                         {"open": 1, "blocked": 1, "done": 1, "dropped": 0, "total": 3})
+        self.assertEqual(data["topic_names"], ["docs", "harness"])
+        tag = response.headers["ETag"]
+        # The same filter in another order: the same answer (304); another filter: another answer.
+        self.assertEqual((await get("?statuses=blocked,open,bogus", **{"If-None-Match": tag})).status, 304)
+        done = await get("?statuses=done", **{"If-None-Match": tag})
+        self.assertEqual(done.status, 200)
+        self.assertNotEqual(done.headers["ETag"], tag)
+        # #3 waits for the user: the To-do has it, so it comes with every filter.
+        self.assertEqual([t["num"] for t in json.loads(await done.text())["tasks"]], [1, 3])
+        none = json.loads(await (await get("?statuses=")).text())
+        self.assertEqual(([t["num"] for t in none["tasks"]], none["counts"]["total"]), ([3], 3))
+        # All statuses: the same answer as no filter (all work items).
+        every = await get("?statuses=" + ",".join(dashboard_server.STATUSES))
+        plain = await get("")
+        self.assertEqual(every.headers["ETag"], plain.headers["ETag"])
+        self.assertEqual(len(json.loads(await plain.text())["tasks"]), 3)
+        # The search gives the hits of the other statuses as counts.
+        response = await self.client.get("/tok/search", params={"q": "work", "statuses": "open,blocked"})
+        found = json.loads(await response.text())
+        self.assertEqual((sorted(found["nums"]), found["others"]), ([2, 3], {"done": 1}))
 
     async def test_state_is_made_again_after_a_change(self):
         rows = worklog_events(FINISHED)

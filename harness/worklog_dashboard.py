@@ -1106,7 +1106,34 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const search = document.getElementById('search');
   const STATUSES = ['open', 'claimed', 'blocked', 'done', 'dropped'];
   const DEFAULT_STATUSES = ['open', 'blocked'];
-  const shownStatuses = new Set(DEFAULT_STATUSES);
+  // The chips the user selected last are kept in this browser (localStorage 'worklog-statuses': a JSON list).
+  // The page asks the server only for the work items of these statuses (#2406: a small first load), and for
+  // the items of a status when the user selects its chip.
+  const STATUS_KEY = 'worklog-statuses';
+  const shownStatuses = new Set((() => {
+    try {
+      const value = JSON.parse(localStorage.getItem(STATUS_KEY) || 'null');
+      if (Array.isArray(value)) return value.filter(s => STATUSES.includes(s));
+    } catch (err) { /* the default */ }
+    return DEFAULT_STATUSES;
+  })());
+  let loadedStatuses = new Set();  // the statuses whose work items the last state has (data.statuses)
+
+  function saveStatuses() {
+    try { localStorage.setItem(STATUS_KEY, JSON.stringify([...shownStatuses].sort())); } catch (err) { /* in memory only */ }
+  }
+
+  // The selected statuses whose work items are not loaded yet.
+  function missingStatuses() {
+    return STATUSES.filter(s => shownStatuses.has(s) && !loadedStatuses.has(s));
+  }
+
+  // The URL of the state for the selected chips (each filter has its own cache entry and ETag).
+  function stateUrl() {
+    const params = new URLSearchParams(window.location.search);
+    params.set('statuses', [...shownStatuses].sort().join(','));
+    return 'state?' + params.toString();
+  }
   const liveStatus = document.getElementById('live-status');
   const errorBox = document.getElementById('error');
   const loading = document.getElementById('loading');
@@ -1624,7 +1651,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   // The page searches the fields it has; the server searches all the text of partial work items.
-  let serverHits = {q: '', nums: new Set()};
+  let serverHits = {q: '', nums: new Set(), others: {}};
   let searchTimer = null;
 
   function matches(task, query) {
@@ -1635,16 +1662,18 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function searchServer() {
     window.clearTimeout(searchTimer);
     const query = search.value.trim().toLowerCase();
-    if (!query) { serverHits = {q: '', nums: new Set()}; return; }
+    if (!query) { serverHits = {q: '', nums: new Set(), others: {}}; return; }
     searchTimer = window.setTimeout(async () => {
       try {
         const params = new URLSearchParams(window.location.search);
         params.set('q', query);
+        params.set('statuses', [...shownStatuses].sort().join(','));
         const response = await fetch('search?' + params.toString(), {headers: {'Accept': 'application/json'}});
         if (!response.ok) return;
         const data = await response.json();
         if (search.value.trim().toLowerCase() !== query) return;  // the user typed on
-        serverHits = {q: query, nums: new Set(Array.isArray(data.nums) ? data.nums : [])};
+        serverHits = {q: query, nums: new Set(Array.isArray(data.nums) ? data.nums : []),
+          others: data.others && typeof data.others === 'object' ? data.others : {}};
         keepView(renderTasks);
       } catch (error) { /* the page's own search stays */ }
     }, 300);
@@ -2135,13 +2164,23 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return true;
   }
 
+  // counts: the number of work items per status, from the server (data.counts: also the statuses not loaded).
+  function statusCounts(tasks) {
+    const c = currentState && currentState.counts;
+    if (c && typeof c === 'object') return c;
+    const counts = {total: tasks.length, waiting: tasks.filter(task => task.status === 'open' && task.waiting).length};
+    STATUSES.forEach(s => { counts[s] = tasks.filter(task => task.status === s).length; });
+    return counts;
+  }
+
   function renderStats(tasks) {
-    if (!changed('stats', [tasks.map(task => [task.status, task.waiting || '']), [...shownStatuses].sort()])) return;
+    const counts = statusCounts(tasks);
+    if (!changed('stats', [counts, [...shownStatuses].sort(), missingStatuses()])) return;
     const stats = document.getElementById('stats');
     const labels = [['total', 'Total'], ['open', 'Open'], ['claimed', 'Claimed'], ['blocked', 'Blocked'], ['done', 'Done'], ['dropped', 'Dropped']];
     stats.replaceChildren();
     labels.forEach(([key, label]) => {
-      const count = key === 'total' ? tasks.length : tasks.filter(task => task.status === key).length;
+      const count = Number(counts[key]) || 0;
       const card = node('button', 'stat' + (key === 'total' ? '' : ' status-chip'));
       card.type = 'button';
       card.dataset.status = key;
@@ -2151,11 +2190,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       } else {
         card.setAttribute('aria-pressed', shownStatuses.has(key) ? 'true' : 'false');
         card.title = (shownStatuses.has(key) ? 'Hide ' : 'Show ') + label.toLowerCase() + ' work items';
+        if (missingStatuses().includes(key)) card.title += ' (loading)';
       }
       card.append(node('span', 'stat-value', count), node('span', 'stat-label', label));
       if (key === 'open') {
         // Ready: agents can take it now. Waiting: deferred, after unfinished items, for a person, or passed.
-        const waiting = tasks.filter(task => task.status === 'open' && task.waiting).length;
+        const waiting = Number(counts.waiting) || 0;
         card.append(node('span', 'stat-sub', (count - waiting) + ' ready, ' + waiting + ' waiting'));
         card.title += '. Ready: agents can take it now. Waiting: deferred, after unfinished work items, ' +
           'for a person, or every agent passed.';
@@ -2342,8 +2382,29 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (window.location.hash !== want) history.replaceState(null, '', base + want);
   }
 
-  function findTask(num) {
+  function stateTask(num) {
     return (currentState && Array.isArray(currentState.tasks) ? currentState.tasks : []).find(t => t.num === num) || null;
+  }
+
+  // Work items of statuses that are not loaded, got alone (route "task") for a #task-N link or the preview.
+  const extraTasks = new Map();  // num -> task
+
+  function findTask(num) {
+    return stateTask(num) || extraTasks.get(num) || null;
+  }
+
+  // Get one work item from the server. True when it is in the worklog.
+  async function fetchTask(num) {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      params.set('num', String(num));
+      const response = await fetch('task?' + params.toString(), {headers: {'Accept': 'application/json'}});
+      if (!response.ok) { extraTasks.delete(num); return false; }
+      extraTasks.set(num, await response.json());
+      return true;
+    } catch (error) {
+      return extraTasks.has(num);
+    }
   }
 
   // The work items that wait for the user, in the order of "Work items for you" (not the answered ones).
@@ -2418,6 +2479,14 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // reveal: open "Work items for you" (the preview is in it) when it is closed.
   function showTask(num, scroll = true, reveal = true) {
     const task = findTask(num);
+    if (!task && missingAny()) {
+      // Its status may not be loaded (#2406): get it alone. True: the preview comes when it is there.
+      void fetchTask(num).then(found => {
+        if (found) showTask(num, scroll, reveal);
+        else if (previewNum === null || previewNum === num) closePreview();
+      });
+      return true;
+    }
     if (!task) return false;
     const old = previewNum;
     if (old !== null && old !== num) releasePreview(old);
@@ -2464,7 +2533,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function showInList(num) {
     const task = findTask(num);
     if (!task) return;
-    if (STATUSES.includes(task.status) && !shownStatuses.has(task.status)) shownStatuses.add(task.status);
+    if (STATUSES.includes(task.status) && !shownStatuses.has(task.status)) {
+      shownStatuses.add(task.status);
+      saveStatuses();
+    }
+    if (missingStatuses().length) { void refresh().then(() => { if (!missingStatuses().length) showInList(num); }); return; }
     if (search.value && !matches(task, search.value.trim().toLowerCase())) search.value = '';
     // Open (and store as open) the topic list, the topic boxes, the work item and its reply.
     const ids = ['topics', 'task:' + num, 'task:' + num + ':reply'].concat(topicKeys(task).map(key => 'topic:' + key));
@@ -2517,8 +2590,16 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     } else {
       shownStatuses.add(key);
     }
+    saveStatuses();
     if (currentState) renderStats(Array.isArray(currentState.tasks) ? currentState.tasks : []);
     renderTasks();
+    if (missingStatuses().length) void refresh();  // get the work items of the new chip
+    else if (search.value.trim()) searchServer();  // the hits of the statuses not shown change
+  }
+
+  // True when the state has not all work items (some statuses are not loaded).
+  function missingAny() {
+    return STATUSES.some(s => !loadedStatuses.has(s));
   }
 
   function statusShown(task) {
@@ -2744,9 +2825,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       (statusShown(task) && matches(task, query)));
     const list = document.getElementById('topic-list');
     const noMatches = document.getElementById('no-matches');
-    document.getElementById('visible-count').textContent = visible.length + ' of ' + tasks.length + ' shown';
+    const total = Number(statusCounts(tasks).total) || tasks.length;
+    const missing = missingStatuses();
+    const others = query && serverHits.q === query ? Object.entries(serverHits.others)
+      .filter(([status, n]) => n > 0 && !shownStatuses.has(status)).map(([status, n]) => n + ' ' + status) : [];
+    document.getElementById('visible-count').textContent = visible.length + ' of ' + total + ' shown' +
+      (missing.length ? ' · loading ' + missing.join(', ') + '…' : '') +
+      (others.length ? ' · also ' + others.join(', ') + ' match: select the chip to show them' : '');
     noMatches.hidden = !(tasks.length && !visible.length);
-    if (!tasks.length) {
+    if (!tasks.length && !total) {
       list.replaceChildren(empty('No work items in this worklog.'));
       return;
     }
@@ -3246,6 +3333,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   function render(data) {
     currentState = data;
+    loadedStatuses = new Set(Array.isArray(data.statuses) ? data.statuses : STATUSES);
+    (Array.isArray(data.tasks) ? data.tasks : []).forEach(task => extraTasks.delete(task.num));
     document.getElementById('machine').textContent = 'Machine: ' + (data.machine || 'unknown');
     document.getElementById('generated').textContent = 'Updated ' + formatTime(data.generated_at)
       + (data.update ? ' · ⏸️ ' + data.update : '');
@@ -3287,6 +3376,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function renderTopicList(data) {
     const names = new Set();
     (Array.isArray(data.tasks) ? data.tasks : []).forEach(t => { if (t.topic) names.add(t.topic_path || t.topic); });
+    (Array.isArray(data.topic_names) ? data.topic_names : []).forEach(name => { if (typeof name === 'string') names.add(name); });
     Object.values(data.topics || {}).forEach(info => { if (info && info.name) names.add(info.name); });
     Object.values(data.topic_parents || {}).forEach(parent => { if (typeof parent === 'string') names.add(parent); });
     const sorted = Array.from(names).sort((a, b) => a.localeCompare(b));
@@ -3376,12 +3466,17 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (inFlight) { again = true; return; }
     inFlight = true;
     try {
-      const response = await fetch('state' + window.location.search, {headers: {'Accept': 'application/json'}});
+      const response = await fetch(stateUrl(), {headers: {'Accept': 'application/json'}});
       if (!response.ok) throw new Error('State request returned HTTP ' + response.status);
       const data = await readJson(response);
       errorBox.hidden = true;
       render(data);
       if (search.value.trim()) searchServer();  // finished work items changed: search their notes again
+      // A previewed work item of a status that is not loaded: get it again (it can have changed).
+      if (previewNum !== null && extraTasks.has(previewNum) && !stateTask(previewNum)) {
+        const num = previewNum;
+        void fetchTask(num).then(() => { if (previewNum === num) keepView(renderPreview); });
+      }
     } catch (error) {
       errorBox.textContent = 'Refresh failed: ' + (error instanceof Error ? error.message : String(error));
       errorBox.hidden = false;

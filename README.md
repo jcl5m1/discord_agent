@@ -565,6 +565,15 @@ dropped) come without their notes and messages, and with a short description and
 open one, the page gets all of it (`<token>/task?num=N`). The search box also asks the server
 (`<token>/search?q=TEXT`), so it still finds text in the notes of finished work items.
 
+The page asks only for the work items of the status chips that you selected last (#2406). The browser
+keeps your selection (localStorage `worklog-statuses`); a new browser starts with open and blocked. When
+you select another chip (for example done), the page gets those work items then
+(`<token>/state?statuses=blocked,done,open`). The chips show the counts of all work items. Each filter
+has its own cache entry and ETag. The work items in "Work items for you" always come. A link to a work
+item that is not loaded gets that work item alone. The search asks the server, which searches all work
+items: the page tells you how many hits are in the statuses that you do not show. With open and blocked,
+the first load is 0.27 MB gzipped (all work items: 0.94 MB).
+
 The dashboard is for the tailnet only (#1574). The code checks this, so a later config change
 cannot publish it:
 

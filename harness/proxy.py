@@ -24,7 +24,8 @@ and each instance's shared files folder (see harness/files.py), read-only:
 The project-agnostic worklog dashboard uses its own token and fixed upstream:
 
     GET /agents/_worklog/<token>/
-    GET /agents/_worklog/<token>/state
+    GET /agents/_worklog/<token>/state[?statuses=open,blocked]  (only the work items of these statuses)
+    GET /agents/_worklog/<token>/task?num=N, /search?q=TEXT
     GET /agents/_worklog/<token>/events   (server-sent events, streamed)
     GET /agents/_worklog/<token>/file?path=..  (a linked file, or a redirect to its Doc)
     POST /agents/_worklog/<token>/reply
@@ -192,9 +193,9 @@ async def _files_root_redirect(request: web.Request) -> web.Response:
 
 async def _worklog(request: web.Request) -> web.Response:
     path = request.match_info["path"]
-    if path not in ("", "state", "events", "file", "reply", "drop", "topic", "area", "add"):
+    if path not in ("", "state", "events", "file", "task", "search", "reply", "drop", "topic", "area", "add"):
         return web.Response(status=404, text="not found")
-    read = request.method in ("GET", "HEAD") and path in ("", "state", "events", "file")
+    read = request.method in ("GET", "HEAD") and path in ("", "state", "events", "file", "task", "search")
     post = request.method == "POST" and path in ("reply", "drop", "topic", "area", "add")
     if not read and not post:
         return web.Response(status=405, text="method not allowed")

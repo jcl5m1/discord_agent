@@ -46,6 +46,8 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
         self.upstream.app.router.add_get("/state", upstream)
         self.upstream.app.router.add_get("/events", events)
         self.upstream.app.router.add_get("/file", upstream)
+        self.upstream.app.router.add_get("/task", upstream)
+        self.upstream.app.router.add_get("/search", upstream)
         self.upstream.app.router.add_post("/reply", upstream)
         self.upstream.app.router.add_post("/drop", upstream)
         self.upstream.app.router.add_post("/topic", upstream)
@@ -74,6 +76,15 @@ class WorklogProxyTests(unittest.IsolatedAsyncioTestCase):
             ("/", "good-token", ""),
             ("/state", "good-token", "echo=ok"),
         ])
+
+    async def test_state_filter_task_and_search_are_forwarded(self):
+        # #2406: the page asks for the state of the selected chips, and for single work items and the search.
+        for path in ("state?statuses=open,blocked&echo=ok", "task?num=5&echo=ok", "search?q=x&echo=ok"):
+            response = await self.client.get("/agents/_worklog/good-token/" + path)
+            self.assertEqual(response.status, 200, path)
+            self.assertEqual((await response.json())["echo"], "ok", path)
+        self.assertEqual([(p, q) for p, _, q in self.requests], [
+            ("/state", "statuses=open,blocked&echo=ok"), ("/task", "num=5&echo=ok"), ("/search", "q=x&echo=ok")])
 
     async def test_reply_forwards_json_body_content_type_and_token(self):
         response = await self.client.post(

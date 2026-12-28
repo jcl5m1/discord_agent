@@ -254,7 +254,7 @@ class PageTests(unittest.TestCase):
         self.assertIn("'Draft saved at ' + stamp(saved.at)", self.html)
         self.assertIn("if (saved ? saved.text === text : !text) return;", self.html)
         self.assertIn("function reconcile(parent, list)", self.html)
-        self.assertIn("fetch('state' + window.location.search", self.html)
+        self.assertIn("fetch(stateUrl(), {headers: {'Accept': 'application/json'}})", self.html)
         self.assertIn("if (!response.ok)", self.html)
         self.assertIn('role="alert"', self.html)
 
@@ -338,6 +338,45 @@ class PartialTaskPageTests(unittest.TestCase):
         self.assertIn("(!!task.partial && serverHits.q === query && serverHits.nums.has(task.num))", self.html)
         self.assertIn("(statusShown(task) && matches(task, query))", self.html)
         self.assertIn("search.addEventListener('input', () => { keepView(renderTasks); searchServer(); });", self.html)
+
+
+class StatusLoadPageTests(unittest.TestCase):
+    """#2406: the page asks only for the work items of the chips the user selected last (kept in the browser),
+    and for the items of a chip when the user selects it; the chips show the counts of the server."""
+
+    def setUp(self):
+        self.html = page()
+
+    def test_selected_chips_are_kept_and_sent(self):
+        self.assertIn("const STATUS_KEY = 'worklog-statuses';", self.html)
+        self.assertIn("JSON.parse(localStorage.getItem(STATUS_KEY) || 'null')", self.html)
+        self.assertIn("return DEFAULT_STATUSES;", self.html)
+        self.assertIn("localStorage.setItem(STATUS_KEY, JSON.stringify([...shownStatuses].sort()))", self.html)
+        self.assertIn("params.set('statuses', [...shownStatuses].sort().join(','));\n    return 'state?' + params.toString();",
+                      self.html)
+        self.assertIn("loadedStatuses = new Set(Array.isArray(data.statuses) ? data.statuses : STATUSES);", self.html)
+
+    def test_a_new_chip_loads_its_items(self):
+        toggle = self.html[self.html.index("function toggleStatus(key)"):self.html.index("function missingAny()")]
+        self.assertIn("saveStatuses();", toggle)
+        self.assertIn("if (missingStatuses().length) void refresh();", toggle)
+        self.assertIn("' · loading ' + missing.join(', ')", self.html)
+
+    def test_counts_come_from_the_server(self):
+        self.assertIn("const c = currentState && currentState.counts;", self.html)
+        self.assertIn("const count = Number(counts[key]) || 0;", self.html)
+        self.assertIn("const waiting = Number(counts.waiting) || 0;", self.html)
+        self.assertIn("const total = Number(statusCounts(tasks).total) || tasks.length;", self.html)
+
+    def test_items_of_statuses_not_loaded(self):
+        # A link or a stored preview to such an item gets it alone; the search tells of hits in hidden statuses.
+        self.assertIn("const response = await fetch('task?' + params.toString()", self.html)
+        self.assertIn("return stateTask(num) || extraTasks.get(num) || null;", self.html)
+        self.assertIn("if (!task && missingAny()) {", self.html)
+        self.assertIn("params.set('statuses', [...shownStatuses].sort().join(','));\n        const response = await fetch('search?'",
+                      self.html)
+        self.assertIn("' match: select the chip to show them'", self.html)
+        self.assertIn("(Array.isArray(data.topic_names) ? data.topic_names : [])", self.html)
 
 
 class TodoTests(unittest.TestCase):
