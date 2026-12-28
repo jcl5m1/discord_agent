@@ -168,6 +168,9 @@ Every agent on the machine shares it, so jobs stop colliding:
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 76 if the job
 can never fit on the GPU (#1906, HEAVY_GPU_SCHED=on); 2 for a usage error.
+Give-up file (placeframe #2455): when HEAVY_GIVEUP_FILE is set, exit 75 first writes a JSON file at that path
+(rc, why: the last "heavy: waiting:" text, reason, class, name, cmd, max_wait_s, waited_s, pid, at). The caller reads
+it instead of searching the log. Without the variable heavy writes nothing (as before).
 """
 
 from __future__ import annotations
@@ -2027,6 +2030,8 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         if time.time() - started_wait > max_wait:
             _say_wait(info, cls, None)
             _count_wait(waits, last)
+            if waits is not None:  # the give-up file (HEAVY_GIVEUP_FILE) names the last wait
+                waits["last_why"], waits["last_reason"] = why, wait_reason(why, blocked)
             return None
         try:
             time.sleep(POLL)
@@ -2040,6 +2045,31 @@ class NeverFits(Exception):
 
 
 NOFIT_RC = 76  # heavy's exit code for a job that can never fit on the GPU (#1906)
+GAVE_UP_RC = 75  # heavy's exit code when it waited longer than --max-wait
+GIVEUP_ENV = "HEAVY_GIVEUP_FILE"  # placeframe #2455: the caller's path of the give-up file
+
+
+def write_giveup(cls: str, name: str, cmd: list[str], max_wait: float, waited: float,
+                 waits: dict | None) -> None:
+    """When $HEAVY_GIVEUP_FILE is set: write a JSON file there that says why heavy gave up (exit 75), so that the
+    caller reads it and does not search heavy's words in a log. Fields: rc, why (the text of the last
+    "heavy: waiting:" line), reason (wait_reason class), class, name, cmd, max_wait_s, waited_s, pid, at.
+    The write is atomic (a temporary file, then a rename). An error does not change heavy's exit code."""
+    path = os.environ.get(GIVEUP_ENV, "").strip()
+    if not path:
+        return
+    w = waits or {}
+    body = {"rc": GAVE_UP_RC, "why": w.get("last_why"), "reason": w.get("last_reason"), "class": cls,
+            "name": name, "cmd": " ".join(cmd)[:300], "max_wait_s": round(max_wait, 1),
+            "waited_s": round(waited, 1), "pid": os.getpid(), "at": time.time()}
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(body) + "\n")
+        os.replace(tmp, p)
+    except OSError as e:
+        print(f"heavy: could not write the give-up file {path}: {e}", file=sys.stderr)
 
 
 def _count_wait(waits: dict | None, last: tuple | None) -> None:
@@ -2128,7 +2158,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         waited += time.time() - w0
         if slot is None:
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
-            return 75
+            write_giveup(cls, name, cmd, max_wait, time.time() - t_start, waits)
+            return GAVE_UP_RC
         if yields:
             _unit_gone(unit)  # the scope of the run before must be unloaded, else systemd-run refuses the name
         proc = subprocess.Popen(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit", unit,

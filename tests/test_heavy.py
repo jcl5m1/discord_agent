@@ -124,6 +124,27 @@ class SlotAndGateTests(unittest.TestCase):
             rc = heavy.run("video-decode", ["true"], "64M", "0", None, max_wait=0.2, force=False)
         self.assertEqual(rc, 75)
 
+    def test_give_up_file(self):
+        """placeframe #2455: with HEAVY_GIVEUP_FILE set, a give-up writes why; without it, no file."""
+        held = heavy.take_slot("video-decode", {"who": "other", "cmd": "ffmpeg"})
+        self.addCleanup(held.release)
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "sub" / "giveup.json"
+            with mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]), \
+                    mock.patch.dict(os.environ, {"HEAVY_GIVEUP_FILE": str(f)}):
+                rc = heavy.run("video-decode", ["true"], "64M", "0", None, max_wait=0.2, force=False, name="t")
+            self.assertEqual(rc, 75)
+            g = json.loads(f.read_text())
+            self.assertEqual((g["rc"], g["class"], g["name"], g["reason"]), (75, "video-decode", "t", "slot"))
+            self.assertIn("slots are in use", g["why"])
+            self.assertEqual(list(Path(d, "sub").iterdir()), [f])  # no temporary file left
+            env = {k: v for k, v in os.environ.items() if k != "HEAVY_GIVEUP_FILE"}
+            f.unlink()
+            with mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]), \
+                    mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(heavy.run("video-decode", ["true"], "64M", "0", None, max_wait=0.2, force=False), 75)
+            self.assertFalse(f.exists())
+
 
 class InputTests(unittest.TestCase):
     def test_inputs_from_flag_and_arguments(self):
