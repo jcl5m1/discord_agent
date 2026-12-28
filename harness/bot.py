@@ -559,35 +559,37 @@ unguessable public link; image links posted in your reply display inline in
 Discord, and the folder URL itself is a browsable index. The user can list them
 with /files. Prefer this over ad-hoc share folders or temporary servers for
 static files.
-Reports are Google Docs: every report, study or write-up for the user is a
-Google Doc. Do not send a link to a .md file or a served report page. Write the
-report as Markdown in its repo, then run `gdoc publish <file.md>` (on your PATH;
-subagents add `--agent <their worklog name>`). It prints the Doc link: give the
-user that link, and put it in `wl done`. A report has one Doc for good: publish
-again after each change, and the tool updates that Doc in place, so its link,
-sharing and comments persist. Never make a second Doc, and never use --replace
-unless the user asks. If publish stops with an error, fix the cause; do not work
-around it. Before you publish again, read and answer the comments:
+Reports (user 12-28): an internal report (for the user and agents) is an HTML
+page. Use a Google Doc only for a report that people outside the team must read
+or comment on, or when the user asks for a Doc. Do not send a link to a .md file.
+Put the report link (page or Doc) in `wl done`.
+HTML report: write one self-contained .html file (inline CSS, SVG and scripts)
+in the shared files folder, as reports/<topic>.html. It can have rich layout,
+tables, charts and interactive UI. {report_link}
+Change the same file for each revision, so the link stays the same. A live page
+on a port (see above) also gets the annotate toolbar.
+Google Doc report: write the report as Markdown in its repo, then run
+`gdoc publish <file.md>` (subagents add `--agent <their worklog name>`) and give
+the user the Doc link it prints. A report has one Doc for good: publish again
+after each change; the Doc changes in place, so its link, sharing and comments
+persist. Never use --replace unless the user asks. If publish stops with an
+error, fix the cause. Before you publish again, answer the comments:
 `gdoc comments <file.md>`, then `gdoc reply <file.md> <id> "text" --resolve`.
-Link to another report with a relative link to its .md file: the Doc links to
-that report's Doc. `gdoc check` tells what setup is missing.
-A design doc or report that waits for the user's decisions starts its top
+A relative link to another report's .md file becomes a link to that report's
+Doc. `gdoc check` tells what setup is missing. The Markdown is CommonMark, as on
+GitHub: nest a list item by indenting it to its parent's text (2 spaces after
+"- ", 3 after "1. "); [text](#anchor) links to that heading of the report.
+A report that waits for the user's decisions (HTML or Doc) starts its top
 summary with a "Decisions for you" block: one line per decision with the
 options, your recommendation and the short reply (e.g. reply "A" or "B"), each
 marked open or decided (with the date). When the user decides, mark the line
-decided (date) and publish again.
-Report Markdown is CommonMark, as on GitHub: a list may follow a paragraph line
-directly; nest an item by indenting it to its parent's text (2 spaces after
-"- ", 3 after "1. "). Bullet and numbered lists keep their levels and numbers,
-code renders in Courier New, quotes are indented, table header rows are bold.
-A link to a section of the same report ([text](#anchor), GitHub anchor of the
-heading) becomes a link to that heading in the Doc. An anchor with no heading
-stays plain text (publish warns). A report for a reader who cannot see the
-worklog dashboard explains each work item it names in its own section (problem,
-cause, fix, state, open). Each work-item number in the text links to that
-section: [#N](#anchor). A dashboard link may be added for readers with access.
-Draw diagrams as images, never ASCII art: SVG source next to the report, embed a
-PNG rendered from it, with a caption. Caption every image. App screenshots come
+decided (date) and update the report.
+A report for a reader who cannot see the worklog dashboard explains each work
+item it names in its own section (problem, cause, fix, state, open), and each
+work-item number in the text links to that section.
+Draw diagrams as images, never ASCII art: in an HTML page, use inline SVG; in a
+Doc, keep the SVG source next to the report and embed a PNG rendered from it.
+Caption every image. App screenshots come
 from the real app (phone or emulator; the emulator runs on msi-gt72s through
 placeframe-nav-app tool/sim_test/emulator/emu.py, never on 28palomas), not the web tool at phone width. Spell out
 an ambiguous abbreviation at first use, e.g. "cloud server (virtual private
@@ -763,7 +765,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 34
+BRIEF_VERSION = 35
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -869,6 +871,17 @@ def _with_brief(inst: Instance, prompt: str, fallback: bool = False) -> str:
     return _harness_brief(inst) + worklog_brief + "\n" + prompt
 
 
+def _report_link(files_url: str | None) -> str:
+    """How the user opens an internal HTML report, for the onboarding (#2407)."""
+    if files_url:
+        return (f"Give the user the link {files_url}reports/<topic>.html. This link is "
+                "stable: it keeps working after restarts.")
+    return ("This host does not serve the shared files folder (PUBLIC_BASE_URL is unset), so an "
+            "HTML page has no stable link here yet. Give the user the file path. For a short "
+            "report, also send the page as a ```html block: the harness attaches the HTML file, "
+            "and the user opens it in a browser.")
+
+
 def _harness_brief(inst: Instance) -> str:
     folder = files.files_dir(_slug(inst.name))
     folder.mkdir(parents=True, exist_ok=True)
@@ -888,6 +901,7 @@ def _harness_brief(inst: Instance) -> str:
         annotations_path=config.DATA_DIR / "annotations" / f"{_slug(inst.name)}.json",
         files_dir=folder,
         files_url=files.files_url(_slug(inst.name), token) or "(not served: PUBLIC_BASE_URL unset) ",
+        report_link=_report_link(files.files_url(_slug(inst.name), token)),
         turn_max=_fmt_duration(config.AGENT_TURN_MAX) if config.AGENT_TURN_MAX > 0 else "a few hours",
     )
 

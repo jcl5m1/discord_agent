@@ -386,10 +386,22 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         # its hash here (do not change an old entry).
         import hashlib
         pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71",
-                31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e"}
+                31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e",
+                35: "7e03e2a759482a7d"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
                          "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
+
+    def test_brief_says_internal_reports_are_html_and_docs_are_external(self):
+        # #2407 (user 12-28): HTML pages for internal reports, Google Docs for external sharing.
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 35)
+        brief = " ".join(bot._HARNESS_BRIEF.split())
+        self.assertIn("an internal report (for the user and agents) is an HTML page", brief)
+        self.assertIn("Use a Google Doc only for a report that people outside the team must read", brief)
+        self.assertIn("A report that waits for the user's decisions (HTML or Doc)", brief)
+        self.assertNotIn("Reports are Google Docs", brief)
+        self.assertIn("https://h/agents/a/t/files/reports/<topic>.html", bot._report_link("https://h/agents/a/t/files/"))
+        self.assertIn("no stable link here yet", bot._report_link(None))
 
     def test_brief_says_bind_servers_to_localhost(self):
         # #1839: http.server binds all addresses by default, which opens agent pages to the LAN.

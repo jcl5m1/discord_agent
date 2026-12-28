@@ -1542,11 +1542,34 @@ user can act from the dashboard alone.
 When you change it, raise `BRIEF_VERSION`: every existing session then gets the
 new version once, on its next turn, marked as updated.
 
+## Reports: HTML pages inside, Google Docs outside
+
+Rule (user 12-28, #2407):
+
+- **Internal reports** (for the user and agents) are HTML pages. A page can
+  have rich layout, tables, charts and interactive UI. The agent writes one
+  self-contained `.html` file (inline CSS, SVG and scripts) in the channel's
+  shared files folder, as `data/files/<channel>/reports/<topic>.html`, and
+  changes the same file for each revision. Where `PUBLIC_BASE_URL` is set, the
+  folder is served read-only (see [Shared files](#shared-files-files)), so the
+  link `<files URL>reports/<topic>.html` is stable across restarts. The
+  onboarding gives the agent that link (`bot._report_link`).
+- **Where `PUBLIC_BASE_URL` is unset** (28palomas), the folder is not served,
+  so an HTML page has no stable link. The agent gives the file path and, for a
+  short report, sends the page as a ```` ```html ```` block (the harness
+  attaches the HTML file). A live page on a port 8100-8999 also gets no proxy
+  URL there, and the reviewjs annotate toolbar is only injected through the
+  proxy.
+- **Google Docs** are for reports that people outside the team must read or
+  comment on, or when the user asks for a Doc. They use `gdoc`, below.
+- **Both forms:** the "Decisions for you" block, captions on every image, no
+  ASCII-art diagrams (inline SVG in HTML; a PNG rendered from SVG in a Doc).
+
 ## Reports as Google Docs (`gdoc`)
 
-Agents write every report for the user as Markdown in its repo, and publish it
-as a Google Doc with `gdoc publish <file.md>` (`bin/gdoc`, on every agent's
-PATH). The onboarding tells them the rules:
+For external reports, agents write the report as Markdown in its repo, and
+publish it as a Google Doc with `gdoc publish <file.md>` (`bin/gdoc`, on every
+agent's PATH). The onboarding tells them the rules:
 
 - **One Doc per report, for good.** The first publish creates the Doc. Every
   later publish updates the same Doc in place with the Google Docs API: only
