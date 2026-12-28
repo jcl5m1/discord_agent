@@ -28,7 +28,7 @@ from pathlib import Path
 import discord
 
 from . import focus as focus_mod
-from . import delivered, mailbatch, tokenuse, whatsapp_hub
+from . import delivered, mailbatch, noop, tokenuse, whatsapp_hub
 from . import config, coordinator, discord_markdown, disk, files, guard, limits, logfile, login_offer, logins, nonraw, resume, service, triggers, update_queue, uptime, usage, workdirs
 from .worklog import PERSON_RE
 from .worklog_service import REMIND_AT, WorklogService
@@ -663,6 +663,12 @@ Do not recap finished work at length. Use a list for several facts. Give only
 the facts the reader needs. Do not list the work items that wait for the user
 in your replies: the user sees them on the worklog dashboard (To-do). Name such
 a work item only when it is new or the user asks about it.
+No-op turns (user 12-28): when an automated prompt (a worklog message, reminder,
+dispatch, coordinator, idle monitor, health notice or task notification) needs
+nothing from the user, end the turn with only `[noop]` and no other text. The
+harness then posts nothing to Discord and writes the turn to its log. Do not
+write "No action needed" or a recap instead. A reply to a person's own message
+always posts, so answer it in words.
 [end of harness capabilities]
 """
 
@@ -763,7 +769,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 36
+BRIEF_VERSION = 37
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -975,17 +981,37 @@ async def _guard_context(inst: Instance, provider, session_id: str, model: str |
     return True
 
 
+def _from_person(anchor) -> bool:
+    """Whether a person sent the message that starts a reply segment (#2429).
+
+    A person's Discord message, or a person's worklog message (in _person_mail), is from a person.
+    A _QuietAnchor of another sender, or a post of the bot itself (a health notice), is not.
+    An unknown author counts as a person, so that its reply posts."""
+    if anchor is None:
+        return False
+    if getattr(anchor, "id", None) in _person_mail:
+        return True
+    if isinstance(anchor, _QuietAnchor):
+        return False
+    author = getattr(anchor, "author", None)
+    return author is None or not getattr(author, "bot", False)
+
+
 async def _run_turn(
     inst: Instance,
     prompt: str,
     status_msg: discord.Message,
     use_fallback: bool = False,
     fallback_context: dict | None = None,
+    automated: bool = False,
 ) -> str:
     """Run one primary or secondary provider turn, streaming into status_msg.
 
     Returns how it ended: "done", "error", "interrupted", "limited", "stalled",
     or "crashed" (the CLI failed before writing anything or using a tool).
+
+    automated: an automated input (worklog, reminder, coordinator, health) started the turn.
+    A reply segment that no person started does not post a no-op reply (harness/noop.py, #2429).
     """
     provider_name, model, session_id = _turn_settings(inst, use_fallback)
     provider = get_provider(provider_name)
@@ -1023,6 +1049,7 @@ async def _run_turn(
     segmented = False
     reply_done = False  # the agent ended a reply; text after this answers something new
     seg_anchors: list = []  # the steered messages the current segment answers
+    seg_user = not automated  # a person started the current segment: its reply always posts (#2429)
     seg_started = time.time()
     last_edit = 0.0
     error: str | None = None
@@ -1191,6 +1218,11 @@ async def _run_turn(
                 msg.channel.send(file=source), f"HTML source attachment for {inst.name}"
             )
 
+    async def suppress_reply(text: str) -> None:
+        """Do not post a no-op reply of a segment that no person started: delete its message, log the text."""
+        log.info("[%s] no-op reply not posted (%s): %r", inst.name, noop.why_noop(text), text.strip()[:500])
+        await _discord_cosmetic(status_msg.delete(), f"no-op reply removal for {inst.name}")
+
     def record_person_reply(text: str) -> None:
         """A reply to a person's worklog message also goes on the dashboard, as a worklog message
         to that person with the work item, unless the agent sent one itself (`wl send`)."""
@@ -1213,16 +1245,20 @@ async def _run_turn(
         gets its own message at the end of the channel: a reply to the Discord message it
         answers, else a plain message. The current segment is posted complete first."""
         nonlocal buf, prior, status_msg, segmented, reply_done, seg_anchors, seg_started, last_edit, seg_prefix
+        nonlocal seg_user
         was_done, reply_done = reply_done, False
         text = buf.strip()
         if not text and not was_done:
             # Nothing in the current message yet (e.g. two messages read at once): it answers this one too.
             seg_anchors += [anchor] if anchor is not None else []
+            seg_user = seg_user or _from_person(anchor)
             if anchor is not None and not seg_prefix:
                 seg_prefix = _reply_context.pop(getattr(anchor, "content", None), "")
             return
         record_person_reply(text)
-        if text:
+        if not seg_user and noop.is_noop(text):
+            await suppress_reply(text)
+        elif text:
             await post_reply(text, status_msg)
         else:
             await _discord_cosmetic(status_msg.edit(content="(no text reply)", view=None),
@@ -1230,6 +1266,7 @@ async def _run_turn(
         prior += buf
         buf = ""
         segmented = True
+        seg_user = _from_person(anchor)
         seg_prefix = _reply_context.pop(getattr(anchor, "content", None), "") if anchor is not None else ""
         seg_anchors, seg_started, last_edit = [anchor] if anchor is not None else [], time.time(), 0.0
         reference = anchor if anchor is not None and not isinstance(anchor, _QuietAnchor) else None
@@ -1542,10 +1579,12 @@ async def _run_turn(
             inst.name, loop.time() - started, len(buf.strip()),
         )
         record_person_reply(buf)
-        final_text = buf.strip() or ("(no further reply)" if segmented else "(no reply)")
-
         # Live web servers: if the turn started listening on new ports, post links.
         urls = _new_server_urls(inst, ports_before, _listening_ports())
+        if not seg_user and not urls and noop.is_noop(buf):
+            await suppress_reply(buf)
+            return "done"
+        final_text = buf.strip() or ("(no further reply)" if segmented else "(no reply)")
         if urls:
             final_text += "\n\n🌐 live:" + "".join(f"\n<{u}>" for u in urls)
 
@@ -1581,7 +1620,8 @@ async def _run_turn(
                 elif isinstance(msg, _QuietAnchor) and store.get(inst.channel_id) is inst:
                     log.info("[%s] worklog prompt wasn't read before the turn ended; queued", inst.name)
                     asyncio.get_running_loop().create_task(on_message_simple(
-                        msg.channel, msg.content, skip_if=lambda text=msg.content: _idlemon_stale(text)))
+                        msg.channel, msg.content, skip_if=lambda text=msg.content: _idlemon_stale(text),
+                        automated=not _from_person(msg)))
                 elif store.get(inst.channel_id) is inst:
                     log.info("[%s] message %s wasn't read before the turn ended; queued", inst.name, msg.id)
                     asyncio.get_running_loop().create_task(_process_user_message(inst, msg))
@@ -1876,7 +1916,7 @@ async def _health_loop() -> None:
                                                 f"{disk.fmt_bytes(dstate.get('free', 0))} free — taking preventive measures")
                     log.warning("[%s] disk %s: health agent told", inst.name, dl)
                     if not _steer(inst, anchor, prompt):
-                        asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
+                        asyncio.get_running_loop().create_task(on_message_simple(channel, prompt, automated=True))
             tstate = tmpcare.read_state()
             if tstate and time.time() - tstate.get("ts", 0) < 1800:
                 tl = tstate.get("level", "ok")
@@ -1895,7 +1935,7 @@ async def _health_loop() -> None:
                                                 f"{tstate['warn_bytes'] / gb:.0f} GB) — asking the owners to move it")
                     log.warning("[%s] /tmp %.1f GB: health agent told", inst.name, tstate["used"] / gb)
                     if not _steer(inst, anchor, prompt):
-                        asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
+                        asyncio.get_running_loop().create_task(on_message_simple(channel, prompt, automated=True))
             state = health.read_state()
             if not state or time.time() - state.get("ts", 0) > 120:
                 continue
@@ -1958,7 +1998,7 @@ async def _health_loop() -> None:
             anchor = await channel.send(shown[:DISCORD_MSG_LIMIT])
             log.warning("[%s] system health %s: health agent told", inst.name, level)
             if not _steer(inst, anchor, prompt):
-                asyncio.get_running_loop().create_task(on_message_simple(channel, prompt))
+                asyncio.get_running_loop().create_task(on_message_simple(channel, prompt, automated=True))
         except Exception:
             log.exception("health loop failed")
 
@@ -2004,7 +2044,7 @@ async def _coordinator_report(text: str) -> None:
         return
     anchor = await _worklog_anchor(channel, ("🧭 " + text.splitlines()[0])[:DISCORD_MSG_LIMIT], text)
     if not _steer(inst, anchor, text):
-        asyncio.get_running_loop().create_task(on_message_simple(channel, text))
+        asyncio.get_running_loop().create_task(on_message_simple(channel, text, automated=True))
 
 
 async def _idlewatch_tick(watcher, monitor=None) -> None:
@@ -2125,7 +2165,8 @@ def _idlemon_stale(text: str) -> str | None:
 async def _reminder_turn(
     worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
 ) -> None:
-    ran = await on_message_simple(channel, prompt, skip_if=lambda: _checkin_reminder_stale(worker, num))
+    ran = await on_message_simple(channel, prompt, skip_if=lambda: _checkin_reminder_stale(worker, num),
+                                  automated=True)
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -2155,7 +2196,7 @@ async def _dispatch_turn(
 ) -> None:
     ran = await on_message_simple(
         channel, prompt,
-        skip_if=lambda: (held and _held_for_update(*held)) or _dispatch_stale(worker, num))
+        skip_if=lambda: (held and _held_for_update(*held)) or _dispatch_stale(worker, num), automated=True)
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -2184,7 +2225,7 @@ async def _offer_turn(
 ) -> None:
     ran = await on_message_simple(
         channel, prompt,
-        skip_if=lambda: (held and _held_for_update(*held)) or _offer_stale(worker, num))
+        skip_if=lambda: (held and _held_for_update(*held)) or _offer_stale(worker, num), automated=True)
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -2291,7 +2332,8 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
     else:
         asyncio.get_running_loop().create_task(
             on_message_simple(channel, prompt,
-                              skip_if=lambda: _held_for_update(*held) or _idlemon_stale(prompt)))
+                              skip_if=lambda: _held_for_update(*held) or _idlemon_stale(prompt),
+                              automated=not PERSON_RE.match(sender)))
 
 
 def _reply_line(text: str) -> str:
@@ -2320,7 +2362,8 @@ async def _digest_loop() -> None:
                 if not items:
                     continue
                 log.info("[%s] digest of %d held worklog message(s)", inst.name, len(items))
-                asyncio.get_running_loop().create_task(on_message_simple(channel, mailbatch.digest(items)))
+                asyncio.get_running_loop().create_task(
+                    on_message_simple(channel, mailbatch.digest(items), automated=True))
         except Exception:
             log.exception("worklog digest loop failed")
 
@@ -3241,8 +3284,11 @@ async def _await_sign_in(inst: Instance, provider: str, kind: str, status_msg: d
     return ok
 
 
-async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.Message) -> None:
-    """Run a turn with usage-limit failover, stall continuation, and crash recovery."""
+async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.Message,
+                               automated: bool = False) -> None:
+    """Run a turn with usage-limit failover, stall continuation, and crash recovery.
+
+    automated: an automated input started the turn (see _run_turn)."""
     use_fallback = False
     label = limits.provider_label(inst.provider)
     if (coordinator.primary_resume_at(inst) and login_offer.open_offer(inst.provider)
@@ -3312,7 +3358,7 @@ async def _run_turn_recovering(inst: Instance, prompt: str, status_msg: discord.
                 f"primary return notice for {inst.name}",
             )
         fallback_context: dict = {}
-        result = await _run_turn(inst, prompt, status_msg, use_fallback, fallback_context)
+        result = await _run_turn(inst, prompt, status_msg, use_fallback, fallback_context, automated=automated)
         status_msg = fallback_context.pop("status_msg", status_msg)  # the turn's last reply message
         if result == "model_limited":
             prompt = fallback_context.get("prompt", prompt)  # the next Claude model of the chain
@@ -3485,11 +3531,14 @@ async def on_message_simple(
     prompt: str,
     *,
     skip_if: Callable[[], str | None] | None = None,
+    automated: bool = False,
 ) -> bool:
     """Run one turn for a prompt. False when skip_if found the turn obsolete.
 
     skip_if runs after the channel lock and a global slot are held — the moment
     the turn would really start — and returns why the turn is no longer needed.
+    automated: an automated input (not a person) gave the prompt. Its no-op reply is not
+    posted (harness/noop.py, #2429). Keep it False for any prompt that a person gave.
     """
     global _last_channel_id
     inst = store.get(channel.id)
@@ -3505,7 +3554,7 @@ async def on_message_simple(
                 return False
             async with channel.typing():
                 status_msg = await asyncio.wait_for(channel.send("🤔 …"), DISCORD_REPLY_TIMEOUT)
-                await _run_turn_recovering(inst, prompt, status_msg)
+                await _run_turn_recovering(inst, prompt, status_msg, automated=automated)
     return True
 
 
