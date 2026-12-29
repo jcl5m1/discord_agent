@@ -89,7 +89,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   A "<toml>:<key>" setting parses the toml file once while its mtime and size stay; waiters share one GPU
   utilization sample (data/heavy/cache/gpu_util.json, at most 4 s old). 12-28: waiters used 18447 s CPU a day.
 - Priority (--prio, or HEAVY_PRIO; placeframe #786): prod > normal (default) > low. A job does not start while a
-  job of a higher priority waits for the same class. Yield: a running job that is not prod is stopped when a prod
+  job of a higher priority waits for the same class. First source (HEAVY_FIRST=1; placeframe work item 2515, user
+  12-29: phone uploads first): within one priority, a job without the mark does not start while a job with the mark
+  waits for the same class. The mark stops no running job. Yield: a running job that is not prod is stopped when a prod
   job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot of its class (only the newest non-prod job of the
   class yields); it waits again (max_wait again) and then runs its command again from the start (the log line has
   "yielded": n). A signal while it waits again stops heavy, as usual. A build hold that waits for its gpu slots
@@ -315,7 +317,8 @@ class Lease:
     def info(self) -> dict:
         return {"pid": os.getpid(), "unit": "", "who": os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?"),
                 "name": self.name, "cmd": " ".join(sys.argv)[:300], "prio": self.prio,
-                **({"kind": self.kind} if self.kind else {}), "since": time.time()}
+                **({"kind": self.kind} if self.kind else {}), **({"first": True} if first_env() else {}),
+                "since": time.time()}
 
     def take(self) -> bool:
         """Wait for the slot (at most max_wait_s); True when held. A second take() while held returns True."""
@@ -1180,15 +1183,26 @@ def prio_name(p: str | None) -> str:
     return p if p in PRIOS else "normal"
 
 
+def first_env() -> bool:
+    """placeframe work item 2515 (user 12-29: phone uploads first): HEAVY_FIRST=1 marks a job of the first upload
+    source (placeframe job.source_order). Within its priority it goes before the waiters without the mark."""
+    return os.environ.get("HEAVY_FIRST", "").strip() == "1"
+
+
 def _rank(w: dict) -> int:
-    return PRIOS.get(str(w.get("prio") or "normal"), 1)
+    # 2 steps per priority: a waiter with "first" (HEAVY_FIRST) ranks above the others of its priority, below the next
+    return 2 * PRIOS.get(str(w.get("prio") or "normal"), 1) + (1 if w.get("first") else 0)
 
 
-def ahead(cls: str, prio: str, pid: int | None = None) -> str | None:
-    """Why a job of prio must not start: a job of a higher priority waits for the same class (None: none)."""
+def ahead(cls: str, prio: str, pid: int | None = None, first: bool | None = None) -> str | None:
+    """Why a job of prio must not start: a job of a higher priority waits for the same class, or (work item 2515) a
+    job of the same priority with the "first" mark waits and this job has none (None: none). first: this job's
+    mark (None: HEAVY_FIRST of the environment). No running job is stopped for a first job."""
+    own = 2 * PRIOS[prio] + (1 if (first_env() if first is None else first) else 0)
     for w in waiting():
-        if w.get("class") == cls and w.get("pid") != pid and _rank(w) > PRIOS[prio]:
-            return f"a {w.get('prio') or 'normal'} job waits for the {cls} class first: {w.get('who')} ({w.get('name') or w.get('cmd', '')[:60]})"
+        if w.get("class") == cls and w.get("pid") != pid and _rank(w) > own:
+            what = f"a {w.get('prio') or 'normal'}" + (" first-source" if w.get("first") else "")
+            return f"{what} job waits for the {cls} class first: {w.get('who')} ({w.get('name') or w.get('cmd', '')[:60]})"
     return None
 
 
@@ -2206,6 +2220,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
             "mem": mem, "prio": prio, "since": time.time(), "cwd": os.getcwd(), "rerun": shlex.join(rerun),
             **({"gpu_mem": gpu_mem} if gpu_mem is not None else {}), **({"kind": kind} if kind else {}),
+            **({"first": True} if first_env() else {}),  # placeframe work item 2515: phone uploads first
             **{k: v for k, v in lists.items() if v},
             # #1906: the job's signature (learned peaks), pause and requeue flags, the hold's end
             "sig": heavy_gpu.signature(cls, name, " ".join(cmd)), **({"pausable": True} if pausable else {}),

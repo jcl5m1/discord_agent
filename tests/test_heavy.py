@@ -600,6 +600,25 @@ class PriorityTests(unittest.TestCase):
         self.assertIsNone(heavy.ahead("gpu", "prod", pid=os.getpid()))
         self.assertIsNone(heavy.ahead("default", "low", pid=os.getpid()))  # another class
 
+    def test_a_first_source_waiter_goes_before_other_prod_jobs(self):
+        # placeframe work item 2515 (user 12-29): a waiting phone job (HEAVY_FIRST=1) starts before a 360 prod job
+        heavy._say_wait({"pid": self.other.pid, "who": "worker", "name": "phone ingest", "prio": "prod",
+                         "first": True, "since": time.time()}, "gpu", "all 1 gpu slots are in use")
+        self.assertIn("prod first-source job waits", heavy.ahead("gpu", "prod", pid=os.getpid(), first=False))
+        self.assertIsNone(heavy.ahead("gpu", "prod", pid=os.getpid(), first=True))  # another phone job: no order
+        with mock.patch.dict(os.environ, {"HEAVY_FIRST": "1"}):
+            self.assertIsNone(heavy.ahead("gpu", "prod", pid=os.getpid()))
+        self.assertIsNone(heavy.yield_to("gpu", "prod", pid=os.getpid()))  # a running prod job never yields
+        self.prod_done()
+        self.prod_waits()  # a prod waiter with no mark does not hold back a first-source job
+        self.assertIsNone(heavy.ahead("gpu", "prod", pid=os.getpid(), first=True))
+
+    def test_the_first_mark_goes_into_the_wait_info(self):
+        with mock.patch.dict(os.environ, {"HEAVY_FIRST": "1"}):
+            self.assertTrue(heavy.Lease("gpu", "x", prio="prod").info().get("first"))
+        with mock.patch.dict(os.environ, {"HEAVY_FIRST": ""}):
+            self.assertNotIn("first", heavy.Lease("gpu", "x", prio="prod").info())
+
     def test_only_the_newest_non_prod_holder_yields(self):
         with mock.patch.object(config, "HEAVY_SLOTS", "gpu=2"):
             old = heavy.take_slot("gpu", {"pid": 11, "prio": "normal", "since": time.time() - 100})
