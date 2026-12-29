@@ -2307,5 +2307,67 @@ class WaitPollTests(unittest.TestCase):
             self.assertEqual(loads.call_count, 2)
 
 
+class RankTests(unittest.TestCase):
+    """placeframe work item 2523: one rank scale (heavy.rank, heavy.outranks) for every rule that compares
+    priorities. These tests pin the order: phone prod > other prod (= containers, build holds) > normal > low."""
+
+    PHONE_PROD = {"prio": "prod", "first": True}
+    PROD = {"prio": "prod"}
+    CONTAINER = {"container": True}
+    HOLD = {"hold": True}
+    NORMAL = {"prio": "normal"}
+    NORMAL_FIRST = {"prio": "normal", "first": True}
+    LOW = {"prio": "low"}
+    TEST_RUN = {"prio": "low"}  # #2527: test runs (app suite, workflow checks) run as --prio low in their own class
+
+    def test_order(self):
+        order = [self.PHONE_PROD, self.PROD, self.NORMAL, self.LOW]
+        for i, a in enumerate(order):
+            for b in order[i + 1:]:
+                self.assertTrue(heavy.outranks(a, b), (a, b))
+                self.assertFalse(heavy.outranks(b, a), (b, a))
+            self.assertFalse(heavy.outranks(a, dict(a)))  # equal ranks: neither goes first
+
+    def test_containers_and_build_holds_rank_as_prod(self):
+        for top in (self.CONTAINER, self.HOLD):
+            self.assertTrue(heavy.outranks(top, self.LOW))
+            self.assertTrue(heavy.outranks(top, self.NORMAL))
+            self.assertFalse(heavy.outranks(top, self.PROD))
+            self.assertFalse(heavy.outranks(self.PROD, top))
+            self.assertTrue(heavy.outranks(self.PHONE_PROD, top))
+            self.assertTrue(heavy.is_prod(top))
+            self.assertTrue(heavy.outranks({**top, "prio": "low"}, self.NORMAL))  # the marker wins over a prio
+
+    def test_first_mark_stays_inside_its_priority(self):
+        self.assertTrue(heavy.outranks(self.NORMAL_FIRST, self.NORMAL))
+        self.assertTrue(heavy.outranks(self.PROD, self.NORMAL_FIRST))
+        self.assertTrue(heavy.outranks(self.NORMAL_FIRST, self.LOW))
+        # first=False: the rules that the mark does not change (yields, memory preemption, compute yield)
+        self.assertFalse(heavy.outranks(self.PHONE_PROD, self.PROD, first=False))
+        self.assertTrue(heavy.outranks(self.PHONE_PROD, self.NORMAL, first=False))
+
+    def test_names_and_defaults(self):
+        self.assertEqual(heavy.rank("prod"), heavy.rank(self.PROD))
+        self.assertEqual(heavy.rank(None), heavy.rank("normal"))
+        self.assertEqual(heavy.rank({}), heavy.rank("normal"))
+        self.assertEqual(heavy.rank("bogus"), heavy.rank("normal"))
+        self.assertEqual(heavy.rank("PROD"), heavy.rank("prod"))
+        self.assertEqual(heavy.rank("low"), 0)
+        self.assertEqual(heavy.rank(self.PHONE_PROD), heavy.RANK_STEP * heavy.PRIOS["prod"] + 1)
+        self.assertEqual([heavy.is_prod(p) for p in ("low", "normal", "prod", None)], [False, False, True, False])
+
+    def test_test_runs_rank_below_production_and_user_facing_jobs(self):
+        for above in (self.PHONE_PROD, self.PROD, self.CONTAINER, self.HOLD, self.NORMAL):
+            self.assertTrue(heavy.outranks(above, self.TEST_RUN), above)
+
+    def test_every_rule_uses_the_one_scale(self):
+        from harness import heavy_gpu as G
+        for p in heavy.PRIOS:
+            self.assertEqual(G.prio_rank(p), heavy.rank(p, first=False))  # compute yield (#2509)
+        c = {"requeue_max": 3}
+        ws = [{"prio": p, "requeues": 0, "since": float(i)} for i, p in enumerate(["low", "normal", "prod", "low"])]
+        self.assertEqual([w["prio"] for w in G.queue(ws, 0.0, c)], ["prod", "normal", "low", "low"])  # GPU queue
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -619,21 +619,22 @@ class ComputeYieldTests(unittest.TestCase):
                  gproc(4, "heavy-gpu-2"), gproc(5, cgroup="/user.slice/build/x")]
         s = self._snap(0, [low, norm], procs, holds=[{"name": "hold: big", "cgroup": "/user.slice/build"}])
         self.assertEqual(G.compute_busy(s, {1: 90.0, 3: 90.0}, CC()), (-1, ""))  # low job, unknown owner: no count
-        self.assertEqual(G.compute_busy(s, {4: 50.0}, CC())[0], 1)
-        self.assertEqual(G.compute_busy(s, {2: 37.0}, CC())[0], 2)  # a container ranks as prod
-        self.assertEqual(G.compute_busy(s, {5: 37.0}, CC())[0], 2)  # a build hold's cgroup ranks as prod
+        normal, prod = G.prio_rank("normal"), G.prio_rank("prod")  # work item 2523: the heavy.rank scale
+        self.assertEqual(G.compute_busy(s, {4: 50.0}, CC())[0], normal)
+        self.assertEqual(G.compute_busy(s, {2: 37.0}, CC())[0], prod)  # a container ranks as prod
+        self.assertEqual(G.compute_busy(s, {5: 37.0}, CC())[0], prod)  # a build hold's cgroup ranks as prod
         self.assertEqual(G.compute_busy(s, {2: 5.0}, CC())[0], -1)  # under the threshold
         self.assertEqual(G.compute_busy(s, {2: 50.0}, CC(sm_pct=0))[0], -1)  # off
 
     def test_plan_stop_only_when_outranked_and_both_use_the_sm(self):
         low = job("heavy-gpu-1", 0, 8.0)
         s = self._snap(100.0, [low], [])
-        busy = [(92.0 + i, 2) for i in range(8)]
+        busy = [(92.0 + i, G.prio_rank("prod")) for i in range(8)]
         acts = G.compute_plan(s, busy, {}, {"heavy-gpu-1": 99.0}, {}, CC(), 100.0, 0.0)
         self.assertEqual([a["action"] for a in acts], ["stop"])
         self.assertEqual(G.compute_plan(s, busy[:2], {}, {"heavy-gpu-1": 99.0}, {}, CC(), 100.0, 0.0), [])
         self.assertEqual(G.compute_plan(s, busy, {}, {"heavy-gpu-1": 50.0}, {}, CC(), 100.0, 0.0), [])  # idle job
-        half = [(92.0 + i, 2 if i % 3 == 0 else -1) for i in range(8)]  # 3 of 8: a short burst (a localize)
+        half = [(92.0 + i, G.prio_rank("prod") if i % 3 == 0 else -1) for i in range(8)]  # 3 of 8: a short burst (a localize)
         self.assertEqual(G.compute_plan(s, half, {}, {"heavy-gpu-1": 99.0}, {}, CC(), 100.0, 0.0), [])
         norm = self._snap(100.0, [job("heavy-gpu-2", 0, 8.0, prio="normal")], [])
         self.assertEqual(G.compute_plan(norm, busy, {}, {"heavy-gpu-2": 99.0}, {}, CC(), 100.0, 0.0), [])

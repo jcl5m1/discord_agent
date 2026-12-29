@@ -360,7 +360,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
                      "need": max(declared, learned_gib(sig, pk)), "use": use.get(h["unit"], 0.0),
                      "pausable": bool(h.get("pausable")) and h["unit"] not in ctr_units,
                      "resumable": bool(h.get("resumable")), "preempts": int(h.get("preempts") or 0),
-                     "preempt": h.get("preempt") or ("never" if h.get("prio") == "prod" else "requeue"),
+                     "preempt": h.get("preempt") or ("never" if H.is_prod(h.get("prio")) else "requeue"),
                      "requeues": int(h.get("requeues") or 0), "sig": sig, "name": h.get("name") or h.get("cmd", "")[:60],
                      "paused": h["unit"] in paused, "limit": limit, "container": h["unit"] in ctr_units})
     hs = H.holds(held)
@@ -409,7 +409,7 @@ def ramp_pending(j: dict, now: float, c: dict) -> float:
 
 def queue(waiters: list[dict], now: float, c: dict) -> list[dict]:
     """Queue order: priority, then jobs requeued requeue_max times (3), then the oldest."""
-    return sorted(waiters, key=lambda w: (-H.PRIOS.get(w["prio"], 1), -(w["requeues"] >= c["requeue_max"]),
+    return sorted(waiters, key=lambda w: (-H.rank(w["prio"]), -(w["requeues"] >= c["requeue_max"]),
                                           w["since"]))
 
 
@@ -462,7 +462,7 @@ def plan(s: dict, c: dict | None = None, now: float | None = None) -> list[dict]
 # ------------------------------------------------------------------ low water (pause / requeue choice)
 def _victims(s: dict, c: dict) -> list[dict]:
     """Jobs that may be requeued, youngest first (I4): not prod, not --preempt never, not requeued requeue_max times."""
-    vs = [j for j in s["jobs"] if j["prio"] != "prod" and j["preempt"] != "never" and j["requeues"] < c["requeue_max"]]
+    vs = [j for j in s["jobs"] if not H.is_prod(j["prio"]) and j["preempt"] != "never" and j["requeues"] < c["requeue_max"]]
     return sorted(vs, key=lambda j: -j["since"])
 
 
@@ -512,7 +512,7 @@ def low_water(s: dict, prev: dict | None, c: dict | None = None) -> list[dict]:
         return acts + [{"action": "requeue" if v else "none", "unit": v["unit"] if v else None, "scenario": 1,
                         "why": why + "; a job is paused already (one paused job at most)"}]
     growers.sort(key=lambda j: -(j["use"] - before.get(j["unit"], j["use"])))
-    pausable = [g for g in growers if g["pausable"] and g["preempt"] != "never" and g["prio"] != "prod"
+    pausable = [g for g in growers if g["pausable"] and g["preempt"] != "never" and not H.is_prod(g["prio"])
                 and g["requeues"] < c["requeue_max"]]  # I4: after 2 requeues it runs on its full peak
     left = s["free"]
     if pausable:
@@ -552,20 +552,20 @@ def prod_preempt(s: dict, verdicts: list[dict], c: dict | None = None, now: floa
     room = s["free"] - s["kept"] - pending - c["low"]
     for w in sorted(s["waiters"], key=lambda w: w["since"]):
         v = by_pid.get(w["pid"]) or {}
-        if w["prio"] != "prod" or now - w["since"] < c["prod_preempt_s"] or v.get("verdict") != "wait":
+        if not H.is_prod(w["prio"]) or now - w["since"] < c["prod_preempt_s"] or v.get("verdict") != "wait":
             continue
         if not (v.get("scenario") == 4 or str(v.get("why", "")).startswith("GPU memory")):
             continue  # it waits for something else (a hold, the RAM, a paused job): a stop would not help
         short = w["need"] + c["margin"] - room
         if short <= 0:
             continue
-        cands = [j for j in s["jobs"] if j.get("resumable") and j["prio"] != "prod" and j["preempt"] != "never"
+        cands = [j for j in s["jobs"] if j.get("resumable") and not H.is_prod(j["prio"]) and j["preempt"] != "never"
                  and not j["paused"] and j["use"] >= short]
         if not cands:
             return [{"action": "none", "unit": None, "scenario": PROD_PREEMPT, "waiter": w["pid"],
                      "why": f"prod job {w['name']} waited {(now - w['since']) / 60:.0f} min for {short:.1f} GiB more; "
                             "no resumable lower-priority job frees enough"}]
-        j = min(cands, key=lambda j: (H.PRIOS.get(j["prio"], 1), j["use"], -j["since"]))
+        j = min(cands, key=lambda j: (H.rank(j["prio"]), j["use"], -j["since"]))
         return [{"action": "requeue", "unit": j["unit"], "scenario": PROD_PREEMPT, "waiter": w["pid"],
                  "victim": j["name"], "victim_prio": j["prio"], "victim_gib": round(j["use"], 2),
                  "why": f"prod job {w['name']} waited {(now - w['since']) / 60:.0f} min for GPU memory "
@@ -709,9 +709,9 @@ def parse_pmon(text: str) -> dict[int, float]:
 
 
 def prio_rank(prio: str | None) -> int:
-    """The rank of a --prio for the compute yield: heavy.PRIOS, the one priority order (low < normal < prod). The
-    "first" mark of #2515 orders waiters inside a priority; it does not change who yields compute."""
-    return H.PRIOS.get(str(prio or "normal").lower(), H.PRIOS["normal"])
+    """The rank of a --prio for the compute yield: heavy.rank (work item 2523: the one scale of all heavy rules). The
+    "first" mark of #2515 orders waiters inside a priority; it does not change who yields compute (first=False)."""
+    return H.rank(prio, first=False)
 
 
 def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
@@ -729,8 +729,10 @@ def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
             if str(prio_of[p["unit"]]).lower() in c.get("prios", ()):  # a job that yields does not count
                 continue
             r = prio_rank(prio_of[p["unit"]])
-        elif p.get("container") or any(p.get("cgroup", "").startswith(cg) for cg in hold_cgs):
-            r = H.PRIOS["prod"]
+        elif p.get("container"):
+            r = H.rank({"container": True}, first=False)
+        elif any(p.get("cgroup", "").startswith(cg) for cg in hold_cgs):
+            r = H.rank({"hold": True}, first=False)
         else:
             continue
         best = max(best, r)
@@ -1364,7 +1366,7 @@ def extra_slot_blocked(cls: str, info: dict, held: list[dict] | None = None) -> 
     """#2140: why a job gets no extra slot now (None: it may take one). While a build holds a slot of the class (its
     GPU stage), only prod jobs take extra slots: the measured memory fits, but the GPU time is shared, and 4 GPU jobs
     made the matching of a user build 3.6x slower (build 1e94e1a0, 12-25). The class's own slots stay."""
-    if info.get("prio") == "prod":
+    if H.is_prod(info.get("prio")):
         return None
     h = build_hold(cls, held)
     if h is None:

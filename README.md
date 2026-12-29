@@ -1294,6 +1294,13 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     its GPU memory; the memory rules above still free it. The yield uses SIGSTOP, not `systemctl freeze`: systemd
     refuses to stop a frozen unit. Records: `data/heavy/gpu/compute/`; events `compute_stop`, `compute_continue`;
     `heavy-gpu-check.timer` continues a stopped job when no monitor runs. A job in a container is never stopped.
+    First real case (12-29): the signage VLM job `heavy-gpu-1501414` (vLLM, `--prio low`) was stopped for 1717 s while
+    the container `pf-edge-gpu` used 37 % SM; after SIGCONT it wrote its output again and ended with exit code 0.
+  - One rank scale (placeframe work item 2523): every rule that compares priorities (slot order and first source,
+    yield, GPU memory preemption and requeue, compute yield) uses `heavy.rank(job, first=True)` and
+    `heavy.outranks(a, b)`: phone prod (prod + `HEAVY_FIRST=1`) > other prod = containers = build holds > normal >
+    low. `first=False` ignores the first-source mark (the yields and the preemption do not use it). Test runs (app
+    suite, workflow checks; #2527) use `--prio low` in their own class, below production and user-facing jobs.
   - Holds: `--until` (end; default 12 h when on, `HEAVY_HOLD_DEFAULT_H`) and `--block-classes` (scope). When on,
     `--block-prio` blocks a GPU job only if `--block-classes` names its class; expired holds drop.
   - Health: `heavy-gpu-check.timer` runs `heavy gpu-check` each minute: GPU use and waits over 10 min in

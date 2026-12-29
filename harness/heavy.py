@@ -96,6 +96,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   class yields); it waits again (max_wait again) and then runs its command again from the start (the log line has
   "yielded": n). A signal while it waits again stops heavy, as usual. A build hold that waits for its gpu slots
   (placeframe reconstruct_ram.HeavyHold) writes a prod wait file too.
+- One rank scale (placeframe work item 2523): every rule that compares priorities (slot order, yield, GPU memory
+  preemption, compute yield) uses heavy.rank / heavy.outranks: phone prod (prod + HEAVY_FIRST) > other prod =
+  containers = build holds > normal > low. Test runs (#2527) use --prio low in their own class.
 - Yield back-off (#1842, placeframe #1835: a low GPU job yielded 3 times in 8 min; each rerun 2 s later reloaded
   8.3 GiB from the HDD). After yield K the job waits min(HEAVY_YIELD_BACKOFF_S x 2^(K-1), HEAVY_YIELD_BACKOFF_MAX_S)
   before it waits for a slot again (default 60 s, doubling, up to 900 s; 0: off). A run of HEAVY_YIELD_RESET_S
@@ -1189,18 +1192,45 @@ def first_env() -> bool:
     return os.environ.get("HEAVY_FIRST", "").strip() == "1"
 
 
-def _rank(w: dict) -> int:
-    # 2 steps per priority: a waiter with "first" (HEAVY_FIRST) ranks above the others of its priority, below the next
-    return 2 * PRIOS.get(str(w.get("prio") or "normal"), 1) + (1 if w.get("first") else 0)
+# placeframe work item 2523: ONE rank scale for every rule that compares priorities: slot order (ahead), the slot
+# yield (yield_to), GPU memory preemption (gpu_yield, heavy_gpu queue/victims/prod_preempt) and the compute yield
+# (heavy_gpu, #2509). Before, each rule had its own scale, and one commit mixed two of them (c987633).
+# Order (highest first): phone prod (prod + "first", HEAVY_FIRST of #2515) > other prod = containers (localizer,
+# reconstructor) = build holds > normal (default) > low. Test runs (app suite, workflow checks; #2527) run as --prio low
+# in their own class, so they rank below production and user-facing jobs.
+RANK_STEP = 2  # 2 steps per priority: the "first" mark is +1 inside its priority, below the next priority
+
+
+def rank(job, first: bool = True) -> int:
+    """The rank of a job on the one scale. job: a --prio name, or a dict of a job, waiter, holder or GPU process
+    ("prio", "first"); a dict with a true "container" or "hold" ranks as prod (a GPU container or a build hold).
+    first=False: the rank of the priority only, for the rules that the first mark does not change."""
+    if job is None or isinstance(job, str):
+        p, f = job, False
+    elif job.get("container") or job.get("hold"):
+        p, f = "prod", False
+    else:
+        p, f = job.get("prio"), bool(job.get("first"))
+    return RANK_STEP * PRIOS.get(str(p or "normal").lower(), PRIOS["normal"]) + (1 if first and f else 0)
+
+
+def outranks(a, b, first: bool = True) -> bool:
+    """True: job a goes before job b (a higher rank; see rank()). Equal ranks: neither outranks the other."""
+    return rank(a, first) > rank(b, first)
+
+
+def is_prod(job) -> bool:
+    """A job of the top priority (prod, a container, a build hold): no lower rank can make it wait or stop."""
+    return not outranks("prod", job, first=False)
 
 
 def ahead(cls: str, prio: str, pid: int | None = None, first: bool | None = None) -> str | None:
     """Why a job of prio must not start: a job of a higher priority waits for the same class, or (work item 2515) a
     job of the same priority with the "first" mark waits and this job has none (None: none). first: this job's
     mark (None: HEAVY_FIRST of the environment). No running job is stopped for a first job."""
-    own = 2 * PRIOS[prio] + (1 if (first_env() if first is None else first) else 0)
+    own = {"prio": prio, "first": first_env() if first is None else first}
     for w in waiting():
-        if w.get("class") == cls and w.get("pid") != pid and _rank(w) > own:
+        if w.get("class") == cls and w.get("pid") != pid and outranks(w, own):
             what = f"a {w.get('prio') or 'normal'}" + (" first-source" if w.get("first") else "")
             return f"{what} job waits for the {cls} class first: {w.get('who')} ({w.get('name') or w.get('cmd', '')[:60]})"
     return None
@@ -1211,14 +1241,15 @@ def yield_to(cls: str, prio: str, pid: int | None = None) -> dict | None:
     the gate) for HEAVY_YIELD_S or longer (None: no yield). prod jobs never yield. Only the newest running non-prod
     job of the class yields (one slot for one waiter; the next one yields at a later check if still needed)."""
     after = float(os.environ.get("HEAVY_YIELD_S", "60") or 0)
-    if prio == "prod" or after <= 0:
+    if is_prod(prio) or after <= 0:
         return None
     now = time.time()
     for w in waiting():
-        if (w.get("class") == cls and w.get("prio") == "prod" and w.get("blocked") == "slot"
+        if (w.get("class") == cls and is_prod(w.get("prio")) and w.get("blocked") == "slot"
                 and now - float(w.get("waits_since") or now) >= after):
-            others = [h for h in holders(cls) if h.get("prio") in ("low", "normal") and not h.get("idle_slot")]
-            newest = max(others, key=lambda h: (PRIOS[h["prio"]] * -1, h.get("since") or 0), default=None)
+            others = [h for h in holders(cls) if h.get("prio") in PRIOS and not is_prod(h.get("prio"))
+                      and not h.get("idle_slot")]
+            newest = max(others, key=lambda h: (-rank(h["prio"]), h.get("since") or 0), default=None)
             if pid is None or newest is None or newest.get("pid") == pid:
                 return w
     return None
@@ -1455,11 +1486,11 @@ def gpu_yield(cls: str, prio: str, pid: int | None = None) -> str | None:
     The free GPU memory is below what is kept for the builds plus the need of prod gpu jobs that waited HEAVY_YIELD_S
     for GPU memory. Only the job with the lowest priority, newest first, that uses GPU memory now yields (one at each
     check; the next one at a later check if still needed)."""
-    if cls not in GPU_CLASSES or prio == "prod":
+    if cls not in GPU_CLASSES or is_prod(prio):
         return None
     after = float(os.environ.get("HEAVY_YIELD_S", "60") or 0)
     now = time.time()
-    waiters = [w for w in waiting() if w.get("class") == cls and w.get("prio") == "prod"
+    waiters = [w for w in waiting() if w.get("class") == cls and is_prod(w.get("prio"))
                and w.get("blocked") == "gpu-mem" and after > 0 and now - float(w.get("since") or now) >= after]
     held = holders()
     declared = [h.get("gpu_gib") for h in gpu_holds(held)]
@@ -1479,9 +1510,10 @@ def gpu_yield(cls: str, prio: str, pid: int | None = None) -> str | None:
     for p in procs:
         if p.get("unit"):
             use[p["unit"]] = use.get(p["unit"], 0.0) + p["gib"]
-    others = [h for h in held if str(h.get("slot", "")).split(".")[0] == cls and h.get("prio") in ("low", "normal")
-              and not (h.get("name") or "").startswith("hold:") and use.get(h.get("unit"), 0) > 0]
-    first = min(others, key=lambda h: (PRIOS[h["prio"]], -(h.get("since") or 0)), default=None)
+    others = [h for h in held if str(h.get("slot", "")).split(".")[0] == cls and h.get("prio") in PRIOS
+              and not is_prod(h.get("prio")) and not (h.get("name") or "").startswith("hold:")
+              and use.get(h.get("unit"), 0) > 0]
+    first = min(others, key=lambda h: (rank(h["prio"]), -(h.get("since") or 0)), default=None)
     if first is None or (pid is not None and first.get("pid") != pid):
         return None
     parts = [f"{kept:.1f} GiB kept for production builds ({kept_why})"] if kept else []
