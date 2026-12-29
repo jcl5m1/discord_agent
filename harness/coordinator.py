@@ -90,7 +90,7 @@ def claude_model(inst, now: float | None = None) -> str | None:
 
 
 def model_label(model: str | None) -> str:
-    """ "claude-opus-5-5" -> "Opus 5.5"."""
+    """ "claude-opus-5-6" -> "Opus 5.6"."""
     parts = (model or "").split("-")
     if len(parts) >= 3 and parts[0] == "claude":
         return f"{parts[1].title()} {'.'.join(parts[2:])}"

@@ -182,7 +182,7 @@ class DashboardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_name["Ann"]["provider"], "kimi")
         self.assertFalse(by_name["Ann"]["fallback"])
         zed = by_name["Zed"]
-        self.assertEqual((zed["provider"], zed["model"]), ("claude", "claude-opus-5-5"))
+        self.assertEqual((zed["provider"], zed["model"]), ("claude", "claude-opus-5-6"))
         self.assertTrue(zed["fallback"])
         self.assertTrue(zed["secondary"].startswith("kimi/"))
         self.assertEqual(data["providers"][0]["provider"], "claude")
