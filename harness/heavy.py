@@ -84,6 +84,10 @@ Every agent on the machine shares it, so jobs stop colliding:
   #1975: paging does not stop a job when MemAvailable - --mem >= HEAVY_SWAP_HEADROOM_GIB (default 8; 0: off), or
   when it has waited HEAVY_SWAP_WAIT_MAX_S (default 1800; 0: off) since paging first stopped it. Swap-in of old
   pages and reclaim for high-order allocations page with much free RAM; that must not keep the GPU idle.
+- Wait poll (placeframe #2488): a waiting job checks every POLL (5) s in its first 2 min, then every 15 s; a prod
+  job always every 5 s. A released slot touches data/heavy/wake/<class>: the waiters of that class check at once.
+  A "<toml>:<key>" setting parses the toml file once while its mtime and size stay; waiters share one GPU
+  utilization sample (data/heavy/cache/gpu_util.json, at most 4 s old). 12-28: waiters used 18447 s CPU a day.
 - Priority (--prio, or HEAVY_PRIO; placeframe #786): prod > normal (default) > low. A job does not start while a
   job of a higher priority waits for the same class. Yield: a running job that is not prod is stopped when a prod
   job has waited HEAVY_YIELD_S (default 60; 0: never) for a slot of its class (only the newest non-prod job of the
@@ -219,6 +223,7 @@ class Slot:
 
     def __init__(self, cls: str, n: int):
         self.path = DIR / f"{cls}.{n}.lock"
+        self.cls = cls
         self.fd: int | None = None
 
     def try_take(self, info: dict) -> bool:
@@ -240,6 +245,7 @@ class Slot:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
             os.close(self.fd)
             self.fd = None
+            wake_waiters(self.cls)  # #2488: a waiter of this class checks again now, not at its next poll
 
 
 def holders(cls: str | None = None) -> list[dict]:
@@ -419,6 +425,24 @@ def ram_max_fraction() -> float | None:
     return f if f is not None and 0 < f <= 1 else None
 
 
+_toml_cache: dict = {}  # path -> ((mtime_ns, size), parsed toml) (#2488)
+
+
+def _toml(path: Path) -> dict:
+    """The parsed toml file, cached while its mtime and size stay the same (#2488). A waiting heavy process read
+    settings at each poll; each read parsed the 200 KB placeframe.toml again: about 85 % of a waiter's CPU (12-28:
+    18447 s CPU of heavy processes in a day). A change of the file still applies at the next read."""
+    st = path.stat()
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = _toml_cache.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    import tomllib
+    data = tomllib.loads(path.read_text())
+    _toml_cache[path] = (stamp, data)
+    return data
+
+
 def setting(name: str) -> float | None:
     """A number setting of the environment: a number, or "<toml file>:<dotted key>" read from a central config (read at
     each call, so a change there applies at once). None: not set or broken."""
@@ -430,9 +454,8 @@ def setting(name: str) -> float | None:
     try:
         if ":" not in v:
             return float(v)
-        import tomllib
         path, _, key = v.rpartition(":")
-        node = tomllib.loads(Path(path).expanduser().read_text())
+        node = _toml(Path(path).expanduser())
         for k in key.split("."):
             node = node[k]
         return float(node)
@@ -523,14 +546,33 @@ def gpu_quiet(samples: list[tuple[float, float]], since: float, now: float) -> b
     return sum(u for _, u in samples) / len(samples) <= mean_pct
 
 
+GPU_UTIL_SHARE_S = 4.0  # #2488: waiting jobs share a utilization sample up to this old (less than POLL)
+
+
 def gpu_util() -> float | None:
-    """Utilization of the first GPU now (%); None without nvidia-smi."""
+    """Utilization of the first GPU now (%); None without nvidia-smi. #2488: the waiting jobs share one sample
+    (DIR/cache/gpu_util.json, at most GPU_UTIL_SHARE_S old), so they do not each call nvidia-smi at each poll."""
+    cache = DIR / "cache" / "gpu_util.json"
+    try:
+        c = json.loads(cache.read_text())
+        if 0 <= time.time() - float(c["t"]) < GPU_UTIL_SHARE_S:
+            return None if c["util"] is None else float(c["util"])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
                              capture_output=True, text=True, timeout=20).stdout.split()
-        return float(out[0]) if out else None
+        util = float(out[0]) if out else None
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_name(f".gpu_util.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"t": time.time(), "util": util}))
+        tmp.replace(cache)
+    except OSError:
+        pass
+    return util
 
 
 def take_idle_slot(cls: str, info: dict) -> "Slot | None":
@@ -2034,10 +2076,62 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                 waits["last_why"], waits["last_reason"] = why, wait_reason(why, blocked)
             return None
         try:
-            time.sleep(POLL)
+            _wait_tick(cls, wait_poll_s(prio, time.time() - started_wait),
+                       max(0.0, max_wait - (time.time() - started_wait)) + 0.01)
         except KeyboardInterrupt:
             _say_wait(info, cls, None)
             raise
+
+
+# placeframe #2488: the poll interval of a waiting job. A job checks every POLL s in its first WAIT_SLOW_AFTER_S of
+# waiting, then every WAIT_POLL_SLOW_X * POLL s. A prod job always checks every POLL s. Between the checks the job
+# looks at the mtime of the wake file of its class (DIR/wake/<class>) every WAKE_STEP_S: a released slot of the class
+# touches the file, so a waiter checks again at once (a stat costs almost no CPU). Slot order and priorities do not change: ahead() decides.
+WAIT_SLOW_AFTER_S = 120.0
+WAIT_POLL_SLOW_X = 3.0
+WAKE_STEP_S = 1.0
+
+
+def wait_poll_s(prio: str, waited: float) -> float:
+    """The interval between two checks of a waiting job (#2488)."""
+    if prio == "prod" or waited < WAIT_SLOW_AFTER_S:
+        return POLL
+    return POLL * WAIT_POLL_SLOW_X
+
+
+def _wake_path(cls: str) -> Path:
+    return DIR / "wake" / cls
+
+
+def _wake_stamp(cls: str) -> int | None:
+    try:
+        return _wake_path(cls).stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def wake_waiters(cls: str) -> None:
+    """Tell the waiting jobs of a class to check again now (#2488): touch DIR/wake/<class>."""
+    try:
+        p = _wake_path(cls)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.touch()
+    except OSError:
+        pass
+
+
+def _wait_tick(cls: str, interval: float, left: float) -> None:
+    """Sleep up to interval s (and not past left s), but stop early when the wake file of cls changes (#2488).
+    It sleeps in steps of WAKE_STEP_S (at most POLL), a fixed number of steps: a test's fake sleep ends it too."""
+    total = max(0.0, min(interval, left))
+    step = min(WAKE_STEP_S, POLL) or total
+    stamp = _wake_stamp(cls)
+    while total > 1e-9:
+        d = min(step, total)
+        time.sleep(d)
+        total -= d
+        if _wake_stamp(cls) != stamp:
+            return
 
 
 class NeverFits(Exception):

@@ -2203,5 +2203,90 @@ class LeaseTests(unittest.TestCase):
             heavy.Lease("hdd-io", "x", prio="urgent")
 
 
+class WaitPollTests(unittest.TestCase):
+    """#2488: a waiting job checks every POLL s for WAIT_SLOW_AFTER_S, then every WAIT_POLL_SLOW_X * POLL s (prod:
+    always POLL); a released slot of its class wakes it at once; settings do not parse the toml file at each poll."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(config, "HEAVY_SLOTS", "default=1"),
+                  mock.patch.object(heavy, "gate", return_value=None),
+                  mock.patch.object(heavy, "fix_1181", return_value=False)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def checks(self, prio: str, max_wait: float) -> list[float]:
+        """The (fake) times of the room checks of a job that waits for RAM for max_wait s."""
+        now = [1000.0]
+        seen = []
+
+        def sleep(d):
+            now[0] += d
+
+        def room(*a, **kw):
+            seen.append(now[0])
+            return "RAM rule: this job needs 10G"
+
+        fake = mock.Mock(wraps=time, sleep=sleep, time=lambda: now[0], monotonic=lambda: now[0])
+        info = {"pid": os.getpid(), "unit": "heavy-default-1", "who": "t", "name": "t", "cmd": "true", "mem": "10G"}
+        with mock.patch.object(heavy, "time", fake), mock.patch.object(heavy, "room", room), mock.patch("sys.stderr"):
+            self.assertIsNone(heavy._wait_slot("default", info, "10G", max_wait, False, prio, None))
+        return seen
+
+    def test_waiting_job_does_not_poll_faster_than_the_interval(self):
+        seen = self.checks("low", 600.0)
+        gaps = [(t - seen[0], b - t) for t, b in zip(seen, seen[1:])]
+        for waited, gap in gaps:
+            want = heavy.POLL if waited < heavy.WAIT_SLOW_AFTER_S else heavy.POLL * heavy.WAIT_POLL_SLOW_X
+            if seen[0] + waited + gap < seen[-1]:  # the last gap ends at max_wait
+                self.assertGreaterEqual(gap, want - 1e-6, (waited, gap))
+        self.assertLessEqual(len(seen), 120 / heavy.POLL + 480 / (heavy.POLL * heavy.WAIT_POLL_SLOW_X) + 2)
+        self.assertGreaterEqual(seen[-1] - seen[0], 600.0)  # it still gives up at max_wait, not before
+
+    def test_prod_job_keeps_the_short_interval(self):
+        seen = self.checks("prod", 300.0)
+        self.assertTrue(all(abs((b - a) - heavy.POLL) < 1e-6 for a, b in zip(seen, seen[1:-1])))
+        self.assertEqual(heavy.wait_poll_s("prod", 1e6), heavy.POLL)
+        self.assertEqual(heavy.wait_poll_s("low", 1e6), heavy.POLL * heavy.WAIT_POLL_SLOW_X)
+        self.assertEqual(heavy.wait_poll_s("normal", 10), heavy.POLL)
+
+    def test_released_slot_wakes_the_waiters_of_its_class(self):
+        slept = []
+        s = heavy.Slot("default", 0)
+        self.assertTrue(s.try_take({"pid": 1}))
+
+        def sleep(d):
+            slept.append(d)
+            if len(slept) == 2:
+                heavy.wake_waiters("gpu")  # another class: no wake
+            if len(slept) == 3:
+                s.release()
+
+        with heavy_sleep(sleep):
+            heavy._wait_tick("default", 15.0, 600.0)
+        self.assertEqual(len(slept), 3)  # it stopped at the release, not after 15 s
+        slept.clear()
+        with heavy_sleep(sleep):
+            heavy._wait_tick("default", 15.0, 2.5)  # never past max_wait
+        self.assertAlmostEqual(sum(slept), 2.5)
+
+    def test_toml_setting_is_parsed_once_until_the_file_changes(self):
+        f = self.data / "c.toml"
+        f.write_text("[home]\nx = 1.5\n")
+        import tomllib
+        real = tomllib.loads
+        with mock.patch.dict(os.environ, {"HEAVY_T2488": f"{f}:home.x"}), \
+                mock.patch.object(tomllib, "loads", side_effect=real) as loads:
+            self.assertEqual(heavy.setting("HEAVY_T2488"), 1.5)
+            self.assertEqual(heavy.setting("HEAVY_T2488"), 1.5)
+            self.assertEqual(loads.call_count, 1)
+            f.write_text("[home]\nx = 2.25\n")
+            self.assertEqual(heavy.setting("HEAVY_T2488"), 2.25)  # a change applies at the next read
+            self.assertEqual(loads.call_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
