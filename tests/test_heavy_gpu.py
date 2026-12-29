@@ -724,3 +724,25 @@ class ComputeYieldTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PhoneFirstEverywhereTests(unittest.TestCase):
+    """Placeframe work item 2526 (user 12-29: phone and user-review work first everywhere): the "first" mark counts
+    in the GPU queue order, the victim choice and the compute yield rank."""
+
+    def test_rank_with_first(self):
+        self.assertGreater(G.prio_rank("prod", True), G.prio_rank("prod"))
+        self.assertLess(G.prio_rank("prod", True), G.prio_rank("prod") + 2)
+        self.assertEqual(G.prio_rank("low"), heavy.rank("low"))
+
+    def test_queue_puts_first_ahead_within_prod(self):
+        c = {"requeue_max": 3}
+        plain = {"pid": 1, "prio": "prod", "requeues": 0, "since": 1.0}
+        first = {"pid": 2, "prio": "prod", "first": True, "requeues": 0, "since": 5.0}
+        self.assertEqual([w["pid"] for w in G.queue([plain, first], 10.0, c)], [2, 1])
+
+    def test_compute_busy_counts_the_first_mark(self):
+        s = {"unit_prio": {"u1": "prod"}, "unit_first": {"u1": True}, "holds": [],
+             "procs": [{"pid": 10, "unit": "u1"}]}
+        r, _ = G.compute_busy(s, {10: 90.0}, {"sm_pct": 10, "prios": ("low",)})
+        self.assertEqual(r, G.prio_rank("prod", True))

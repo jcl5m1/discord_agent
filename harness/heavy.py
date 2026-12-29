@@ -1249,7 +1249,7 @@ def yield_to(cls: str, prio: str, pid: int | None = None) -> dict | None:
                 and now - float(w.get("waits_since") or now) >= after):
             others = [h for h in holders(cls) if h.get("prio") in PRIOS and not is_prod(h.get("prio"))
                       and not h.get("idle_slot")]
-            newest = max(others, key=lambda h: (-rank(h["prio"]), h.get("since") or 0), default=None)
+            newest = max(others, key=lambda h: (-rank(h), h.get("since") or 0), default=None)
             if pid is None or newest is None or newest.get("pid") == pid:
                 return w
     return None
@@ -1513,7 +1513,7 @@ def gpu_yield(cls: str, prio: str, pid: int | None = None) -> str | None:
     others = [h for h in held if str(h.get("slot", "")).split(".")[0] == cls and h.get("prio") in PRIOS
               and not is_prod(h.get("prio")) and not (h.get("name") or "").startswith("hold:")
               and use.get(h.get("unit"), 0) > 0]
-    first = min(others, key=lambda h: (rank(h["prio"]), -(h.get("since") or 0)), default=None)
+    first = min(others, key=lambda h: (rank(h), -(h.get("since") or 0)), default=None)
     if first is None or (pid is not None and first.get("pid") != pid):
         return None
     parts = [f"{kept:.1f} GiB kept for production builds ({kept_why})"] if kept else []

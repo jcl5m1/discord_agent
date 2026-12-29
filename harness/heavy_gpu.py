@@ -356,6 +356,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
         declared = float(h["gpu_mem"]) if isinstance(h.get("gpu_mem"), (int, float)) else c["default_gib"]
         limit = H.parse_mem(h.get("mem") or "")
         jobs.append({"unit": h["unit"], "pid": h.get("pid"), "cls": _cls_of(h), "prio": h.get("prio") or "normal",
+                     "first": bool(h.get("first")),  # placeframe work item 2526: phone first in every rule
                      "since": float(h.get("run_since") or h.get("since") or now), "declared": declared,
                      "need": max(declared, learned_gib(sig, pk)), "use": use.get(h["unit"], 0.0),
                      "pausable": bool(h.get("pausable")) and h["unit"] not in ctr_units,
@@ -371,6 +372,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
         sig = w.get("sig") or signature(w["class"], w.get("name") or "", w.get("cmd") or "")
         declared = float(w["gpu_mem"]) if isinstance(w.get("gpu_mem"), (int, float)) else c["default_gib"]
         wl.append({"pid": w.get("pid"), "cls": w["class"], "prio": w.get("prio") or "normal",
+                   "first": bool(w.get("first")),  # placeframe work item 2526
                    "since": float(w.get("since") or now), "need": max(declared, learned_gib(sig, pk)),
                    "declared": declared,
                    "reason": w.get("reason") or H.wait_reason(str(w.get("why") or ""), w.get("blocked")),
@@ -390,7 +392,9 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
             "kept": kept, "reserve": need_reserve, "protected": protected, "unknown": unknown,
             "mem_avail": _mem_avail(), "build_used": H.build_gpu_used(procs, held),
             # #2509: the compute yield needs the owner of each GPU process
-            "procs": procs, "unit_prio": {h["unit"]: h.get("prio") or "normal" for h in held if h.get("unit")}}
+            "procs": procs, "unit_prio": {h["unit"]: h.get("prio") or "normal" for h in held if h.get("unit")},
+            # placeframe work item 2526: the "first" mark of each unit (phone first also in the compute yield)
+            "unit_first": {h["unit"]: True for h in held if h.get("unit") and h.get("first")}}
 
 
 # ------------------------------------------------------------------ admission (plan)
@@ -409,7 +413,7 @@ def ramp_pending(j: dict, now: float, c: dict) -> float:
 
 def queue(waiters: list[dict], now: float, c: dict) -> list[dict]:
     """Queue order: priority, then jobs requeued requeue_max times (3), then the oldest."""
-    return sorted(waiters, key=lambda w: (-H.rank(w["prio"]), -(w["requeues"] >= c["requeue_max"]),
+    return sorted(waiters, key=lambda w: (-H.rank(w), -(w["requeues"] >= c["requeue_max"]),
                                           w["since"]))
 
 
@@ -565,7 +569,7 @@ def prod_preempt(s: dict, verdicts: list[dict], c: dict | None = None, now: floa
             return [{"action": "none", "unit": None, "scenario": PROD_PREEMPT, "waiter": w["pid"],
                      "why": f"prod job {w['name']} waited {(now - w['since']) / 60:.0f} min for {short:.1f} GiB more; "
                             "no resumable lower-priority job frees enough"}]
-        j = min(cands, key=lambda j: (H.rank(j["prio"]), j["use"], -j["since"]))
+        j = min(cands, key=lambda j: (H.rank(j), j["use"], -j["since"]))
         return [{"action": "requeue", "unit": j["unit"], "scenario": PROD_PREEMPT, "waiter": w["pid"],
                  "victim": j["name"], "victim_prio": j["prio"], "victim_gib": round(j["use"], 2),
                  "why": f"prod job {w['name']} waited {(now - w['since']) / 60:.0f} min for GPU memory "
@@ -708,10 +712,11 @@ def parse_pmon(text: str) -> dict[int, float]:
     return res
 
 
-def prio_rank(prio: str | None) -> int:
-    """The rank of a --prio for the compute yield: heavy.rank (work item 2523: the one scale of all heavy rules). The
-    "first" mark of #2515 orders waiters inside a priority; it does not change who yields compute (first=False)."""
-    return H.rank(prio, first=False)
+def prio_rank(prio: str | None, first: bool = False) -> int:
+    """The rank of a --prio for the compute yield: heavy.rank (work item 2523: the one scale of all heavy rules).
+    Placeframe work item 2526 (user 12-29: phone and user-review work first everywhere): the "first" mark of #2515
+    counts here too (first: the job has the mark)."""
+    return H.rank({"prio": prio, "first": first})
 
 
 def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
@@ -719,6 +724,7 @@ def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
     processes). A process of a heavy job has the rank of its --prio; a container or a process in a build hold's cgroup
     ranks as prod; other processes do not count (unknown owner)."""
     prio_of = s.get("unit_prio") or {}
+    first_of = s.get("unit_first") or {}
     hold_cgs = [str(h["cgroup"]).rstrip("/") for h in s.get("holds") or [] if h.get("cgroup")]
     best, names = -1, []
     for p in s.get("procs") or []:
@@ -728,7 +734,7 @@ def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
         if p.get("unit") and p["unit"] in prio_of:
             if str(prio_of[p["unit"]]).lower() in c.get("prios", ()):  # a job that yields does not count
                 continue
-            r = prio_rank(prio_of[p["unit"]])
+            r = prio_rank(prio_of[p["unit"]], bool(first_of.get(p["unit"])))
         elif p.get("container"):
             r = H.rank({"container": True}, first=False)
         elif any(p.get("cgroup", "").startswith(cg) for cg in hold_cgs):
@@ -806,7 +812,7 @@ def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, f
             if float(rec.get("run_until") or 0) <= now:
                 acts.append({"action": "drop", "unit": unit, "why": "run window ended"})
             continue
-        r = prio_rank(j["prio"])
+        r = prio_rank(j["prio"], bool(j.get("first")))
         age = now - float(rec.get("t") or now)
         quiet = now - last_above.get(r, since)
         if c["sm_pct"] <= 0 or j["prio"] not in c["prios"]:
@@ -826,7 +832,7 @@ def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, f
             continue
         if now - own_last.get(j["unit"], -1e18) > c["busy_s"]:  # it does not use the SM now: nothing to share
             continue
-        r = prio_rank(j["prio"])
+        r = prio_rank(j["prio"], bool(j.get("first")))
         above = [h for h in recent if h[1] > r]
         if len(recent) >= 3 and len(above) >= 0.5 * len(recent):
             acts.append({"action": "stop", "unit": j["unit"], "name": j["name"],
