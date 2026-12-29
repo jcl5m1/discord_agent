@@ -388,7 +388,9 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
                and not any(str(h.get("cgroup") or "~").rstrip("/") in (p.get("cgroup") or "") for h in holds)]
     return {"t": now, **totals, "jobs": jobs, "waiters": wl, "holds": holds, "paused": list(paused.values()),
             "kept": kept, "reserve": need_reserve, "protected": protected, "unknown": unknown,
-            "mem_avail": _mem_avail(), "build_used": H.build_gpu_used(procs, held)}
+            "mem_avail": _mem_avail(), "build_used": H.build_gpu_used(procs, held),
+            # #2509: the compute yield needs the owner of each GPU process
+            "procs": procs, "unit_prio": {h["unit"]: h.get("prio") or "normal" for h in held if h.get("unit")}}
 
 
 # ------------------------------------------------------------------ admission (plan)
@@ -616,6 +618,7 @@ def _gpu_pids(unit: str) -> list[int]:
 def pause(unit: str, why: str, vram_gib: float) -> str:
     """Pause a job: checkpoint each GPU process (lock with timeout, checkpoint), then SIGSTOP the scope. Returns
     "ckpt", "sigstop" (no cuda-checkpoint) or "" (failed: the caller requeues, 10)."""
+    compute_continue(unit)  # #2509: a checkpoint of a stopped process blocks; the memory pause owns the stop now
     pids = _gpu_pids(unit)
     method = "ckpt" if _cc() else "sigstop"
     done: list[int] = []
@@ -652,11 +655,174 @@ def resume(rec: dict) -> bool:
 
 
 def thaw_if_paused(unit: str) -> None:
-    """Before a stop: a paused job gets SIGCONT (heavy._stop_unit); its record is removed."""
+    """Before a stop: a paused job gets SIGCONT (heavy._stop_unit); its record is removed. #2509: also a job that the
+    compute yield stopped."""
+    compute_continue(unit)
     p = gdir() / "paused" / f"{unit}.json"
     if p.exists():
         _signal_scope(unit, "SIGCONT")
         p.unlink(missing_ok=True)
+
+
+# ------------------------------------------------------------------ compute yield (#2509)
+# 12-29: the low-priority signage VLM job took 61 % of the SM time and the matching of build 741fa03b ran 2.1x
+# slower. The memory rules never act on compute. Now the monitor stops (SIGSTOP of the scope, as a SIGSTOP pause) a
+# running GPU job of HEAVY_GPU_COMPUTE_PRIOS while a GPU process of a higher rank (heavy.PRIOS: the --prio of a heavy
+# job; a container or a build hold's cgroup ranks as prod) uses the SM. The job keeps its GPU memory. A systemd stop
+# of a SIGSTOPped scope works (systemd sends SIGCONT with SIGTERM); a frozen scope (systemctl freeze) refuses a stop,
+# so the yield does not use the cgroup freezer. Records: gpu/compute/<unit>.json ({"stopped": true} while stopped;
+# {"stopped": false, "run_until": t} for the run window after the pause limit).
+def compute_cfg() -> dict:
+    cf = H.config
+    prios = os.environ.get("HEAVY_GPU_COMPUTE_PRIOS") or cf.HEAVY_GPU_COMPUTE_PRIOS
+    return {"sm_pct": _f("HEAVY_GPU_COMPUTE_SM_PCT", cf.HEAVY_GPU_COMPUTE_SM_PCT),
+            "busy_s": _f("HEAVY_GPU_COMPUTE_BUSY_S", cf.HEAVY_GPU_COMPUTE_BUSY_S),
+            "quiet_s": _f("HEAVY_GPU_COMPUTE_QUIET_S", cf.HEAVY_GPU_COMPUTE_QUIET_S),
+            "pause_max_s": _f("HEAVY_GPU_COMPUTE_PAUSE_MAX_S", cf.HEAVY_GPU_COMPUTE_PAUSE_MAX_S),
+            "run_s": _f("HEAVY_GPU_COMPUTE_RUN_S", cf.HEAVY_GPU_COMPUTE_RUN_S),
+            "prios": {x.strip().lower() for x in prios.split(",") if x.strip()}}
+
+
+def sm_use() -> dict[int, float] | None:
+    """The SM % of each GPU process now (nvidia-smi pmon, one sample, about 0.1 s). None: no reading."""
+    try:
+        out = subprocess.run(["nvidia-smi", "pmon", "-c", "1", "-s", "u"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    return parse_pmon(out.stdout)
+
+
+def parse_pmon(text: str) -> dict[int, float]:
+    res: dict[int, float] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if line.lstrip().startswith("#") or len(parts) < 4 or not parts[1].isdigit():
+            continue
+        try:
+            v = float(parts[3])
+        except ValueError:  # "-": no sample in this period
+            v = 0.0
+        res[int(parts[1])] = res.get(int(parts[1]), 0.0) + v
+    return res
+
+
+def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
+    """(the highest rank of a GPU process that uses at least c["sm_pct"] % SM now, -1: none; the text of those
+    processes). A process of a heavy job has the rank of its --prio; a container or a process in a build hold's cgroup
+    ranks as prod; other processes do not count (unknown owner)."""
+    prio_of = s.get("unit_prio") or {}
+    hold_cgs = [str(h["cgroup"]).rstrip("/") for h in s.get("holds") or [] if h.get("cgroup")]
+    best, names = -1, []
+    for p in s.get("procs") or []:
+        v = sm.get(p["pid"], 0.0)
+        if v < c["sm_pct"] or c["sm_pct"] <= 0:
+            continue
+        if p.get("unit") and p["unit"] in prio_of:
+            r = H._rank({"prio": prio_of[p["unit"]]})
+        elif p.get("container") or any(p.get("cgroup", "").startswith(cg) for cg in hold_cgs):
+            r = H.PRIOS["prod"]
+        else:
+            continue
+        best = max(best, r)
+        names.append(f"{p.get('container') or p.get('unit') or p.get('name')} {v:.0f} % SM")
+    return best, ", ".join(names)
+
+
+def _cdir() -> Path:
+    return gdir() / "compute"
+
+
+def compute_records() -> list[dict]:
+    out = []
+    for p in sorted(_cdir().glob("*.json")) if _cdir().exists() else []:
+        try:
+            out.append(json.loads(p.read_text()))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _compute_write(rec: dict) -> None:
+    _cdir().mkdir(parents=True, exist_ok=True)
+    tmp = _cdir() / f"{rec['unit']}.tmp"
+    tmp.write_text(json.dumps(rec))
+    tmp.replace(_cdir() / f"{rec['unit']}.json")
+
+
+def compute_stop(unit: str, why: str, now: float | None = None) -> None:
+    """Stop the job's scope for the compute yield (SIGSTOP) and keep the record."""
+    _compute_write({"unit": unit, "t": time.time() if now is None else now, "why": why, "stopped": True,
+                    "by": os.getpid()})
+    _signal_scope(unit, "SIGSTOP")
+
+
+def compute_continue(unit: str, run_until: float | None = None) -> bool:
+    """SIGCONT of a job that the compute yield stopped. run_until: keep a record of the run window (no stop before
+    it). True: the job was stopped."""
+    p = _cdir() / f"{unit}.json"
+    try:
+        rec = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return False
+    stopped = bool(rec.get("stopped"))
+    if stopped:
+        _signal_scope(unit, "SIGCONT")
+    if run_until is not None:
+        _compute_write({"unit": unit, "t": rec.get("t"), "stopped": False, "run_until": run_until})
+    else:
+        p.unlink(missing_ok=True)
+    return stopped
+
+
+def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, float], own_last: dict[str, float],
+                 recs: dict[str, dict], c: dict, now: float, since: float) -> list[dict]:
+    """The compute yield actions of one tick: {"action": "stop" | "continue" | "window" | "drop", "unit", "why"}.
+    hist: (t, rank of the busiest higher user) samples of the last busy_s; last_above[r]: the last time a process of a
+    rank above r used the SM (since: the monitor's start, the default); own_last[unit]: the last time the job itself
+    used the SM."""
+    acts = []
+    jobs = {j["unit"]: j for j in s["jobs"]}
+    for unit, rec in recs.items():
+        j = jobs.get(unit)
+        if j is None:  # the job ended (SIGCONT all the same: a job missing from one reading must not stay stopped)
+            acts.append({"action": "continue", "unit": unit, "why": "the job is not in the GPU jobs"})
+            continue
+        if j.get("paused"):  # a memory pause owns its SIGSTOP now
+            acts.append({"action": "drop", "unit": unit, "why": "memory pause"})
+            continue
+        if not rec.get("stopped"):
+            if float(rec.get("run_until") or 0) <= now:
+                acts.append({"action": "drop", "unit": unit, "why": "run window ended"})
+            continue
+        r = H._rank(j)
+        age = now - float(rec.get("t") or now)
+        quiet = now - last_above.get(r, since)
+        if c["sm_pct"] <= 0 or j["prio"] not in c["prios"]:
+            acts.append({"action": "continue", "unit": unit, "why": "the compute yield is off for this job"})
+        elif quiet >= c["quiet_s"]:
+            acts.append({"action": "continue", "unit": unit,
+                         "why": f"no GPU use of a higher rank for {quiet:.0f} s (stopped {age:.0f} s)"})
+        elif age >= c["pause_max_s"]:
+            acts.append({"action": "window", "unit": unit, "run_until": now + c["run_s"],
+                         "why": f"stopped {age:.0f} s (limit {c['pause_max_s']:.0f} s); it runs at least "
+                                f"{c['run_s']:.0f} s now"})
+    if c["sm_pct"] <= 0:
+        return acts
+    recent = [h for h in hist if now - h[0] <= c["busy_s"]]
+    for j in s["jobs"]:
+        if j["unit"] in recs or j["prio"] not in c["prios"] or j.get("paused") or j.get("container"):
+            continue
+        if now - own_last.get(j["unit"], -1e18) > c["busy_s"]:  # it does not use the SM now: nothing to share
+            continue
+        r = H._rank(j)
+        above = [h for h in recent if h[1] > r]
+        if len(recent) >= 3 and len(above) >= 0.5 * len(recent):
+            acts.append({"action": "stop", "unit": j["unit"], "name": j["name"],
+                         "why": f"a GPU user of a higher rank used the SM in {len(above)} of {len(recent)} samples "
+                                f"of the last {c['busy_s']:.0f} s"})
+    return acts
 
 
 def requeue(unit: str, pid, why: str, scenario: int) -> None:
@@ -750,6 +916,11 @@ class Monitor:
         self.unknown_since: dict = {}
         self.events_seen: dict = {}
         self.preempted: dict = {}  # #2357: waiter pid -> time of its last preemption
+        # #2509 compute yield: (t, rank of the busiest higher GPU user) samples, last use above each rank, own use
+        self.cy_since = time.time()
+        self.cy_hist: list[tuple[float, int]] = []
+        self.cy_above: dict[int, float] = {}
+        self.cy_own: dict[str, float] = {}
 
     @staticmethod
     def _zero() -> dict:
@@ -810,10 +981,53 @@ class Monitor:
                 self._event("would_low_water", {"free": round(s["free"], 2), "virtual_gib": round(virt, 2),
                                                 "jobs": [v["name"] for v in self.virtual.values()]},
                             key="virt-low", every=60)
+        self._compute(s, m)
         self._unknown(s, c)
         self._account(s, verdicts, virt, c)
         if now - self.acc["t0"] >= SUMMARY_S:
             self._flush(s)
+
+    def _compute(self, s: dict, m: str) -> None:
+        """#2509: the compute yield. Mode on: stop and continue low jobs; shadow: log what it would do and continue
+        the jobs that are still stopped."""
+        c = compute_cfg()
+        now = s["t"]
+        recs = {r["unit"]: r for r in compute_records()}
+        cand = [j for j in s["jobs"] if j["prio"] in c["prios"] and not j.get("container")]
+        who = ""
+        if c["sm_pct"] > 0 and s.get("procs") and (cand or recs):  # pmon only while a low job runs or is stopped
+            sm = sm_use() or {}
+            rank, who = compute_busy(s, sm, c)
+            self.cy_hist = [h for h in self.cy_hist if now - h[0] <= c["busy_s"]] + [(now, rank)]
+            for r in range(rank):  # a job of rank r sees a GPU user above its rank
+                self.cy_above[r] = now
+            for p in s.get("procs") or []:
+                if p.get("unit") and sm.get(p["pid"], 0.0) > 0:
+                    self.cy_own[p["unit"]] = now
+        else:
+            self.cy_hist = []
+        live = {j["unit"] for j in s["jobs"]}
+        self.cy_own = {u: t for u, t in self.cy_own.items() if u in live}
+        acts = compute_plan(s, self.cy_hist, self.cy_above, self.cy_own, recs,
+                            c if m == "on" else {**c, "sm_pct": 0.0}, now, self.cy_since)
+        if m != "on":
+            for a in compute_plan(s, self.cy_hist, self.cy_above, self.cy_own, {}, c, now, self.cy_since):
+                self._event("would_compute_stop", {**a, "busy": who}, key=f"would-cstop-{a['unit']}", every=300)
+        for a in acts:
+            rec = {**a, "busy": who}
+            if a["action"] == "stop":
+                compute_stop(a["unit"], f"{a['why']} ({who})", now)
+                self._event("compute_stop", rec, every=0)
+            elif a["action"] == "continue":
+                if compute_continue(a["unit"]):
+                    self._event("compute_continue", rec, every=0)
+            elif a["action"] == "window":
+                compute_continue(a["unit"], run_until=a["run_until"])
+                self._event("compute_continue", rec, every=0)
+            elif a["action"] == "drop":
+                (_cdir() / f"{a['unit']}.json").unlink(missing_ok=True)
+        if any(r.get("stopped") for r in compute_records()):
+            self.acc["compute_stopped_s"] = self.acc.get("compute_stopped_s", 0) + 1
 
     def _median_wall(self, sig: str) -> float:
         walls = sorted(float(j.get("wall_s") or 0) for j in _recent_jobs() if j.get("sig") == sig)
@@ -916,6 +1130,7 @@ class Monitor:
                           "block_classes": h.get("block_classes")} for h in s["holds"]],
                "monitor": os.getpid()}
         rec["build_gib_max"] = round(a.get("build_max", 0.0), 2)
+        rec["compute_stopped_s"] = a.get("compute_stopped_s", 0)  # #2509
         _append("ticks", rec)
         record_build_use(a.get("build_max", 0.0), now)  # #2357: the measured production build reserve
         self.acc = self._zero()
@@ -1269,6 +1484,8 @@ def check(now: float | None = None, act: bool = True) -> dict:
     if act and mode() == "on":
         actions = _recover_paused(paused, now, c)
     if act:
+        actions += _recover_compute(now)
+    if act:
         busy = bool(waits or paused or any(_cls_of(h) in H.GPU_CLASSES for h in H.holders()))
         started = ensure_monitor(busy)
         if started:
@@ -1284,6 +1501,9 @@ def check(now: float | None = None, act: bool = True) -> dict:
              "paused": [{"unit": p["unit"], "age_s": round(now - float(p.get("t") or now)), "method": p.get("method")}
                         for p in paused],
              "expired_holds": [h["reason"] for h in expired], "unknown": last.get("unknown") or [],
+             "compute_stopped": [{"unit": r["unit"], "age_s": round(now - float(r.get("t") or now)), "why": r.get("why")}
+                                 for r in compute_records() if r.get("stopped")],  # #2509
+             "compute_stopped_s": sum(t.get("compute_stopped_s") or 0 for t in ticks),
              "events": _count(e.get("event") for e in evs), "rules": rules,
              "fired": state_fired, "actions": actions}
     try:
@@ -1330,6 +1550,25 @@ def _recover_paused(paused: list[dict], now: float, c: dict) -> list[str]:
     return out
 
 
+def _recover_compute(now: float) -> list[str]:
+    """#2509: continue each job that the compute yield stopped when no monitor runs, the yield is off (mode not on or
+    HEAVY_GPU_COMPUTE_SM_PCT 0), or the stop is older than the pause limit + 120 s (a stuck monitor)."""
+    out = []
+    c = compute_cfg()
+    alive = monitor_alive()
+    for r in compute_records():
+        age = now - float(r.get("t") or now)
+        if r.get("stopped"):
+            why = ("no monitor runs" if not alive else "the compute yield is off" if mode() != "on" or c["sm_pct"] <= 0
+                   else f"stopped {age:.0f} s, over the limit" if age > c["pause_max_s"] + 120 else "")
+            if why and compute_continue(r["unit"]):
+                out.append(f"continued {r['unit']} (compute yield: {why})")
+                event({"event": "compute_continue", "unit": r["unit"], "why": why, "by": "gpu-check"})
+        elif float(r.get("run_until") or 0) < now - 600:
+            (_cdir() / f"{r['unit']}.json").unlink(missing_ok=True)
+    return out
+
+
 def status_lines() -> list[str]:
     """heavy status: the scheduler mode, the paused job, the health rules that fire."""
     out = [f"gpu scheduler (#1906): {mode()}" + ("" if monitor_alive() else "; no monitor runs now")]
@@ -1343,6 +1582,12 @@ def status_lines() -> list[str]:
     now = time.time()
     for p in _paused():
         out.append(f"  paused {now - float(p.get('t') or now):.0f} s ({p.get('method')}): {p['unit']}: {p.get('why')}")
+    for r in compute_records():  # #2509
+        if r.get("stopped"):
+            out.append(f"  stopped for compute {now - float(r.get('t') or now):.0f} s (#2509): {r['unit']}: {r.get('why')}")
+    cc = compute_cfg()
+    out.append("  compute yield (#2509): " + (f"--prio {','.join(sorted(cc['prios']))} GPU jobs stop while a higher "
+                                               f"rank uses >= {cc['sm_pct']:g} % SM" if cc["sm_pct"] > 0 else "off"))
     try:
         h = json.loads((gdir() / "health.json").read_text())
         if now - float(h.get("t") or 0) < 300:

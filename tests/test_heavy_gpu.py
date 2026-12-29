@@ -587,5 +587,139 @@ class ShadowTests(unittest.TestCase):
             self.assertEqual((r["idle_fit_s"], r["would_admit_jobs"]), (7, 1))
 
 
+def CC(**kw):
+    c = {"sm_pct": 10.0, "busy_s": 10.0, "quiet_s": 60.0, "pause_max_s": 1800.0, "run_s": 300.0, "prios": {"low"}}
+    c.update(kw)
+    return c
+
+
+def gproc(pid, unit=None, container=None, cgroup=""):
+    return {"pid": pid, "gib": 1.0, "cgroup": cgroup, "unit": unit, "container": container, "name": "python3"}
+
+
+class ComputeYieldTests(unittest.TestCase):
+    """#2509: low GPU jobs stop (SIGSTOP) while a GPU user of a higher rank uses the SM."""
+
+    PMON = ("# gpu         pid   type     sm    mem    enc    dec    jpg    ofa    command \n"
+            "# Idx           #    C/G      %      %      %      %      %      %    name \n"
+            "    0    2911582     C     37      5      -      -      -      -    python3        \n"
+            "    0    3119671     C      -      -      -      -      -      -    python3        \n")
+
+    def test_parse_pmon(self):
+        self.assertEqual(G.parse_pmon(self.PMON), {2911582: 37.0, 3119671: 0.0})
+
+    def _snap(self, t, jobs, procs, holds=()):
+        s = snap(10.0, t=t, jobs=jobs)
+        s.update(procs=procs, holds=list(holds), unit_prio={j["unit"]: j["prio"] for j in jobs})
+        return s
+
+    def test_busy_ranks(self):
+        low, norm = job("heavy-gpu-1", 0, 8.0), job("heavy-gpu-2", 0, 2.0, prio="normal")
+        procs = [gproc(1, "heavy-gpu-1"), gproc(2, container="placeframe-reconstructor-cuda-1"), gproc(3),
+                 gproc(4, "heavy-gpu-2"), gproc(5, cgroup="/user.slice/build/x")]
+        s = self._snap(0, [low, norm], procs, holds=[{"name": "hold: big", "cgroup": "/user.slice/build"}])
+        self.assertEqual(G.compute_busy(s, {1: 90.0, 3: 90.0}, CC())[0], 0)  # unknown owner: no count
+        self.assertEqual(G.compute_busy(s, {4: 50.0}, CC())[0], 1)
+        self.assertEqual(G.compute_busy(s, {2: 37.0}, CC())[0], 2)  # a container ranks as prod
+        self.assertEqual(G.compute_busy(s, {5: 37.0}, CC())[0], 2)  # a build hold's cgroup ranks as prod
+        self.assertEqual(G.compute_busy(s, {2: 5.0}, CC())[0], -1)  # under the threshold
+        self.assertEqual(G.compute_busy(s, {2: 50.0}, CC(sm_pct=0))[0], -1)  # off
+
+    def test_plan_stop_only_when_outranked_and_both_use_the_sm(self):
+        low = job("heavy-gpu-1", 0, 8.0)
+        s = self._snap(100.0, [low], [])
+        busy = [(92.0 + i, 2) for i in range(8)]
+        acts = G.compute_plan(s, busy, {}, {"heavy-gpu-1": 99.0}, {}, CC(), 100.0, 0.0)
+        self.assertEqual([a["action"] for a in acts], ["stop"])
+        self.assertEqual(G.compute_plan(s, busy[:2], {}, {"heavy-gpu-1": 99.0}, {}, CC(), 100.0, 0.0), [])
+        self.assertEqual(G.compute_plan(s, busy, {}, {"heavy-gpu-1": 50.0}, {}, CC(), 100.0, 0.0), [])  # idle job
+        half = [(92.0 + i, 2 if i % 3 == 0 else -1) for i in range(8)]  # 3 of 8: a short burst (a localize)
+        self.assertEqual(G.compute_plan(s, half, {}, {"heavy-gpu-1": 99.0}, {}, CC(), 100.0, 0.0), [])
+        norm = self._snap(100.0, [job("heavy-gpu-2", 0, 8.0, prio="normal")], [])
+        self.assertEqual(G.compute_plan(norm, busy, {}, {"heavy-gpu-2": 99.0}, {}, CC(), 100.0, 0.0), [])
+        win = {"heavy-gpu-1": {"unit": "heavy-gpu-1", "stopped": False, "run_until": 200.0}}
+        self.assertEqual(G.compute_plan(s, busy, {}, {"heavy-gpu-1": 99.0}, win, CC(), 100.0, 0.0), [])
+
+    def test_plan_continue_window_and_drop(self):
+        low = job("heavy-gpu-1", 0, 8.0)
+        s = self._snap(1000.0, [low], [])
+        rec = {"heavy-gpu-1": {"unit": "heavy-gpu-1", "t": 900.0, "stopped": True}}
+        self.assertEqual(G.compute_plan(s, [], {0: 990.0}, {}, rec, CC(), 1000.0, 0.0), [])
+        self.assertEqual([a["action"] for a in G.compute_plan(s, [], {0: 930.0}, {}, rec, CC(), 1000.0, 0.0)],
+                         ["continue"])
+        self.assertEqual([a["action"] for a in G.compute_plan(s, [], {}, {}, rec, CC(), 1000.0, 980.0)], [])
+        long = {"heavy-gpu-1": {"unit": "heavy-gpu-1", "t": 1000.0 - 1800, "stopped": True}}
+        a = G.compute_plan(s, [], {0: 999.0}, {}, long, CC(), 1000.0, 0.0)
+        self.assertEqual((a[0]["action"], a[0]["run_until"]), ("window", 1300.0))
+        self.assertEqual([a["action"] for a in G.compute_plan(self._snap(1000.0, [], []), [], {0: 999.0}, {}, rec,
+                                                              CC(), 1000.0, 0.0)], ["continue"])  # job gone
+        paused = self._snap(1000.0, [dict(low, paused=True)], [])
+        self.assertEqual([a["action"] for a in G.compute_plan(paused, [], {0: 999.0}, {}, rec, CC(), 1000.0, 0.0)],
+                         ["drop"])
+        self.assertEqual([a["action"] for a in G.compute_plan(s, [], {0: 999.0}, {}, rec, CC(sm_pct=0), 1000.0,
+                                                              0.0)], ["continue"])
+
+    def test_monitor_stops_then_continues(self):
+        low = job("heavy-gpu-1", 0, 8.0)
+        procs = [gproc(1, "heavy-gpu-1"), gproc(2, container="placeframe-reconstructor-cuda-1")]
+        sigs = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "on", "HEAVY_GPU_COMPUTE_QUIET_S": "30"}), \
+                mock.patch.object(G, "_scope_room", return_value=None), \
+                mock.patch.object(G, "_signal_scope", side_effect=lambda u, sg: sigs.append((u, sg))), \
+                mock.patch.object(G, "sm_use") as sm:
+            m = G.Monitor()
+            t0 = time.time()
+            sm.return_value = {1: 60.0, 2: 37.0}
+            for i in range(4):
+                m.tick(self._snap(t0 + i, [low], procs))
+            self.assertEqual(sigs, [("heavy-gpu-1", "SIGSTOP")])
+            self.assertTrue(G.compute_records()[0]["stopped"])
+            sm.return_value = {1: 0.0, 2: 0.0}
+            m.tick(self._snap(t0 + 20, [low], procs))
+            self.assertEqual(len(sigs), 1)  # not quiet long enough
+            m.tick(self._snap(t0 + 40, [low], procs))
+            self.assertEqual(sigs[-1], ("heavy-gpu-1", "SIGCONT"))
+            self.assertEqual(G.compute_records(), [])
+            evs = [e["event"] for e in G.read_lines("events", 0, time.time() + 100)]
+            self.assertEqual([e for e in evs if e.startswith("compute")], ["compute_stop", "compute_continue"])
+
+    def test_shadow_only_logs(self):
+        low = job("heavy-gpu-1", 0, 8.0)
+        procs = [gproc(1, "heavy-gpu-1"), gproc(2, container="placeframe-reconstructor-cuda-1")]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow"}), \
+                mock.patch.object(G, "_scope_room", return_value=None), \
+                mock.patch.object(G, "_signal_scope") as sg, \
+                mock.patch.object(G, "sm_use", return_value={1: 60.0, 2: 37.0}):
+            m = G.Monitor()
+            t0 = time.time()
+            for i in range(4):
+                m.tick(self._snap(t0 + i, [low], procs))
+            sg.assert_not_called()
+            evs = [e["event"] for e in G.read_lines("events", 0, time.time() + 100)]
+            self.assertIn("would_compute_stop", evs)
+
+    def test_gpu_check_continues_without_monitor_and_stop_paths_continue(self):
+        sigs = []
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "on"}), \
+                mock.patch.object(G, "_signal_scope", side_effect=lambda u, sg: sigs.append((u, sg))):
+            G.compute_stop("heavy-gpu-1", "test")
+            with mock.patch.object(G, "monitor_alive", return_value=True):
+                self.assertEqual(G._recover_compute(time.time()), [])
+            with mock.patch.object(G, "monitor_alive", return_value=False):
+                self.assertEqual(len(G._recover_compute(time.time())), 1)
+            self.assertEqual(sigs[-1], ("heavy-gpu-1", "SIGCONT"))
+            G.compute_stop("heavy-gpu-2", "test")
+            G.thaw_if_paused("heavy-gpu-2")  # heavy._stop_unit and requeue
+            self.assertEqual((sigs[-1], G.compute_records()), (("heavy-gpu-2", "SIGCONT"), []))
+            G.compute_stop("heavy-gpu-3", "test")
+            with mock.patch.object(G, "_cc", return_value=None), mock.patch.object(G, "_gpu_pids", return_value=[]):
+                self.assertEqual(G.pause("heavy-gpu-3", "low water", 8.0), "sigstop")
+            self.assertEqual(sigs[-2:], [("heavy-gpu-3", "SIGCONT"), ("heavy-gpu-3", "SIGSTOP")])
+            self.assertEqual(G.compute_records(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

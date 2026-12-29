@@ -1285,6 +1285,15 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     never stopped for this. Give `--resumable` only to jobs that skip the work they already did when they run again
     (for example placeframe signage VLM, which reads its output jsonl). The stop is in `data/heavy/stops.jsonl` and
     `heavy status`.
+  - Compute yield (on, placeframe #2509): the monitor reads the SM % of each GPU process (`nvidia-smi pmon`). A
+    running GPU job of `HEAVY_GPU_COMPUTE_PRIOS` (`low`) gets SIGSTOP (its whole scope) while a GPU process of a higher
+    rank uses at least `HEAVY_GPU_COMPUTE_SM_PCT` (10; 0: off) % SM in half of the last `HEAVY_GPU_COMPUTE_BUSY_S`
+    (10 s). The rank is the `--prio` of a heavy job; a container or a build hold's cgroup ranks as prod; other
+    processes do not count. The job gets SIGCONT after `HEAVY_GPU_COMPUTE_QUIET_S` (60 s) without such use. After
+    `HEAVY_GPU_COMPUTE_PAUSE_MAX_S` (1800 s) stopped, it runs at least `HEAVY_GPU_COMPUTE_RUN_S` (300 s). The job keeps
+    its GPU memory; the memory rules above still free it. The yield uses SIGSTOP, not `systemctl freeze`: systemd
+    refuses to stop a frozen unit. Records: `data/heavy/gpu/compute/`; events `compute_stop`, `compute_continue`;
+    `heavy-gpu-check.timer` continues a stopped job when no monitor runs. A job in a container is never stopped.
   - Holds: `--until` (end; default 12 h when on, `HEAVY_HOLD_DEFAULT_H`) and `--block-classes` (scope). When on,
     `--block-prio` blocks a GPU job only if `--block-classes` names its class; expired holds drop.
   - Health: `heavy-gpu-check.timer` runs `heavy gpu-check` each minute: GPU use and waits over 10 min in

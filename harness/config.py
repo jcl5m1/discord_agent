@@ -338,6 +338,19 @@ HEAVY_RAM_URGENT_PRIOS: str = "prod,user-test"
 HEAVY_BUILD_CPU_CORES: float = 8.0
 HEAVY_BUILD_CPU_MATCH: str = "big reconstruction"
 HEAVY_BUILD_CPU_EXEMPT_PRIOS: str = "prod,user-test"
+# placeframe #2509 (12-29): GPU compute yield. On 12-29 a low-priority VLM job took 61 % of the GPU's SM time and a
+# build's matching ran 2.1x slower. Now the GPU monitor stops (SIGSTOP) the scope of a running GPU job of
+# HEAVY_GPU_COMPUTE_PRIOS while a process of a higher rank (heavy.PRIOS; containers and build holds rank as prod) uses
+# at least HEAVY_GPU_COMPUTE_SM_PCT % SM in half of the last HEAVY_GPU_COMPUTE_BUSY_S. It continues the job (SIGCONT)
+# after HEAVY_GPU_COMPUTE_QUIET_S without such use. After HEAVY_GPU_COMPUTE_PAUSE_MAX_S stopped, the job runs at least
+# HEAVY_GPU_COMPUTE_RUN_S before the next stop (no starvation). The stopped job keeps its GPU memory: the memory
+# rules (#1906, #2357) still free it when memory is short. HEAVY_GPU_COMPUTE_SM_PCT 0: off.
+HEAVY_GPU_COMPUTE_SM_PCT: float = 10.0
+HEAVY_GPU_COMPUTE_BUSY_S: float = 10.0
+HEAVY_GPU_COMPUTE_QUIET_S: float = 60.0
+HEAVY_GPU_COMPUTE_PAUSE_MAX_S: float = 1800.0
+HEAVY_GPU_COMPUTE_RUN_S: float = 300.0
+HEAVY_GPU_COMPUTE_PRIOS: str = "low"
 # Disk space alerts (harness/disk.py): % used for warn and critical, MB free for full, % used to clear.
 DISK_WARN_PCT: float = float(os.environ.get("DISK_WARN_PCT", "90"))
 DISK_CRIT_PCT: float = float(os.environ.get("DISK_CRIT_PCT", "95"))
