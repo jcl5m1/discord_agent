@@ -708,6 +708,12 @@ def parse_pmon(text: str) -> dict[int, float]:
     return res
 
 
+def prio_rank(prio: str | None) -> int:
+    """The rank of a --prio for the compute yield: heavy.PRIOS, the one priority order (low < normal < prod). The
+    "first" mark of #2515 orders waiters inside a priority; it does not change who yields compute."""
+    return H.PRIOS.get(str(prio or "normal").lower(), H.PRIOS["normal"])
+
+
 def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
     """(the highest rank of a GPU process that uses at least c["sm_pct"] % SM now, -1: none; the text of those
     processes). A process of a heavy job has the rank of its --prio; a container or a process in a build hold's cgroup
@@ -720,7 +726,9 @@ def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
         if v < c["sm_pct"] or c["sm_pct"] <= 0:
             continue
         if p.get("unit") and p["unit"] in prio_of:
-            r = H._rank({"prio": prio_of[p["unit"]]})
+            if str(prio_of[p["unit"]]).lower() in c.get("prios", ()):  # a job that yields does not count
+                continue
+            r = prio_rank(prio_of[p["unit"]])
         elif p.get("container") or any(p.get("cgroup", "").startswith(cg) for cg in hold_cgs):
             r = H.PRIOS["prod"]
         else:
@@ -796,7 +804,7 @@ def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, f
             if float(rec.get("run_until") or 0) <= now:
                 acts.append({"action": "drop", "unit": unit, "why": "run window ended"})
             continue
-        r = H._rank(j)
+        r = prio_rank(j["prio"])
         age = now - float(rec.get("t") or now)
         quiet = now - last_above.get(r, since)
         if c["sm_pct"] <= 0 or j["prio"] not in c["prios"]:
@@ -816,7 +824,7 @@ def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, f
             continue
         if now - own_last.get(j["unit"], -1e18) > c["busy_s"]:  # it does not use the SM now: nothing to share
             continue
-        r = H._rank(j)
+        r = prio_rank(j["prio"])
         above = [h for h in recent if h[1] > r]
         if len(recent) >= 3 and len(above) >= 0.5 * len(recent):
             acts.append({"action": "stop", "unit": j["unit"], "name": j["name"],

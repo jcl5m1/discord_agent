@@ -618,7 +618,7 @@ class ComputeYieldTests(unittest.TestCase):
         procs = [gproc(1, "heavy-gpu-1"), gproc(2, container="placeframe-reconstructor-cuda-1"), gproc(3),
                  gproc(4, "heavy-gpu-2"), gproc(5, cgroup="/user.slice/build/x")]
         s = self._snap(0, [low, norm], procs, holds=[{"name": "hold: big", "cgroup": "/user.slice/build"}])
-        self.assertEqual(G.compute_busy(s, {1: 90.0, 3: 90.0}, CC())[0], 0)  # unknown owner: no count
+        self.assertEqual(G.compute_busy(s, {1: 90.0, 3: 90.0}, CC()), (-1, ""))  # low job, unknown owner: no count
         self.assertEqual(G.compute_busy(s, {4: 50.0}, CC())[0], 1)
         self.assertEqual(G.compute_busy(s, {2: 37.0}, CC())[0], 2)  # a container ranks as prod
         self.assertEqual(G.compute_busy(s, {5: 37.0}, CC())[0], 2)  # a build hold's cgroup ranks as prod
