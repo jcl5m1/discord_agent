@@ -1,0 +1,289 @@
+"""heavy disk IO budget (work item 2535, harness/heavy_io.py): admission, rate measurement, throttle decision.
+
+Only fakes: no real disk load, no real cgroup freeze.
+
+    .venv/bin/python -m unittest tests.test_heavy_io
+"""
+
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from harness import config, heavy, heavy_io
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def setUpModule():
+    env = mock.patch.dict(os.environ)
+    env.start()
+    unittest.addModuleCleanup(env.stop)
+    for k in [k for k in os.environ if k.startswith("HEAVY_")]:
+        del os.environ[k]
+    files = mock.patch.object(heavy, "override_file", return_value=ROOT / "tests" / "absent-overrides.json")
+    files.start()
+    unittest.addModuleCleanup(files.stop)
+    for p in (mock.patch.object(config, "HEAVY_RAM_ADMIT", "off"),
+              mock.patch.object(config, "HEAVY_DISK_MODE", "on"),
+              mock.patch.object(config, "HEAVY_DISK_BUDGET", "nvme=200,hdd=60"),
+              mock.patch.object(config, "HEAVY_DISK_JOB_MB", "nvme=100,hdd=30"),
+              mock.patch.object(config, "HEAVY_DISK_CLASSES", "hdd-io=hdd,video-decode=nvme"),
+              mock.patch.object(config, "HEAVY_DISK_DEVICES", "nvme=nvme0n1,hdd=sda")):
+        p.start()
+        unittest.addModuleCleanup(p.stop)
+
+
+class FakeBusy:
+    def __init__(self, pct=None):
+        self.v = pct
+
+    def pct(self, disk):
+        return self.v
+
+
+def holder(cls, pid, **kw):
+    return {"slot": f"{cls}.0", "pid": pid, "who": f"w{pid}", "name": f"job{pid}", **kw}
+
+
+class SettingsTests(unittest.TestCase):
+    def test_job_disk_flag_class_default_and_none(self):
+        self.assertEqual(heavy_io.job_disk("default", "hdd"), "hdd")
+        self.assertEqual(heavy_io.job_disk("hdd-io", None), "hdd")
+        self.assertEqual(heavy_io.job_disk("video-decode", None), "nvme")
+        self.assertIsNone(heavy_io.job_disk("hdd-io", "none"))
+        self.assertIsNone(heavy_io.job_disk("default", None))
+        with self.assertRaises(ValueError):
+            heavy_io.job_disk("default", "floppy")
+
+    def test_share_default_and_flag(self):
+        self.assertEqual(heavy_io.share("hdd"), 30)
+        self.assertEqual(heavy_io.share("hdd", 45), 45)
+        self.assertEqual(heavy_io.share("nvme", None), 100)
+
+    def test_env_wins_over_config(self):
+        with mock.patch.dict(os.environ, {"HEAVY_DISK_BUDGET": "hdd=80", "HEAVY_DISK_MODE": "admit"}):
+            self.assertEqual(heavy_io.budgets(), {"hdd": 80.0})
+            self.assertEqual(heavy_io.mode(), "admit")
+
+    def test_docker_flags(self):
+        self.assertEqual(heavy_io.docker_flags("hdd", 30),
+                         "--device-read-bps /dev/sda:30mb --device-write-bps /dev/sda:30mb")
+        self.assertEqual(heavy_io.docker_flags("tape", 30), "")
+
+
+class AdmitTests(unittest.TestCase):
+    """The budget admit and wait rules (heavy_io.room)."""
+
+    def room(self, own=30, held=(), waiters=(), busy=None, psi=None, ok=False, info=None):
+        with mock.patch.object(heavy_io, "psi_some", return_value=psi):
+            return heavy_io.room("hdd", own, info or {"pid": 1, "prio": "normal"}, FakeBusy(busy), list(held),
+                                 list(waiters), pressure_ok=ok)
+
+    def test_fits_in_the_budget(self):
+        self.assertEqual(self.room(held=[holder("default", 2, disk="hdd", io_mb=30)]), (None, None))
+
+    def test_waits_when_the_budget_is_full(self):
+        held = [holder("default", 2, disk="hdd", io_mb=30), holder("hdd-io", 3)]  # the hdd-io holder: 30 by default
+        why, kind = self.room(held=held)
+        self.assertEqual(kind, "budget")
+        self.assertIn("60 of 60 MB/s", why)
+        self.assertIn("w3 (job3) 30", why)
+
+    def test_a_job_alone_on_its_disk_always_fits(self):
+        self.assertEqual(self.room(own=500), (None, None))
+
+    def test_other_disks_and_own_slot_do_not_count(self):
+        held = [holder("video-decode", 2), holder("default", 1, disk="hdd", io_mb=60),
+                holder("hdd-io", 4, disk=None)]  # --disk none
+        self.assertEqual(self.room(own=60, held=held), (None, None))
+
+    def test_higher_rank_waiter_goes_first(self):
+        w = {"pid": 9, "disk": "hdd", "blocked": "disk", "prio": "prod", "who": "p", "name": "upload"}
+        why, kind = self.room(waiters=[w])
+        self.assertEqual(kind, "prio")
+        self.assertEqual(self.room(waiters=[w], info={"pid": 1, "prio": "prod"}), (None, None))
+        self.assertEqual(self.room(waiters=[{**w, "disk": "nvme"}]), (None, None))
+
+    def test_pressure_waits_until_the_wait_limit(self):
+        self.assertEqual(self.room(psi=55)[1], "pressure")
+        self.assertEqual(self.room(busy=95)[1], "pressure")
+        self.assertEqual(self.room(busy=50, psi=10), (None, None))
+        self.assertEqual(self.room(psi=55, ok=True), (None, None))
+        self.assertEqual(self.room(psi=55, busy=20), (None, None))  # the stall is on another disk
+        self.assertEqual(self.room(psi=55, busy=60)[1], "pressure")
+        self.assertEqual(self.room(psi=55, info={"pid": 1, "prio": "prod"}), (None, None))  # prod: the budget only
+
+    def test_mode_off_admits_all(self):
+        with mock.patch.dict(os.environ, {"HEAVY_DISK_MODE": "off"}):
+            self.assertEqual(self.room(psi=99, held=[holder("hdd-io", 2, io_mb=60)]), (None, None))
+
+    def test_allowance_is_the_unused_budget(self):
+        self.assertEqual(heavy_io.allowance("hdd", 30, held=[]), 60)
+        self.assertEqual(heavy_io.allowance("hdd", 30, held=[holder("default", 2, disk="hdd", io_mb=40)]), 30)
+        self.assertEqual(heavy_io.allowance("hdd", 30, held=[holder("default", 2, disk="hdd", io_mb=20)]), 40)
+
+
+class WaitTests(unittest.TestCase):
+    """The disk budget in heavy's wait loop and in heavy.Lease, with slot files in a temporary folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data = Path(tmp.name)
+        for p in (mock.patch.object(heavy, "DIR", self.data / "heavy"),
+                  mock.patch.object(config, "DATA_DIR", self.data),
+                  mock.patch.object(config, "HEAVY_SLOTS", "hdd-io=1,default=3"),
+                  mock.patch.object(heavy_io, "psi_some", return_value=None),
+                  mock.patch.object(heavy_io.Busy, "pct", return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_run_waits_for_the_disk_budget_then_gives_up(self):
+        held = heavy.take_slot("default", {"who": "other", "cmd": "rsync", "pid": 2, "disk": "hdd", "io_mb": 50})
+        self.addCleanup(held.release)
+        f = self.data / "giveup.json"
+        with mock.patch.object(heavy, "POLL", 0.05), mock.patch.object(heavy, "sweep", return_value=[]), \
+                mock.patch.dict(os.environ, {"HEAVY_GIVEUP_FILE": str(f)}):
+            rc = heavy.run("default", ["true"], "64M", "0", None, max_wait=0.2, force=False, name="t", disk="hdd")
+        self.assertEqual(rc, 75)
+        g = json.loads(f.read_text())
+        self.assertEqual(g["reason"], "disk")
+        self.assertIn("the hdd disk budget is in use: 50 of 60 MB/s", g["why"])
+
+    def test_force_skips_the_pressure_not_the_budget(self):
+        info = {"pid": os.getpid(), "who": "me", "cmd": "x", "prio": "normal", "disk": "hdd", "io_mb": 30}
+        with mock.patch.object(heavy_io, "psi_some", return_value=90.0):
+            slot = heavy._wait_slot("default", info, "64M", 0.1, True, "normal", None, disk="hdd")
+        self.assertIsNotNone(slot)
+        (h,) = heavy.holders("default")
+        self.assertEqual((h["disk"], h["io_mb"]), ("hdd", 30))
+        slot.update({"io_mbs": 12.5, "io_frozen": 0.3})
+        self.assertEqual(heavy.holders("default")[0]["io_mbs"], 12.5)
+        lines = "\n".join(heavy_io.status_lines(busy=FakeBusy(40)))
+        self.assertIn("hdd (sda): 30 of 60 MB/s in use, 40 % busy", lines)
+        self.assertIn("share 30 MB/s, measured 12.5 MB/s, frozen 30%", lines)
+        other = {**info, "pid": 2, "io_mb": 40}
+        self.assertIsNone(heavy._wait_slot("default", other, "64M", 0.1, True, "normal", None, disk="hdd"))
+        slot.release()
+
+    def test_lease_with_a_disk_waits_for_the_budget(self):
+        t = [0.0]
+
+        def sleep(s):
+            t[0] += s
+        held = heavy.take_slot("default", {"who": "other", "pid": 2, "disk": "hdd", "io_mb": 40})
+        self.addCleanup(held.release)
+        b = heavy.Lease("hdd-io", "copy", max_wait_s=6, poll_s=5, disk="hdd", clock=lambda: t[0], sleep=sleep)
+        self.assertFalse(b.take())
+        self.assertIn("the hdd disk budget is in use", b.why)
+        held.release()
+        self.assertTrue(b.take())
+        self.assertEqual(heavy.holders("hdd-io")[0]["io_mb"], 30)
+        b.release()
+
+
+class MeterTests(unittest.TestCase):
+    def test_rate_of_the_scope_sum_and_containers(self):
+        t = [0.0]
+        m = heavy_io.Meter(clock=lambda: t[0])
+        self.assertIsNone(m.rate(0, 0))
+        t[0] = 2.0  # the processes read 40 MB, the containers wrote 20 MB
+        self.assertAlmostEqual(m.rate(40_000_000, 20_000_000), 30.0)
+        t[0] = 3.0  # a process ended outside a reaper of the scope: the sum drops, no negative rate
+        self.assertAlmostEqual(m.rate(10_000_000, 21_000_000), 1.0)
+
+    def test_scope_bytes_sums_the_process_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            for pid, r, w in ((11, 5, 7), (12, 100, 0)):
+                Path(d, str(pid)).mkdir()
+                Path(d, str(pid), "io").write_text(f"rchar: 9\nread_bytes: {r}\nwrite_bytes: {w}\n")
+            with mock.patch.object(heavy_io.iomon, "PROC", Path(d)), \
+                    mock.patch.object(heavy_io.iomon, "cgroup_procs", return_value={11: "/x", 12: "/x", 13: "/x"}):
+                self.assertEqual(heavy_io.scope_bytes(heavy_io.CG_ROOT / "x"), 112)  # 13: ended, skipped
+
+    def test_busy_pct_between_two_reads(self):
+        reads = iter([{"sda": (0, 0, 1000)}, {"sda": (0, 0, 1900)}, {"sda": (0, 0, 2000)}])
+        t = [0.0]
+
+        def sleep(s):
+            t[0] += s
+        b = heavy_io.Busy(stats=lambda: next(reads), clock=lambda: t[0], sleep=sleep)
+        self.assertAlmostEqual(b.pct("hdd"), 100.0)  # 900 ms busy in 0.5 s: capped at 100
+        t[0] += 1.0
+        self.assertAlmostEqual(b.pct("hdd"), 10.0)
+        self.assertIsNone(b.pct("tape"))
+
+    def test_scope_cgroup_only_for_the_own_unit(self):
+        self.assertIsNone(heavy_io.scope_cgroup(os.getpid(), "heavy-x-1"))
+
+
+class ThrottleTests(unittest.TestCase):
+    def test_no_freeze_when_not_busy_exempt_or_within(self):
+        self.assertEqual(heavy_io.freeze_frac(150, 60, busy=False), 0.0)
+        self.assertEqual(heavy_io.freeze_frac(150, 60, busy=True, is_exempt=True), 0.0)
+        self.assertEqual(heavy_io.freeze_frac(62, 60, busy=True), 0.0)
+
+    def test_freeze_fraction(self):
+        self.assertEqual(heavy_io.freeze_frac(120, 60, busy=True), 0.5)
+        # frozen half the time, it measured 60 MB/s: its unthrottled rate is still 120, so it stays at 0.5
+        self.assertEqual(heavy_io.freeze_frac(60, 60, busy=True, prev=0.5), 0.5)
+        self.assertEqual(heavy_io.freeze_frac(1000, 60, busy=True), 0.8)  # HEAVY_DISK_FREEZE_MAX
+        self.assertEqual(heavy_io.freeze_frac(10, 60, busy=True, prev=0.5), 0.0)  # it slowed down by itself
+
+    def test_step_and_duty_cycles_write_cgroup_freeze(self):
+        with tempfile.TemporaryDirectory() as d:
+            cg = Path(d) / "heavy-default-1.scope"
+            cg.mkdir()
+            (cg / "cgroup.freeze").write_text("0")
+            thr = heavy_io.Throttle("heavy-default-1", "hdd", 30, "normal")
+            t = [0.0]
+            thr.meter = heavy_io.Meter(clock=lambda: t[0])
+            thr.busy = FakeBusy(95)
+            byts = iter([0, 120_000_000])
+            with mock.patch.object(heavy_io, "scope_cgroup", return_value=cg), \
+                    mock.patch.object(heavy_io, "scope_bytes", side_effect=lambda c: next(byts)), \
+                    mock.patch.object(heavy_io, "psi_some", return_value=None), \
+                    mock.patch.object(heavy, "holders", return_value=[]):
+                self.assertEqual(thr.step(1, {}), {"io_mbs": None, "io_frozen": 0.0})
+                t[0] = 1.0
+                self.assertEqual(thr.step(1, {}), {"io_mbs": 120.0, "io_frozen": 0.5})  # allowance 60 of 60
+            writes = []
+
+            class Proc:
+                args = ["x"]
+
+                def wait(self, timeout):
+                    writes.append((cg / "cgroup.freeze").read_text())
+                    raise subprocess.TimeoutExpired("x", timeout)
+            with mock.patch.object(heavy_io, "PERIOD_S", 0.02):
+                t0 = time.monotonic()
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    thr.wait(Proc(), 0.1)
+                self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertTrue(writes and set(writes) == {"0"})  # thawed while it waits for the process
+            self.assertEqual((cg / "cgroup.freeze").read_text(), "0")  # thawed at the end
+            thr.frac = 0.0
+            with self.assertRaises(subprocess.TimeoutExpired):
+                thr.wait(Proc(), 0.01)
+
+    def test_prod_and_holds_are_not_frozen(self):
+        for thr in (heavy_io.Throttle("u", "hdd", 30, "prod"), heavy_io.Throttle("u", "hdd", 30, "low", hold=True)):
+            t = [0.0]
+            thr.meter = heavy_io.Meter(clock=lambda: t[0])
+            thr.busy = FakeBusy(99)
+            byts = iter([0, 500_000_000])
+            with mock.patch.object(heavy_io, "scope_cgroup", return_value=Path("/nonexistent/u.scope")), \
+                    mock.patch.object(heavy_io, "scope_bytes", side_effect=lambda c: next(byts)), \
+                    mock.patch.object(heavy, "holders", return_value=[]):
+                thr.step(1, {})
+                t[0] = 1.0
+                self.assertEqual(thr.step(1, {})["io_frozen"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

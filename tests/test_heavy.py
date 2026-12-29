@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import config, heavy
+from harness import config, heavy, heavy_io
 
 os.environ.pop("HEAVY_RAM_MAX_FRACTION", None)  # the margin rule in these tests; RamFractionTests set it
 
@@ -38,8 +38,11 @@ def setUpModule():
     # the old RAM rules in these tests (MeasuredRamTests set HEAVY_RAM_ADMIT); decisions never go to the machine's data
     ram = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(ram.cleanup)
+    # work item 2535: no real IO pressure or disk busy % (a class with a default disk checks them); DiskTests set them
     for p in (mock.patch.object(config, "HEAVY_RAM_ADMIT", "off"),
-              mock.patch.object(heavy, "ram_dir", return_value=Path(ram.name))):
+              mock.patch.object(heavy, "ram_dir", return_value=Path(ram.name)),
+              mock.patch.object(heavy_io, "psi_some", return_value=None),
+              mock.patch.object(heavy_io.Busy, "pct", return_value=None)):
         p.start()
         unittest.addModuleCleanup(p.stop)
 

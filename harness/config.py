@@ -306,6 +306,13 @@ HEALTH_AGENT: str = os.environ.get("HEALTH_AGENT", "")  # instance name; default
 # heavy (bin/heavy): machine-wide slots per job class, and the default memory limit of a job.
 HEAVY_SLOTS: str = os.environ.get("HEAVY_SLOTS", "video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,colab=1,default=3")
 HEAVY_MEM: str = os.environ.get("HEAVY_MEM", "8G")
+# Disk IO budget of heavy disk jobs (work item 2535, harness/heavy_io.py). heavy reads these at each check;
+# data/heavy/overrides.json and the environment win over these defaults. MB/s, 1 MB = 1e6 bytes.
+HEAVY_DISK_MODE: str = "on"  # on (admission and throttle) | admit (admission only) | off
+HEAVY_DISK_BUDGET: str = "nvme=200,hdd=60"  # per disk: what all heavy disk jobs together may use
+HEAVY_DISK_JOB_MB: str = "nvme=100,hdd=30"  # per disk: the share of a job without --io-mb
+HEAVY_DISK_CLASSES: str = "hdd-io=hdd,video-decode=nvme"  # the default disk of a class (--disk none removes it)
+HEAVY_DISK_DEVICES: str = "nvme=nvme0n1,hdd=sda"  # the physical disk (/sys/block name) of each disk name
 # Memory kept for one class that build holds cannot take (placeframe #728: the ingest part of an upload runs while a
 # big reconstruction holds the machine). "class=GiB,..."; "" for none.
 HEAVY_RESERVE: str = os.environ.get("HEAVY_RESERVE", "ingest=6")

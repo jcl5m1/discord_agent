@@ -5,6 +5,7 @@ Every agent on the machine shares it, so jobs stop colliding:
     heavy --class video-decode --mem 8G -- ffmpeg -i in.insv ...
     heavy --class ml-cpu --mem 6G --cpus 4 -- python person_masks.py detect /data
     heavy --class colab --gpu L4 [--colab-in PATH]... [--colab-out DIR] -- python train.py ...
+    heavy --class hdd-io --disk hdd [--io-mb 30] -- rsync -a /mnt/hdd12t/x/ ~/y/
     heavy status
     heavy stop <job>... | --class C | --all-nonprod  [--why TEXT] [--dry-run]
     heavy colab-login        (the user's one-time Colab sign-in on this machine)
@@ -20,6 +21,12 @@ Every agent on the machine shares it, so jobs stop colliding:
   (HEAVY_COLAB_DAILY_CU), upload, log, download and an always-stopped runtime. See harness/heavy_colab.py.
 - Slots: each class has HEAVY_SLOTS slots on the machine (default video-decode=1, gpu=1, ml-cpu=2, android-emulator=1,
   colab=1, default=3). A job waits for a free slot of its class and says who holds them.
+- Disk IO budget (work item 2535, harness/heavy_io.py; its docstring has the design): a job with --disk nvme|hdd (or
+  a class with a default disk, HEAVY_DISK_CLASSES "hdd-io=hdd,video-decode=nvme") waits until its share (--io-mb,
+  else HEAVY_DISK_JOB_MB "nvme=100,hdd=30" MB/s) fits in the disk's budget (HEAVY_DISK_BUDGET "nvme=200,hdd=60") next
+  to the shares of the running disk jobs, and while the disk is busy (IO pressure, busy %). While it runs, heavy
+  measures its IO rate; over its allowance on a busy disk, its scope is frozen (cgroup.freeze) for part of each
+  second. Containers: `docker run $HEAVY_DOCKER_IO` (--device-read-bps/--device-write-bps of the share).
 - Health gate: a job waits while system health (memory) is warn or critical, or the disk is full
   (data/health.json, data/disk.json). --force skips the gate, not the slot.
 - Room next to holds: a hold is a slot taken by a program that is not a heavy job (its name starts with
@@ -244,6 +251,18 @@ class Slot:
         self.fd = fd
         return True
 
+    def update(self, extra: dict) -> None:
+        """Add fields to the info in the slot file (work item 2535: the measured IO rate of a disk job)."""
+        if self.fd is None:
+            return
+        try:
+            info = json.loads(self.path.read_text() or "{}")
+            data = json.dumps({**info, **extra}).encode()
+            os.pwrite(self.fd, data, 0)  # write, then cut: a reader never sees an empty file
+            os.ftruncate(self.fd, len(data))
+        except (OSError, ValueError):
+            pass
+
     def release(self) -> None:
         if self.fd is not None:
             os.ftruncate(self.fd, 0)
@@ -297,15 +316,21 @@ class Lease:
     the info (heavy status lists it) with unit "" (heavy stop and the GPU monitor act only on heavy-* scopes).
     Attributes after take(): got, waited (s), why (the last wait reason), said (it waited and called on_wait);
     held_s after release(). on_wait(why) is called once, at the first wait. One wait file per process: one Lease
-    waits at a time in a process. The wait file is removed when take() returns or raises."""
+    waits at a time in a process. The wait file is removed when take() returns or raises.
+    disk, io_mb (work item 2535): with a disk ("nvme", "hdd"), take() also waits for the share io_mb (MB/s; default
+    HEAVY_DISK_JOB_MB) in the disk budget (heavy_io.room). Without it, a holder of a class with a default disk
+    (HEAVY_DISK_CLASSES: hdd-io) still counts in the budget with the default share. heavy can not slow an in-process
+    holder."""
 
     def __init__(self, cls: str, name: str, prio: str = "normal", max_wait_s: float = 0.0, kind: str | None = None,
-                 blocked: str = "slot", poll_s: float = 5.0, on_wait=None, clock=time.monotonic, sleep=time.sleep):
+                 blocked: str = "slot", poll_s: float = 5.0, on_wait=None, clock=time.monotonic, sleep=time.sleep,
+                 disk: str | None = None, io_mb: float | None = None):
         if prio not in PRIOS:
             raise ValueError(f"prio {prio!r}: one of {', '.join(PRIOS)}")
         self.cls, self.name, self.prio, self.max_wait_s = _cls(cls), name, prio, float(max_wait_s)
         self.kind, self.blocked, self.poll_s, self.on_wait = kind, blocked, float(poll_s), on_wait
         self.clock, self.sleep = clock, sleep
+        self.disk, self.io_mb = disk, io_mb  # work item 2535: with disk, the take also waits for the disk budget
         self.slot: Slot | None = None
         self.got, self.said, self.waited, self.held_s, self.why = False, False, 0.0, 0.0, ""
         self._t_got = 0.0
@@ -321,7 +346,7 @@ class Lease:
         return {"pid": os.getpid(), "unit": "", "who": os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?"),
                 "name": self.name, "cmd": " ".join(sys.argv)[:300], "prio": self.prio,
                 **({"kind": self.kind} if self.kind else {}), **({"first": True} if first_env() else {}),
-                "since": time.time()}
+                **({"disk": self.disk, "io_mb": self.io_mb} if self.disk else {}), "since": time.time()}
 
     def take(self) -> bool:
         """Wait for the slot (at most max_wait_s); True when held. A second take() while held returns True."""
@@ -329,11 +354,25 @@ class Lease:
             return True
         info = self.info()
         t0 = self.clock()
+        disk_busy, blocked = None, self.blocked
+        if self.disk:
+            from . import heavy_io
+            disk_busy = heavy_io.Busy()
+            info["io_mb"] = heavy_io.share(self.disk, self.io_mb)
         try:
             while True:
-                why = ahead(self.cls, self.prio, info["pid"])
-                if why is None:
+                why, slot, blocked = ahead(self.cls, self.prio, info["pid"]), None, self.blocked
+                if why is None and self.disk:  # work item 2535: the budget check and the take under the disk lock
+                    with heavy_io.lock(self.disk):
+                        why, _kind = heavy_io.room(self.disk, info["io_mb"], info, disk_busy,
+                                                   pressure_ok=self.clock() - t0 >= heavy_io.pressure_wait_max_s())
+                        if why is None:
+                            slot = take_slot(self.cls, {**info, "run_since": time.time()})
+                        else:
+                            blocked = "disk"
+                elif why is None:
                     slot = take_slot(self.cls, {**info, "run_since": time.time()})
+                if why is None:
                     if slot is not None:
                         self.slot, self.got, self._t_got = slot, True, self.clock()
                         self.waited = self._t_got - t0
@@ -349,7 +388,7 @@ class Lease:
                     self.said = True
                     if self.on_wait:
                         self.on_wait(why)
-                _say_wait({**info, "blocked": self.blocked, "reason": "slot"}, self.cls, why)
+                _say_wait({**info, "blocked": blocked, "reason": "disk" if blocked == "disk" else "slot"}, self.cls, why)
                 self.sleep(max(0.0, min(self.poll_s, self.max_wait_s - waited)))
         finally:
             if self.said:
@@ -1991,8 +2030,8 @@ def _unit_gone(unit: str, timeout: float = 30.0) -> None:
 
 
 def wait_reason(why: str, blocked: str | None) -> str:
-    """The reason class of a wait (#1181): health, hold, ram, paging, prio, gpu-mem, slot."""
-    if blocked in ("gpu-mem", "slot"):
+    """The reason class of a wait (#1181): health, hold, ram, paging, prio, gpu-mem, slot, disk (work item 2535)."""
+    if blocked in ("gpu-mem", "slot", "disk"):
         return blocked
     if why.startswith("system health"):
         return "health"
@@ -2006,8 +2045,10 @@ def wait_reason(why: str, blocked: str | None) -> str:
 
 
 def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, prio: str,
-               gpu_mem: float | None, waits: dict | None = None, steady_s: float = 0.0) -> "Slot | None":
-    """Wait for the gate, the room, a higher-priority waiter, GPU memory and a slot; None after max_wait.
+               gpu_mem: float | None, waits: dict | None = None, steady_s: float = 0.0,
+               disk: str | None = None) -> "Slot | None":
+    """Wait for the gate, the room, a higher-priority waiter, the disk budget, GPU memory and a slot; None after max_wait.
+    disk (work item 2535): the job's disk; its share is info["io_mb"] (heavy_io.room).
     waits (#1181): {"waits": {reason: s}, "waits_gpu_idle": {reason: s}} is added to while the job waits.
     steady_s (#1842, a rerun after a yield): a job of a GPU class waits until its GPU memory fits this long."""
     started_wait, said, slot_since, last, fits_since = time.time(), "", None, None, None
@@ -2017,14 +2058,30 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
     paging_since: float | None = None  # #1975: when paging first stopped this job
     paging_said = False
     ram_late: list = [None]
+    disk_late: list = [None]
+    if disk:
+        from . import heavy_io
+        disk_busy = heavy_io.Busy()
 
-    def take(fn):  # #2102: in mode on the measured RAM rule is checked again under one lock with the slot take
+    def disk_room():  # work item 2535: the disk budget; the pressure rule ends after HEAVY_DISK_PRESSURE_WAIT_MAX_S
+        ok = force or time.time() - started_wait >= heavy_io.pressure_wait_max_s()
+        return heavy_io.room(disk, info["io_mb"], info, disk_busy, pressure_ok=ok)[0]
+
+    def take_ram(fn):  # #2102: in mode on the measured RAM rule is checked again under one lock with the slot take
         ram_late[0] = None
         if ram_mode() != "on":  # #2141: in mode on the measured rule checks every job
             return fn()
         with ram_admit_lock():
             ram_late[0] = room(cls, mem, kind=info.get("kind"), prio=prio, info=info, paging=False)
             return None if ram_late[0] else fn()
+
+    def take(fn):  # work item 2535: the disk budget is checked again under the disk lock with the slot take
+        disk_late[0] = None
+        if not disk:
+            return take_ram(fn)
+        with heavy_io.lock(disk):
+            disk_late[0] = disk_room()
+            return None if disk_late[0] else take_ram(fn)
 
     while True:
         blocked = None
@@ -2040,6 +2097,9 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                 paging_said = True
         if why is None:
             why = ahead(cls, prio, info["pid"])
+        if why is None and disk:
+            why = disk_room()
+            blocked = "disk" if why else None
         if why is None and sched_on:  # #1906: admission by measured GPU memory, one admission at a time
             from . import heavy_gpu
             with heavy_gpu.admit_lock():
@@ -2063,9 +2123,10 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                         _say_wait(info, cls, None)
                         _count_wait(waits, last)
                         return slot
-                    why = ram_late[0] or heavy_gpu.extra_slot_blocked(cls, info) or \
+                    why = disk_late[0] or ram_late[0] or heavy_gpu.extra_slot_blocked(cls, info) or \
                         f"GPU memory fits, but all {cls} slots are in use (HEAVY_GPU_MAX_JOBS)"
-            blocked = None if ram_late[0] else "gpu-mem" if why and not why.startswith("GPU memory fits, but") else "slot"
+            blocked = "disk" if disk_late[0] else None if ram_late[0] else \
+                "gpu-mem" if why and not why.startswith("GPU memory fits, but") else "slot"
         elif why is None:
             why = gpu_room(cls, gpu_mem, prio)
             blocked = "gpu-mem" if why else None
@@ -2091,7 +2152,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                 if pending > 0 and gpu_room(cls, gpu_mem, prio, extra=pending) is not None:
                     idle_note = (f"; the GPU is idle, but an idle-GPU slot also waits for the GPU memory that running "
                                  f"jobs declared and do not use yet ({pending_why})")
-                elif not ram_late[0]:
+                elif not ram_late[0] and not disk_late[0]:
                     slot = take(lambda: take_idle_slot(cls, info))
                 if slot is not None:
                     mean = sum(u for _, u in utils) / len(utils)
@@ -2107,6 +2168,8 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
             blocked = "slot"
             if ram_late[0]:  # the measured RAM rule said no under the lock (another job started meanwhile)
                 why, blocked = ram_late[0], None
+            if disk_late[0]:  # the disk budget said no under the disk lock (another disk job started meanwhile)
+                why, blocked = disk_late[0], "disk"
         if on:
             _count_wait(waits, last)
             last = (time.time(), wait_reason(why, blocked), util)
@@ -2229,9 +2292,13 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         force: bool, name: str = "", given_inputs: list[str] | None = None, prio: str | None = None,
         gpu_mem: float | None = None, kind: str | None = None, pass_kinds: str = "", pass_prio: str = "",
         block_prio: str = "", pausable: bool = False, preempt: str | None = None, until: float | None = None,
-        block_classes: str = "", resumable: bool = False) -> int:
+        block_classes: str = "", resumable: bool = False, disk: str | None = None, io_mb: float | None = None) -> int:
     cls = _cls(cls)
-    from . import heavy_gpu
+    from . import heavy_gpu, heavy_io
+    disk = heavy_io.job_disk(cls, disk)  # work item 2535: --disk, else the default disk of the class
+    if heavy_io.mode() == "off":
+        disk = None
+    share = heavy_io.share(disk, io_mb) if disk else None
     pausable = pausable or os.environ.get("HEAVY_PAUSABLE", "") == "1"
     resumable = resumable or os.environ.get("HEAVY_RESUMABLE", "") == "1"
     kind = kind or os.environ.get("HEAVY_KIND") or None
@@ -2247,6 +2314,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
              + (["--kind", kind] if kind else []) + (["--pausable"] if pausable else [])
              + (["--resumable"] if resumable else [])
              + (["--preempt", preempt] if preempt else [])
+             + (["--disk", disk] if disk else []) + (["--io-mb", f"{io_mb:g}"] if disk and io_mb else [])
              + [x for k, v in lists.items() if v for x in (f"--{k.replace('_', '-')}", ",".join(v))]
              + ["--", *cmd])
     info = {"pid": os.getpid(), "unit": unit, "who": who, "name": name, "cmd": " ".join(cmd)[:300],
@@ -2257,7 +2325,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             # #1906: the job's signature (learned peaks), pause and requeue flags, the hold's end
             "sig": heavy_gpu.signature(cls, name, " ".join(cmd)), **({"pausable": True} if pausable else {}),
             **({"preempt": preempt} if preempt else {}), **({"until": until} if until is not None else {}),
-            **({"resumable": True} if resumable else {})}  # #2357: a prod GPU job that waits may stop it
+            **({"resumable": True} if resumable else {}),  # #2357: a prod GPU job that waits may stop it
+            **({"disk": disk, "io_mb": share} if disk else {})}  # work item 2535: the job's disk and budget share
     if name.startswith("hold:") and until is None and _gpu_mode() == "on":
         info["until"] = info["since"] + heavy_gpu.hold_default_s()
         print(f"heavy: a hold needs an end (--until); this one ends in {heavy_gpu.hold_default_s() / 3600:g} h "
@@ -2269,6 +2338,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     if cpus:
         props += ["-p", f"CPUQuota={int(cpus * 100)}%"]
     env = {**os.environ, "HEAVY_UNIT": unit, "HEAVY_CLASS": cls}
+    if disk:  # work item 2535: containers run outside the scope; `docker run $HEAVY_DOCKER_IO` limits their IO
+        env.update(HEAVY_DISK=disk, HEAVY_IO_MB=f"{share:g}", HEAVY_DOCKER_IO=heavy_io.docker_flags(disk, share))
 
     def pdeathsig():  # the job gets SIGTERM if heavy dies
         try:
@@ -2277,7 +2348,11 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         except OSError:
             pass
 
+    thr: list = [None]  # work item 2535: the disk throttle of the current run
+
     def stop(signum, frame):
+        if thr[0]:
+            thr[0].thaw()  # a frozen scope gets the SIGTERM of the stop only after a thaw
         _stop_unit(unit)
 
     rc, use, ctrs = 1, {}, {}
@@ -2291,7 +2366,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             _backoff_wait(cls, info, level, waits)
         try:
             slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem, waits,  # each wait (also after a yield): max_wait
-                              steady_s=yield_steady_s() if level else 0.0)
+                              steady_s=yield_steady_s() if level else 0.0, disk=disk)
         except NeverFits as e:
             print(f"heavy: this job can never fit on this GPU: {e}. Use a bigger GPU (Colab/Vast) or a smaller "
                   f"--gpu-mem (#1906)", file=sys.stderr, flush=True)
@@ -2308,17 +2383,21 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
         yielded, t_run = None, time.time()
         cores = cpus or None  # #2189: the CPUQuota of the scope now (None: no limit)
+        thr[0] = heavy_io.Throttle(unit, disk, share, prio, hold=name.startswith("hold:")) if disk else None
         try:
             t0 = time.monotonic()
             while True:
                 try:
                     # Every second in the first 10 s (most decodes are that short), then every POLL seconds.
-                    rc = proc.wait(timeout=1.0 if time.monotonic() - t0 < 10 else POLL)
+                    t = 1.0 if time.monotonic() - t0 < 10 else POLL
+                    rc = thr[0].wait(proc, t) if thr[0] else proc.wait(timeout=t)
                     break
                 except subprocess.TimeoutExpired:
                     now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
                     use = {k: max(v, use.get(k, 0)) for k, v in now.items()} or use
                     _ctr_usage(unit, ctrs)
+                    if thr[0]:  # work item 2535: the job's IO rate and its frozen fraction, also for heavy status
+                        slot.update(thr[0].step(proc.pid, ctrs))
                     if not name.startswith("hold:"):  # #2189: never a hold's own scope
                         cores = build_cpu_step(unit, prio, cpus, cores)
                     w = yield_to(cls, prio, info["pid"])
@@ -2337,6 +2416,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                         break
         finally:
             ran_s = time.time() - t_run
+            if thr[0]:
+                thr[0].thaw()
             if proc.poll() is None:
                 stuck = not _stop_unit(unit)
                 rc = _reap(proc, unit)
@@ -2656,6 +2737,12 @@ def status() -> str:
                          + (" [idle-GPU slot, #1181]" if h.get("idle_slot") else "")
                          + f": {h.get('name') or h.get('cmd', '')[:100]}")
     lines += gpu_status()
+    try:
+        from . import heavy_io
+        if heavy_io.mode() != "off":
+            lines += heavy_io.status_lines()
+    except Exception as e:  # noqa: BLE001  status must not fail on this part
+        lines.append(f"disk budget: ? ({e})")
     lines.append(f"RAM admission (#2102, HEAVY_RAM_ADMIT): {ram_mode()}")
     if _gpu_mode() != "off":  # #1906
         try:
@@ -2765,6 +2852,11 @@ def main(argv: list[str] | None = None) -> int:
                     "locks, no docker (default: $HEAVY_PAUSABLE=1)")
     ap.add_argument("--preempt", choices=("requeue", "never"), help="GPU job (#1906): requeue (stop and run again "
                     "later; default for low and normal) or never (a long job that must not restart; default for prod)")
+    ap.add_argument("--disk", help="the disk the job reads or writes much (work item 2535): nvme, hdd or none; the "
+                    "job waits for its share of the disk budget (HEAVY_DISK_BUDGET) and is slowed while the disk is "
+                    "busy and it uses more (default: the disk of its class, HEAVY_DISK_CLASSES)")
+    ap.add_argument("--io-mb", type=float, help="the job's share of the disk budget in MB/s (default: "
+                    "HEAVY_DISK_JOB_MB of the disk)")
     ap.add_argument("--gpu", help="class colab: the Colab GPU, T4 (default) or L4; A100/H100/G4 need the user's OK")
     ap.add_argument("--colab-in", action="append", default=[], metavar="PATH",
                     help="class colab: a file or folder to upload (repeatable; default: the working folder)")
@@ -2789,9 +2881,15 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"heavy: {e}", file=sys.stderr)
         return 2
+    try:
+        from .heavy_io import job_disk
+        job_disk(_cls(a.cls), a.disk)
+    except ValueError as e:
+        print(f"heavy: {e}", file=sys.stderr)
+        return 2
     return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input, a.prio,
                a.gpu_mem, a.kind, a.pass_kinds, a.pass_prio, a.block_prio, a.pausable, a.preempt, until,
-               a.block_classes, a.resumable)
+               a.block_classes, a.resumable, a.disk, a.io_mb)
 
 
 if __name__ == "__main__":

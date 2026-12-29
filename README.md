@@ -1196,6 +1196,7 @@ Agents run heavy work through one shared runner, so jobs don't collide
 
 ```
 heavy --class video-decode --mem 8G [--swap 1G] [--cpus 4] [--name ...] -- <command>
+heavy --disk nvme|hdd|none [--io-mb N] ... -- <command>   # a disk-heavy job: the disk IO budget
 heavy status          # who holds which slots; is the gate open
 heavy stop <job>... | --class C | --all-nonprod [--why "..."] [--dry-run]
 heavy --class colab --gpu T4|L4 [--colab-in PATH]... [--colab-out DIR] -- <command>   # on Google Colab
@@ -1217,6 +1218,36 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   job started from an agent session ran in the harness's cgroup, so that unit was the harness
   (incident 2026-12-08). Now it is the session's `agent-*.scope`, and stopping that stops the
   whole agent session.
+
+- **Disk IO budget (work item 2535, `harness/heavy_io.py`; its docstring has the design):** heavy disk jobs of all
+  agents must not saturate a disk together. Use `--disk` for large copies, rsync, scans, model loads, backfills and
+  exports.
+  - A job declares its disk: `--disk nvme` (the main disk, `nvme0n1`) or `--disk hdd` (the 12 TB HDD, `sda`), and
+    optionally `--io-mb N`, its share in MB/s (1 MB = 1e6 bytes). Default share: `HEAVY_DISK_JOB_MB`
+    (`nvme=100,hdd=30`). Some classes have a default disk: `HEAVY_DISK_CLASSES` (`hdd-io=hdd,video-decode=nvme`);
+    `--disk none` removes it. A job without a disk has no disk rules.
+  - Budget: `HEAVY_DISK_BUDGET` (`nvme=200,hdd=60` MB/s) per disk for all disk jobs together. The holders of a class
+    with a default disk count with the default share, also in-process `heavy.Lease` holders (`hdd-io`).
+    `heavy.Lease(..., disk="hdd", io_mb=N)` also waits for the budget.
+  - Admission: a disk job starts when its share fits next to the shares of the running jobs on its disk (a job alone
+    on its disk always fits), no job of a higher rank waits for the same disk, and the disk is not busy: less than
+    `HEAVY_DISK_BUSY_PCT` (90 %) busy, and IO pressure (`/proc/pressure/io` some avg10, machine-wide) below
+    `HEAVY_DISK_PSI_MAX` (40 %) while the disk is at least 50 % busy. After `HEAVY_DISK_PRESSURE_WAIT_MAX_S` (900 s)
+    of waits the pressure rule stops, not the budget. `--force` and prod jobs skip the pressure rule. The check and the slot take run under `data/heavy/disk/<disk>.lock`. The wait reason is `disk`.
+  - Throttle: heavy measures the job's IO rate at each poll (the sum of `/proc/<pid>/io` of the processes in its
+    scope, plus its labelled containers). The job may use the budget less the shares of the other disk jobs (at least
+    its share). If the disk is busy and the job uses more, heavy freezes the job's scope (`cgroup.freeze`) for part of
+    each second, at most `HEAVY_DISK_FREEZE_MAX` (0.8). The job is never stopped for this. Prod jobs
+    (`HEAVY_DISK_EXEMPT_PRIOS`, `prod`) and holds are not frozen. ionice, IOWeight and `IOReadBandwidthMax` have no
+    effect on this machine (schedulers `none` and `mq-deadline`; the io controller is not delegated to user units).
+  - Docker: heavy can not freeze a container (it runs outside the scope). A disk job gets `HEAVY_DOCKER_IO`
+    (`--device-read-bps /dev/sda:30mb --device-write-bps /dev/sda:30mb` for the share), `HEAVY_DISK` and
+    `HEAVY_IO_MB`. Start the container with `docker run $HEAVY_DOCKER_IO --memory 1g --label heavy.unit=$HEAVY_UNIT
+    ...`. The flags work only at `docker run`, and the write limit holds only with a small `--memory`.
+  - `HEAVY_DISK_MODE`: `on` (default), `admit` (admission only, no throttle) or `off`. The disk settings come from
+    `data/heavy/overrides.json`, the environment, then `harness/config.py`.
+  - `heavy status` shows each disk: the shares in use of the budget, the busy %, and for each disk job its share, the
+    measured MB/s and the frozen fraction. The disk stall message of the health monitor points to it.
 
 - **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,colab=1,default=3`)
   machine-wide slots per class; a job waits for a free one and says who holds them.

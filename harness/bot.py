@@ -603,6 +603,10 @@ through `heavy` (on your PATH), e.g. `heavy --class video-decode --mem 8G -- ffm
 the job a memory limit and a machine-wide slot per class, waits while the machine is short of
 memory, and stops the job if you stop. Give Docker containers `--memory` and
 `--label heavy.unit=$HEAVY_UNIT`. `heavy status` shows who holds the slots.
+For a disk-heavy job (large copies, rsync, scans, model loads, backfills, exports), add
+`--disk nvme|hdd` (and `--io-mb N` for its share in MB/s): heavy then waits for room in that disk's
+IO budget and slows the job while the disk is busy. In such a job, start containers with
+`docker run $HEAVY_DOCKER_IO --memory 1g ...`, because heavy can not slow a container.
 To pause big jobs (e.g. for a demo), use `heavy stop <job>|--class C|--all-nonprod`; never freeze or
 stop a systemd unit found by a pid lookup.
 GPU order: 1. the local GPU; 2. Google Colab; 3. Vast.ai. Use the local GPU first. If a GPU job does
@@ -769,7 +773,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 37
+BRIEF_VERSION = 38
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -1838,7 +1842,8 @@ page-cache reclaim, which raises the memory pressure). Plenty of RAM is availabl
 restart or limit anything for memory, and do not restart containers: Docker is slow while the disk
 is saturated, and a restart can leave a container stopped. Work quickly:
 1. The top IO users above name their owners (an agent, a unit, a container or a heavy job);
-   `wl status` shows what each agent works on. More detail: `cat /proc/pressure/io`. Do not scan the
+   `wl status` shows what each agent works on. `heavy status` shows the disk budget: the heavy disk jobs
+   (`--disk`) on each disk and their measured MB/s. More detail: `cat /proc/pressure/io`. Do not scan the
    busy disk (no du or find on it): that adds more IO.
 2. Ask the owner of the biggest reader or writer to stop or limit it now: `wl send <worker> "..."`.
    {advice}
