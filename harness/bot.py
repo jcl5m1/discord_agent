@@ -731,7 +731,10 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   it (e.g. `sudo bash /full/path/fix.sh`). Choose safe, reversible defaults
   yourself; do not ask the user to pick tuning options. Say on which
   machine to run it. Write the command after "run:" or in backticks; the
-  dashboard then shows it with a Copy button.
+  dashboard then shows it with a Copy button. To give the user answer
+  buttons, add one line `buttons: Worked | Still slow | Skip` (at most 6).
+  A Done, a reply or a button of the user takes the work item off the To-do:
+  the work item comes back to you (claimed) with a message; read it, then go on.
 - Open work items in your project are your work. When you finish a work item
   and hold no claim, run `wl next` and take the work item it shows (or give it
   to a subagent). When you are idle, the worklog coordinator sends you the
@@ -785,7 +788,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 45
+BRIEF_VERSION = 46
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
