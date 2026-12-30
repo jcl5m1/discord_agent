@@ -53,7 +53,7 @@ faster than NVDEC, but NVDEC leaves the CPU free.</li>
 <li><b>28palomas-rtx3090</b> for jobs with local data (116 GFLOPS while busy; use <code>heavy</code> ml-cpu).</li>
 <li><b>msi-gt72s</b> (107 GFLOPS, 30 GB RAM, idle): the best CPU offload node. It is on the home LAN
 (1 ms, 70 MB/s scp), so data transfer is cheap.</li>
-<li><b>arcade-rtx5070</b> (185 GFLOPS, 6 cores, 32 GB RAM): the best multi-thread score, but only for jobs with small inputs.
+<li><b>arcade-rtx5070</b> (185 GFLOPS, 6 cores, 32 GB RAM): the best multi-thread score after the MacBook, but only for jobs with small inputs.
 <code>noderun.py</code> gives each job a below-normal priority, so that the user's programs go first.</li>
 <li><b>zbox</b> (118 GFLOPS, 4 cores, 7 GB RAM): small CPU jobs with small inputs only (slow remote link).</li>
 <li><b>gx10-645d</b> (151 GFLOPS while other users load it): CPU jobs that go with a GPU job there.</li>
