@@ -2076,7 +2076,7 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
 | Node | Access | Hardware | Software | Use it for |
 |---|---|---|---|---|
 | `msi-gp66` | `ssh msi-gp66` (user AcradeProfile, key login, PQC kex only) | Windows 11 laptop, RTX 3080 Laptop GPU 8 GB, about 1.1 TB free on C: | Windows PowerShell 5.1 (no bash, no WSL), Python 3.12, uv | PyTorch, ONNX, OpenCV, ffmpeg |
-| `arcade-rtx5070` | `ssh arcade-rtx5070` (user ArcadeProfile, key login; its OpenSSH 9.5 has no PQC kex) | the user's Windows 11 arcade PC, RTX 5070 12 GB, Ryzen 5 5500 (6 cores), 32 GB RAM, about 430 GB free on C: | Windows PowerShell 5.1, Python 3.12, uv (`.local\bin\uv.exe`), no ffmpeg | PyTorch jobs with small inputs, always through `noderun` |
+| `arcade-rtx5070` | `ssh arcade-rtx5070` (user ArcadeProfile, key login; its OpenSSH 9.5 has no PQC kex) | the user's Windows 11 arcade PC, RTX 5070 12 GB, Ryzen 5 5500 (6 cores), 32 GB RAM, about 430 GB free on C: | Windows PowerShell 5.1, Python 3.12, uv (`.local\bin\uv.exe`), no ffmpeg | PyTorch jobs (large inputs only if there is time for the download), always through `noderun` |
 | `zbox` | `ssh zbox` (user johnny) | Linux mini PC, Intel i5-7500T (4 cores), 7 GB RAM, 97 GB free, NVIDIA GTX 1050 Mobile, 2 GB VRAM (Pascal, sm_61); a Pixel 10a on USB | Ubuntu 26.04, Python 3.14, NVIDIA driver 580 (CUDA works), adb | ffmpeg NVDEC/NVENC, small CUDA jobs, small CPU jobs |
 | `pf-mac` | `ssh pf-mac` (user pfbuild, not an admin, key login, PQC kex) | the user's MacBook Air M3, 8 CPU cores, 8 GB RAM, about 45 GB free | macOS 27, Xcode 27.3 | iOS builds, small compute jobs, configuration, always through `macnode` |
 
@@ -2091,7 +2091,8 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
   `C:\Users\ArcadeProfile\agent-work\<agent>-<item>`. It is the user's arcade PC. First check that it is free:
   `ssh arcade-rtx5070 'python agent-work\bin\noderun.py check'`. Run every job through `noderun` (below).
   It has Wi-Fi only (2.4 GHz). Measured on 12-30: 0.36 MB/s from 28palomas, 0.75 MB/s to 28palomas, and 3.6 MB/s
-  from the internet. So let the PC download large public files itself. Standby on AC power is off since 12-30 (user
+  from the internet. This is one sample: the speed varies (user 12-30), so measure it before a large transfer.
+  A job with large inputs is OK if there is time for the download. Let the PC download public files itself. Standby on AC power is off since 12-30 (user
   request). SSH config on 28palomas: a `Host arcade-rtx5070` block without a `KexAlgorithms` line.
 - **zbox:** put work in `~/agent-work/<agent>-<item>`. The GPU is Pascal (sm_61):
   current torch cu128 wheels do not support it. Use a uv venv with Python 3.12 and

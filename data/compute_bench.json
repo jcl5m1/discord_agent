@@ -205,7 +205,7 @@
     "ping_ms_min": 90.339,
     "scp_from_mbs": 0.75,
     "scp_mbs": 0.36,
-    "scp_note": "0.36 MB/s from 28palomas to the PC and 0.75 MB/s back (209 MB each way: the 500 MB file did not finish in 580 s). Tailscale is direct, not a relay. The PC uses 2.4 GHz Wi-Fi only (Realtek 8851BU USB, 286 Mbps link); Ethernet is not connected. Internet download on the PC: 3.6 MB/s (1 GB, one stream, one test).",
+    "scp_note": "One sample, not a steady value: the network speed of this PC varies (user, 12-30). 0.36 MB/s from 28palomas to the PC and 0.75 MB/s back (209 MB each way: the 500 MB file did not finish in 580 s). Tailscale is direct, not a relay. The PC uses 2.4 GHz Wi-Fi only (Realtek 8851BU USB, 286 Mbps link); Ethernet is not connected. Internet download on the PC: 3.6 MB/s (1 GB, one stream, one test).",
     "to": "arcade-rtx5070"
    },
    "notes": [

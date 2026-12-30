@@ -791,7 +791,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 48
+BRIEF_VERSION = 49
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -927,8 +927,9 @@ _REMOTE_NODE_TEXT: dict[str, str] = {
   (6 cores), 32 GB RAM. The shell is Windows PowerShell 5.1. It has Python 3.12, uv (.local\bin\uv.exe) and a venv with torch
   (CUDA 13.2), torchvision and numpy: C:\Users\ArcadeProfile\agent-work\smoke\.venv. It has no ffmpeg.
   Work in C:\Users\ArcadeProfile\agent-work\<agent>-<item>. Send scripts on stdin or copy them with scp.
-  Use it for PyTorch jobs with small inputs: it is almost as fast as the RTX 3090, but the link from 28palomas is only
-  about 0.4 MB/s. A new torch venv needs CUDA 12.8 or newer wheels (sm_120).
+  Use it for PyTorch jobs: it is almost as fast as the RTX 3090. Its network speed varies (one sample on 12-30: 0.4 MB/s
+  from 28palomas, 3.6 MB/s from the internet). Measure it before a large transfer. A job with large inputs is OK if there is
+  time for the download; let the PC download public files itself. A new torch venv needs CUDA 12.8 or newer wheels (sm_120).
   It is the user's arcade PC: check first that no game runs and that nobody uses the GPU:
   `ssh arcade-rtx5070 'python agent-work\bin\noderun.py check'` must print "free". Run every job through
   `python agent-work\bin\noderun.py run -- <command>`: it stops the job when a game starts (exit code 76). If you see a

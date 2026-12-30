@@ -23,8 +23,9 @@ the best device memory bandwidth (822 GB/s) and no transfer. It is busy with pla
 memory, 121 GiB). Use it for compute-bound jobs with small inputs. The link from 28palomas is slow (0.5 MB/s scp),
 other users share the GPU and the CPU, and there is no GPU lock yet (work item 2431).</li>
 <li><b>arcade-rtx5070</b> (RTX 5070, 12 GB): 69 fp16 TFLOPS, about 9 % less than the RTX 3090. It is the best remote node for
-PyTorch jobs that fit 10 GB and have small inputs, or inputs that the PC can download itself (3.6 MB/s). It keeps 96 % of
-its speed in a 5 min run. But it is the user's Windows arcade PC, and the link from 28palomas is about 0.4 MB/s (Wi-Fi).
+PyTorch jobs that fit 10 GB. It keeps 96 % of its speed in a 5 min run. Its network speed varies: the one sample
+(0.4 MB/s from 28palomas, 3.6 MB/s from the internet) is not a steady value. Jobs with large inputs are OK if there is time
+for the download. It is the user's Windows arcade PC.
 Run each job through <code>noderun.py</code>: it stops the job when a game starts.</li>
 <li><b>Google Colab T4</b>: 24 fp16 TFLOPS, 15 GB, startup about 20 s, about 1.3 CU/h. Good for burst jobs when
 local GPUs are busy and the input is under 200 MB (heavy upload limit). Do not use bf16 on T4.
@@ -53,7 +54,7 @@ faster than NVDEC, but NVDEC leaves the CPU free.</li>
 <li><b>28palomas-rtx3090</b> for jobs with local data (116 GFLOPS while busy; use <code>heavy</code> ml-cpu).</li>
 <li><b>msi-gt72s</b> (107 GFLOPS, 30 GB RAM, idle): the best CPU offload node. It is on the home LAN
 (1 ms, 70 MB/s scp), so data transfer is cheap.</li>
-<li><b>arcade-rtx5070</b> (185 GFLOPS, 6 cores, 32 GB RAM): the best multi-thread score after the MacBook, but only for jobs with small inputs.
+<li><b>arcade-rtx5070</b> (185 GFLOPS, 6 cores, 32 GB RAM): the best multi-thread score after the MacBook. Large inputs are OK if there is time for the download.
 <code>noderun.py</code> gives each job a below-normal priority, so that the user's programs go first.</li>
 <li><b>zbox</b> (118 GFLOPS, 4 cores, 7 GB RAM): small CPU jobs with small inputs only (slow remote link).</li>
 <li><b>gx10-645d</b> (151 GFLOPS while other users load it): CPU jobs that go with a GPU job there.</li>
