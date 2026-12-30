@@ -712,7 +712,8 @@ class AnswerTests(unittest.TestCase):
         body = html[start:html.index("function richText(", start)]
         self.assertIn("if (!termEnabled) {", body)
         self.assertIn("row.append(node('code', '', text), select, runButton(num, index, () => select.value));\n"
-                      "    if (isSudoCommand(text)) row.append(passkeyButton(num, index, () => select.value));\n"
+                      "    const sudo = sudoCommandOf(text);\n"
+                      "    if (sudo) row.append(passkeyButton(sudo, num, () => select.value));\n"
                       "    row.append(...replies);", body)
         self.assertNotIn("copyBlock", body[body.index("const row = node('div', 'copy-block');"):])
         # The terminal backlog: the replies after the last command of an item.
@@ -1063,6 +1064,62 @@ class UserAskTests(unittest.TestCase):
         state.tasks[2] = Task(2, "Two", status="blocked", owner="a@m", result="waits for the GPU")
         asks = {item["num"]: item["asks"] for group in todo(state) for item in group["items"]}
         self.assertEqual(asks, {1: "ask", 2: ""})
+
+
+
+class SudoDetectionTest(unittest.TestCase):
+    """The page finds sudo commands that a passkey can approve (#2674): sudoCommandOf() for a command text,
+    sudoCommandsIn() for sudo commands inside sentences. Runs the page's functions in node."""
+
+    def detect(self, texts):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node")
+        html = page()
+        code = html[html.index("  function sudoCommandOf("):html.index("  function passkeyButton(")]
+        script = code + "\nconst texts = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" \
+                        "console.log(JSON.stringify(texts.map(t => [sudoCommandOf(t), sudoCommandsIn(t)])));\n"
+        out = subprocess.run([node, "-e", script], input=json.dumps(texts), capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_command_texts(self):
+        cases = {
+            "cd ~/github/placeframe-nav && sudo sh ops/log_retention_root_install.sh":
+                "cd ~/github/placeframe-nav && sudo sh ops/log_retention_root_install.sh",
+            "echo PasswordAuthentication no | sudo tee /etc/x.conf && sudo systemctl reload ssh":
+                "echo PasswordAuthentication no | sudo tee /etc/x.conf && sudo systemctl reload ssh",
+            "sudo ~/x/tune.sh swap-size 8 -- makes /swap.img 8 GiB": "sudo ~/x/tune.sh swap-size 8",
+            "`sudo smartctl -a /dev/nvme0`": "sudo smartctl -a /dev/nvme0",
+            "ssh -t h 'cd ~/x && sudo sh ops/a.sh'": None,
+            "echo sudo is here": None,
+            "pseudo sudoers": None,
+        }
+        got = self.detect(list(cases))
+        self.assertEqual([g[0] for g in got], list(cases.values()))
+
+    def test_commands_in_sentences(self):
+        texts = [
+            "(1) sudo ~/x/tune.sh swappiness 10 -- sets vm.swappiness 20 -> 10 now. (2) Later: sudo ~/x/tune.sh "
+            "swap-size 8 -- makes it 8 GiB. Undo of both: sudo .../tune.sh undo.",
+            "D4 NVMe wear: A run sudo smartctl -a /dev/nvme0 and paste / B skip; rec A.",
+            "Run `sudo gpasswd -d arnab sudo` on 28palomas.",
+            "Reply 'done' after: sudo systemctl restart foo. Then wait.",
+            "Uses pseudo sudoers file.",
+        ]
+        got = [g[1] for g in self.detect(texts)]
+        self.assertEqual(got, [["sudo ~/x/tune.sh swappiness 10", "sudo ~/x/tune.sh swap-size 8"],
+                               ["sudo smartctl -a /dev/nvme0"], ["sudo gpasswd -d arnab sudo"],
+                               ["sudo systemctl restart foo"], []])
+
+    def test_page_has_the_run_as_root_form(self):
+        html = page()
+        for needle in ('id="passkey-hosts"', 'id="passkey-command"', 'id="passkey-cwd"', "'All hosts'",
+                       "passkey-multi-request", "passkey-multi-approve", 'id="passkey-run"'):
+            self.assertIn(needle, html)
+        self.assertNotIn("'passkey-request'", html)  # the page uses the batch flow, also for one host
 
 
 if __name__ == "__main__":

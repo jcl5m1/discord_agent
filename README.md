@@ -2141,15 +2141,46 @@ A root service on the target machine checks the passkey and runs the exact comma
    It copies the helper and the public key file over ssh, then runs `install.sh` there with sudo.
    sudo asks for the password of that machine. install.sh shows the fingerprint and asks y/N.
    The same passkey works on all machines.
+5. All Linux hosts with one command (#2674): on 28palomas, run
+   `bash ~/github/jcl5m1/discord_agent/scripts/passkey-sudo/deploy-all.sh` (not with sudo).
+   It probes the hosts of `~/.ssh/config` and the tailnet hosts (msi-gt72s, gx10-645d, zbox, acerhelios300,
+   arcade-rtx5070) over ssh in BatchMode. It skips a host that does not answer, a host that is not Linux, a second
+   name of the same machine, and a host that runs the current helper (SHA-256 of `harness/passkey_sudo.py`) with
+   your passkey. For each other host it runs `install.sh` (28palomas) or `deploy.sh` (another host).
+   sudo asks for the password of each such machine once. Then it checks each host again.
+   `--dry-run` shows the plan only. `--enroll <fingerprint>` picks the passkey. Host names as arguments
+   replace the default list. Run it again after a helper update.
 
 **Use**
 
-- A sudo command in a block message (the same commands that have **Copy to terminal**) gets the button
-  **Approve with passkey**. Pick the host first. The button is also in the terminal backlog.
-- The dialog shows the host, the full command, the full script text (for `sudo bash <script>`), warnings,
-  and the SHA-256. Tap **Approve with passkey** and unlock the passkey.
-- The helper runs the command as root (timeout 10 minutes). The dialog shows the exit code and the end of the
-  output. The dashboard writes a `wl note` with the same on the work item.
+- A sudo command in a block message gets the button **Approve with passkey**: a command with **Copy to terminal**,
+  and a sudo command inside a sentence (for example `(1) sudo ~/x/tune.sh swappiness 10 -- sets ...` or
+  `` run `sudo smartctl -a /dev/nvme0` and paste ``). A comment after ` -- ` is not part of the command.
+  The button is also in the terminal backlog. **Terminal**, **More**, **Passkey**, **Run as root…** opens the
+  same form with an empty command.
+- The form has the command (you can change it), a check box for each host and **All hosts**, a working folder
+  and the work item. **Review** asks the helper of each chosen host for a request.
+- The dialog shows, for each host: the command, the text that runs, the folder, the full script text (for a
+  frozen script), warnings, and the SHA-256. Tap **Approve with passkey** and unlock the passkey once.
+  One approval runs the command on all the chosen hosts.
+- Each helper runs the command as root (timeout 10 minutes). The dialog shows the exit code and the end of the
+  output for each host. With a work item, the dashboard writes a `wl note` for each host on it.
+
+**Command forms (#2674)**
+
+- `sudo bash <script>`, `sudo sh <script>` and `sudo <script>` (a `#!` file) freeze the script: the helper
+  copies it at request time and runs the copy.
+- `~` and `$HOME` are the home of the agent user, not `/root`.
+- A relative script path needs a working folder. `cd <folder> && sudo sh ops/x.sh` gives it. Else the dashboard
+  uses the checkout under `~/github/` whose name is the topic of the work item (or a folder of
+  `WORKLOG_TOPIC_ALIASES`, or the owner name), if that checkout has the file. Else the form lists the
+  checkouts that have the file, and you pick one. The dialog shows the absolute path.
+- A line with `&&`, `||`, `|`, `;`, redirects, or more than one sudo part runs as one root `bash -c`, without the
+  leading `sudo` of each part (a `sudo` with an option, such as `sudo -u arnab`, stays). The hash covers the full
+  text. The dialog warns that the whole line runs as root, and names the parts that had no sudo
+  (for example `git pull` then makes root-owned files). Scripts in such a line are not frozen.
+- A command that has `sudo` only inside quotes (`ssh host 'sudo ...'`) is not offered and is refused.
+- macOS (`sudo xcodebuild ...` on pf-mac) and Windows are not supported: the helper is Linux only.
 - Root commands on a machine: `sudo passkey-sudo list`, `sudo passkey-sudo revoke <fingerprint>`,
   `sudo passkey-sudo enroll [--keys FILE] [fingerprint]`. The log is `/var/lib/passkey-sudo/log.jsonl`.
 
@@ -2162,8 +2193,18 @@ A root service on the target machine checks the passkey and runs the exact comma
 - It listens on `/run/passkey-sudo/sock` (mode 0660, the agent user's group). It accepts only root and the agent
   user (SO_PEERCRED). Its state (`/var/lib/passkey-sudo`, mode 0700) holds the enrolled public keys, the script
   copies, the results and an append-only log.
-- A request gives a request id and a challenge: 16 random bytes followed by SHA-256(host, command, script).
-  So the passkey signs the hash of what runs. A request expires after 5 minutes. Each challenge has one attempt.
+- A request gives a request id and a challenge: 16 random bytes followed by SHA-256(host, command, working
+  folder, script). So the passkey signs the hash of what runs. A request expires after 5 minutes. Each challenge
+  has one attempt.
+- Several hosts, one assertion (#2674): the helper of each host makes its own request. The page asks for one
+  assertion whose challenge is SHA-256 of `passkey-sudo-batch-v1\0` and the JSON list
+  `[[host, id, challenge, hash], ...]` of all the requests. Each helper gets the assertion and the list. It
+  checks that its own request is in the list once, with its own host, challenge and hash, and that the list
+  hash is the signed challenge. Then it does all its other checks. A list without the host, or with another
+  command for it, is refused. The assertion cannot run again: each request has one attempt.
+- Sign counter: each helper keeps its own counter for each passkey. One assertion has one counter value, and
+  each helper sees it once, so the rule "the counter increases" holds on each helper. A passkey that always
+  sends 0 (Android) passes when the stored counter is 0. Two names of one machine in one approval run once.
 - The helper checks the assertion itself: enrolled credential, signature over
   authenticatorData || SHA-256(clientDataJSON), type `webauthn.get`, challenge, origin
   `https://28palomas-rtx3090.tail3fa327.ts.net:8100`, rpIdHash of `28palomas-rtx3090.tail3fa327.ts.net`,
@@ -2469,8 +2510,8 @@ harness/
 ├── worklog_service.py  # its #worklog transport, local API for `wl`, check-ins, mail delivery
 ├── dashboard_server.py # standalone worklog dashboard (unit worklog-dashboard-preview.service)
 ├── web_terminal.py    # web terminal of the dashboard (proxy to ttyd, host picker, command backlog)
-├── passkey_web.py     # dashboard routes of passkey sudo: request, approve, result, enroll (#2649)
-├── passkey_sudo.py    # passkey sudo root helper: WebAuthn checks, runs the approved command (#2649)
+├── passkey_web.py     # dashboard routes of passkey sudo: request, approve (one host or several), result, enroll (#2649, #2674)
+├── passkey_sudo.py    # passkey sudo root helper: WebAuthn checks, batch approval, runs the approved command (#2649, #2674)
 ├── workdirs.py         # folder-by-folder workdir suggestions for /new
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
 ├── nonraw.py           # kimi/muse as the OS user pfnonraw, through sudo and the launcher (#1431)

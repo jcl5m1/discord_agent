@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from harness import passkey_sudo as ps
@@ -115,8 +116,7 @@ class Clock:
         return self.now
 
 
-@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
-class HelperTest(unittest.TestCase):
+class HelperBase(unittest.TestCase):
     def setUp(self):
         scratch = Path.home() / ".cache" / "passkey-sudo-tests"
         scratch.mkdir(parents=True, exist_ok=True)
@@ -151,6 +151,9 @@ class HelperTest(unittest.TestCase):
         self.assertIn(text, reply["text"])
         self.assertEqual(self.runner.calls, [])
 
+
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class HelperTest(HelperBase):
     # --- the good path
 
     def test_valid_assertion_runs_command(self):
@@ -159,7 +162,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(challenge[16:].hex(), req["hash"])  # the passkey signs the command hash
         reply = self.approve(req)
         self.assertTrue(reply["ok"], reply)
-        self.assertEqual(self.runner.calls[0]["argv"], ["/bin/bash", "-c", "sudo systemctl restart foo"])
+        self.assertEqual(self.runner.calls[0]["argv"], ["/bin/bash", "-c", "systemctl restart foo"])
         self.assertEqual(self.runner.calls[0]["env"]["PATH"], ps.SAFE_PATH)
         result = self.helper.handle({"op": "result", "id": req["id"]})
         self.assertEqual((result["state"], result["exit_code"], result["output_tail"]), ("done", 0, "done\n"))
@@ -283,9 +286,9 @@ class HelperTest(unittest.TestCase):
     # --- request checks
 
     def test_request_refusals(self):
-        for command, text in [("systemctl restart foo", "must start with sudo"),
-                              ("sudo bash relative.sh", "absolute path"),
-                              (f"sudo bash {self.script} && echo hi", "must be simple"),
+        for command, text in [("systemctl restart foo", "part that starts with sudo"),
+                              ("ssh -t h 'cd ~ && sudo sh x'", "part that starts with sudo"),
+                              ("sudo bash relative.sh", "relative: name a working folder"),
                               ("sudo echo 'a", "quotes"),
                               ("sudo echo a\nb", "control character"),
                               (f"sudo bash {self.tmp}/missing.sh", "cannot read")]:
@@ -387,6 +390,372 @@ class PureTest(unittest.TestCase):
         self.assertNotEqual(base, ps.command_hash("b", "sudo x", b"s"))
         self.assertNotEqual(base, ps.command_hash("a", "sudo y", b"s"))
         self.assertNotEqual(base, ps.command_hash("a", "sudo x", b"t"))
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class BatchTest(unittest.TestCase):
+    """One assertion approves the same command on several helpers (#2674)."""
+
+    def setUp(self):
+        scratch = Path.home() / ".cache" / "passkey-sudo-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.tmp = Path(tempfile.mkdtemp(dir=scratch))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.auth = Authenticator()
+        self.clock = Clock()
+        self.helpers, self.runners = {}, {}
+        for host in ("hosta", "hostb", "hostc"):
+            cfg = ps.Config(rp_id=RP_ID, origin=ORIGIN, agent_user="", host=host,
+                            state_dir=self.tmp / host, socket_path=self.tmp / f"{host}.sock")
+            self.runners[host] = FakeRunner()
+            self.helpers[host] = ps.Helper(cfg, runner=self.runners[host], clock=self.clock, background=False)
+            self.assertEqual(ps.enroll(cfg, [self.auth.registration()], None, lambda _: "y", say=lambda *_: None), 1)
+
+    def requests(self, hosts=("hosta", "hostb", "hostc"), command="sudo apt-get update", commands=None):
+        out = []
+        for host in hosts:
+            reply = self.helpers[host].handle({"op": "request", "num": None,
+                                               "command": (commands or {}).get(host, command)})
+            self.assertTrue(reply["ok"], reply)
+            out.append(reply)
+        return out
+
+    @staticmethod
+    def batch(reqs):
+        return [{k: r[k] for k in ("host", "id", "challenge", "hash")} for r in reqs]
+
+    def approve(self, req, batch, cred, **over):
+        msg = {"op": "approve", "id": req["id"], "host": req["host"], "hash": req["hash"], "credential": cred,
+               "batch": batch}
+        msg.update(over)
+        return self.helpers[req["host"]].handle(msg)
+
+    def ran(self):
+        return {h: [c["argv"][-1] for c in r.calls] for h, r in self.runners.items() if r.calls}
+
+    def test_one_assertion_runs_on_all_hosts(self):
+        reqs = self.requests()
+        batch = self.batch(reqs)
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))
+        for req in reqs:
+            self.assertTrue(self.approve(req, batch, cred)["ok"], req["host"])
+        self.assertEqual(self.ran(), {h: ["apt-get update"] for h in ("hosta", "hostb", "hostc")})
+        info = self.helpers["hosta"].handle({"op": "info"})
+        self.assertIn("batch", info["features"])
+        self.assertEqual(info["version"], hashlib.sha256((REPO / "harness" / "passkey_sudo.py").read_bytes()).hexdigest())
+
+    def test_counter_rule_holds_on_each_helper(self):
+        self.auth.counter = 7  # an authenticator with a counter: each helper sees 7 once
+        reqs = self.requests()
+        batch = self.batch(reqs)
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))
+        for req in reqs:
+            self.assertTrue(self.approve(req, batch, cred)["ok"], req["host"])
+        reqs = self.requests()
+        batch = self.batch(reqs)
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))  # the same counter again: a clone
+        for req in reqs:
+            self.assertIn("sign counter", self.approve(req, batch, cred)["text"])
+        self.auth.counter = 0  # Android passkeys send 0: always accepted when the stored counter is 0
+        helper = self.helpers["hosta"]
+        self.assertEqual(helper.credentials()[0]["sign_count"], 7)
+
+    def test_android_counter_zero(self):
+        for _ in range(2):
+            reqs = self.requests()
+            batch = self.batch(reqs)
+            cred = self.auth.assertion(b64u(ps.batch_challenge(batch)), counter=0)
+            for req in reqs:
+                self.assertTrue(self.approve(req, batch, cred)["ok"])
+        self.assertEqual(sum(len(r.calls) for r in self.runners.values()), 6)
+
+    def test_list_without_the_host_is_refused(self):
+        reqs = self.requests()
+        batch = self.batch(reqs[:2])  # hostc is not in the signed list
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))
+        reply = self.approve(reqs[2], batch, cred)
+        self.assertFalse(reply["ok"])
+        self.assertIn("not in the batch", reply["text"])
+        # nor with a list that adds hostc after the signature
+        reqs = self.requests()
+        signed = self.batch(reqs[:2])
+        cred = self.auth.assertion(b64u(ps.batch_challenge(signed)))
+        reply = self.approve(reqs[2], self.batch(reqs), cred)
+        self.assertIn("wrong challenge", reply["text"])
+        self.assertEqual(self.ran(), {})
+
+    def test_changed_command_on_one_host_is_refused(self):
+        reqs = self.requests()
+        batch = self.batch(reqs)
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))
+        # hostb gets a request for another command; the page swaps it into hostb's entry after the signature
+        evil = self.requests(("hostb",), command="sudo rm -rf /srv")[0]
+        changed = [dict(e) for e in batch]
+        changed[1] = {k: evil[k] for k in ("host", "id", "challenge", "hash")}
+        reply = self.approve(evil, changed, cred)
+        self.assertIn("wrong challenge", reply["text"])
+        # the signed list with the evil id: the entry of the evil request is not in it
+        reply = self.approve(self.requests(("hostb",), command="sudo rm -rf /srv")[0], batch, cred)
+        self.assertIn("not in the batch", reply["text"])
+        # a hash in the list that differs from the request's own hash
+        fake = [dict(e) for e in batch]
+        fake[1]["hash"] = ps.command_hash("hostb", "sudo rm -rf /srv", None)
+        cred2 = self.auth.assertion(b64u(ps.batch_challenge(fake)))
+        reply = self.approve(reqs[1], fake, cred2, hash=fake[1]["hash"])
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.ran(), {})
+
+    def test_entry_of_another_host_is_refused(self):
+        reqs = self.requests()
+        batch = self.batch(reqs)
+        batch[0]["host"] = "hostb"  # hosta's request named as hostb
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))
+        self.assertIn("batch entry", self.approve(reqs[0], batch, cred)["text"])
+
+    def test_reused_assertion_is_refused(self):
+        reqs = self.requests()
+        batch = self.batch(reqs)
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))
+        self.assertTrue(self.approve(reqs[0], batch, cred)["ok"])
+        self.assertIn("already used", self.approve(reqs[0], batch, cred)["text"])
+        # the same assertion for a new request of hosta: its entry is not in the signed list
+        again = self.requests(("hosta",))[0]
+        self.assertIn("not in the batch", self.approve(again, batch, cred)["text"])
+        self.assertEqual(self.ran(), {"hosta": ["apt-get update"]})
+
+    def test_mixed_single_and_batch(self):
+        single, multi_a, multi_b = self.requests(("hosta", "hosta", "hostb"))
+        batch = self.batch([multi_a, multi_b])
+        cred = self.auth.assertion(b64u(ps.batch_challenge(batch)))
+        # the batch assertion does not approve the single request (without a batch, or with one)
+        msg = {"op": "approve", "id": single["id"], "host": "hosta", "hash": single["hash"], "credential": cred}
+        self.assertIn("wrong challenge", self.helpers["hosta"].handle(msg)["text"])
+        # a single assertion does not approve a batch request
+        single2 = self.requests(("hosta",))[0]
+        self.assertIn("wrong challenge", self.approve(multi_a, batch, self.auth.assertion(multi_a["challenge"]))["text"])
+        # the single flow still works, next to the batch flow
+        msg = {"op": "approve", "id": single2["id"], "host": "hosta", "hash": single2["hash"],
+               "credential": self.auth.assertion(single2["challenge"])}
+        self.assertTrue(self.helpers["hosta"].handle(msg)["ok"])
+        self.assertTrue(self.approve(multi_b, batch, cred)["ok"])
+        # a batch of one entry is valid
+        one = self.requests(("hostc",))[0]
+        self.assertTrue(self.approve(one, self.batch([one]), self.auth.assertion(b64u(ps.batch_challenge(self.batch([one])))))["ok"])
+        self.assertEqual(self.ran(), {h: ["apt-get update"] for h in ("hosta", "hostb", "hostc")})
+
+    def test_bad_batches(self):
+        req = self.requests(("hosta",))[0]
+        good = self.batch([req])[0]
+        for batch in ([], "x", [dict(good, host="-o x")], [dict(good, id="zz")], [dict(good, hash=None)],
+                      [dict(good, challenge="a+b")], [good] * (ps.BATCH_MAX + 1), [good, good]):
+            req = self.requests(("hosta",))[0]
+            good = self.batch([req])[0]
+            batch = [dict(e, id=req["id"], challenge=req["challenge"]) if e is not None and isinstance(e, dict)
+                     and e.get("id") != "zz" else e for e in batch] if isinstance(batch, list) else batch
+            reply = self.approve(req, batch, self.auth.assertion(req["challenge"]))
+            self.assertFalse(reply["ok"], batch)
+        self.assertEqual(self.ran(), {})
+
+    def test_batch_challenge_is_canonical(self):
+        entry = {"host": "h", "id": "0" * 32, "challenge": "abc", "hash": "f" * 64}
+        expected = hashlib.sha256(b"passkey-sudo-batch-v1\0" + json.dumps([["h", "0" * 32, "abc", "f" * 64]],
+                                                                          separators=(",", ":")).encode()).digest()
+        self.assertEqual(ps.batch_challenge([entry]), expected)
+        self.assertEqual(ps.batch_challenge([dict(entry, extra=1)]), expected)
+        self.assertNotEqual(ps.batch_challenge([entry, dict(entry, host="g")]),
+                            ps.batch_challenge([dict(entry, host="g"), entry]))
+
+    def test_request_without_work_item(self):
+        reply = self.helpers["hosta"].handle({"op": "request", "num": None, "command": "sudo true"})
+        self.assertTrue(reply["ok"])
+        self.assertIsNone(reply["num"])
+        for num in (-1, "7", 1.5, True):
+            self.assertFalse(self.helpers["hosta"].handle({"op": "request", "num": num, "command": "sudo true"})["ok"])
+
+
+@unittest.skipUnless(HAVE_CRYPTO, "needs cryptography")
+class CommandFormTest(HelperBase):
+    """The forms of sudo commands that blocked work items ask for (#2674)."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path.home()
+        self.repo = self.tmp / "repo"
+        (self.repo / "ops").mkdir(parents=True)
+        self.rel = self.repo / "ops" / "root_install.sh"
+        self.rel.write_text("#!/bin/sh\necho root install\n")
+
+    def run_ok(self, command, **extra):
+        reply = self.helper.handle({"op": "request", "num": 7, "command": command, **extra})
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(self.approve(reply)["ok"])
+        return reply, self.runner.calls[-1]
+
+    def test_sudo_sh_script_is_frozen(self):
+        req, call = self.run_ok(f"sudo sh {self.rel} --now")
+        self.assertEqual(call["argv"], ["/bin/sh", "-c", '. "$PASSKEY_SUDO_SCRIPT"', str(self.rel), "--now"])
+        self.assertEqual(call["script"], b"#!/bin/sh\necho root install\n")
+        self.assertEqual(req["warnings"], [])
+
+    def test_executable_script_with_tilde(self):
+        tool = self.home / ".cache" / "passkey-sudo-tests" / self.tmp.name / "tune.sh"
+        tool.write_text("#!/bin/bash\necho tune\n")
+        tool.chmod(0o755)
+        rel = "~/" + str(tool.relative_to(self.home))
+        req, call = self.run_ok(f"sudo {rel} swap-size 8")
+        self.assertEqual(req["script_path"], str(tool))
+        self.assertEqual(call["argv"], ["/bin/bash", "-c", '. "$PASSKEY_SUDO_SCRIPT"', str(tool), "swap-size", "8"])
+        self.assertEqual(call["script"], b"#!/bin/bash\necho tune\n")
+        req, call = self.run_ok(f"sudo bash $HOME/{tool.relative_to(self.home)}")
+        self.assertEqual(req["script_path"], str(tool))
+
+    def test_relative_script_needs_a_working_folder(self):
+        reply = self.helper.handle({"op": "request", "num": 7, "command": "sudo sh ops/root_install.sh"})
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["need_cwd"], "ops/root_install.sh")
+        req, call = self.run_ok("sudo sh ops/root_install.sh", cwd=str(self.repo))
+        self.assertEqual(req["script_path"], str(self.rel))
+        self.assertEqual(call["cwd"], str(self.repo))
+        self.assertEqual(req["hash"], ps.command_hash("hosta", "sudo sh ops/root_install.sh",
+                                                      self.rel.read_bytes(), str(self.repo)))
+        self.assertNotEqual(req["hash"], ps.command_hash("hosta", "sudo sh ops/root_install.sh", self.rel.read_bytes()))
+        for bad in ("relative/dir", "/a\nb", 5):
+            self.assertIn("cwd", self.helper.handle({"op": "request", "num": 7, "command": "sudo true", "cwd": bad})["text"])
+
+    def test_cd_then_relative_script(self):
+        req, call = self.run_ok(f"cd {self.repo} && sudo sh ops/root_install.sh")
+        self.assertEqual(req["script_path"], str(self.rel))
+        self.assertEqual(call["cwd"], str(self.repo))
+        self.assertEqual(call["script"], b"#!/bin/sh\necho root install\n")
+        self.assertEqual(req["warnings"], [])
+
+    def test_line_with_operators_runs_as_one_root_command(self):
+        command = f"cd {self.repo} && git pull --ff-only && sudo sh ops/root_install.sh"
+        req, call = self.run_ok(command)
+        self.assertEqual(call["argv"], ["/bin/bash", "-c", f"cd {self.repo} && git pull --ff-only && sh ops/root_install.sh"])
+        self.assertEqual(req["run"], call["argv"][2])
+        self.assertIsNone(req["script_path"])
+        self.assertIn("whole line runs as root", req["warnings"][0])
+        self.assertIn("git", req["warnings"][1])
+        self.assertEqual(req["hash"], ps.command_hash("hosta", command, None))
+
+    def test_pipe_and_several_sudo_parts(self):
+        command = ("echo PasswordAuthentication no | sudo tee /etc/ssh/sshd_config.d/10-no-passwords.conf "
+                   "&& sudo systemctl reload ssh")
+        req, call = self.run_ok(command)
+        self.assertEqual(call["argv"][2], "echo PasswordAuthentication no | tee /etc/ssh/sshd_config.d/10-no-passwords.conf "
+                                          "&& systemctl reload ssh")
+        self.assertIn("echo", req["warnings"][1])
+        req, call = self.run_ok(f"sudo bash {self.script} && echo hi")
+        self.assertEqual(call["argv"][2], f"bash {self.script} && echo hi")
+        self.assertIsNone(req["script"])
+
+    def test_plain_forms(self):
+        for command, run in [("sudo smartctl -a /dev/nvme0", "smartctl -a /dev/nvme0"),
+                             ("sudo gpasswd -d arnab sudo", "gpasswd -d arnab sudo"),
+                             ("sudo -u arnab ls ~", f"sudo -u arnab ls {self.home}"),
+                             ("sudo cat ~/x '~/y' \"$HOME/z\" ~arnab", f"cat {self.home}/x '~/y' \"{self.home}/z\" ~arnab")]:
+            req, call = self.run_ok(command)
+            self.assertEqual(call["argv"], ["/bin/bash", "-c", run], command)
+            self.assertEqual(req["warnings"] if "-u" not in command else [], [], command)
+
+    def test_rewrite_details(self):
+        self.assertEqual(ps.rewrite("sudo a; sudo b || (sudo c) > ~/out", "/h")[1], "a; b || (c) > /h/out")
+        self.assertEqual(ps.rewrite("sudo echo $HOMEDIR ${HOME}", "/h")[1], "echo $HOMEDIR /h")
+        self.assertEqual(ps.rewrite("echo sudo x", "/h")[1], "echo sudo x")
+        with self.assertRaises(ps.Refused):
+            ps.rewrite("sudo ls ~", None)
+        with self.assertRaises(ps.Refused):
+            ps.rewrite("sudo ls ~", "/home/a b")
+
+
+def load_deploy_all():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("deploy_all", REPO / "scripts" / "passkey-sudo" / "deploy_all.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class DeployAllTest(unittest.TestCase):
+    """scripts/passkey-sudo/deploy_all.py (#2674): which hosts get the helper."""
+
+    def setUp(self):
+        self.da = load_deploy_all()
+        self.version = hashlib.sha256((REPO / "harness" / "passkey_sudo.py").read_bytes()).hexdigest()
+
+    def info(self, version=None, fps=("aaaa-bbbb-cccc-dddd",)):
+        return {"ok": True, "version": version or self.version, "credentials": [{"fingerprint": f} for f in fps]}
+
+    def test_host_list(self):
+        text = "Host pf-mac\nHost 1.2.3.4 core\nHost *\nHost zbox zbox-en5105\n"
+        self.assertEqual(self.da.ssh_config_hosts(text), ["pf-mac", "1.2.3.4", "core", "zbox", "zbox-en5105"])
+        tmp = Path(tempfile.mkdtemp(dir=Path.home() / ".cache"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "config").write_text(text)
+        hosts = self.da.default_hosts(tmp / "config")
+        self.assertEqual(hosts.count("zbox"), 1)
+        self.assertIn("gx10-645d", hosts)
+
+    def test_parse_probe(self):
+        self.assertEqual(self.da.parse_probe(255, "")["state"], "unreachable")
+        self.assertEqual(self.da.parse_probe(None, "")["state"], "unreachable")
+        self.assertEqual(self.da.parse_probe(0, "Darwin\npf-mac\nNO-HELPER\n"), {"state": "not-linux", "os": "Darwin"})
+        self.assertEqual(self.da.parse_probe(1, "")["state"], "not-linux")  # Windows cmd: no uname
+        p = self.da.parse_probe(0, "Linux\nzbox\nNO-HELPER\n")
+        self.assertEqual((p["state"], p["hostname"], p["info"]), ("ok", "zbox", None))
+        p = self.da.parse_probe(0, 'Linux\nzbox\n{"ok": true, "version": "v"}\n')
+        self.assertEqual(p["info"], {"ok": True, "version": "v"})
+
+    def test_helper_status(self):
+        wanted = {"aaaa-bbbb-cccc-dddd"}
+        self.assertEqual(self.da.helper_status(self.info(), self.version, wanted), (True, "up to date"))
+        self.assertIn("older", self.da.helper_status(self.info("old"), self.version, wanted)[1])
+        self.assertIn("not enrolled", self.da.helper_status(self.info(fps=("1111-2222-3333-4444",)), self.version, wanted)[1])
+        self.assertIn("no helper", self.da.helper_status(None, self.version, wanted)[1])
+        self.assertIn("does not run", self.da.helper_status({"ok": False}, self.version, wanted)[1])
+
+    def test_plan(self):
+        probes = {"pf-mac": {"state": "not-linux", "os": "Darwin"}, "acer": {"state": "unreachable"},
+                  "zbox": {"state": "ok", "hostname": "zbox", "info": None},
+                  "zbox-en5105": {"state": "ok", "hostname": "zbox", "info": None},
+                  "msi": {"state": "ok", "hostname": "msi", "info": self.info()},
+                  "self": {"state": "ok", "hostname": "box", "info": None}}
+        rows = self.da.plan(list(probes), "box", self.version, {"aaaa-bbbb-cccc-dddd"}, self.info(), probes)
+        self.assertEqual([(r["host"], r["action"]) for r in rows],
+                         [("local", "skip"), ("pf-mac", "skip"), ("acer", "skip"), ("zbox", "install"),
+                          ("zbox-en5105", "skip"), ("msi", "skip"), ("self", "skip")])
+        self.assertIn("same machine as zbox", rows[4]["why"])
+        self.assertIn("this machine", rows[6]["why"])
+
+    def test_main_runs_deploy_for_each_install(self):
+        tmp = Path(tempfile.mkdtemp(dir=Path.home() / ".cache"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        keys = tmp / "keys.json"
+        keys.write_text(json.dumps([{"spki": b64u(b"spki")}]))
+        fp = ps.fingerprint(b"spki")
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            if argv[0] == "ssh":
+                host = argv[-2]
+                out = {"zbox": "Linux\nzbox\nNO-HELPER\n", "mac": "Darwin\nmac\n"}.get(host, "")
+                return subprocess.CompletedProcess(argv, 0 if out else 255, out, "")
+            if argv[0] == self.da.CLIENT:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.info(fps=(fp,))), "")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with unittest.mock.patch.dict(os.environ, {"PASSKEY_SUDO_KEYS": str(keys)}), \
+                unittest.mock.patch.object(self.da.os, "access", return_value=True), \
+                unittest.mock.patch.object(self.da.os, "geteuid", return_value=1000), \
+                unittest.mock.patch("builtins.print"):
+            self.assertEqual(self.da.main(["--repo", str(REPO), "--dry-run", "zbox", "mac", "gone"], run=run), 0)
+            self.assertFalse([c for c in calls if c[0] == "bash"])
+            calls.clear()
+            self.da.main(["--repo", str(REPO), "zbox", "mac", "gone"], run=run)
+        deploys = [c for c in calls if c[0] in ("bash", "sudo")]
+        self.assertEqual(deploys, [["bash", str(REPO / "scripts" / "passkey-sudo" / "deploy.sh"), "zbox", fp]])
 
 
 if __name__ == "__main__":

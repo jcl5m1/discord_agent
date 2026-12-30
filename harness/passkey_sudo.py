@@ -9,16 +9,26 @@ agent user can do alone may lead to a root command. Only a fresh assertion of a 
   code from a path that the agent user can write. It uses only the standard library and `cryptography`.
 - It listens on a UNIX socket (/run/passkey-sudo/sock, mode 0660, group of the agent user). It accepts only
   connections from root and the agent user (SO_PEERCRED).
-- "request" {num, command}: the command must start with "sudo". If it runs a script ("sudo bash <path>",
-  "sudo <path of a #! file>"), the helper reads the script with the rights of the agent user and keeps a copy
-  in its root-owned state. It runs that copy only. It answers a request id, the SHA-256 of
-  (host, command, script bytes) and a challenge: 16 random bytes followed by that hash, so the passkey signs
-  the hash. A request expires after REQUEST_TTL seconds.
+- "request" {num, command, cwd}: a part of the command line must start with "sudo". `~` and $HOME are the
+  agent user's home. A simple command that runs a script ("[cd DIR &&] sudo bash|sh <path>",
+  "sudo <path of a #! file>"; a relative path resolves against DIR or the request's cwd) gets its script
+  frozen: the helper reads it with the rights of the agent user and keeps a copy in its root-owned state.
+  It runs that copy only. Another line (operators such as &&, |, ;, redirects, several sudo parts) runs as
+  one root `bash -c` without the leading "sudo" of each part; the answer warns that the whole line runs as
+  root. The answer has a request id, the SHA-256 of (host, command, cwd, script bytes) and a challenge:
+  16 random bytes followed by that hash, so the passkey signs the hash. A request expires after REQUEST_TTL
+  seconds.
 - "approve" {id, host, hash, credential}: one attempt per request (the challenge is then used). The helper
   checks: the request is pending and not expired, host and hash are equal, the credential is enrolled, the
   clientDataJSON (type webauthn.get, challenge, origin), the authenticatorData (rpIdHash, UP and UV flags,
   sign counter) and the signature over authenticatorData || SHA-256(clientDataJSON). Then it runs the
   command as root (timeout RUN_TIMEOUT, output limits) and logs it.
+- One assertion for several hosts (#2674): "approve" can also carry "batch", a list of
+  {host, id, challenge, hash}, one entry for each request of the same approval (each from the helper of its
+  host). The passkey then signs batch_challenge(batch): SHA-256 of a canonical encoding of that list. The
+  helper checks that its own request is in the list exactly once, with its own host, challenge and hash, and
+  that the signed challenge is the hash of the list. All the other checks stay. Each helper keeps its own
+  sign counter: one assertion has one counter value, and each helper sees it once.
 - Enrollment is root-only: `passkey-sudo enroll` (from install.sh under sudo) reads a key file that the
   dashboard wrote, checks its WebAuthn registration data, shows the fingerprint and asks y/N.
   The agent user cannot enroll a key: the credential file is in the root-owned state.
@@ -77,12 +87,17 @@ SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 FLAG_UP, FLAG_UV, FLAG_AT = 0x01, 0x04, 0x40
 SHELLS = {"bash": "/bin/bash", "/bin/bash": "/bin/bash", "/usr/bin/bash": "/bin/bash",
           "sh": "/bin/sh", "/bin/sh": "/bin/sh", "/usr/bin/sh": "/bin/sh"}
-SHELL_OPERATOR_RE = re.compile(r"[;&|<>`$()\n\\]")
+OPERATOR_CHARS = set("();<>|&")
+CWD_MAX = 1024
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 B64U_RE = re.compile(r"[A-Za-z0-9_-]*")
 ID_RE = re.compile(r"[0-9a-f]{32}")
 HASH_RE = re.compile(r"[0-9a-f]{64}")
 HASH_PREFIX = b"passkey-sudo-v1\0"
+HASH_PREFIX_CWD = b"passkey-sudo-v2\0"  # a request with a working folder: host, command, cwd, script
+BATCH_PREFIX = b"passkey-sudo-batch-v1\0"
+BATCH_MAX = 32
+HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 KNOWN_AAGUIDS = {"ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4": "Google Password Manager",
                  "fbfc3007-154e-4ecc-8c0b-6e020557d7bd": "iCloud Keychain",
                  "08987058-cadc-4b81-b6e1-30de50dcbe96": "Windows Hello"}
@@ -110,9 +125,39 @@ def fingerprint(spki: bytes) -> str:
     return "-".join(h[i:i + 4] for i in range(0, 16, 4))
 
 
-def command_hash(host: str, command: str, script: bytes | None) -> str:
-    data = HASH_PREFIX + host.encode() + b"\0" + command.encode() + b"\0" + (script or b"")
-    return hashlib.sha256(data).hexdigest()
+def command_hash(host: str, command: str, script: bytes | None, cwd: str | None = None) -> str:
+    """SHA-256 of what runs. Host, command and cwd have no NUL byte, so each form has one encoding."""
+    if cwd:
+        data = HASH_PREFIX_CWD + host.encode() + b"\0" + command.encode() + b"\0" + cwd.encode() + b"\0"
+    else:
+        data = HASH_PREFIX + host.encode() + b"\0" + command.encode() + b"\0"
+    return hashlib.sha256(data + (script or b"")).hexdigest()
+
+
+def batch_challenge(batch) -> bytes:
+    """The challenge that one assertion signs for several requests: SHA-256 of BATCH_PREFIX and the JSON list
+    [[host, id, challenge, hash], ...] (no spaces, the order of the batch). Each field has a fixed character
+    set, so the encoding has one form. Refused if an entry has a bad form."""
+    if not isinstance(batch, list) or not 1 <= len(batch) <= BATCH_MAX:
+        raise Refused(f"batch: a list of 1 to {BATCH_MAX} requests")
+    rows = []
+    for entry in batch:
+        if not isinstance(entry, dict):
+            raise Refused("batch: an entry is not an object")
+        host, rid, challenge, digest = (entry.get(k) for k in ("host", "id", "challenge", "hash"))
+        if not (isinstance(host, str) and HOST_RE.fullmatch(host) and isinstance(rid, str) and ID_RE.fullmatch(rid)
+                and isinstance(digest, str) and HASH_RE.fullmatch(digest)
+                and isinstance(challenge, str) and len(challenge) <= 128 and B64U_RE.fullmatch(challenge)):
+            raise Refused("batch: an entry has a bad host, id, challenge or hash")
+        rows.append([host, rid, challenge, digest])
+    return hashlib.sha256(BATCH_PREFIX + json.dumps(rows, separators=(",", ":")).encode()).digest()
+
+
+def file_sha256(path) -> str:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
 
 
 def write_private(path: Path, data: bytes, mode: int = 0o600) -> None:
@@ -297,54 +342,205 @@ def writable_by(path: str, uid: int, groups: list[int]) -> bool:
     return can_write(st) or (can_write(parent) and not (parent.st_mode & stat.S_ISVTX and st.st_uid != uid))
 
 
-def plan_command(command: str, reader) -> dict:
-    """What a command runs: {"script_path", "script", "shell", "args"} for a script, else the shell text.
+class NeedCwd(Refused):
+    """A relative script path and no working folder: the caller can ask again with a cwd."""
 
-    reader(path) -> bytes reads a script with the rights of the agent user."""
+    def __init__(self, path: str):
+        super().__init__(f"the script path {path} is relative: name a working folder (cwd) for it")
+        self.path = path
+
+
+def rewrite(command: str, home: str | None) -> tuple[str, str, list[dict]]:
+    """(expanded, run, parts) of a command line, with the quoting rules of bash.
+
+    expanded: the line with an unquoted `~` (a word that is `~` or starts with `~/`) and $HOME / ${HOME}
+    (not in single quotes) replaced by the agent user's home. run: the same without the word "sudo" at the
+    start of each command (a "sudo" with an option such as -u stays). parts: one {"sudo", "word"} for each
+    command of the line (word: its first word in `run`)."""
+    out, run, parts = [], [], []
+    quote, word_start, at_cmd, i, n = None, True, True, 0, len(command)
+
+    def emit(text):
+        out.append(text)
+        run.append(text)
+
+    def home_text():
+        if not home or re.search(r"[\s'\"\\$`]", home):
+            raise Refused("~ or $HOME in the command, and no plain agent user home is known")
+        return home
+
+    def home_var(j):
+        for name in ("${HOME}", "$HOME"):
+            if command.startswith(name, j) and (name[1] == "{" or j + 5 >= n
+                                               or not (command[j + 5].isalnum() or command[j + 5] == "_")):
+                return len(name)
+        return 0
+
+    def start_part(sudo):
+        parts.append({"sudo": sudo, "at": sum(len(t) for t in run)})
+
+    while i < n:
+        c = command[i]
+        if quote == "'":
+            emit(c)
+            quote = None if c == "'" else quote
+            i += 1
+            continue
+        if quote == '"':
+            size = home_var(i)
+            if size:
+                emit(home_text())
+                i += size
+                continue
+            if c == "\\" and i + 1 < n:
+                emit(command[i:i + 2])
+                i += 2
+                continue
+            quote = None if c == '"' else quote
+            emit(c)
+            i += 1
+            continue
+        if c.isspace():
+            emit(c)
+            word_start = True
+            i += 1
+            continue
+        if c in OPERATOR_CHARS:
+            emit(c)
+            word_start = True
+            at_cmd = c not in "<>"
+            i += 1
+            continue
+        if word_start and at_cmd:
+            m = re.match(r"sudo(?=\s|$)\s*", command[i:])
+            if m and not command[i + m.end():].startswith("-"):
+                start_part(True)
+                out.append(m.group(0))
+                i += m.end()
+                at_cmd = False
+                word_start = True
+                continue
+            start_part(bool(m))
+        at_cmd = False
+        if word_start and c == "~" and (i + 1 == n or command[i + 1] == "/" or command[i + 1].isspace()
+                                        or command[i + 1] in OPERATOR_CHARS):
+            emit(home_text())
+            word_start = False
+            i += 1
+            continue
+        word_start = False
+        size = home_var(i) if c == "$" else 0
+        if size:
+            emit(home_text())
+            i += size
+            continue
+        if c == "\\" and i + 1 < n:
+            emit(command[i:i + 2])
+            i += 2
+            continue
+        if c in "'\"":
+            quote = c
+        emit(c)
+        i += 1
+    if quote:
+        raise Refused("the command has unbalanced quotes")
+    run_text = "".join(run)
+    for part in parts:
+        words = run_text[part.pop("at"):].split(None, 1)
+        part["word"] = words[0] if words else ""
+    return "".join(out), run_text, parts
+
+
+def shell_tokens(text: str) -> list[str]:
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        raise Refused("the command has unbalanced quotes") from None
+
+
+def is_operator(token: str) -> bool:
+    return bool(token) and set(token) <= OPERATOR_CHARS
+
+
+def resolve(path: str, base: str | None) -> str:
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    if not base:
+        raise NeedCwd(path)
+    return os.path.normpath(os.path.join(base, path))
+
+
+def check_cwd(cwd) -> str | None:
+    """The working folder of a request: None, or an absolute path with no control character."""
+    if cwd is None or cwd == "":
+        return None
+    if not isinstance(cwd, str) or len(cwd) > CWD_MAX or CONTROL_RE.search(cwd) or not os.path.isabs(cwd):
+        raise Refused("cwd: an absolute folder path")
+    return os.path.normpath(cwd)
+
+
+def plan_command(command: str, reader, home: str | None = None, cwd: str | None = None) -> dict:
+    """What a command runs.
+
+    Keys: "script_path", "script", "shell", "args" for a frozen script, else "run" (the bash -c text);
+    "cwd" (the folder it runs in, or None), "compound" (True: a line with operators or several parts) and
+    "unsudo" (first words of parts that had no sudo, other than cd). reader(path) -> bytes reads a script
+    with the rights of the agent user. home: the agent user's home (for ~ and $HOME). cwd: the working
+    folder that the request names (for a relative path)."""
     if not isinstance(command, str) or not command.strip() or len(command) > COMMAND_MAX:
         raise Refused("command required (at most %d characters)" % COMMAND_MAX)
     if CONTROL_RE.search(command):
         raise Refused("the command has a control character or a newline")
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        raise Refused("the command has unbalanced quotes") from None
-    if not tokens or tokens[0] != "sudo":
-        raise Refused("the command must start with sudo")
-    rest = tokens[1:]
-    plan = {"script_path": None, "script": None, "shell": None, "args": []}
+    expanded, run_text, parts = rewrite(command, home)
+    if not any(p["sudo"] for p in parts):
+        raise Refused("the command must have a part that starts with sudo")
+    tokens = shell_tokens(expanded)
+    plan = {"script_path": None, "script": None, "shell": None, "args": [], "run": run_text.strip(), "cwd": cwd,
+            "compound": False, "unsudo": sorted({p["word"] for p in parts if not p["sudo"] and p["word"] != "cd"})}
+    rest = tokens
+    if len(tokens) > 3 and tokens[0] == "cd" and tokens[2] == "&&" and not is_operator(tokens[1]):
+        plan["cwd"] = resolve(tokens[1], cwd)
+        rest = tokens[3:]
+    simple = (not any(is_operator(t) for t in rest) and "$" not in expanded and "`" not in expanded
+              and sum(1 for p in parts if p["word"] != "cd") == 1)
+    plan["compound"] = not simple or rest is not tokens  # a script plan below sets it back to False
+    if not simple or not rest or rest[0] != "sudo" or len(rest) < 2 or rest[1].startswith("-"):
+        return plan
+    words = rest[1:]
     path = None
-    if len(rest) > 1 and rest[0] in SHELLS and not rest[1].startswith("-"):
-        path, plan["shell"], plan["args"] = rest[1], SHELLS[rest[0]], rest[2:]
-    elif rest and "/" in rest[0] and os.path.isfile(rest[0]):
-        try:
-            head = reader(rest[0])
-        except Refused:
-            head = b""  # a large program or a file the agent user cannot read: not a script to copy
-        if head.startswith(b"#!"):
-            path, plan["args"] = rest[0], rest[1:]
-            interp = head[2:].split(b"\n", 1)[0].decode(errors="replace").split()
-            name = interp[1] if interp and interp[0].endswith("/env") and len(interp) > 1 else (interp or [""])[0]
-            plan["shell"] = SHELLS.get(name) or SHELLS.get(os.path.basename(name)) if interp else None
-            plan["interpreter"] = " ".join(interp)
+    if len(words) > 1 and words[0] in SHELLS and not words[1].startswith("-"):
+        path = resolve(words[1], plan["cwd"])
+        plan["shell"], plan["args"] = SHELLS[words[0]], words[2:]
+    elif "/" in words[0]:
+        candidate = resolve(words[0], plan["cwd"])
+        if os.path.isfile(candidate):
+            try:
+                head = reader(candidate)
+            except Refused:
+                head = b""  # a large program or a file the agent user cannot read: not a script to copy
+            if head.startswith(b"#!"):
+                path, plan["args"] = candidate, words[1:]
+                interp = head[2:].split(b"\n", 1)[0].decode(errors="replace").split()
+                name = interp[1] if interp and interp[0].endswith("/env") and len(interp) > 1 else (interp or [""])[0]
+                plan["shell"] = SHELLS.get(name) or SHELLS.get(os.path.basename(name)) if interp else None
+                plan["interpreter"] = " ".join(interp)
     if path is None:
         return plan
-    if SHELL_OPERATOR_RE.search(command):
-        raise Refused("a command that runs a script must be simple: sudo bash <script> [arguments], "
-                      "with no shell operators")
-    if not os.path.isabs(path):
-        raise Refused("give the script as an absolute path")
-    plan["script_path"] = os.path.normpath(path)
+    plan["script_path"] = path
     plan["script"] = reader(path)
+    plan["compound"] = False
     return plan
 
 
 def run_argv(plan: dict, command: str, copy: Path | None) -> tuple[list[str], str | None, dict]:
     """(argv, executable, extra env) to run a plan as root. A script runs from its copy: a shell script is
     sourced by `<shell> -c '. "$PASSKEY_SUDO_SCRIPT"' <original path> <args>`, so $0 is the original path;
-    another #! script runs its copy directly (argv[0] is the original path)."""
+    another #! script runs its copy directly (argv[0] is the original path). Another command runs as
+    `bash -c <run text>` (the line without its leading sudo words)."""
     if plan["script_path"] is None:
-        return ["/bin/bash", "-c", command], None, {}
+        return ["/bin/bash", "-c", plan.get("run") or command], None, {}
     if plan["shell"]:
         return ([plan["shell"], "-c", '. "$PASSKEY_SUDO_SCRIPT"', plan["script_path"], *plan["args"]], None,
                 {"PASSKEY_SUDO_SCRIPT": str(copy)})
@@ -403,6 +599,7 @@ class Helper:
         self.pending: dict[str, dict] = {}
         self.used: dict[str, float] = {}
         self.running: dict[str, dict] = {}
+        self.version = file_sha256(__file__)  # deploy-all.sh compares it with the helper file of the repo
         for sub in ("", "scripts", "results"):
             (cfg.state_dir / sub).mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -444,6 +641,15 @@ class Helper:
             Path(req["copy"]).unlink(missing_ok=True)
 
     # protocol
+    def agent_home(self) -> str | None:
+        """The agent user's home (for ~ and $HOME): from the config; a test run that is not root: $HOME."""
+        if self.cfg.agent_user:
+            try:
+                return self.cfg.agent()[3]
+            except (KeyError, ImportError):
+                return None
+        return None if os.geteuid() == 0 else str(Path.home())
+
     def handle(self, msg, peer_uid: int | None = None) -> dict:
         op = msg.get("op") if isinstance(msg, dict) else None
         try:
@@ -455,29 +661,40 @@ class Helper:
                 return self.op_result(msg)
             if op == "info":
                 return {"ok": True, "host": self.cfg.host, "rp_id": self.cfg.rp_id, "origin": self.cfg.origin,
+                        "version": self.version, "features": ["batch", "no-num"],
                         "credentials": [{k: c.get(k) for k in ("fingerprint", "label", "alg", "enrolled")}
                                         for c in self.credentials()]}
             raise Refused("unknown op")
         except Refused as e:
             self.log("refused", op=op, id=msg.get("id") if isinstance(msg, dict) else None, reason=str(e),
                      peer_uid=peer_uid)
-            return {"ok": False, "text": str(e)}
+            reply = {"ok": False, "text": str(e)}
+            if isinstance(e, NeedCwd):
+                reply["need_cwd"] = e.path
+            return reply
         except Exception as e:  # noqa: BLE001  a bad message must not stop the helper; it is refused
             self.log("error", op=op, error=f"{type(e).__name__}: {e}", peer_uid=peer_uid)
             return {"ok": False, "text": f"refused (internal error: {type(e).__name__})"}
 
     def op_request(self, msg: dict, peer_uid=None) -> dict:
-        num = msg.get("num")
-        if type(num) is not int or num < 0:
-            raise Refused("num (work item number) required")
+        num = msg.get("num")  # the work item of the command, or None (a command typed in the dashboard)
+        if num is not None and (type(num) is not int or num < 0):
+            raise Refused("num: a work item number or null")
         command = msg.get("command")
-        plan = plan_command(command, self.reader)
-        digest = command_hash(self.cfg.host, command, plan["script"])
+        cwd = check_cwd(msg.get("cwd"))
+        plan = plan_command(command, self.reader, self.agent_home(), cwd)
+        digest = command_hash(self.cfg.host, command, plan["script"], cwd)
         warnings = []
+        if plan["compound"]:
+            warnings.append("The whole line runs as root, as one bash -c command. Scripts in it are not frozen: "
+                            "they run as they are at that time.")
+            if plan["unsudo"]:
+                warnings.append("These parts have no sudo, but run as root too (files that they make belong to "
+                                "root): " + ", ".join(plan["unsudo"]) + ".")
         if os.geteuid() == 0 or self.cfg.agent_user:
             try:
                 uid, _, groups, _ = self.cfg.agent()
-                for token in shlex.split(command)[1:]:
+                for token in shell_tokens(rewrite(command, self.agent_home())[0]):
                     if token.startswith("/") and token != plan["script_path"] and writable_by(token, uid, groups):
                         warnings.append(f"The agent user can change {token} after you approve.")
             except KeyError:
@@ -494,7 +711,8 @@ class Helper:
             if plan["script"] is not None:
                 copy = self.cfg.state_dir / "scripts" / rid
                 write_private(copy, plan["script"], 0o700)
-            req = {"id": rid, "num": num, "command": command, "plan": {k: v for k, v in plan.items() if k != "script"},
+            req = {"id": rid, "num": num, "command": command, "cwd": cwd,
+                   "plan": {k: v for k, v in plan.items() if k != "script"},
                    "hash": digest, "challenge": challenge, "copy": str(copy) if copy else None,
                    "created": self.clock(), "expires": self.clock() + REQUEST_TTL, "peer_uid": peer_uid}
             self.pending[rid] = req
@@ -504,7 +722,8 @@ class Helper:
         script_text = plan["script"].decode("utf-8", errors="replace") if plan["script"] is not None else None
         return {"ok": True, "id": rid, "host": self.cfg.host, "num": num, "command": command, "hash": digest,
                 "challenge": b64u(challenge), "rp_id": self.cfg.rp_id, "expires_in": REQUEST_TTL,
-                "script_path": plan["script_path"], "script": script_text, "warnings": warnings,
+                "script_path": plan["script_path"], "script": script_text, "warnings": warnings, "cwd": cwd,
+                "run_cwd": plan["cwd"], "run": None if plan["script_path"] else plan["run"],
                 "timeout": RUN_TIMEOUT, "allow_credentials": [c["id"] for c in self.credentials() if c.get("id")]}
 
     def op_approve(self, msg: dict, peer_uid=None) -> dict:
@@ -524,8 +743,17 @@ class Helper:
             given = msg.get("hash")
             if not isinstance(given, str) or not HASH_RE.fullmatch(given) or not hmac.compare_digest(given, req["hash"]):
                 raise Refused("the command changed (hash differs)")
+            challenge = req["challenge"]
+            if "batch" in msg:
+                challenge = batch_challenge(msg["batch"])
+                own = [e for e in msg["batch"] if e["id"] == rid]
+                if len(own) != 1:
+                    raise Refused("this request is not in the batch (or twice)")
+                if (own[0]["host"] != self.cfg.host or own[0]["hash"] != req["hash"]
+                        or not hmac.compare_digest(own[0]["challenge"], b64u(req["challenge"]))):
+                    raise Refused("the batch entry of this request differs (host, challenge or hash)")
             script = Path(req["copy"]).read_bytes() if req["copy"] else None
-            if command_hash(self.cfg.host, req["command"], script) != req["hash"]:
+            if command_hash(self.cfg.host, req["command"], script, req.get("cwd")) != req["hash"]:
                 raise Refused("the stored script copy changed")
             cred = msg.get("credential")
             if not isinstance(cred, dict):
@@ -539,7 +767,7 @@ class Helper:
                 client_data = unb64u(cred.get("client_data_json"), "client_data_json", 8192)
                 auth_raw = unb64u(cred.get("authenticator_data"), "authenticator_data", 8192)
                 signature = unb64u(cred.get("signature"), "signature", 2048)
-                check_client_data(client_data, "webauthn.get", self.cfg, req["challenge"])
+                check_client_data(client_data, "webauthn.get", self.cfg, challenge)
                 auth = parse_auth_data(auth_raw)
                 check_auth_data(auth, self.cfg)
                 verify_signature(unb64u(stored["spki"], "spki", 8192), auth_raw + hashlib.sha256(client_data).digest(),
@@ -554,7 +782,8 @@ class Helper:
             self._drop(req)
             raise
         self.log("approved", id=rid, num=req["num"], command=req["command"], hash=req["hash"],
-                 credential=stored.get("fingerprint"), counter=auth["counter"], peer_uid=peer_uid)
+                 credential=stored.get("fingerprint"), counter=auth["counter"], peer_uid=peer_uid,
+                 batch=len(msg["batch"]) if "batch" in msg else None)
         self.running[rid] = {"state": "running", "started": self.clock()}
         if self.background:
             threading.Thread(target=self._run, args=(req,), daemon=True).start()
@@ -575,7 +804,9 @@ class Helper:
             cwd = home
         except (KeyError, ImportError):
             pass
-        if req["plan"]["script_path"]:
+        if req["plan"].get("cwd"):
+            cwd = req["plan"]["cwd"]
+        elif req["plan"]["script_path"]:
             cwd = os.path.dirname(req["plan"]["script_path"]) or "/"
         if not os.path.isdir(cwd):
             cwd = "/"

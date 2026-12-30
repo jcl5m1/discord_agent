@@ -20,12 +20,21 @@ Routes (under <token>/):
 - POST passkey-approve {id, host, hash, credential}: only for a request that this server sent to that same
   host. After the helper starts the command, a task waits for its result and writes a `wl note`.
 - POST passkey-result {id}: the result (state "running" or "done", exit code, end of the output).
+- POST passkey-multi-request {command, hosts, num, cwd} (#2674): the same command (text from the "Run as
+  root" form) goes to the helper of each chosen host. Each helper answers its own request (id, challenge,
+  hash). The answer adds a group id, the batch (host, id, challenge, hash of each request) and the challenge
+  for one assertion: passkey_sudo.batch_challenge(batch). A relative script path needs a working folder:
+  the server tries the repo of the work item (topic, owner); else the answer lists folders to pick from.
+- POST passkey-multi-approve {group, credential}: one assertion goes to each helper of the group, with the
+  batch. Each helper checks that its own request is in the batch and that the batch is what the passkey
+  signed, then does all its other checks. The answer has one result for each host.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import secrets
 import logging
 import os
 import re
@@ -53,6 +62,9 @@ HEADERS = web_terminal.HEADERS
 
 # Requests that this server sent: id -> {"host", "helper_host", "num", "command", "login", "at"}.
 ISSUED: dict[str, dict] = {}
+# Groups of requests for one assertion (#2674): group id -> {"ids", "batch", "login", "at"}.
+GROUPS: dict[str, dict] = {}
+HOME = Path.home()
 WATCHERS: set = set()  # the running watch() tasks (a reference keeps them alive)
 
 
@@ -177,7 +189,8 @@ async def watch(rid: str) -> None:
         if result.get("state") == "done" and not issued.get("noted"):
             issued["noted"] = True
             issued["result"] = result
-            await asyncio.to_thread(NOTE_WRITER, issued["login"], issued["num"], note_text(issued, result))
+            if issued.get("num") is not None:
+                await asyncio.to_thread(NOTE_WRITER, issued["login"], issued["num"], note_text(issued, result))
             return
     log.warning("passkey: no result for request %s", rid)
 
@@ -186,6 +199,44 @@ def prune(now: float | None = None) -> None:
     now = time.time() if now is None else now
     for rid in [r for r, v in ISSUED.items() if v["at"] < now - max(ISSUED_TTL, WATCH_LIMIT + 60)]:
         del ISSUED[rid]
+    for gid in [g for g, v in GROUPS.items() if v["at"] < now - ISSUED_TTL]:
+        del GROUPS[gid]
+
+
+# ---- working folder of a relative script path (#2674) --------------------------------------------
+
+def repo_dirs(home: Path | None = None) -> list[Path]:
+    """The git checkouts under ~/github/ and ~/github/*/ (sorted)."""
+    root = (home or HOME) / "github"
+    out = []
+    try:
+        for d in sorted(root.iterdir()):
+            if not d.is_dir():
+                continue
+            if (d / ".git").exists():
+                out.append(d)
+                continue
+            out += [sub for sub in sorted(d.iterdir()) if sub.is_dir() and (sub / ".git").exists()]
+    except OSError:
+        pass
+    return out
+
+
+def cwd_choices(rel: str, task=None, home: Path | None = None) -> tuple[str | None, list[str]]:
+    """(guess, choices) for a relative script path: choices are the checkouts that have the file; guess is
+    the one whose folder name is the work item's topic (or a folder of WORKLOG_TOPIC_ALIASES for it, or the
+    owner's name before "@"), if exactly one such checkout has the file."""
+    if not isinstance(rel, str) or os.path.isabs(rel) or ".." in Path(rel).parts:
+        return None, []
+    choices = [d for d in repo_dirs(home) if (d / rel).is_file()]
+    names = set()
+    if task is not None:
+        topic = str(getattr(task, "topic", "") or "")
+        names |= {topic} | {folder for folder, t in config.WORKLOG_TOPIC_ALIASES.items() if t == topic}
+        names.add(str(getattr(task, "owner", "") or "").split("@")[0])
+    names.discard("")
+    named = [d for d in choices if d.name in names]
+    return (str(named[0]) if len(named) == 1 else None), [str(d) for d in choices[:20]]
 
 
 # ---- routes --------------------------------------------------------------------------------------
@@ -209,7 +260,8 @@ async def info_route(request):
     local = await asyncio.to_thread(call, LOCAL, {"op": "info"})
     return _json({"ok": True, "rp_id": passkey_sudo.DEFAULT_RP_ID, "origin": passkey_sudo.DEFAULT_ORIGIN,
                   "keys": [key_summary(e) for e in read_key_file()], "local": local,
-                  "install": install_command(), "deploy": deploy_command("<host>"), "login": web_terminal.login(request)})
+                  "install": install_command(), "deploy": deploy_command("<host>"),
+                  "deploy_all": f"bash {SCRIPTS / 'deploy-all.sh'}", "login": web_terminal.login(request)})
 
 
 async def enroll_route(request):
@@ -237,8 +289,8 @@ async def request_route(request):
     command = web_terminal.find_command(state, body.get("num"), body.get("index"))
     if command is None:
         return _json({"ok": False, "text": "no such command: the work item is not blocked, or it changed"}, 404)
-    if not command.strip().startswith("sudo "):
-        return _json({"ok": False, "text": "only a command that starts with sudo can be approved"}, 400)
+    if not re.search(r"(?:^|[\s;&|(])sudo\s", command):
+        return _json({"ok": False, "text": "only a command with sudo can be approved"}, 400)
     hosts = await asyncio.to_thread(web_terminal.current_hosts, MACHINE)
     host = web_terminal.valid_host(body.get("host"), hosts)
     if host is None:
@@ -291,9 +343,125 @@ async def result_route(request):
     return _json(await asyncio.to_thread(call, issued["host"], {"op": "result", "id": rid}))
 
 
+async def multi_request_route(request):
+    refused = _guard(request)
+    if refused:
+        return refused
+    from .dashboard_server import MACHINE, load_state
+    body = await web_terminal._body(request)
+    command = body.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > passkey_sudo.COMMAND_MAX:
+        return _json({"ok": False, "text": "type the command"}, 400)
+    command = command.strip()
+    num, task = body.get("num"), None
+    if num is not None:
+        state = await asyncio.to_thread(load_state)
+        task = state.tasks.get(num) if type(num) is int else None
+        if task is None:
+            return _json({"ok": False, "text": f"no work item #{str(num)[:12]}"}, 400)
+    cwd = body.get("cwd") or None
+    if cwd is not None and not isinstance(cwd, str):
+        return _json({"ok": False, "text": "bad working folder"}, 400)
+    names = body.get("hosts")
+    if not isinstance(names, list) or not names or len(names) > passkey_sudo.BATCH_MAX:
+        return _json({"ok": False, "text": "pick at least one host"}, 400)
+    known = await asyncio.to_thread(web_terminal.current_hosts, MACHINE)
+    hosts = []
+    for name in names:
+        host = web_terminal.valid_host(name, known)
+        if host is None:
+            return _json({"ok": False, "text": f"not a host of the list: {str(name)[:64]}"}, 400)
+        if host not in hosts:
+            hosts.append(host)
+
+    def ask(host, folder):
+        return call(host, {"op": "request", "num": num, "command": command, "cwd": folder})
+
+    replies = await asyncio.gather(*(asyncio.to_thread(ask, h, cwd) for h in hosts))
+    need = next((r["need_cwd"] for r in replies if isinstance(r.get("need_cwd"), str)), None)
+    guess, choices = (cwd_choices(need, task) if need and not cwd else (None, []))
+    if guess:
+        again = [i for i, r in enumerate(replies) if r.get("need_cwd")]
+        redo = await asyncio.gather(*(asyncio.to_thread(ask, hosts[i], guess) for i in again))
+        for i, r in zip(again, redo):
+            replies[i] = r
+    prune()
+    login = web_terminal.login(request)
+    rows, batch, seen, allow, rp_ids = [], [], {}, None, set()
+    for host, reply in zip(hosts, replies):
+        row = {**reply, "host": host, "helper_host": reply.get("host", "")}
+        if reply.get("ok") and isinstance(reply.get("id"), str):
+            helper = str(reply.get("host", ""))
+            if helper in seen:
+                row = {"ok": False, "host": host, "text": f"the same machine as {seen[helper]}: it runs once there"}
+            else:
+                seen[helper] = host
+                ISSUED[reply["id"]] = {"host": host, "helper_host": helper, "num": num, "command": command,
+                                       "hash": reply.get("hash"), "login": login, "at": time.time()}
+                batch.append({k: reply.get(k) for k in ("host", "id", "challenge", "hash")})
+                rp_ids.add(reply.get("rp_id"))
+                ids = set(reply.get("allow_credentials") or [])
+                allow = ids if allow is None else allow & ids
+        elif reply.get("need_cwd"):
+            row["choices"] = choices
+        rows.append(row)
+    out = {"ok": bool(batch), "requests": rows, "cwd_guess": guess, "command": command, "num": num}
+    if not batch:
+        out["text"] = "no host gave a request: " + "; ".join(f"{r['host']}: {r.get('text', '?')}" for r in rows)
+        return _json(out, 409)
+    if len(rp_ids) != 1:
+        return _json({**out, "ok": False, "text": "the hosts have different rpIds: one passkey cannot approve them all"}, 409)
+    try:
+        challenge = passkey_sudo.b64u(passkey_sudo.batch_challenge(batch))
+    except passkey_sudo.Refused as e:
+        return _json({**out, "ok": False, "text": str(e)}, 409)
+    gid = secrets.token_hex(16)
+    GROUPS[gid] = {"ids": [e["id"] for e in batch], "batch": batch, "login": login, "at": time.time()}
+    log.info("passkey: %s asked to run %r on %s (group %s)", login, command, ", ".join(e["host"] for e in batch), gid)
+    return _json({**out, "group": gid, "batch": batch, "challenge": challenge, "rp_id": rp_ids.pop(),
+                  "allow_credentials": sorted(allow or [])})
+
+
+async def multi_approve_route(request):
+    refused = _guard(request)
+    if refused:
+        return refused
+    body = await web_terminal._body(request)
+    gid = body.get("group")
+    group = GROUPS.pop(gid, None) if isinstance(gid, str) else None  # one attempt for each group
+    if group is None:
+        return _json({"ok": False, "text": "unknown group: ask again"}, 404)
+    credential = body.get("credential")
+
+    def approve(rid):
+        issued = ISSUED.get(rid)
+        if issued is None:
+            return {"ok": False, "text": "unknown request"}
+        return call(issued["host"], {"op": "approve", "id": rid, "host": issued["helper_host"], "hash": issued["hash"],
+                                     "credential": credential, "batch": group["batch"]})
+
+    replies = await asyncio.gather(*(asyncio.to_thread(approve, rid) for rid in group["ids"]))
+    results = []
+    for rid, reply in zip(group["ids"], replies):
+        issued = ISSUED.get(rid) or {}
+        results.append({**reply, "id": rid, "host": issued.get("host", ""), "helper_host": issued.get("helper_host", "")})
+        if reply.get("ok"):
+            issued["approved"] = True
+            task = asyncio.get_running_loop().create_task(watch(rid))
+            WATCHERS.add(task)
+            task.add_done_callback(WATCHERS.discard)
+    log.info("passkey: %s approved group %s: %s", web_terminal.login(request), gid,
+             ", ".join(f"{r['host']}={'ok' if r.get('ok') else 'refused'}" for r in results))
+    ok = any(r.get("ok") for r in results)
+    return _json({"ok": ok, "results": results, **({} if ok else {"text": "; ".join(
+        f"{r['host']}: {r.get('text', '?')}" for r in results)})}, 200 if ok else 409)
+
+
 def add_routes(app: web.Application, token: str) -> None:
     app.router.add_get(f"/{token}/passkey-info", info_route)
     app.router.add_post(f"/{token}/passkey-enroll", enroll_route)
     app.router.add_post(f"/{token}/passkey-request", request_route)
     app.router.add_post(f"/{token}/passkey-approve", approve_route)
     app.router.add_post(f"/{token}/passkey-result", result_route)
+    app.router.add_post(f"/{token}/passkey-multi-request", multi_request_route)
+    app.router.add_post(f"/{token}/passkey-multi-approve", multi_approve_route)

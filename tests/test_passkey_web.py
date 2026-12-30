@@ -78,7 +78,7 @@ class TransportTests(unittest.TestCase):
         self.assertIn("install.sh", reply["text"])
 
 
-class RouteTests(unittest.IsolatedAsyncioTestCase):
+class RouteBase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory(dir=Path.home() / ".cache") if (Path.home() / ".cache").is_dir() \
             else tempfile.TemporaryDirectory()
@@ -105,7 +105,9 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                         mock.patch.object(passkey_web, "NOTE_WRITER", lambda *a: self.notes.append(a)),
                         mock.patch.object(passkey_web, "WATCH_EVERY", 0.01),
                         mock.patch.object(passkey_web, "KEYS_FILE", self.dir / "keys.json"),
-                        mock.patch.dict(passkey_web.ISSUED, clear=True)):
+                        mock.patch.dict(passkey_web.ISSUED, clear=True),
+                        mock.patch.dict(passkey_web.GROUPS, clear=True),
+                        mock.patch.object(passkey_web, "HOME", self.dir)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.client = TestClient(TestServer(dashboard_server.make_app("tok")))
@@ -118,8 +120,11 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post(f"/tok/{path}", json=body, headers=headers)
         return response.status, await response.json(content_type=None) if response.status != 403 else None
 
+
+class RouteTests(RouteBase):
     async def test_access(self):
-        for path in ("passkey-request", "passkey-approve", "passkey-result", "passkey-enroll"):
+        for path in ("passkey-request", "passkey-approve", "passkey-result", "passkey-enroll",
+                     "passkey-multi-request", "passkey-multi-approve"):
             status, _ = await self.post(path, {}, OTHER)
             self.assertEqual(status, 403, path)
         response = await self.client.get("/tok/passkey-info", headers=OTHER)
@@ -205,6 +210,113 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         info = await response.json()
         self.assertEqual([k["label"] for k in info["keys"]], ["Pixel"])
         self.assertIn("install.sh", info["install"])
+
+
+class MultiRouteTests(RouteBase):
+    """The "Run as root" form: one command, several hosts, one assertion (#2674)."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.ids = iter(f"{i:032x}" for i in range(1, 100))
+
+        def request(host, msg):
+            if "ops/" in msg["command"] and not msg.get("cwd"):
+                return {"ok": False, "text": "relative", "need_cwd": "ops/x.sh"}
+            real = {"pf-linux": "pf", "msi": "msi", "local": "box"}[host]
+            return {"ok": True, "id": next(self.ids), "host": real, "hash": "a" * 64, "challenge": "Y2g",
+                    "rp_id": "rp", "allow_credentials": ["k1", "k2"] if host != "msi" else ["k1"],
+                    "command": msg["command"], "cwd": msg.get("cwd")}
+
+        self.replies["request"] = request
+        self.replies["approve"] = lambda host, msg: {"ok": True, "state": "running", "host": msg["host"]}
+        self.replies["result"] = lambda host, msg: {"ok": True, "state": "done", "exit_code": 0, "timed_out": False,
+                                                    "output_tail": "ok\n", "host": host}
+
+    async def test_multi_request_builds_one_challenge(self):
+        status, data = await self.post("passkey-multi-request", {"command": "sudo apt-get update",
+                                                                 "hosts": ["local", "msi", "pf-linux", "msi"]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual([h for h, _ in self.calls], ["local", "msi", "pf-linux"])
+        self.assertTrue(all(m == {"op": "request", "num": None, "command": "sudo apt-get update", "cwd": None}
+                            for _, m in self.calls))
+        self.assertEqual([e["host"] for e in data["batch"]], ["box", "msi", "pf"])
+        self.assertEqual(data["challenge"], passkey_sudo.b64u(passkey_sudo.batch_challenge(data["batch"])))
+        self.assertEqual(data["allow_credentials"], ["k1"])  # a passkey that every chosen host has
+        self.assertEqual(passkey_web.GROUPS[data["group"]]["ids"], [e["id"] for e in data["batch"]])
+
+    async def test_multi_approve_sends_the_batch_to_each_host_once(self):
+        _, data = await self.post("passkey-multi-request", {"command": "sudo apt-get update", "num": 8,
+                                                            "hosts": ["msi", "pf-linux"]})
+        self.calls.clear()
+        cred = {"id": "x", "client_data_json": "y", "authenticator_data": "z", "signature": "s"}
+        status, out = await self.post("passkey-multi-approve", {"group": data["group"], "credential": cred})
+        self.assertEqual(status, 200, out)
+        approves = [(h, m) for h, m in self.calls if m["op"] == "approve"]
+        self.assertEqual([h for h, _ in approves], ["msi", "pf-linux"])
+        for (host, msg), entry in zip(approves, data["batch"]):
+            self.assertEqual((msg["id"], msg["host"], msg["hash"], msg["batch"], msg["credential"]),
+                             (entry["id"], entry["host"], entry["hash"], data["batch"], cred))
+        self.assertEqual([r["ok"] for r in out["results"]], [True, True])
+        status, again = await self.post("passkey-multi-approve", {"group": data["group"], "credential": cred})
+        self.assertEqual(status, 404)  # one attempt for each group
+        for _ in range(200):
+            if len(self.notes) == 2:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(sorted(n[2].split(":")[0] for n in self.notes), ["Passkey sudo on msi", "Passkey sudo on pf"])
+
+    async def test_no_note_without_work_item(self):
+        _, data = await self.post("passkey-multi-request", {"command": "sudo true", "hosts": ["msi"]})
+        await self.post("passkey-multi-approve", {"group": data["group"], "credential": {}})
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+        rid = data["batch"][0]["id"]
+        self.assertEqual(passkey_web.ISSUED[rid]["result"]["exit_code"], 0)
+        self.assertEqual(self.notes, [])
+
+    async def test_one_refusal_does_not_stop_the_others(self):
+        _, data = await self.post("passkey-multi-request", {"command": "sudo true", "hosts": ["msi", "pf-linux"]})
+        self.replies["approve"] = lambda host, msg: ({"ok": False, "text": "wrong challenge"} if host == "msi"
+                                                     else {"ok": True, "state": "running"})
+        status, out = await self.post("passkey-multi-approve", {"group": data["group"], "credential": {}})
+        self.assertEqual(status, 200)
+        self.assertEqual([(r["host"], r["ok"]) for r in out["results"]], [("msi", False), ("pf-linux", True)])
+
+    async def test_multi_request_refusals(self):
+        for body in ({"command": "", "hosts": ["msi"]}, {"command": "sudo true", "hosts": []},
+                     {"command": "sudo true", "hosts": ["evil; x"]}, {"command": "sudo true", "hosts": ["other"]},
+                     {"command": "sudo true", "hosts": ["msi"], "num": 12345},
+                     {"command": "sudo true", "hosts": ["msi"] * 40}):
+            status, _ = await self.post("passkey-multi-request", body)
+            self.assertEqual(status, 400, body)
+        self.assertEqual(self.calls, [])
+
+    async def test_relative_script_uses_the_repo_of_the_work_item(self):
+        for name in ("pfnav", "other"):
+            repo = self.dir / "github" / name
+            (repo / "ops").mkdir(parents=True)
+            (repo / ".git").mkdir()
+            (repo / "ops" / "x.sh").write_text("echo")
+        with mock.patch.object(passkey_web.config, "WORKLOG_TOPIC_ALIASES", {"pfnav": "legal"}):
+            with mock.patch.object(dashboard_server, "load_state", side_effect=lambda: self.topic_state("legal")):
+                status, data = await self.post("passkey-multi-request", {"command": "sudo sh ops/x.sh", "num": 8,
+                                                                         "hosts": ["msi"]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["cwd_guess"], str(self.dir / "github" / "pfnav"))
+        self.assertEqual(self.calls[-1][1]["cwd"], str(self.dir / "github" / "pfnav"))
+        # no work item: the user picks one of the folders that have the file
+        status, data = await self.post("passkey-multi-request", {"command": "sudo sh ops/x.sh", "hosts": ["msi"]})
+        self.assertEqual(status, 409)
+        self.assertEqual(data["requests"][0]["choices"], [str(self.dir / "github" / n) for n in ("other", "pfnav")])
+        status, data = await self.post("passkey-multi-request", {"command": "sudo sh ops/x.sh", "hosts": ["msi"],
+                                                                 "cwd": str(self.dir / "github" / "other")})
+        self.assertEqual(status, 200)
+
+    @staticmethod
+    def topic_state(topic):
+        s = state()
+        s.tasks[8].topic = topic
+        return s
 
 
 if __name__ == "__main__":
