@@ -32,10 +32,11 @@ Every agent on the machine shares it, so jobs stop colliding:
   second. Containers: `docker run $HEAVY_DOCKER_IO --memory 1g --memory-swap 1g` (--device-read-bps/
   --device-write-bps of the share; --memory-swap equal to --memory: no swap, #2661).
 - Pressure profile (work item 2676, harness/heavy_gov.py; its docstring has the design; thresholds in
-  harness/pressure.py): HEAVY_PROFILE=compute-bound (default) keeps the node compute-bound. While IO or memory pressure,
-  swap or a saturated disk is over the profile, no non-prod job starts, and the running non-prod jobs pause one at a
-  time (each job's heavy process freezes its own scope and pauses its labelled containers), lowest rank first, the
-  jobs of the saturated disk first. They resume one at a time when the node is calm. Log: data/heavy/governor.jsonl.
+  harness/pressure.py): HEAVY_PROFILE=compute-bound (default) keeps the node compute-bound. While memory pressure or
+  swap is over the profile, no non-prod job starts and the running non-prod jobs pause one at a time, lowest rank
+  first (each job's heavy process freezes its own scope and pauses its labelled containers). While only a disk is
+  over, this applies only to the jobs that use that disk in a measured real share (#2724, harness/heavy_use.py). A
+  pause for IO that does not help ends after 2 min, and each pause after 15 min. Log: data/heavy/governor.jsonl.
 - Health gate: a job waits while system health (memory) is warn or critical, or the disk is full
   (data/health.json, data/disk.json). --force skips the gate, not the slot.
 - Room next to holds: a hold is a slot taken by a program that is not a heavy job (its name starts with

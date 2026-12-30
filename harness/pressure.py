@@ -8,8 +8,8 @@ Profile "compute-bound" (PROFILES): a node may run jobs only while it is not mem
 - Over (pause one more job, start no new one): IO PSI some avg60 > io_psi_max (30 %), or memory PSI some avg60 >
   mem_psi_max (10 %), or swap in + out > swap_mbs_max (20 MB/s), or a disk is saturated: busy >= disk_busy_max (90 %)
   and await >= disk_await_max_ms (20 ms). A reason must last over_hold_s (30 s) before the node is "over".
-- Calm (resume): every number below its resume level (15 %, 5 %, 5 MB/s; a disk below 70 % busy or below 10 ms
-  await) for resume_hold_s (180 s). Between the two levels nothing changes (hysteresis).
+- Calm (resume): every number below its resume level (25 %, 5 %, 5 MB/s; a disk below 70 % busy or below 20 ms
+  await) for resume_hold_s (60 s). Between the two levels nothing changes (hysteresis).
 - One action at a time: settle_s (60 s) between two pauses or resumes; a paused job stays paused at least
   min_pause_s (120 s).
 
@@ -40,18 +40,29 @@ SKIP_DISKS = ("loop", "ram", "zram", "sr", "fd", "dm-", "md", "nbd")
 MB = 1e6
 OVER_RC = 75
 
+# Resume levels (work item 2724), from 28palomas on 12-30, 00:00-05:50 (sar): the 10-min means of IO PSI were 17-69 %
+# and of the HDD await 15-69 ms; IO PSI avg60 was below 25 % in 9 of 35 samples and below 15 % in 4. With 15 %, 10 ms
+# and 180 s, the node was never calm from 01:45 to 05:48 (governor.jsonl).
 PROFILES: dict[str, dict[str, float]] = {
     "compute-bound": {
-        "io_psi_max": 30.0, "io_psi_resume": 15.0,  # /proc/pressure/io some avg60 %
+        "io_psi_max": 30.0, "io_psi_resume": 25.0,  # /proc/pressure/io some avg60 %
         "mem_psi_max": 10.0, "mem_psi_resume": 5.0,  # /proc/pressure/memory some avg60 %
         "swap_mbs_max": 20.0, "swap_mbs_resume": 5.0,  # swap in + out MB/s
         "disk_busy_max": 90.0, "disk_busy_resume": 70.0,  # % of the time with IO in flight (one disk)
-        "disk_await_max_ms": 20.0, "disk_await_resume_ms": 10.0,  # mean time of one IO request (one disk)
+        "disk_await_max_ms": 20.0, "disk_await_resume_ms": 20.0,  # mean time of one IO request (one disk)
         "over_hold_s": 30.0,  # a reason must last this long before the node is over
-        "resume_hold_s": 180.0,  # all numbers below the resume levels this long before the node is calm
+        "resume_hold_s": 60.0,  # all numbers below the resume levels this long before the node is calm
         "settle_s": 60.0,  # between two actions (pause or resume)
         "min_pause_s": 120.0,  # a paused job stays paused at least this long
         "sample_s": 10.0,  # the disk and swap rates are measured over at least this long
+        # Only heavy (harness/heavy_gov.py) uses the keys below (work item 2724).
+        "io_mbs": 5.0,  # a job causes the IO load of a disk from this MB/s on it,
+        "io_stall_pct": 10.0,  # or when its tasks wait for a disk this % of the time (seeks: few MB/s, much waiting),
+        "io_share_pct": 15.0,  # or when its containers do this % of the IOs of the disk
+        "fall_pct": 25.0,  # a pause for IO that lowers the pressure by less than this ends after min_pause_s
+        "max_pause_s": 900.0,  # no job stays paused longer (except while the node really swaps)
+        "cooldown_s": 1800.0,  # after a pause that did not help or reached max_pause_s: no pause for IO this long
+        "min_run_s": 300.0,  # after each other resume: no pause for IO this long
     },
 }
 DEFAULT_PROFILE = "compute-bound"

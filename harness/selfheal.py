@@ -13,7 +13,8 @@ Every TICK_S (120 s):
    compute-bound: IO PSI some avg60 > 30 %, memory PSI > 10 %, swap > 20 MB/s, a disk saturated). An episode starts
    at the first reason and ends when all numbers are below their resume levels (pressure.not_calm empty).
 2. "Heavy pauses do not help": the governor has no candidate left to pause (heavy_gov.candidates is empty: all
-   pausable heavy jobs are paused, or none runs). While the governor can still pause a heavy job, the loop waits.
+   pausable heavy jobs are paused, or no running heavy job causes a real share of the disk load, or each one had its
+   pause and runs again, #2724). While the governor can still pause a heavy job, the loop waits.
 3. Culprits (not heavy jobs: the governor handles those): for disk reasons, the IO users of data/health.json (process
    lines and the leaf cgroups of an aggregate line); for memory or swap reasons, the leaf cgroups with the most anon
    memory + swap (memory.stat anon, memory.swap.current). A culprit must show in at least SEEN_MIN ticks of the
@@ -378,8 +379,9 @@ def message(owner: str, cause: str, cs: list[dict], reasons: list[dict], summary
             machine: str) -> str:
     what = "disk IO" if cause == "io" else "memory and swap"
     lines = [f"Self-heal loop (#{ITEM}) on {machine}: the node is over the compute-bound profile for "
-             f"{over_s / 60:.0f} min ({'; '.join(r['text'] for r in reasons)}). Now: {summary}. The governor has "
-             f"paused all heavy jobs that it can pause, and the pressure stays. Your units below are top {what} users:"]
+             f"{over_s / 60:.0f} min ({'; '.join(r['text'] for r in reasons)}). Now: {summary}. The governor "
+             f"has no more heavy job to pause that causes this, and the pressure stays. Your units below are top {what} "
+             f"users:"]
     for c in cs:
         pid = f" (pid {c['pid']}: {c['cmd'][:80]})" if c.get("pid") and c.get("cmd") else ""
         lines.append(f"- {c['key']}: {c['text']}{pid}")

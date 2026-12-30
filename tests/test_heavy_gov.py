@@ -1,4 +1,5 @@
-"""heavy pressure governor and node pressure profile (work item 2676: harness/pressure.py, harness/heavy_gov.py).
+"""heavy pressure governor and node pressure profile (work items 2676, 2723, 2724:
+harness/pressure.py, harness/heavy_gov.py, harness/heavy_use.py).
 
 Only fakes: fake /proc files, fake cgroup folders, fake PSI numbers. No real freeze of another job.
 
@@ -13,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import config, heavy, heavy_gov, pressure
+from harness import config, heavy, heavy_gov, heavy_use, pressure
 
 ROOT = Path(__file__).resolve().parent.parent
 P = pressure.profile()
@@ -42,7 +43,20 @@ def over_state(n=None, **kw):
     n = n or N(io=70, sda=(95, 50))
     tr = {"over": True, "over_since": time.time() - 100, "reasons": pressure.over_reasons(n, P),
           "busy": pressure.not_calm(n, P)}
-    return {"numbers": n, "track": tr, "paused": {}, **kw}
+    t = n["t"]
+    keys = heavy_gov._by_key(tr["busy"])
+    watch = {"t": t, "from": t - 200, "over": {k: t - 100 for k in heavy_gov._by_key(tr["reasons"])},
+             "hot": {k: t for k in keys}, "hist": []}
+    return {"numbers": n, "track": tr, "paused": {}, "watch": watch, **kw}
+
+
+def use(mbs=0.0, stall=0.0, on=("sda",), cstall=0.0, **disks):
+    """The measured use of a job; disks: containers, name=[MB/s, IOs/s]."""
+    return {"mbs": mbs, "stall": stall, "on": None if on is None else list(on),
+            "ctr": {"stall": cstall, "disks": disks}}
+
+
+HEAVY_IO = use(mbs=40, stall=50)
 
 
 def job(pid, prio="normal", since=0.0, **kw):
@@ -88,12 +102,12 @@ class ProfileTests(unittest.TestCase):
         self.assertFalse(s["over"])  # a reason must hold over_hold_s
         s = pressure.track(s, N(io=50), P, P["over_hold_s"])
         self.assertTrue(s["over"])
-        s = pressure.track(s, N(io=20), P, 100)  # between the levels: still over, no reason now
+        s = pressure.track(s, N(io=27), P, 100)  # between the levels: still over, no reason now
         self.assertTrue(s["over"])
         self.assertEqual(s["reasons"], [])
         s = pressure.track(s, N(io=10), P, 200)
         self.assertTrue(s["over"])  # calm must hold resume_hold_s
-        s = pressure.track(s, N(io=20), P, 300)
+        s = pressure.track(s, N(io=27), P, 230)
         self.assertIsNone(s["calm_since"])  # a break starts the calm time again
         s = pressure.track(s, N(io=10), P, 400)
         s = pressure.track(s, N(io=10), P, 400 + P["resume_hold_s"])
@@ -120,43 +134,75 @@ class ProfileTests(unittest.TestCase):
 
 
 class CandidateTests(unittest.TestCase):
+    def pids(self, held, st, **kw):
+        return [h["pid"] for h in heavy_gov.candidates(held, st, P, **kw)]
+
     def test_never_prod_holds_old_heavy_or_colab(self):
         held = [job(1, prio="prod"), job(2, name="hold: big x"), {**job(3), "gov": False},
-                {**job(4), "slot": "colab.0"}, {**job(5), "unit": "discord-agent"}, job(6, disk="hdd")]
-        self.assertEqual([h["pid"] for h in heavy_gov.candidates(held, over_state())], [6])
+                {**job(4), "slot": "colab.0"}, {**job(5), "unit": "discord-agent"}, job(6)]
+        held = [{**h, "gov_io": HEAVY_IO} for h in held]
+        self.assertEqual(self.pids(held, over_state()), [6])
 
-    def test_disk_attribution(self):
-        held = [job(1, disk="hdd"), job(2, disk="nvme"), job(3, disk_none=True, gov_io_mbs=50),
-                job(4, gov_io_mbs=5.0), job(5, gov_io_mbs=0.1), job(6)]
-        self.assertEqual({h["pid"] for h in heavy_gov.candidates(held, over_state())}, {1, 4})
+    def test_only_jobs_that_cause_the_disk_load(self):
+        held = [job(1, disk="hdd", gov_io=use(mbs=30)), job(2, disk="hdd", gov_io=use(mbs=0.1, stall=1)),
+                job(3, disk="hdd"),  # not measured yet
+                job(4, gov_io=use(mbs=80, on=["nvme0n1"])),  # much IO, on another disk
+                job(5, gov_io=use(mbs=0.5, stall=40)),  # seeks: few MB/s, much waiting
+                job(6, disk_none=True, gov_io=use(mbs=50)),  # the measured use counts, not the flag
+                job(7, gov_io=use(mbs=50, on=None)),  # its files are not known
+                job(8, gov_io=use(sda=[0.4, 40.0])),  # a container: 40 of 100 IOs/s
+                job(9, gov_io=use(sda=[0.4, 11.0])),  # 11 % of the IOs
+                job(10, gov_io=use(nvme0n1=[90, 900.0])),
+                job(11, gov_io=use(cstall=30, sda=[0.4, 5.0]))]
+        self.assertEqual(set(self.pids(held, over_state())), {1, 5, 6, 7, 8, 11})
+
+    def test_io_pressure_that_no_disk_explains_takes_only_io_jobs(self):
+        held = [job(1, slot="gpu.0", gov_io=use(mbs=0.2, stall=0.5)), job(3),
+                job(2, gov_io=use(mbs=20, on=["nvme0n1"]))]
+        self.assertEqual(self.pids(held, over_state(N(io=70))), [2])
+
+    def test_a_disk_below_the_pause_level_explains_the_io_pressure(self):
+        held = [job(1, gov_io=use(mbs=20, on=["nvme0n1"])), job(2, gov_io=use(mbs=20))]
+        st = {}
+        for i in range(6):
+            n = {**N(io=40, sda=(85, 60)), "t": 1000.0 + 10 * i}
+            st.update(numbers=n)
+            heavy_gov._watch(st, P)
+        self.assertEqual(self.pids(held, st), [2])
 
     def test_memory_pressure_takes_every_job(self):
         held = [job(1, disk="hdd"), job(2, disk="nvme"), job(3)]
-        st = over_state(N(mem=30))
-        self.assertEqual({h["pid"] for h in heavy_gov.candidates(held, st)}, {1, 2, 3})
+        self.assertEqual(set(self.pids(held, over_state(N(mem=30)))), {1, 2, 3})
+
+    def test_no_pause_time_counts_for_io_only(self):
+        held = [job(1, gov_io=HEAVY_IO)]
+        nopause = {"heavy-default-1": {"until": 2000}}
+        self.assertEqual(self.pids(held, over_state(nopause=nopause), now=1999), [])
+        self.assertEqual(self.pids(held, over_state(nopause=nopause), now=2001), [1])
+        self.assertEqual(self.pids(held, over_state(N(mem=30), nopause=nopause), now=1999), [1])
 
     def test_order_lowest_rank_then_newest(self):
         held = [job(1, prio="normal", since=1), job(2, prio="low", since=1), job(3, prio="low", since=5),
                 job(4, prio="normal", since=9, first=True)]
-        st = over_state(N(mem=30))
-        self.assertEqual([h["pid"] for h in heavy_gov.candidates(held, st)], [3, 2, 1, 4])
+        self.assertEqual(self.pids(held, over_state(N(mem=30))), [3, 2, 1, 4])
 
 
 class DecideTests(unittest.TestCase):
     def test_only_the_first_candidate_pauses_and_settle(self):
-        held = [job(1, prio="low", disk="hdd"), job(2, disk="hdd")]
+        held = [job(1, prio="low", gov_io=HEAVY_IO), job(2, gov_io=HEAVY_IO)]
         st = over_state()
-        self.assertEqual(heavy_gov.decide("heavy-default-1", st, held, P, 1000)[0], "pause")
+        act, why = heavy_gov.decide("heavy-default-1", st, held, P, 1000)
+        self.assertEqual(act, "pause")
+        self.assertIn("40 MB/s on disk sda", why)
         self.assertIsNone(heavy_gov.decide("heavy-default-2", st, held, P, 1000)[0])
         st["last_action"] = 1000 - P["settle_s"] + 1
         self.assertEqual(heavy_gov.decide("heavy-default-1", st, held, P, 1000), (None, "settle"))
 
     def test_no_pause_between_the_levels(self):
-        st = over_state()
-        st["track"]["reasons"] = []
-        self.assertEqual(heavy_gov.decide("heavy-default-1", st, [job(1, disk="hdd")], P, 1000)[1], "not over")
+        st = over_state(N(io=27, sda=(80, 50)))
+        self.assertEqual(heavy_gov.decide("heavy-default-1", st, [job(1, gov_io=HEAVY_IO)], P, 1000)[1], "not over")
 
-    def test_resume_order_min_pause_and_over(self):
+    def test_resume_order_min_pause(self):
         st = over_state()
         st["track"]["over"] = False
         st["paused"] = {"heavy-default-1": {"pid": 1, "since": 900, "prio": "low"},
@@ -165,14 +211,10 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(heavy_gov.decide("heavy-default-2", st, [], P, 1100 + P["min_pause_s"])[0], "resume")
         self.assertEqual(heavy_gov.decide("heavy-default-1", st, [], P, 1100 + P["min_pause_s"])[1],
                          "another job resumes first")
-        st["track"]["over"] = True
-        act, why = heavy_gov.decide("heavy-default-2", st, [], P, 5000)  # a record of an older heavy
-        self.assertIsNone(act)
-        self.assertIn("before work item 2723", why)
 
 
-class ResumeWhileOverTests(unittest.TestCase):
-    """Work item 2723: only disks that the job does not use are still busy (gx10, 12-30 13:30 UTC)."""
+class Node:
+    """A node over time: readings each 10 s through the real hysteresis."""
 
     SDA = (100, 60)
 
@@ -181,122 +223,298 @@ class ResumeWhileOverTests(unittest.TestCase):
         self.st = {"paused": {}}
 
     def read(self, seconds=10, old_code=False, **kw):
-        """Readings each 10 s with these numbers, through the real hysteresis."""
         for _ in range(int(seconds // 10)):
             self.t += 10
             n = {**N(**kw), "t": self.t}
             self.st.update(numbers=n, track=pressure.track(self.st.get("track") or {}, n, P, self.t))
             if not old_code:
-                heavy_gov._note_holds(self.st, P)
+                heavy_gov._watch(self.st, P)
 
-    def pause(self, pid, **kw):
-        rec = {"pid": pid, "since": self.t, "prio": "normal", "disk": None, "disk_none": False, "io_mbs": None, **kw}
-        self.st["paused"][f"heavy-default-{pid}"] = rec
+    def pause(self, pid, mem=False, **kw):
+        keys = [k for k in heavy_gov._by_key(heavy_gov.active_reasons(self.st, P)) if k not in ("mem", "swap")]
+        self.st["paused"][f"heavy-default-{pid}"] = {
+            "pid": pid, "since": self.t, "prio": "normal", "disk": None, "io": None, "mem": mem,
+            "base": heavy_gov._means(self.st, keys, self.t - 60, self.t), **kw}
+        self.st["last_action"] = self.t
+
+    def pause_old(self, pid, **kw):
+        self.st["paused"][f"heavy-default-{pid}"] = {"pid": pid, "since": self.t, "prio": "normal", "why": "x", **kw}
         self.st["last_action"] = self.t
 
     def decide(self, pid, held=()):
         return heavy_gov.decide(f"heavy-default-{pid}", self.st, list(held), P, self.t)
 
-    def test_gx10_disk_none_resumes_while_sda_stays_busy(self):
-        self.read(60, io=70, swap=48, sda=self.SDA)
-        me = job(1, disk_none=True)
-        self.assertEqual(self.decide(1, [me])[0], "pause")
-        self.pause(1, disk_none=True)
-        self.read(170, io=70, swap=0, sda=self.SDA)
-        act, why = self.decide(1)
-        self.assertIsNone(act)
-        self.assertIn("swap (calm in 10 s", why)
-        self.read(10, io=70, swap=0, sda=self.SDA)
-        act, why = self.decide(1)
-        self.assertEqual(act, "resume")
-        self.assertIn("only disk sda", why)
-        self.assertTrue(self.st["track"]["over"])
 
-    def test_no_flapping(self):
+class ResumeWhileOverTests(Node, unittest.TestCase):
+    def test_a_job_paused_for_swap_resumes_while_sda_stays_busy(self):
         self.read(60, io=70, swap=48, sda=self.SDA)
-        self.pause(1, disk_none=True)
-        self.read(170, io=70, sda=self.SDA)
-        self.read(10, io=70, swap=10, sda=self.SDA)  # below the pause level, above the resume level
-        self.read(170, io=70, sda=self.SDA)
-        self.assertIsNone(self.decide(1)[0])  # the hold started again
+        self.assertEqual(self.decide(1, [job(1, gov_io=use())])[0], "pause")
+        self.pause(1, mem=True, io=use())
+        self.read(120, io=70, swap=48, sda=self.SDA)
+        self.assertIn("thrashes", self.decide(1)[1])
+        self.read(50, io=70, sda=self.SDA)
+        self.assertIsNone(self.decide(1)[0])
         self.read(10, io=70, sda=self.SDA)
         self.assertEqual(self.decide(1)[0], "resume")
-        self.st["paused"].clear()
-        self.read(120, io=70, sda=self.SDA)
-        self.read(10, io=60, sda=(50, 5))  # the disk dips, avg60 is still high: the disk explains it
-        self.assertIsNone(self.decide(1, [job(1, disk_none=True)])[0])
-        self.read(10, io=70, mem=7, sda=self.SDA)
-        self.pause(1, disk_none=True)
-        self.read(120, io=70, sda=self.SDA)
-        self.assertIn("memory pressure", self.decide(1)[1])
+        self.assertTrue(self.st["track"]["over"])
 
-    def test_a_new_swap_reason_enters_while_the_node_stays_over(self):
-        self.read(300, io=70, sda=self.SDA)
-        self.assertIsNone(self.decide(1, [job(1, disk_none=True)])[0])
-        self.read(10, io=70, swap=48, sda=self.SDA)
-        self.assertEqual(self.decide(1, [job(1, disk_none=True)])[0], "pause")
-
-    def test_a_job_on_the_busy_disk_waits_for_that_disk_only(self):
-        self.read(60, io=70, sda=self.SDA, nvme0n1=self.SDA)
-        self.pause(1, disk="hdd")
-        self.pause(2, disk="nvme")
-        self.read(300, io=70, sda=self.SDA)
-        self.assertIn("it uses disk sda", self.decide(1)[1])
-        self.assertEqual(self.decide(2)[0], "resume")
-        self.read(170, io=70, nvme0n1=self.SDA)
-        self.assertIsNone(self.decide(1)[0])  # sda must be calm for resume_hold_s
-        self.read(10, io=70, nvme0n1=self.SDA)
+    def test_swap_between_the_levels_starts_the_hold_again(self):
+        self.read(60, io=70, swap=48, sda=self.SDA)
+        self.pause(1, mem=True, io=use())
+        self.read(120, io=70, swap=10, sda=self.SDA)
+        self.assertIn("swap (calm in", self.decide(1)[1])
+        self.read(60, io=70, sda=self.SDA)
         self.assertEqual(self.decide(1)[0], "resume")
+
+    def test_swap_that_was_never_over_does_not_count(self):
+        self.read(300, io=70, swap=10, sda=self.SDA)
+        self.assertEqual(set(heavy_gov._left(self.st, P)), {"io", "disk:sda"})
+
+    def test_a_swap_reason_must_hold_also_while_the_node_is_over(self):
+        self.read(300, io=70, sda=self.SDA)
+        me = [job(1, gov_io=use())]
+        self.assertIsNone(self.decide(1, me)[0])
+        self.read(10, io=70, swap=48, sda=self.SDA)
+        self.assertIsNone(self.decide(1, me)[0])  # a spike
+        self.read(30, io=70, swap=48, sda=self.SDA)
+        self.assertEqual(self.decide(1, me)[0], "pause")
 
     def test_order_skips_jobs_that_may_not_resume(self):
         self.read(60, io=70, swap=48, sda=self.SDA)
-        self.pause(1, disk="hdd", prio="normal", first=True)
-        self.st["paused"]["heavy-default-4"] = {"pid": 4, "since": 1, "prio": "normal", "first": True}  # older heavy
-        self.pause(2, disk_none=True, prio="low")
-        self.pause(3, disk="nvme", prio="normal")
+        self.pause(1, mem=True, io=HEAVY_IO, first=True)
+        self.pause(2, mem=True, io=use(), prio="low")
+        self.pause(3, mem=True, io=use(mbs=50, on=["nvme0n1"]))
+        self.pause(4, mem=True, disk="hdd", first=True)  # not measured before the pause: --disk counts
         self.read(180, io=70, sda=self.SDA)
-        self.assertIsNone(self.decide(1)[0])
-        self.assertIsNone(self.decide(4)[0])
+        self.assertIn("40 MB/s on disk sda", self.decide(1)[1])
+        self.assertIn("declares disk sda", self.decide(4)[1])
         self.assertEqual(self.decide(2), (None, "another job resumes first"))
         self.assertEqual(self.decide(3)[0], "resume")
 
-    def test_a_job_without_disk_uses_the_rate_before_the_pause(self):
-        self.read(60, io=70, swap=48, sda=self.SDA)
-        self.pause(1, io_mbs=50.0)
-        self.pause(2, io_mbs=None)
-        self.pause(3, io_mbs=0.1)
-        self.read(300, io=70, sda=self.SDA)
-        self.assertIn("50 MB/s before the pause", self.decide(1)[1])
-        self.assertIn("not known", self.decide(2)[1])
-        self.assertEqual(self.decide(3)[0], "resume")
-
-    def test_io_pressure_that_no_disk_explains_keeps_it_paused(self):
-        self.read(60, io=70, swap=48)
-        self.pause(1, disk_none=True)
-        self.read(400, io=70)
-        self.assertIn("no disk explains", self.decide(1)[1])
-
-    def test_mixed_code(self):
-        self.read(60, io=70, swap=48, sda=self.SDA, old_code=True)
-        self.pause(1, disk_none=True)
-        self.read(170, io=70, sda=self.SDA)  # no holds yet: they start at the first reading
-        self.assertIn("do not cover", self.decide(1)[1])
-        self.read(20, io=70, sda=self.SDA)
-        self.assertEqual(self.decide(1)[0], "resume")
-        self.read(60, io=70, swap=48, sda=self.SDA, old_code=True)  # readings that no new process saw
+    def test_readings_of_older_code_leave_a_gap(self):
+        self.read(60, io=70, sda=self.SDA)
+        self.pause(1, io=HEAVY_IO)
+        self.read(60, io=70, sda=self.SDA, old_code=True)
+        self.read(70, io=70, sda=self.SDA)
+        self.assertNotIn("do not cover", self.decide(1)[1])
+        self.read(60, io=70, sda=self.SDA, old_code=True)
         self.read(10, io=70, sda=self.SDA)
         self.assertIn("do not cover", self.decide(1)[1])
         json.dumps(self.st)
 
-    def test_status_says_why_it_is_still_paused(self):
-        self.t = time.time() - 360
+
+class UselessPauseTests(Node, unittest.TestCase):
+    def test_a_pause_that_does_not_lower_the_pressure_ends_and_is_not_repeated(self):
+        me = job(1, gov_io=HEAVY_IO)
+        self.read(100, io=60, sda=self.SDA)
+        self.assertEqual(self.decide(1, [me])[0], "pause")
+        self.pause(1, io=HEAVY_IO)
+        self.read(110, io=55, sda=self.SDA)
+        self.assertIn("min pause", self.decide(1)[1])
+        self.read(10, io=55, sda=self.SDA)
+        act, why = self.decide(1)
+        self.assertEqual(act, "resume")
+        self.assertIn("IO pressure 60 -> 55 %", why)
+        s = heavy_gov.no_pause_s("heavy-default-1", self.st, P, self.t)
+        self.assertEqual(s, P["cooldown_s"])
+        self.st["paused"].clear()
+        self.st["nopause"] = {"heavy-default-1": {"until": self.t + s}}
+        self.read(s - 10, io=60, sda=self.SDA)
+        self.assertEqual(self.decide(1, [me])[1], "no candidate")
+        self.read(10, io=60, sda=self.SDA)
+        self.assertEqual(self.decide(1, [me])[0], "pause")
+
+    def test_a_pause_that_helps_stays_until_the_limit(self):
+        self.read(100, io=70, sda=self.SDA)
+        self.pause(1, io=HEAVY_IO)
+        self.read(P["max_pause_s"] - 10, io=40, sda=self.SDA)
+        act, why = self.decide(1)
+        self.assertIsNone(act)
+        self.assertIn("it resumes in 10 s at the latest", why)
+        self.read(10, io=40, sda=self.SDA)
+        act, why = self.decide(1)
+        self.assertEqual(act, "resume")
+        self.assertIn("the longest pause", why)
+        self.assertEqual(heavy_gov.no_pause_s("heavy-default-1", self.st, P, self.t), P["cooldown_s"])
+
+    def test_a_disk_pause_is_measured_on_the_disk(self):
+        self.read(100, io=20, sda=(95, 60))
+        self.pause(1, io=HEAVY_IO)
+        self.read(120, io=20, sda=(95, 30))
+        self.assertIsNone(self.decide(1)[0])
+        self.assertIsNone(heavy_gov.useless(self.st["paused"]["heavy-default-1"], self.st, P))
+
+    def test_a_resume_on_a_calm_node_gives_the_short_time(self):
+        self.read(100, io=70, sda=self.SDA)
+        self.pause(1, io=HEAVY_IO)
+        self.read(120)
+        self.assertEqual(self.decide(1)[0], "resume")
+        self.assertEqual(heavy_gov.no_pause_s("heavy-default-1", self.st, P, self.t), P["min_run_s"])
+
+
+class StarvationTests(Node, unittest.TestCase):
+    def test_no_resume_into_swap_thrash_also_after_the_limit(self):
+        self.read(60, swap=48)
+        self.pause(1, mem=True, io=use())
+        self.read(2 * P["max_pause_s"], swap=48)
+        self.assertIn("thrashes", self.decide(1)[1])
+        self.read(60, swap=15)  # between the levels: the limit wins
+        act, why = self.decide(1)
+        self.assertEqual(act, "resume")
+        self.assertIn("the longest pause", why)
+
+    def test_rescue_of_a_job_of_older_code(self):
+        self.read(60, io=70, sda=self.SDA)
+        self.pause_old(1)
+        self.pause_old(2, disk=None, disk_none=False, io_mbs=0.1)  # a record of work item 2723
+        with mock.patch.object(heavy_gov, "thaw_unit") as thaw, mock.patch.object(heavy_gov, "log"):
+            self.read(P["max_pause_s"] - 10, io=70, sda=self.SDA)
+            self.assertIsNone(heavy_gov.rescue(self.st, P, self.t))
+            self.assertIn("before work item 2724", heavy_gov.resume_block("heavy-default-1", self.st, P, self.t))
+            self.read(10, io=70, sda=self.SDA)
+            self.assertEqual(heavy_gov.rescue(self.st, P, self.t), "heavy-default-1")
+            self.assertIsNone(heavy_gov.rescue(self.st, P, self.t))  # settle_s
+            self.read(P["settle_s"], io=70, sda=self.SDA)
+            self.assertEqual(heavy_gov.rescue(self.st, P, self.t), "heavy-default-2")
+        self.assertEqual([c.args[0] for c in thaw.call_args_list], ["heavy-default-1", "heavy-default-2"])
+        self.assertEqual(set(self.st["paused"]), {"heavy-default-1", "heavy-default-2"})  # the older code sees them
+        self.assertEqual(heavy_gov.resume_order(self.st), [])
+        self.assertIn("runs again heavy-default-1", "\n".join(heavy_gov.status_lines(self.st)))
+
+    def test_no_rescue_of_new_jobs_or_into_thrash(self):
         self.read(60, io=70, swap=48, sda=self.SDA)
-        self.pause(1, disk="hdd")
-        self.pause(2, disk_none=True)
-        self.read(300, io=70, sda=self.SDA)
-        text = "\n".join(heavy_gov.status_lines(self.st))
-        self.assertIn("still paused: over: it uses disk sda", text)
+        self.pause_old(1)
+        with mock.patch.object(heavy_gov, "thaw_unit") as thaw, mock.patch.object(heavy_gov, "log"):
+            self.read(P["max_pause_s"] + 100, io=70, swap=48, sda=self.SDA)
+            self.assertIsNone(heavy_gov.rescue(self.st, P, self.t))
+            self.st["paused"].clear()
+            self.pause(2, io=HEAVY_IO)
+            self.read(P["max_pause_s"] + 100, io=70, sda=self.SDA)
+            self.assertIsNone(heavy_gov.rescue(self.st, P, self.t))  # its own heavy resumes it
+        thaw.assert_not_called()
+
+
+class StatusTests(Node, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.t = time.time() - 360
+        self.read(60, io=70, sda=self.SDA)
+
+    def lines(self, util=0.0):
+        with mock.patch.object(heavy, "gpu_util", return_value=util), \
+                mock.patch.object(heavy, "holders", return_value=[]):
+            return "\n".join(heavy_gov.status_lines(self.st))
+
+    def test_why_it_is_still_paused(self):
+        self.pause(1, io=HEAVY_IO)
+        self.pause(2, io=use())
+        self.read(300, io=40, sda=self.SDA)
+        text = self.lines()
+        self.assertIn("still paused: over: it does 40 MB/s on disk sda; it resumes in", text)
         self.assertIn("still paused: it resumes at its next poll", text)
+        self.assertIn("no running heavy job causes this", text)
+        self.assertNotIn("GPU IDLE", text)
+
+    def test_idle_gpu_while_a_gpu_job_is_paused(self):
+        self.st["paused"]["heavy-gpu-short-9"] = {"pid": 9, "since": self.t, "why": "swap"}
+        self.read(300, io=70, sda=self.SDA)
+        self.assertIn("GPU IDLE (0 %) while a GPU job is paused: heavy-gpu-short-9", self.lines())
+        self.assertNotIn("GPU IDLE", self.lines(util=80))
+        with mock.patch.object(heavy_gov, "log") as log:
+            for now, util in ((100, 0), (130, 0), (160, 0), (170, None), (200, 0), (230, 70), (240, 70)):
+                heavy_gov._note_gpu(self.st, util, now)
+        self.assertEqual([c.args[0] for c in log.call_args_list], ["gpu_idle", "gpu_busy"])
+        self.assertEqual(log.call_args.kwargs["idle_s"], 130)
+
+    def test_a_build_class_is_no_gpu_job(self):
+        self.st["paused"] = {"heavy-default-1": {}, "heavy-gpu-2": {"thawed": 1}, "heavy-gpu-3": {}}
+        self.assertEqual(heavy_gov.paused_gpu(self.st), ["heavy-gpu-3"])
+
+
+class SelfhealTests(unittest.TestCase):
+    """The self-heal loop writes to owners only when heavy has no job left to pause (work items 2690, 2724)."""
+
+    def left(self, held, st):
+        from harness import selfheal
+        with mock.patch.object(heavy, "holders", return_value=held), \
+                mock.patch.object(heavy_gov, "load", return_value=st):
+            return selfheal.heavy_can_pause()
+
+    def test_only_a_job_that_causes_the_load_holds_the_loop(self):
+        self.assertTrue(self.left([job(1, gov_io=HEAVY_IO)], over_state()))
+        self.assertFalse(self.left([job(1, gov_io=use()), job(2)], over_state()))
+        nopause = {"heavy-default-1": {"until": time.time() + 60}}
+        self.assertFalse(self.left([job(1, gov_io=HEAVY_IO)], over_state(nopause=nopause)))
+        self.assertTrue(self.left([job(1, gov_io=use())], over_state(N(mem=30))))
+
+
+class UseTests(unittest.TestCase):
+    """The measurement (harness/heavy_use.py) on fake cgroup and /proc files."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cg = self.root / "heavy-default-1.scope"
+        self.ctr = self.root / "system.slice" / "docker-abc.scope"
+        self.cg.mkdir()
+        self.ctr.mkdir(parents=True)
+        self.now, self.bytes = 0.0, 0
+        for p in (mock.patch("harness.heavy_io.CG_ROOT", self.root),
+                  mock.patch("harness.heavy_io.scope_bytes", side_effect=lambda cg: self.bytes),
+                  mock.patch("harness.iomon.cgroup_procs", return_value={7: "x"}),
+                  mock.patch("harness.iomon.dev_name", side_effect=lambda d: {"8:0": "sda", "8:3": "sda3",
+                                                                              "252:1": "data"}.get(d, "nvme0n1")),
+                  mock.patch("harness.iomon.phys_disks",
+                             side_effect=lambda n: ["nvme0n1" if n == "nvme0n1" else "sda"]),
+                  mock.patch.dict(heavy_use._disks, clear=True)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.u = heavy_use.Use(clock=lambda: self.now)
+
+    def step(self, t, mb=0.0, stall_s=0.0, ios=0, ctr_mb=0, disks=("sda",)):
+        self.now, self.bytes = t, int(mb * 1e6)
+        (self.cg / "io.pressure").write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total={int(stall_s * 1e6)}\n"
+                                             f"full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+        (self.ctr / "io.pressure").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+        line = f"rbytes={ctr_mb * 1000000} wbytes=0 rios={ios} wios=0 dbytes=0 dios=0\n"
+        (self.ctr / "io.stat").write_text(f"8:0 {line}252:1 {line}")
+        with mock.patch.object(heavy_use, "open_disks", return_value=set(disks)) as od:
+            r = self.u.step(self.cg, ["abc"])
+        self.scanned = od.called
+        return r
+
+    def test_rates_of_scope_and_containers(self):
+        self.assertIsNone(self.step(0, mb=5000, stall_s=900, ios=10 ** 6))  # the totals before the start do not count
+        self.assertIsNone(self.step(5, mb=5000, stall_s=900, ios=10 ** 6))
+        r = self.step(20, mb=5010, stall_s=908, ios=10 ** 6 + 1000)
+        self.assertEqual((r["mbs"], r["stall"], r["on"]), (0.5, 40.0, ["sda"]))
+        self.assertEqual(r["ctr"]["disks"], {"sda": [0.0, 50.0]})  # the LVM line is not counted again
+        json.dumps(r)
+
+    def test_a_quiet_job_is_not_scanned(self):
+        self.step(0)
+        r = self.step(20)
+        self.assertFalse(self.scanned)
+        self.assertEqual((r["mbs"], r["stall"], r["on"]), (0.0, 0.0, None))
+
+    def test_a_counter_that_drops_is_no_rate(self):
+        self.step(0, mb=900)
+        self.assertEqual(self.step(20, mb=100)["mbs"], 0.0)
+
+    def test_open_disks(self):
+        d = self.root / "proc" / "7"
+        (d / "fdinfo").mkdir(parents=True)
+        (d / "ns").mkdir()
+        (d / "ns" / "mnt").symlink_to("mnt:[1]")
+        (d / "mountinfo").write_text("30 1 252:1 / /mnt/hdd rw - ext4 x rw\n31 1 0:5 / /dev rw - devtmpfs x rw\n")
+        (d / "fdinfo" / "0").write_text("pos:\t0\nflags:\t0\nmnt_id:\t31\n")
+        (d / "maps").write_text("7f0000000000-7f0000001000 r--p 00000000 103:05 9   /usr/lib/x.so.6\n")
+        self.assertEqual(heavy_use.open_disks([7, 8], self.root / "proc"), set())
+        (d / "fdinfo" / "5").write_text("pos:\t0\nflags:\t0\nmnt_id:\t30\n")
+        self.assertEqual(heavy_use.open_disks([7], self.root / "proc"), {"sda"})
+        (d / "maps").write_text("7f0000000000-7f0010000000 r--p 00000000 103:05 9   /models/a b.safetensors\n")
+        self.assertEqual(heavy_use.open_disks([7], self.root / "proc"), {"sda", "nvme0n1"})
 
 
 class AdmitTests(unittest.TestCase):
@@ -305,13 +523,29 @@ class AdmitTests(unittest.TestCase):
                 mock.patch.object(config, "HEAVY_PROFILE", mode):
             return heavy_gov.admit(info)
 
+    def setUp(self):
+        heavy_gov._io_blocked.clear()
+
     def test_disk_pressure_blocks_only_jobs_of_that_disk(self):
-        st = over_state()
-        self.assertIn("compute-bound profile", self.check(st, {"prio": "normal", "disk": "hdd"}))
-        self.assertIsNone(self.check(st, {"prio": "normal", "disk": "nvme"}))
-        self.assertIsNone(self.check(st, {"prio": "normal"}))
-        self.assertIsNone(self.check(st, {"prio": "prod", "disk": "hdd"}))
-        self.assertIsNone(self.check(st, {"prio": "low", "disk": "hdd", "name": "hold: x"}))
+        for st in (over_state(), over_state(N(io=40, sda=(85, 60)))):  # also below the pause level of the disk
+            self.assertIn("compute-bound profile", self.check(st, {"prio": "normal", "disk": "hdd"}))
+            self.assertIsNone(self.check(st, {"prio": "normal", "disk": "nvme"}))
+            self.assertIsNone(self.check(st, {"prio": "normal"}))
+            self.assertIsNone(self.check(st, {"prio": "prod", "disk": "hdd"}))
+            self.assertIsNone(self.check(st, {"prio": "low", "disk": "hdd", "name": "hold: x"}))
+
+    def test_io_pressure_that_no_disk_explains_blocks_disk_jobs_only(self):
+        st = over_state(N(io=70))
+        self.assertIsNone(self.check(st, {"prio": "low", "disk_none": True}))
+        self.assertIsNone(self.check(st, {"prio": "low"}))
+        self.assertIsNotNone(self.check(st, {"prio": "low", "disk": "nvme"}))
+
+    def test_a_disk_job_does_not_wait_for_hours(self):
+        st, info = over_state(), {"prio": "normal", "disk": "hdd", "unit": "heavy-hdd-io-1"}
+        with mock.patch.object(heavy_gov, "refresh", return_value=st):
+            self.assertIsNotNone(heavy_gov.admit(info, now=1000))
+            self.assertIsNotNone(heavy_gov.admit(info, now=1000 + P["max_pause_s"] - 1))
+            self.assertIsNone(heavy_gov.admit(info, now=1000 + P["max_pause_s"]))
 
     def test_memory_pressure_blocks_every_nonprod_job(self):
         st = over_state(N(mem=30, swap=40))
@@ -323,7 +557,8 @@ class AdmitTests(unittest.TestCase):
         st = over_state(N(mem=30))
         st["track"]["over"] = False
         self.assertIsNotNone(self.check(st, {"prio": "normal"}))
-        st["track"]["reasons"] = []
+        st = over_state(N(swap=10))  # between the levels, and it was never over
+        st["watch"]["hot"] = {}
         self.assertIsNone(self.check(st, {"prio": "normal"}))
 
     def test_shadow_and_off_never_block(self):
@@ -349,13 +584,14 @@ class GovStepTests(unittest.TestCase):
                   mock.patch.object(heavy_gov, "_docker", return_value=[]),
                   mock.patch.object(heavy_gov, "_alive", return_value=True),
                   mock.patch("harness.heavy_io.scope_cgroup", return_value=self.cg),
-                  mock.patch("harness.heavy_io.scope_bytes", return_value=0)):
+                  mock.patch("harness.heavy_io.scope_bytes", return_value=0),
+                  mock.patch.object(heavy_use.Use, "step", return_value=HEAVY_IO)):
             p.start()
             self.addCleanup(p.stop)
         (self.dir / "heavy").mkdir()
         self.unit = "heavy-default-1"
         self.info = {"pid": os.getpid(), "unit": self.unit, "prio": "low", "who": "me", "name": "dummy",
-                     "disk": "hdd", "gov": True}
+                     "disk": "hdd", "gov": True, "gov_io": HEAVY_IO}
 
     def put(self, st):
         heavy_gov.state_path().write_text(json.dumps(st))
@@ -370,7 +606,9 @@ class GovStepTests(unittest.TestCase):
         self.assertEqual((self.cg / "cgroup.freeze").read_text(), "1")
         st = heavy_gov.load()
         self.assertIn(self.unit, st["paused"])
-        self.assertEqual([st["paused"][self.unit][k] for k in ("disk", "disk_none", "io_mbs")], ["hdd", False, 7.5])
+        self.assertEqual([st["paused"][self.unit][k] for k in ("disk", "disk_none", "io_mbs", "mem")],
+                         ["hdd", False, 7.5, False])
+        self.assertEqual(st["paused"][self.unit]["io"], HEAVY_IO)
         self.assertTrue(any("paused" in line for line in heavy_gov.status_lines(st)))
         # calm, after min_pause_s and settle_s: it resumes
         st["track"] = {"over": False, "reasons": [], "busy": []}
@@ -384,6 +622,28 @@ class GovStepTests(unittest.TestCase):
         self.assertEqual(heavy_gov.load()["paused"], {})
         events = [json.loads(x)["event"] for x in heavy_gov.log_path().read_text().splitlines()]
         self.assertEqual(events, ["pause", "resume"])
+        self.assertGreater(heavy_gov.load()["nopause"][self.unit]["until"], time.time() + 1000)
+
+    def test_a_job_with_little_io_is_not_paused(self):
+        g, slot = heavy_gov.Gov(self.unit, self.info), mock.Mock()
+        self.put(over_state())
+        with mock.patch.object(heavy_use.Use, "step", return_value=use()), \
+                mock.patch.object(heavy, "holders", return_value=[{**self.info, "slot": "gpu.0", "gov_io": use()}]):
+            g.step(1, slot, now=time.time())
+        self.assertFalse(g.paused)
+        self.assertEqual((self.cg / "cgroup.freeze").read_text(), "0")
+        self.assertIn(mock.call({"gov_io": use()}), slot.update.call_args_list)
+
+    def test_a_running_job_thaws_a_starved_job_of_older_code(self):
+        g = heavy_gov.Gov(self.unit, self.info)
+        self.put(over_state(paused={"heavy-gpu-2": {"pid": 2, "since": time.time() - 9000}},
+                            gpu_idle={"since": 1, "logged": True}))
+        with mock.patch.object(heavy, "gpu_util", return_value=0.0), \
+                mock.patch.object(heavy_gov, "thaw_unit") as thaw, \
+                mock.patch.object(heavy, "holders", return_value=[]):
+            g.step(1, now=time.time())
+        thaw.assert_called_once_with("heavy-gpu-2")
+        self.assertTrue(heavy_gov.load()["paused"]["heavy-gpu-2"]["thawed"])
 
     def test_shadow_logs_only(self):
         g = heavy_gov.Gov(self.unit, self.info)
