@@ -875,8 +875,12 @@ def describe(cred: dict) -> str:
             f"  created:      {cred.get('created') or '-'}")
 
 
-def enroll(cfg: Config, keys: list[dict], wanted: str | None, ask, say=print) -> int:
-    """Add the keys of a key file to the root-owned credentials after a y/N for each. Returns the count."""
+def enroll(cfg: Config, keys: list[dict], wanted: str | None, ask, say=print, yes: bool = False) -> int:
+    """Add the keys of a key file to the root-owned credentials after a y/N for each. Returns the count.
+    yes (only with a fingerprint): enroll the key of that fingerprint without the y/N. The fingerprint itself is
+    the confirmation: the user compared it in the command that they approved (sudo or a passkey approval)."""
+    if yes and not wanted:
+        raise Refused("enroll --yes needs a fingerprint")
     helper_state = Helper(cfg, runner=None)
     creds = helper_state.credentials()
     known = {c.get("id") for c in creds}
@@ -903,7 +907,7 @@ def enroll(cfg: Config, keys: list[dict], wanted: str | None, ask, say=print) ->
     for cred in candidates:
         say(f"Passkey for root commands on {cfg.host} (rpId {cfg.rp_id}):\n{describe(cred)}")
         say("Compare the fingerprint with the one that the dashboard showed when you made the passkey.")
-        if ask(f"Enroll {cred['fingerprint']}? [y/N] ").strip().lower() in ("y", "yes"):
+        if yes or ask(f"Enroll {cred['fingerprint']}? [y/N] ").strip().lower() in ("y", "yes"):
             creds.append(cred)
             helper_state.save_credentials(creds)
             helper_state.log("enrolled", credential=cred["fingerprint"], label=cred.get("label"))
@@ -912,6 +916,23 @@ def enroll(cfg: Config, keys: list[dict], wanted: str | None, ask, say=print) ->
         else:
             say("Not enrolled.")
     return added
+
+
+def enroll_main(cfg: Config, keys: Path, fp: str | None, yes: bool, say=print, interactive=None) -> int:
+    """`passkey-sudo enroll`. With a fingerprint and no TTY on stdin (a passkey approval runs install.sh), it
+    enrolls that key without the y/N: input() would get EOF. Exit 0 when the key of the fingerprint is
+    enrolled (now or before), or when any key was added without a fingerprint."""
+    if yes and not fp:
+        say("passkey-sudo enroll: --yes needs a fingerprint.")
+        return 2
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    yes = yes or bool(fp and not interactive)
+    added = enroll(cfg, read_keys(keys), fp, input, say=say, yes=yes)
+    if fp:
+        have = {c.get("fingerprint") for c in Helper(cfg, runner=None).credentials()}
+        return 0 if fp.lower() in have else 1
+    return 0 if added else 1
 
 
 def revoke(cfg: Config, fp: str, say=print) -> bool:
@@ -1071,6 +1092,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("client", help="send one JSON request (stdin) to the socket; print the answer")
     p = sub.add_parser("enroll", help="enroll passkeys of a key file (asks y/N for each)")
     p.add_argument("fingerprint", nargs="?")
+    p.add_argument("--yes", action="store_true",
+                   help="no y/N for the key of FINGERPRINT (needed); also the default with no TTY on stdin")
     p.add_argument("--keys", type=Path, help="key file (default: ~<agent user>/.local/state/passkey-sudo/keys.json)")
     sub.add_parser("list", help="list the enrolled passkeys")
     p = sub.add_parser("revoke", help="remove an enrolled passkey")
@@ -1101,7 +1124,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.cmd == "enroll":
             keys = args.keys or Path(cfg.agent()[3]) / ".local/state/passkey-sudo/keys.json"
-            return 0 if enroll(cfg, read_keys(keys), args.fingerprint, input) else 1
+            return enroll_main(cfg, keys, args.fingerprint, args.yes)
         if args.cmd == "list":
             creds = Helper(cfg, runner=None).credentials()
             print(f"{len(creds)} passkey(s) enrolled on {cfg.host} (rpId {cfg.rp_id}, origin {cfg.origin}):")

@@ -339,6 +339,55 @@ class HelperTest(HelperBase):
         req = self.request()
         self.assertRefused(self.approve(req, auth.assertion(req["challenge"])), "not enrolled")
 
+    def test_enroll_yes_needs_a_fingerprint_and_skips_the_question(self):
+        auth = Authenticator()
+        with self.assertRaises(ps.Refused):
+            ps.enroll(self.cfg, [auth.registration()], None, lambda _: "y", say=lambda *_: None, yes=True)
+        asked = []
+        fp = ps.fingerprint(auth.spki)
+        self.assertEqual(ps.enroll(self.cfg, [auth.registration()], fp, asked.append, say=lambda *_: None, yes=True), 1)
+        self.assertEqual(asked, [])
+
+    def enroll_main(self, auth, fp, yes=False, interactive=False, answer=""):
+        keys = self.tmp / "keys.json"
+        keys.write_text(json.dumps([auth.registration()]))
+        said = []
+        with unittest.mock.patch("builtins.input", side_effect=EOFError if answer is None else lambda _: answer):
+            code = ps.enroll_main(self.cfg, keys, fp, yes, say=said.append, interactive=interactive)
+        return code, said
+
+    def test_enroll_main_without_tty_enrolls_the_named_key(self):
+        # A passkey approval runs install.sh --enroll FP with no TTY: input() gets EOF, so no y/N (#2696).
+        auth = Authenticator()
+        fp = ps.fingerprint(auth.spki)
+        self.assertEqual(self.enroll_main(auth, fp, answer=None)[0], 0)
+        self.assertIn(fp, [c["fingerprint"] for c in ps.Helper(self.cfg, runner=None).credentials()])
+        # Again: the key is already enrolled, which is a success for an explicit fingerprint.
+        self.assertEqual(self.enroll_main(auth, fp, answer=None)[0], 0)
+
+    def test_enroll_main_keeps_the_question_on_a_tty(self):
+        auth = Authenticator()
+        fp = ps.fingerprint(auth.spki)
+        self.assertEqual(self.enroll_main(auth, fp, interactive=True, answer="n")[0], 1)
+        self.assertEqual(self.enroll_main(auth, None, interactive=False, answer="n")[0], 1)
+        self.assertEqual(self.enroll_main(auth, fp, yes=True, interactive=True, answer="n")[0], 0)
+
+    def test_enroll_main_yes_without_fingerprint_fails(self):
+        code, said = self.enroll_main(Authenticator(), None, yes=True)
+        self.assertEqual(code, 2)
+        self.assertIn("--yes needs a fingerprint", said[0])
+
+    def test_enroll_main_unknown_fingerprint_fails(self):
+        self.assertEqual(self.enroll_main(Authenticator(), "0000-0000-0000-0000", yes=True)[0], 1)
+
+    def test_install_scripts_enroll_with_yes_and_fail_when_not_enrolled(self):
+        root = Path(__file__).resolve().parent.parent / "scripts" / "passkey-sudo"
+        for name in ("install.sh", "install-macos.sh"):
+            text = (root / name).read_text()
+            self.assertIn('passkey-sudo enroll --yes --keys "$keys" "$fingerprint"', text, name)
+            self.assertNotIn('enroll --keys "$keys" $fingerprint || true', text, name)
+            self.assertIn('if [ -n "$fingerprint" ] && [ "$enrolled" != 1 ]; then exit 1; fi', text, name)
+
     def test_read_keys_refuses_symlink(self):
         target = self.tmp / "keys.json"
         target.write_text(json.dumps([self.auth.registration()]))
@@ -921,7 +970,7 @@ class MacInstallPlanTest(unittest.TestCase):
                 "+ install -o root -g wheel -m 0644 " + str(REPO / "scripts" / "passkey-sudo" / "passkey-sudo.plist")
                 + " /Library/LaunchDaemons/com.placeframe.passkey-sudo.plist",
                 "+ launchctl bootstrap system /Library/LaunchDaemons/com.placeframe.passkey-sudo.plist",
-                "+ /usr/local/sbin/passkey-sudo enroll --keys /x/keys.json aaaa-bbbb-cccc-dddd"]
+                "+ /usr/local/sbin/passkey-sudo enroll --yes --keys /x/keys.json aaaa-bbbb-cccc-dddd"]
         for line in want:
             self.assertIn(line, steps)
         self.assertLess(steps.index(want[1]), steps.index(want[8]))  # the venv comes before the daemon starts

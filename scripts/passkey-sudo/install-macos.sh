@@ -146,7 +146,7 @@ run launchctl enable "system/$label"
 run launchctl bootstrap system "$plist"
 if [ "$plan" = 1 ]; then
   echo "+ check: echo '{\"op\":\"info\"}' | $client"
-  [ -n "$keys" ] && echo "+ /usr/local/sbin/passkey-sudo enroll --keys $keys $fingerprint"
+  [ -n "$keys" ] && echo "+ /usr/local/sbin/passkey-sudo enroll ${fingerprint:+--yes }--keys $keys $fingerprint"
   echo "+ /usr/local/sbin/passkey-sudo list"
   exit 0
 fi
@@ -161,7 +161,16 @@ else
   exit 1
 fi
 
-if [ -n "$keys" ]; then
-  /usr/local/sbin/passkey-sudo enroll --keys "$keys" $fingerprint || true
+enrolled=0
+if [ -n "$fingerprint" ]; then
+  # As install.sh: the fingerprint in the command is the confirmation (no y/N, no TTY needed); exit 1 if not enrolled.
+  if [ -n "$keys" ] && /usr/local/sbin/passkey-sudo enroll --yes --keys "$keys" "$fingerprint"; then
+    enrolled=1
+  else
+    echo "Not enrolled: $fingerprint (key file: ${keys:-none})." >&2
+  fi
+elif [ -n "$keys" ]; then
+  /usr/local/sbin/passkey-sudo enroll --keys "$keys" || true
 fi
 /usr/local/sbin/passkey-sudo list
+if [ -n "$fingerprint" ] && [ "$enrolled" != 1 ]; then exit 1; fi

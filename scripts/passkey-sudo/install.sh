@@ -7,7 +7,8 @@
 # installs /usr/local/sbin/passkey-sudo, /usr/local/bin/passkey-sudo-client and passkey-sudo.service, and
 # starts the service. The agent user is the user that ran sudo ($SUDO_USER).
 # With --keys (or a key file in the agent user's ~/.local/state/passkey-sudo/keys.json), it then shows each
-# new passkey of the file with its fingerprint and asks y/N. --enroll: only the passkey with that fingerprint.
+# new passkey of the file with its fingerprint and asks y/N. --enroll: only the passkey with that fingerprint,
+# with no y/N (the fingerprint in the command is the confirmation); it exits 1 when that key is not enrolled.
 # Run it again to update the helper; enrolled passkeys stay.
 # macOS (#2650): it runs install-macos.sh (launchd, a root-owned venv); that one also takes --agent USER.
 set -euo pipefail
@@ -86,7 +87,17 @@ else
   exit 1
 fi
 
-if [ -n "$keys" ]; then
-  /usr/local/sbin/passkey-sudo enroll --keys "$keys" $fingerprint || true
+enrolled=0
+if [ -n "$fingerprint" ]; then
+  # An explicit fingerprint is the confirmation (the user saw it in the command): no y/N, which also works
+  # with no TTY (a passkey approval). Not enrolled: exit 1 after the list.
+  if [ -n "$keys" ] && /usr/local/sbin/passkey-sudo enroll --yes --keys "$keys" "$fingerprint"; then
+    enrolled=1
+  else
+    echo "Not enrolled: $fingerprint (key file: ${keys:-none})." >&2
+  fi
+elif [ -n "$keys" ]; then
+  /usr/local/sbin/passkey-sudo enroll --keys "$keys" || true
 fi
 /usr/local/sbin/passkey-sudo list
+if [ -n "$fingerprint" ] && [ "$enrolled" != 1 ]; then exit 1; fi
