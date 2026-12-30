@@ -108,5 +108,57 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(self._run(inst, self._channel()), [])
 
 
+class WorklogWaitTests(unittest.IsolatedAsyncioTestCase):
+    """#2709: after a restart a turn waits for the worklog service, so its agent gets WORKLOG_WORKER."""
+
+    async def asyncSetUp(self):
+        from harness import bot
+        self.bot = bot
+        self.service = mock.Mock(ready=asyncio.Event())
+        for name, value in (("_worklog_tried", asyncio.Event()), ("worklog", self.service)):
+            patch = mock.patch.object(bot, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def test_the_turn_waits_until_the_service_runs(self):
+        gate = asyncio.Event()
+
+        async def start(guild):
+            await gate.wait()
+            self.service.ready.set()
+
+        self.service.start = start
+        with mock.patch.object(self.bot.store, "all", return_value=[]):
+            wait = asyncio.create_task(self.bot._wait_for_worklog("a"))
+            starting = asyncio.create_task(self.bot._start_worklog(None))
+            await asyncio.sleep(0.02)
+            self.assertFalse(wait.done())
+            gate.set()
+            await asyncio.wait_for(wait, 2)
+            await starting
+        self.assertTrue(self.service.ready.is_set())
+
+    async def test_a_failed_start_an_interrupt_and_the_limit_end_the_wait(self):
+        self.service.start = mock.AsyncMock(side_effect=RuntimeError("no Discord"))
+        starting = asyncio.create_task(self.bot._start_worklog(None))
+        await asyncio.wait_for(self.bot._wait_for_worklog("a"), 2)
+        starting.cancel()
+        with mock.patch.object(self.bot, "_worklog_tried", asyncio.Event()):
+            interrupt = asyncio.get_running_loop().create_future()
+            interrupt.set_result(True)
+            await asyncio.wait_for(self.bot._wait_for_worklog("a", interrupt), 2)
+            with mock.patch.object(self.bot, "WORKLOG_WAIT", 0.01):
+                await asyncio.wait_for(self.bot._wait_for_worklog("a"), 2)
+
+    async def test_no_wait_when_the_worklog_is_off(self):
+        with mock.patch.object(self.bot, "_worklog_tried", None):
+            await asyncio.wait_for(self.bot._wait_for_worklog("a"), 1)
+
+    def test_the_wait_is_before_the_environment(self):
+        import inspect
+        source = inspect.getsource(self.bot._run_turn)
+        self.assertLess(source.index("await _wait_for_worklog("), source.index("worklog.env_for("))
+
+
 if __name__ == "__main__":
     unittest.main()

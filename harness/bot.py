@@ -236,7 +236,9 @@ def _schedule_reply_retry(
 
 @client.event
 async def setup_hook() -> None:
-    global wa
+    global wa, _worklog_tried
+    if config.WORKLOG_ENABLED:  # before the first message or resume: a turn waits for the worklog (#2709)
+        _worklog_tried = asyncio.Event()
     if config.PUBLIC_BASE_URL:
         await proxy.start_proxy(store, fire_trigger)
     if config.WHATSAPP_ENABLED:
@@ -1377,6 +1379,7 @@ async def _run_turn(
             extra = {"control": turn["control"]} if turn["control"] else {}
             # HARNESS_AGENT names the session's systemd scope (agent-<name>-<id>.scope, #1069).
             extra["env"] = {"HARNESS_AGENT": inst.name}
+            await _wait_for_worklog(inst.name, interrupt_wait)
             if worklog and worklog.ready.is_set():
                 worker = _worker(inst)
                 extra["env"].update(worklog.env_for(worker, nonraw=nonraw.applies(provider_name)))
@@ -1749,6 +1752,8 @@ async def on_ready() -> None:
         if wa is not None:
             wa.on_hub = _hub_command
         asyncio.get_running_loop().create_task(_start_worklog(g))
+    elif worklog is None and _worklog_tried is not None:
+        _worklog_tried.set()  # no guild: the worklog does not start, no turn waits for it
     elif worklog is not None and worklog.ready.is_set():
         asyncio.get_running_loop().create_task(worklog.resync())  # after a reconnect
     global _gdoc_checked
@@ -1811,18 +1816,49 @@ async def _check_gdoc() -> None:
         log.info("reports as Google Docs (gdoc): Drive and the Docs API work")
 
 
+# The worklog start (#2709). The service reads #worklog first: 48 s after the restart of 12-30 04:04, on a slow
+# disk. An agent process that starts before that gets no WORKLOG_WORKER, WORKLOG_URL and token, for all its life,
+# and `wl` finds no server. So a turn waits before it starts the process: until the service answers, until its
+# first start failed, or at most WORKLOG_WAIT. None: no wait (the worklog is off, or a test).
+WORKLOG_WAIT = 180.0
+_worklog_tried: asyncio.Event | None = None
+
+
+async def _wait_for_worklog(name: str, interrupt: asyncio.Future | None = None) -> None:
+    """Wait until the worklog service runs (see WORKLOG_WAIT), or the user interrupts the turn."""
+    if _worklog_tried is None or _worklog_tried.is_set():
+        return
+    started = time.monotonic()
+    log.info("[%s] the turn waits for the worklog service", name)
+    tried = asyncio.ensure_future(_worklog_tried.wait())
+    try:
+        await asyncio.wait({tried, interrupt} if interrupt is not None else {tried}, timeout=WORKLOG_WAIT,
+                           return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        tried.cancel()
+    up = worklog is not None and worklog.ready.is_set()
+    log.log(logging.INFO if up else logging.WARNING, "[%s] waited %.0f s for the worklog service: %s", name,
+            time.monotonic() - started, "it runs" if up else "it does not run; the agent starts without `wl`")
+
+
 async def _start_worklog(guild: discord.Guild) -> None:
     delay = 60
     while True:
         try:
             await worklog.start(guild)
+            if _worklog_tried is not None:
+                _worklog_tried.set()  # the local API answers too: the waiting turns start their agents
             break
         except Exception:
             if worklog.ready.is_set():  # failed after starting (the local API): no retry
                 log.exception("worklog failed to start; agents run without it")
+                if _worklog_tried is not None:
+                    _worklog_tried.set()
                 return
             log.exception("worklog failed to start; retrying in %ds (agents run without it "
                           "until then)", delay)
+            if _worklog_tried is not None:
+                _worklog_tried.set()
             await asyncio.sleep(delay)
             delay = min(delay * 2, 900)
     for inst in store.all():  # register agents that exist already
