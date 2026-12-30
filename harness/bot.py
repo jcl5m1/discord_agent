@@ -4659,7 +4659,8 @@ def _restart_harness() -> None:
         _watch_restart(how)
     else:
         os.chdir(config.BASE_DIR)
-        os.execv(sys.executable, [sys.executable, "-m", "harness.bot"])
+        # config removed the bot token from os.environ (#2761): give back one that did not come from .env.
+        os.execve(sys.executable, [sys.executable, "-m", "harness.bot"], {**os.environ, **config.DROPPED_REAL_ENV})
 
 
 def _windows_restart() -> None:

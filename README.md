@@ -268,6 +268,16 @@ PLAYWRIGHT_BROWSERS_PATH=.pw-browsers .venv/bin/playwright install chromium
 
 The bot syncs its slash commands on startup and logs in. Leave it running.
 
+`.env` holds the bot token, so only its owner may read it: the setup scripts write it with mode 600, and
+the harness sets mode 600 when it loads the file. Agent sessions and other child processes do not get
+`DISCORD_BOT_TOKEN` in their environment (`AGENT_ENV_DROP` in `harness/config.py`, #2761).
+
+**Change the bot token:** in the Discord Developer Portal, open **Bot** → **Reset Token**. Then run
+`scripts/set-discord-token.sh` in a terminal on each harness machine (Linux, macOS). It asks for the token
+with hidden input and checks it with Discord. It changes only the token line in `.env` and restarts the bot and
+the watchdog (`--no-restart`: no restart). A wrong token, or the token of another bot, changes nothing.
+On Windows, use `.\save-token.ps1`.
+
 `CLAUDE_BIN`, `KIMI_BIN` and `MUSE_BIN` give the path of each agent CLI. If that file does not exist,
 the harness uses the CLI of the same name on `PATH` (it checks at each use, so a CLI installed later
 works without a restart); if it finds neither, the error names the setting to change.

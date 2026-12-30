@@ -263,6 +263,20 @@ asyncio.run(main())
     return $true
 }
 
+# Only the owner may read a file with the bot token: mode 600, on Windows an ACL for this user, SYSTEM and
+# Administrators. The file is made empty first, so the token is never in a file that others can read.
+function Protect-EnvFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { [IO.File]::WriteAllText($Path, "") }
+    if ($env:OS -eq "Windows_NT") {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        & icacls.exe $Path /inheritance:r /grant:r "*${sid}:F" "*S-1-5-18:F" "*S-1-5-32-544:F" | Out-Null
+    }
+    else {
+        & chmod 600 $Path
+    }
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Could not limit the access to $Path to its owner" }
+}
+
 function Write-Configuration(
     [string]$Repository,
     [hashtable]$Answers,
@@ -311,9 +325,11 @@ function Write-Configuration(
         $backup = @([IO.File]::ReadAllLines($envPath) | Where-Object {
             -not ($_ -match "^([A-Z_][A-Z0-9_]*)=" -and $RemovedAuthVars -contains $matches[1])
         })
+        Protect-EnvFile "$envPath.bak"
         [IO.File]::WriteAllLines("$envPath.bak", [string[]]$backup, (New-Object System.Text.UTF8Encoding($false)))
         Write-Info "Previous .env saved as .env.bak"
     }
+    Protect-EnvFile $envPath
     [IO.File]::WriteAllLines($envPath, $lines, (New-Object System.Text.UTF8Encoding($false)))
     Write-Info "Wrote $envPath"
 }

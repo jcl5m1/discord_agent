@@ -219,7 +219,7 @@ if [ -n "$WA_OWNER" ]; then
   ask WA_BOT "The bot's own WhatsApp number (separate account)" "$(cur WHATSAPP_BOT_NUMBER)"
 fi
 
-[ -f .env ] && cp .env .env.bak && info "previous .env saved as .env.bak"
+[ -f .env ] && (umask 077 && cp .env .env.bak && chmod 600 .env.bak) && info "previous .env saved as .env.bak"
 # Render .env from .env.example: answered keys replaced, other existing values kept.
 ANSWERS=$(printf '%s\n' \
   "DISCORD_BOT_TOKEN=$TOKEN" "DISCORD_GUILD_ID=$GUILD" "DISCORD_CATEGORY_ID=$CATEGORY" \
@@ -228,6 +228,10 @@ ANSWERS=$(printf '%s\n' \
 .venv/bin/python - <<'EOF'
 import os, re
 from pathlib import Path
+
+os.umask(0o077)  # .env holds the bot token: owner-only from the first byte
+if Path(".env").exists():
+    os.chmod(".env", 0o600)
 
 def parse(text):
     out = {}

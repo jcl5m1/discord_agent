@@ -316,9 +316,11 @@ async def spawn_agent(cmd: list[str], *, label: str, env: dict[str, str] | None 
     user is not ready (nothing starts). The process then has `nonraw_run` (its run id), which
     kill_process_tree and send_interrupt_signal use.
     """
-    from .. import nonraw
+    from .. import config, nonraw
 
     full_env = dict(env if env is not None else os.environ)
+    for name in config.AGENT_ENV_DROP:  # secrets of the harness (#2761)
+        full_env.pop(name, None)
     run_id = None
     if cli and nonraw.applies(cli):
         await asyncio.to_thread(nonraw.require, cli)  # the check runs sudo: not on the event loop

@@ -220,7 +220,7 @@ class WindowsRestartTests(unittest.TestCase):
 
     def restart(self, os_name, unit=None, script=True):
         """Run _restart_harness with the platform mocked; return the mocks."""
-        m = NS(popen=mock.MagicMock(), run=mock.MagicMock(), execv=mock.MagicMock(), timer=mock.MagicMock())
+        m = NS(popen=mock.MagicMock(), run=mock.MagicMock(), execve=mock.MagicMock(), timer=mock.MagicMock())
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             if script:
@@ -231,7 +231,7 @@ class WindowsRestartTests(unittest.TestCase):
                     mock.patch.object(bot, "RESTART_LOG", base / "logs" / "restart.log"), \
                     mock.patch.object(bot.subprocess, "Popen", m.popen), \
                     mock.patch.object(bot.subprocess, "run", m.run), \
-                    mock.patch.object(bot.os, "execv", m.execv), \
+                    mock.patch.object(bot.os, "execve", m.execve), \
                     mock.patch.object(bot.os, "chdir"), \
                     mock.patch.object(bot.logfile, "_git_head", return_value="abc1234 msg"), \
                     mock.patch.object(bot.threading, "Timer", m.timer), \
@@ -243,7 +243,7 @@ class WindowsRestartTests(unittest.TestCase):
 
     def test_windows_restarts_through_the_scheduled_task_not_exec(self):
         m = self.restart("nt")
-        m.execv.assert_not_called()
+        m.execve.assert_not_called()
         m.popen.assert_called_once()
         args, kwargs = m.popen.call_args
         self.assertTrue(args[0].startswith('cmd.exe /c start "" /b powershell.exe'))
@@ -256,14 +256,14 @@ class WindowsRestartTests(unittest.TestCase):
 
     def test_systemd_restarts_the_unit(self):
         m = self.restart("posix", unit="discord-agent.service")
-        m.execv.assert_not_called()
+        m.execve.assert_not_called()
         self.assertEqual(m.popen.call_args.args[0][-1], "discord-agent.service")
         m.timer.assert_called_once()
 
     def test_other_platforms_exec(self):
         m = self.restart("posix", script=False)
         m.popen.assert_not_called()
-        m.execv.assert_called_once()
+        m.execve.assert_called_once()
         self.assertIn("(exec)", m.logs[0])
 
     def test_failed_restart_logs_an_error(self):

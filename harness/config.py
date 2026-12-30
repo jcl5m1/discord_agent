@@ -6,6 +6,14 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
 
+# Secrets of the harness that agent sessions do not need (#2761). They are removed from this process's environment
+# after they are read here, so no child process gets them: agent CLIs, their helper calls, `heavy` jobs, tmux.
+# providers.base.spawn_agent removes them again. A harness program reads .env itself, so it still has the values.
+# WORKLOG_TOKEN is not in the list: `wl` needs it.
+AGENT_ENV_DROP: tuple[str, ...] = ("DISCORD_BOT_TOKEN",)
+# The values that came from the real environment and not from .env: a re-exec of the bot must get them again.
+DROPPED_REAL_ENV: dict[str, str] = {k: os.environ[k] for k in AGENT_ENV_DROP if k in os.environ}
+
 
 def _load_dotenv() -> None:
     """Minimal .env loader (key=value lines); real environment wins.
@@ -15,6 +23,12 @@ def _load_dotenv() -> None:
     env_file = BASE_DIR / ".env"
     if os.environ.get("HARNESS_NO_DOTENV") or not env_file.exists():
         return
+    if os.name != "nt":  # .env holds the bot token: only its owner may read it (#2761)
+        try:
+            if env_file.stat().st_mode & 0o077:
+                env_file.chmod(0o600)
+        except OSError:
+            pass
     for line in env_file.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -47,6 +61,8 @@ os.environ["PATH"] = os.pathsep.join(
 LOG_LEVEL: str = os.environ.get("LOG_LEVEL", "INFO").upper()
 
 BOT_TOKEN: str = os.environ.get("DISCORD_BOT_TOKEN", "")
+for _var in AGENT_ENV_DROP:
+    os.environ.pop(_var, None)
 GUILD_ID: int = int(os.environ.get("DISCORD_GUILD_ID", "0"))
 CATEGORY_ID: int = int(os.environ.get("DISCORD_CATEGORY_ID", "0"))
 
