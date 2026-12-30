@@ -163,8 +163,8 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.close)
 
     async def fake_ttyd(self):
-        """A stand-in for ttyd on the UNIX socket; it records the auth header it got."""
-        self.seen = []
+        """A stand-in for ttyd on the UNIX socket; it records the auth header it got. Its pages end with self.pad."""
+        self.seen, self.pad = [], ""
 
         async def page(request):
             self.seen.append(request.headers.get(web_terminal.AUTH_HEADER))
@@ -174,7 +174,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 async for msg in ws:
                     await ws.send_bytes(b"echo:" + msg.data)
                 return ws
-            return web.Response(text="<head>ttyd page " + request.path, content_type="text/html")
+            return web.Response(text="<head>ttyd page " + request.path + self.pad, content_type="text/html")
 
         app = web.Application()
         app.router.add_get("/{tail:.*}", page)
@@ -218,6 +218,21 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'content="dark"', web_terminal.DARK_HEAD)
         self.assertIn(b"background:#2b2b2b", web_terminal.DARK_HEAD)
         self.assertEqual(web_terminal.dark_page(b"no head"), b"no head")
+
+    async def test_page_is_gzipped_with_an_etag(self):
+        # #2697: ttyd's page (730 KB) went to the phone not gzipped, and again at each load.
+        await self.fake_ttyd()
+        self.pad = "x" * 5000
+        page = "<head>ttyd page /big" + self.pad
+        response = await self.client.get("/tok/terminal/big", headers={**OWNER, "Accept-Encoding": "gzip"})
+        self.assertEqual((response.status, response.headers["Content-Encoding"]), (200, "gzip"))
+        self.assertEqual(await response.text(), page)
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        self.assertEqual(response.headers["X-Frame-Options"], "SAMEORIGIN")
+        tag = response.headers["ETag"]
+        again = await self.client.get("/tok/terminal/big", headers={**OWNER, "If-None-Match": tag})
+        self.assertEqual(again.status, 304)
+        self.assertEqual((await self.client.get("/tok/terminal/big", headers={**OTHER, "If-None-Match": tag})).status, 403)
 
     async def test_cross_origin_websocket_refused(self):
         await self.fake_ttyd()
@@ -267,7 +282,9 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                                               json={"num": 8, "index": 0, "host": "msi", "command": "rm -rf ~"})
             self.assertEqual(response.status, 200)
             type_command.assert_called_once_with("msi", "sudo apt install ttyd")
-            response = await self.client.get("/tok/terminal-hosts", headers=OWNER)
+            # terminal-hosts reads the dashboard's state store (#2697: not a replay of all events).
+            with mock.patch.object(dashboard_server, "read_state", side_effect=lambda fn: fn(backlog_state())):
+                response = await self.client.get("/tok/terminal-hosts", headers=OWNER)
             self.assertEqual([(r["num"], r["host"]) for r in (await response.json())["backlog"]], [(7, ""), (8, "local")])
 
     async def test_capture(self):

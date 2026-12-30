@@ -1251,6 +1251,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         <span class="bulk"><button id="collapse-all" class="bulk-button" type="button" title="Close the topic list, every topic and every work item">Collapse all</button><button id="expand-all" class="bulk-button" type="button" title="Open the topic list and every topic and subtopic">Expand all</button></span></summary>
       <div id="topic-list"></div>
       <p id="no-matches" class="empty" hidden>No work items match the current search and the selected statuses.</p>
+      <p id="older-box" class="empty" hidden><span id="older-text"></span> <button id="show-older" class="bulk-button" type="button">Show older</button></p>
     </details>
   </main>
   <aside class="aside">
@@ -1292,6 +1293,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return DEFAULT_STATUSES;
   })());
   let loadedStatuses = new Set();  // the statuses whose work items the last state has (data.statuses)
+  // #2697: the state has only the finished work items of the last 48 hours; "Show older" asks for all of them
+  // (older=1) until the next page load.
+  let showOlder = false;
 
   function saveStatuses() {
     try { localStorage.setItem(STATUS_KEY, JSON.stringify([...shownStatuses].sort())); } catch (err) { /* in memory only */ }
@@ -1306,6 +1310,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function stateUrl() {
     const params = new URLSearchParams(window.location.search);
     params.set('statuses', [...shownStatuses].sort().join(','));
+    if (showOlder) params.set('older', '1');
     return 'state?' + params.toString();
   }
   const liveStatus = document.getElementById('live-status');
@@ -2330,7 +2335,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   // The page searches the fields it has; the server searches all the text of partial work items.
-  let serverHits = {q: '', nums: new Set(), others: {}};
+  let serverHits = {q: '', nums: new Set(), others: {}, older: 0};
   let searchTimer = null;
 
   function matches(task, query) {
@@ -2341,7 +2346,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function searchServer() {
     window.clearTimeout(searchTimer);
     const query = search.value.trim().toLowerCase();
-    if (!query) { serverHits = {q: '', nums: new Set(), others: {}}; return; }
+    if (!query) { serverHits = {q: '', nums: new Set(), others: {}, older: 0}; return; }
     searchTimer = window.setTimeout(async () => {
       try {
         const params = new URLSearchParams(window.location.search);
@@ -2352,7 +2357,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         const data = await response.json();
         if (search.value.trim().toLowerCase() !== query) return;  // the user typed on
         serverHits = {q: query, nums: new Set(Array.isArray(data.nums) ? data.nums : []),
-          others: data.others && typeof data.others === 'object' ? data.others : {}};
+          others: data.others && typeof data.others === 'object' ? data.others : {}, older: Number(data.older) || 0};
         keepView(renderTasks);
       } catch (error) { /* the page's own search stays */ }
     }, 300);
@@ -3227,6 +3232,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       saveStatuses();
     }
     if (missingStatuses().length) { void refresh().then(() => { if (!missingStatuses().length) showInList(num); }); return; }
+    if (!stateTask(num) && !showOlder && isFinished(task)) { loadOlder().then(() => { if (stateTask(num)) showInList(num); }); return; }
     if (search.value && !matches(task, search.value.trim().toLowerCase())) search.value = '';
     // Open (and store as open) the topic list, the topic boxes, the work item and its reply.
     const ids = ['topics', 'task:' + num, 'task:' + num + ':reply'].concat(topicKeys(task).map(key => 'topic:' + key));
@@ -3522,12 +3528,37 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       (missing.length ? ' · loading ' + missing.join(', ') + '…' : '') +
       (others.length ? ' · also ' + others.join(', ') + ' match: select the chip to show them' : '');
     noMatches.hidden = !(tasks.length && !visible.length);
+    renderOlder(query);
     if (!tasks.length && !total) {
       list.replaceChildren(empty('No work items in this worklog.'));
       return;
     }
     const tops = sortedTopics(topicTree(visible).children);
     reconcile(list, tops.map(topic => topicBox(topic)));
+  }
+
+  // "Show older" (#2697): the number of old finished work items of the shown statuses that the state left
+  // out, or with a search, the number of them that match it.
+  function renderOlder(query) {
+    const older = (currentState && currentState.older) || {};
+    const left = Object.entries(older).filter(([status]) => shownStatuses.has(status)).reduce((n, [, k]) => n + (Number(k) || 0), 0);
+    const hits = query && serverHits.q === query ? serverHits.older : 0;
+    const box = document.getElementById('older-box');
+    box.hidden = showOlder || !left || (!!query && !hits);
+    document.getElementById('older-text').textContent = query
+      ? hits + ' older finished work item' + (hits === 1 ? '' : 's') + ' (more than 48 hours old) also match.'
+      : left + ' finished work item' + (left === 1 ? ' is' : 's are') + ' more than 48 hours old and not loaded.';
+  }
+
+  // Ask for the state with the old finished work items; done when the page has it (a refresh that runs
+  // already asks again when it ends).
+  async function loadOlder() {
+    showOlder = true;
+    document.getElementById('show-older').disabled = true;
+    for (let i = 0; i < 50 && !(currentState && currentState.older_loaded); i++) {
+      await refresh();
+      if (!(currentState && currentState.older_loaded)) await new Promise(resolve => window.setTimeout(resolve, 200));
+    }
   }
 
   // The panels in the page HTML: closed until the user opens them.
@@ -3545,6 +3576,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     });
     bulk('collapse-all', collapseAll);
     bulk('expand-all', expandAll);
+    document.getElementById('show-older').addEventListener('click', () => void loadOlder());
   }
 
   // Collapse all: forget the stored state of every topic and work item (closed is the default).
@@ -4692,6 +4724,14 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       if (termHost.value) void termPost('terminal-open', {host: termHost.value});
     });
     if (isOpen('terminal')) showTerminal(true, false);
+    else prefetchTerm();
+  }
+
+  // #2697: get ttyd's page (191 KB gzipped) into the browser cache a few seconds after the dashboard loads, so
+  // the terminal opens at once. The server sends it with an ETag: later loads ask only if it changed (304).
+  function prefetchTerm() {
+    const go = () => { if (!termFrame.getAttribute('src')) fetch(termSrc()).catch(() => {}); };
+    window.setTimeout(() => (window.requestIdleCallback ? window.requestIdleCallback(go, {timeout: 5000}) : go()), 3000);
   }
 
   loadDrafts();

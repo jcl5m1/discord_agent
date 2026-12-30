@@ -352,9 +352,22 @@ class StatusLoadPageTests(unittest.TestCase):
         self.assertIn("JSON.parse(localStorage.getItem(STATUS_KEY) || 'null')", self.html)
         self.assertIn("return DEFAULT_STATUSES;", self.html)
         self.assertIn("localStorage.setItem(STATUS_KEY, JSON.stringify([...shownStatuses].sort()))", self.html)
-        self.assertIn("params.set('statuses', [...shownStatuses].sort().join(','));\n    return 'state?' + params.toString();",
-                      self.html)
+        self.assertIn("params.set('statuses', [...shownStatuses].sort().join(','));\n    if (showOlder) params.set('older', '1');\n"
+                      "    return 'state?' + params.toString();", self.html)
         self.assertIn("loadedStatuses = new Set(Array.isArray(data.statuses) ? data.statuses : STATUSES);", self.html)
+
+    def test_older_finished_items_on_request(self):
+        # #2697: the state has the finished items of the last 48 h; "Show older" asks for all (older=1).
+        self.assertIn('<button id="show-older" class="bulk-button" type="button">Show older</button>', self.html)
+        self.assertIn("document.getElementById('show-older').addEventListener('click', () => void loadOlder());", self.html)
+        self.assertIn("box.hidden = showOlder || !left || (!!query && !hits);", self.html)
+        self.assertIn("older: Number(data.older) || 0};", self.html)
+        self.assertIn("if (!stateTask(num) && !showOlder && isFinished(task)) { loadOlder()", self.html)
+
+    def test_terminal_page_is_prefetched(self):
+        # #2697: ttyd's page comes into the browser cache before the user opens the terminal.
+        self.assertIn("    if (isOpen('terminal')) showTerminal(true, false);\n    else prefetchTerm();", self.html)
+        self.assertIn("if (!termFrame.getAttribute('src')) fetch(termSrc()).catch(() => {});", self.html)
 
     def test_a_new_chip_loads_its_items(self):
         toggle = self.html[self.html.index("function toggleStatus(key)"):self.html.index("function missingAny()")]

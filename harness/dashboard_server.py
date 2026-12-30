@@ -180,6 +180,10 @@ STATE_TTL = 5  # seconds: the state answer is made again after a worklog change,
 # Finished work items: the state answer sends all their text only on request (route "task"), so the first
 # load is small (#2403: 15 MB with it, 2026-12; see light()).
 LIGHT_STATUSES = ("done", "dropped")
+# #2697: the state answer sends only the finished work items changed in the last RECENT seconds (and those of
+# the To-do); the page asks for the older ones with older=1 ("Show older"). 2026-12: 2,550 finished items made
+# 2.7 MB of the 4.4 MB answer, 1.1 MB gzipped, about 10 s on a phone over a slow link.
+RECENT = 48 * 3600
 
 
 # The statuses of the page's filter chips. GET state?statuses=open,blocked sends only the work items with these
@@ -232,19 +236,26 @@ class StateAnswer:
     def __init__(self, key: tuple, data: dict):
         self.key, self.data = key, data
         self.tasks = {task["num"]: task for task in data["tasks"]}
-        self._light = light(data)
+        self._light = {k: v for k, v in light(data).items() if k not in PAGE_UNUSED}
         self._light["counts"] = status_counts(data["tasks"])
         self._light["statuses"] = list(STATUSES)
+        todo = {item["num"] for group in data["todo"] for item in group.get("items", [])}
+        since = (data.get("generated_at") or time.time()) - RECENT
+        # The old finished work items: not in the answer without older=1 (see RECENT).
+        self.old = {t["num"] for t in data["tasks"]
+                    if t["status"] in LIGHT_STATUSES and (t["updated"] or 0) < since and t["num"] not in todo}
         self._bodies: dict[tuple | None, Body] = {}
         self._body_lock = threading.Lock()
         self._search: dict[int, str] | None = None
 
-    def answer(self, statuses: tuple[str, ...] | None) -> Body:
+    def answer(self, statuses: tuple[str, ...] | None, older: bool = False) -> Body:
         """The light state with the work items of these statuses (None: all). Also in it: the work items of
         the To-do (the page opens them in the preview), "counts" (all work items), "statuses" (the statuses
-        sent) and "topic_names" (the topics of all work items, for the topic box of the new work item form)."""
+        sent) and "topic_names" (the topics of all work items, for the topic box of the new work item form).
+        Without older, the old finished work items are not in it (see RECENT): "older" gives their number per
+        status (of the statuses sent)."""
         with self._body_lock:
-            body = self._bodies.get(statuses)
+            body = self._bodies.get((statuses, older))
             if body is None:
                 data = self._light
                 if statuses is not None:
@@ -252,13 +263,24 @@ class StateAnswer:
                     data = {**data, "statuses": list(statuses),
                             "tasks": [t for t in data["tasks"] if t["status"] in statuses or t["num"] in todo],
                             "topic_names": sorted({t["topic_path"] or t["topic"] for t in data["tasks"] if t["topic"]})}
-                body = self._bodies[statuses] = Body(data)
+                left = {}
+                if not older:
+                    kept = []
+                    for t in data["tasks"]:
+                        if t["num"] in self.old:
+                            left[t["status"]] = left.get(t["status"], 0) + 1
+                        else:
+                            kept.append(t)
+                    data = {**data, "tasks": kept}
+                data = {**data, "older": left, "older_loaded": older}
+                body = self._bodies[(statuses, older)] = Body(data)
             return body
 
     def search(self, query: str, statuses: tuple[str, ...] | None = None) -> tuple[list[int], dict]:
         """The work items whose text holds the query (any case), as the page's search but also in the notes and
         messages that the light state leaves out: (the nums with these statuses (None: all), {status: count}
-        of the hits with other statuses, which the page does not show)."""
+        of the hits with other statuses, which the page does not show). The nums include old finished work
+        items (see RECENT): the page tells the user to show them."""
         if self._search is None:
             self._search = {task["num"]: _search_text(task) for task in self.data["tasks"]}
         query = query.strip().lower()
@@ -274,6 +296,8 @@ class StateAnswer:
 
 
 LIGHT_TEXT = 300  # characters of a finished work item's description and result in the light state
+# Keys of the snapshot that the page does not use (#2697: "workers", all agents ever seen, was 267 KB).
+PAGE_UNUSED = ("workers",)
 
 
 def _cut(text):
@@ -281,17 +305,20 @@ def _cut(text):
 
 
 def light(data: dict) -> dict:
-    """The state for the page. A finished work item has no messages, its description and result cut to
-    LIGHT_TEXT characters, and its last note only when it has no result (the summary line shows the result,
-    else the last note); with the counts notes_n and thread_n and "partial": true. The page gets all of it
-    with the route "task" when the user opens the work item."""
+    """The state for the page. A work item has no messages and only its last note, cut to LIGHT_TEXT characters
+    (the summary line shows it); with the counts notes_n and thread_n and "partial": true. A finished work item
+    also has its description and result cut to LIGHT_TEXT characters, and no note when it has a result (the
+    summary line shows the result). The page gets all of it with the route "task" when the user opens the work
+    item. #2697: the notes and messages of the 150 open, claimed and blocked items were 1.1 MB."""
     tasks = []
     for task in data["tasks"]:
-        if task["status"] in LIGHT_STATUSES:
-            notes = [] if task["result"] else [{**n, "text": _cut(n["text"])} for n in task["notes"][-1:]]
-            cut = {**task, "notes": notes, "thread": [], "desc": _cut(task["desc"]), "result": _cut(task["result"])}
-            if cut != task:
-                task = {**cut, "notes_n": len(task["notes"]), "thread_n": len(task["thread"]), "partial": True}
+        finished = task["status"] in LIGHT_STATUSES
+        notes = [] if finished and task["result"] else [{**n, "text": _cut(n["text"])} for n in task["notes"][-1:]]
+        cut = {**task, "notes": notes, "thread": []}
+        if finished:
+            cut.update(desc=_cut(task["desc"]), result=_cut(task["result"]))
+        if cut != task:
+            task = {**cut, "notes_n": len(task["notes"]), "thread_n": len(task["thread"]), "partial": True}
         tasks.append(task)
     return {**data, "tasks": tasks}
 
@@ -316,6 +343,12 @@ def state_answer(now: float | None = None) -> StateAnswer:
         answer = STORE.read(make)
         _state_cache[0] = answer
         return answer
+
+
+def read_state(fn):
+    """fn(state) with the newest worklog state of STORE (it reads only new events; load_state() replays all
+    events, about 0.5 s). Blocking: call it in a thread. fn must not keep or change the state."""
+    return STORE.read(lambda state, _events: fn(state))
 
 
 def current_state() -> dict:
@@ -418,8 +451,30 @@ async def file(request):
     return web.Response(status=status, headers=headers, text=body if status != 302 else None)
 
 
+_page_cache: list = [None]  # (text, gzipped bytes, ETag)
+
+
+def cached_response(request, body: bytes, gz: bytes, etag: str, content_type: str, charset=None) -> web.Response:
+    """The body, gzipped when the browser takes it, or 304 when the browser has it (If-None-Match).
+    "no-cache": the browser keeps it but asks each time (one small request when nothing changed)."""
+    headers = {"Cache-Control": "no-cache", "ETag": etag, "Vary": "Accept-Encoding"}
+    if etag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
+        return web.Response(status=304, headers=headers)
+    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
+        return web.Response(body=gz, content_type=content_type, charset=charset,
+                            headers={**headers, "Content-Encoding": "gzip"})
+    return web.Response(body=body, content_type=content_type, charset=charset, headers=headers)
+
+
 async def dashboard(request):
-    return web.Response(text=page(), content_type="text/html", headers=NO_STORE)
+    """The page (#2697: 209 KB, 56 KB gzipped; 304 when the browser has it)."""
+    text = page()
+    cached = _page_cache[0]
+    if cached is None or cached[0] != text:
+        body = text.encode()
+        cached = _page_cache[0] = (text, body, gzip.compress(body, compresslevel=6),
+                                   '"' + hashlib.sha256(body).hexdigest()[:32] + '"')
+    return cached_response(request, cached[1], cached[2], cached[3], "text/html", "utf-8")
 
 
 async def state(request):
@@ -427,14 +482,9 @@ async def state(request):
     takes it, and 304 when the page has it already (ETag: the page asks at load and after each change).
     statuses=open,blocked: only the work items with these statuses (see StateAnswer.answer), cached per filter."""
     statuses = status_filter(request.query)
-    answer = await asyncio.to_thread(lambda: state_answer().answer(statuses))
-    headers = {"Cache-Control": "no-cache", "ETag": answer.etag, "Vary": "Accept-Encoding"}
-    if answer.etag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
-        return web.Response(status=304, headers=headers)
-    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
-        return web.Response(body=answer.gzip, content_type="application/json",
-                            headers={**headers, "Content-Encoding": "gzip"})
-    return web.Response(body=answer.body, content_type="application/json", headers=headers)
+    older = request.query.get("older") == "1"
+    answer = await asyncio.to_thread(lambda: state_answer().answer(statuses, older))
+    return cached_response(request, answer.body, answer.gzip, answer.etag, "application/json")
 
 
 async def task_detail(request):
@@ -455,12 +505,14 @@ async def task_detail(request):
 async def search(request):
     """GET search?q=TEXT[&statuses=open,blocked]: {"q", "nums": [...], "others": {status: count}}: the work items
     whose text holds TEXT, also in the notes and messages that the light state leaves out. nums: those with the
-    statuses (all when none are given); others: the number of hits with the other statuses (not loaded)."""
+    statuses (all when none are given); others: the number of hits with the other statuses (not loaded); older: the
+    number of nums that are old finished work items (see RECENT)."""
     query = request.query.get("q", "")[:200]
     statuses = status_filter(request.query)
     answer = await asyncio.to_thread(state_answer)
     nums, others = await asyncio.to_thread(answer.search, query, statuses)
-    return web.json_response({"q": query, "nums": nums, "others": others}, headers=NO_STORE)
+    older = sum(num in answer.old for num in nums)  # hits that the state without older=1 leaves out
+    return web.json_response({"q": query, "nums": nums, "others": others, "older": older}, headers=NO_STORE)
 
 
 SAMPLES = dashboard_history.SampleReader(config.DATA_DIR / "idle")

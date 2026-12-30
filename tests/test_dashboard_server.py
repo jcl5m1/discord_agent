@@ -392,6 +392,46 @@ class StateTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get("/tok/search", params={"q": query})
             self.assertEqual(json.loads(await response.text())["nums"], nums, query)
 
+    async def test_small_first_load(self):
+        """#2697: only the last note of each work item, no messages, no workers, and the finished work items of
+        the last RECENT seconds; older=1 gives the old ones, and the search counts them."""
+        now = time.time()
+        steps = FINISHED + [(["note", "2", "second live note"], "a@m"), (["send", "a@m", "live question", "--task", "2"], "human:me")]
+        old = worklog_events(steps, start=now - dashboard_server.RECENT - 3600)
+        recent = worklog_events(steps + [(["add", "--topic=docs", "New work"], "a@m"), (["done", "3", "new result"], "a@m")],
+                                start=now - 60)[len(steps):]
+        self.insert(old + recent)
+        get = lambda query: self.client.get("/tok/state" + query, headers={"Accept-Encoding": "gzip"})
+        data = json.loads(await (await get("?statuses=open,done")).text())
+        self.assertNotIn("workers", data)
+        tasks = {t["num"]: t for t in data["tasks"]}
+        self.assertEqual(sorted(tasks), [2, 3])  # #1 is done and old
+        self.assertEqual((data["older"], data["older_loaded"]), ({"done": 1}, False))
+        live = tasks[2]
+        self.assertTrue(live["partial"])
+        self.assertEqual(([n["text"] for n in live["notes"]], live["thread"]), (["second live note"], []))
+        self.assertEqual((live["notes_n"], live["thread_n"]), (2, 1))
+        data = json.loads(await (await get("?statuses=open,done&older=1")).text())
+        self.assertEqual((sorted(t["num"] for t in data["tasks"]), data["older"], data["older_loaded"]), ([1, 2, 3], {}, True))
+        self.assertEqual(json.loads(await (await get("?statuses=open")).text())["older"], {})
+        # The search finds the old item and tells that the state without older=1 leaves it out.
+        found = json.loads(await (await self.client.get("/tok/search", params={"q": "nvme", "statuses": "done"})).text())
+        self.assertEqual((found["nums"], found["older"]), ([1], 1))
+        # The route "task" gives all of an open work item.
+        full = json.loads(await (await self.client.get("/tok/task?num=2")).text())
+        self.assertEqual(([n["text"] for n in full["notes"]][-2:], full["thread"][0]["text"]),
+                         (["live note", "second live note"], "live question"))
+
+    async def test_page_is_gzipped_and_cached(self):
+        response = await self.client.get("/tok/", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual((response.status, response.headers["Content-Encoding"]), (200, "gzip"))
+        self.assertEqual(response.headers["Cache-Control"], "no-cache")
+        self.assertIn("text/html", response.headers["Content-Type"])
+        self.assertIn("Worklog dashboard", await response.text())
+        again = await self.client.get("/tok/", headers={"If-None-Match": response.headers["ETag"]})
+        self.assertEqual(again.status, 304)
+        self.assertEqual((await self.client.get("/wrong/", headers={"If-None-Match": response.headers["ETag"]})).status, 404)
+
     async def test_state_of_selected_statuses(self):
         """#2406: statuses=... sends only those work items, the counts of all, and a cache entry per filter."""
         self.insert(worklog_events(FINISHED + [(["add", "--topic=docs", "Blocked work"], "a@m"),

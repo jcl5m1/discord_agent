@@ -31,6 +31,8 @@ the terminal background to the head of ttyd's page.
 from __future__ import annotations
 
 import asyncio
+import gzip
+import hashlib
 import json
 import logging
 import re
@@ -280,11 +282,11 @@ async def hosts_route(request):
     """GET <token>/terminal-hosts: the host list and the open windows."""
     if not allowed(request):
         return _forbidden()
-    from .dashboard_server import MACHINE, load_state
+    from .dashboard_server import MACHINE, read_state
     hosts = await asyncio.to_thread(current_hosts, MACHINE)
-    state = await asyncio.to_thread(load_state)
-    return _json({"ok": True, "hosts": hosts, "windows": await asyncio.to_thread(windows),
-                  "backlog": backlog(state, MACHINE, hosts)})
+    # #2697: the dashboard's state store, not a replay of all events (0.6 s per request).
+    entries = await asyncio.to_thread(read_state, lambda state: backlog(state, MACHINE, hosts))
+    return _json({"ok": True, "hosts": hosts, "windows": await asyncio.to_thread(windows), "backlog": entries})
 
 
 async def _body(request) -> dict:
@@ -405,7 +407,32 @@ async def proxy_route(request):
         return _not_running()
     if tail == "" and status == 200 and ctype.startswith("text/html"):
         body = dark_page(body)
+    if status == 200:
+        return cached_body(request, body, ctype)
     return web.Response(status=status, body=body, headers={**HEADERS, "Content-Type": ctype})
+
+
+_gzip_cache: dict[str, bytes] = {}  # ETag -> gzipped body (ttyd's page and files: a few)
+GZIP_TYPES = ("text/", "application/javascript", "application/json", "image/svg")
+
+
+def cached_body(request, body: bytes, ctype: str) -> web.Response:
+    """A file of ttyd, with an ETag and "no-cache" (the browser keeps it and asks with If-None-Match: 304 when
+    it did not change), gzipped when it is text and the browser takes gzip. #2697: ttyd's page is 730 KB,
+    191 KB gzipped; aiohttp gets it from ttyd not gzipped."""
+    etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+    headers = {**HEADERS, "Cache-Control": "no-cache", "ETag": etag, "Vary": "Accept-Encoding"}
+    if etag in [t.strip() for t in request.headers.get("If-None-Match", "").split(",")]:
+        return web.Response(status=304, headers=headers)
+    headers["Content-Type"] = ctype
+    if ctype.startswith(GZIP_TYPES) and len(body) > 1024 and "gzip" in request.headers.get("Accept-Encoding", "").lower():
+        gz = _gzip_cache.get(etag)
+        if gz is None:
+            if len(_gzip_cache) >= 16:
+                _gzip_cache.clear()
+            gz = _gzip_cache[etag] = gzip.compress(body, compresslevel=6)
+        return web.Response(body=gz, headers={**headers, "Content-Encoding": "gzip"})
+    return web.Response(body=body, headers=headers)
 
 
 def dark_page(body: bytes) -> bytes:
