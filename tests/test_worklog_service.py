@@ -224,6 +224,54 @@ class TwoBotTests(TwoBotBase):
         got = [(w, s, t) for _, w, s, t in self.delivered if w == "alice@m1"]
         self.assertEqual([t for _, _, t in got], ["one", "dispatch"])  # "two" stays in the inbox
 
+    async def test_wake_limit_messages_are_delivered_later(self):
+        """#2637: WAKE_LIMIT left agent mail in the inbox and nothing gave it to the agent later. The duty loop
+        now delivers the held messages in one delivery when the limit lets the agent wake; a restart keeps them."""
+        with mock.patch.object(svc, "WAKE_LIMIT", 1):
+            await self.a.run(["send", "alice@m1", "one"], "bob@m2")
+            await self.a.run(["send", "alice@m1", "two"], "bob@m2")
+            await self.a.run(["send", "alice@m1", "three", "--task", "7"], "carol@m3")
+            await asyncio.sleep(0.5)
+            self.assertEqual([t for _, w, _, t in self.delivered if w == "alice@m1"], ["one"])
+            await self.a.deliver_wake_held()  # the limit still holds them
+            self.assertEqual(len([d for d in self.delivered if d[1] == "alice@m1"]), 1)
+            self.assertEqual(len(self.a._wake_held()["alice@m1"]), 2)
+            later = time.time() + 3601
+            with mock.patch.object(svc.time, "time", lambda: later):
+                await self.a.deliver_wake_held()
+                await self.a.deliver_wake_held()  # only once
+        got = [d for d in self.delivered if d[1] == "alice@m1"]
+        self.assertEqual(len(got), 2)
+        _, _, sender, text = got[1]
+        self.assertEqual(sender, "harness")
+        self.assertIn("2 worklog message(s)", text)
+        self.assertIn("bob@m2: two", text)
+        self.assertIn("carol@m3 re #7: three", text)
+        self.assertEqual(self.a._wake_held(), {})
+        ok, inbox = await self.a.run(["inbox"], "alice@m1")  # the delivery marks nothing read
+        self.assertIn("two", inbox)
+
+    async def test_wake_held_skips_read_messages_and_retries_a_failed_delivery(self):
+        with mock.patch.object(svc, "WAKE_LIMIT", 1):
+            await self.a.run(["send", "alice@m1", "one"], "bob@m2")
+            await self.a.run(["send", "alice@m1", "two"], "bob@m2")
+            await asyncio.sleep(0.5)
+            later = time.time() + 3601
+
+            async def broken(worker, sender, text):
+                raise RuntimeError("bot busy")
+
+            deliver, self.a.deliver = self.a.deliver, broken
+            with mock.patch.object(svc.time, "time", lambda: later):
+                await self.a.deliver_wake_held()
+            self.assertEqual(len(self.a._wake_held()["alice@m1"]), 1)  # kept for the next duty turn
+            self.a.deliver = deliver
+            await self.a.run(["inbox"], "alice@m1")  # the agent read its inbox itself
+            with mock.patch.object(svc.time, "time", lambda: later + 3601):
+                await self.a.deliver_wake_held()
+        self.assertEqual([t for _, w, _, t in self.delivered if w == "alice@m1"], ["one"])
+        self.assertEqual(self.a._wake_held(), {})
+
     async def test_simultaneous_claims_one_winner_everywhere(self):
         await self.a.run(["add", "Speed up reconstructor", "--files", "r.py"], "alice@m1")
         (oa, _), (ob, tb) = await asyncio.gather(self.a.run(["claim", "1"], "alice@m1"),

@@ -66,6 +66,11 @@ WAKE_LIMIT = 12  # deliveries that start a turn, per worker per hour
 # "Work item #N (p1) is yours" messages of two web issue reports came when the main agent had used its 12
 # deliveries; they stayed in its inbox and nobody started work for about an hour). It still counts.
 URGENT_PRIO = 1
+# A message that WAKE_LIMIT left in the inbox is kept in a list (meta "wake_held", so a restart keeps it). When the
+# limit lets the agent wake again, the duty loop gives it all of them in one delivery (#2637: on 12-30 six agent-mail
+# messages to ci-remotesupportlivekit stayed unread for 35 minutes; nothing told the agent, and its own
+# `wl inbox | tail -5` then marked them read). A message the agent already read is not given again.
+HELD_TEXT_MAX = 60_000  # characters of held messages in one delivery; for more, the agent runs `wl inbox`
 OFFER_AFTER = 10 * 60  # an agent idle this long with no claim is offered the best open task
 OFFER_WAIT = 30 * 60  # a task offered to one agent isn't offered to another for this long
 OFFER_GAP = 60 * 60  # at most one offer per agent per this long
@@ -529,8 +534,9 @@ class WorklogService:
                 if m.sender.startswith("coordinator@") or self._may_wake(to, urgent=self.urgent_task(m.task)):
                     await self.deliver(to, m.sender, prefix + m.text)
                 else:
-                    log.info("worklog: %s has had %d deliveries this hour; message left in inbox",
-                             to, WAKE_LIMIT)
+                    self._hold_wake(to, m.id)
+                    log.info("worklog: %s has had %d deliveries this hour; message left in inbox and held "
+                             "until the limit lets the agent wake", to, WAKE_LIMIT)
 
     def waits_for_user(self, num: int) -> bool:
         """True if work item #num is blocked and waits only for the user: no unfinished work
@@ -578,6 +584,67 @@ class WorklogService:
             return False
         times.append(now)
         return True
+
+    def _wake_held(self) -> dict[str, list[int]]:
+        try:
+            data = json.loads(self._meta("wake_held") or "{}")
+        except ValueError:
+            return {}
+        return {str(w): [int(i) for i in ids] for w, ids in data.items()} if isinstance(data, dict) else {}
+
+    def _hold_wake(self, worker: str, msg_id: int) -> None:
+        """WAKE_LIMIT left this message in the inbox: deliver_wake_held() gives it to the agent later."""
+        held = self._wake_held()
+        ids = held.setdefault(worker, [])
+        if msg_id not in ids:
+            ids.append(msg_id)
+            self._set_meta("wake_held", json.dumps(held))
+
+    async def deliver_wake_held(self) -> None:
+        """Give each agent the messages that WAKE_LIMIT left in its inbox, in one delivery, when the limit lets it
+        wake. Messages the agent read meanwhile (`wl inbox`) are dropped from the list. If the delivery fails, the
+        list stays and the next duty turn tries again."""
+        held = self._wake_held()
+        if not held:
+            return
+        by_id = {m.id: m for m in self.state.messages}
+        mine = self.my_workers()
+        changed = False
+        for worker, ids in list(held.items()):
+            read = self.reads(worker)
+            msgs = [by_id[i] for i in ids if i in by_id and i not in read]
+            if worker not in mine or not msgs:
+                del held[worker]
+                changed = True
+                continue
+            if len(msgs) != len(ids):
+                held[worker] = [m.id for m in msgs]
+                changed = True
+            if not self._may_wake(worker):
+                continue
+            lines, size, shown = [], 0, 0
+            for m in msgs:
+                line = (f"[{fmt_time(m.at)}] {m.sender}{f' re #{m.task}' if m.task else ''}"
+                        f"{f' (to {m.to})' if m.to != worker else ''}: {m.text}")
+                if lines and size + len(line) > HELD_TEXT_MAX:
+                    break
+                lines.append(line)
+                size += len(line)
+                shown += 1
+            more = (f"\n({len(msgs) - shown} more: run `wl inbox` to read them.)" if shown < len(msgs) else "")
+            text = (f"{len(msgs)} worklog message(s) for you waited in your inbox: you had {WAKE_LIMIT} deliveries "
+                    "in the last hour (the hourly wake limit). Here they are. Answer each sender with "
+                    "`wl send <sender> \"...\"` if the message needs an answer.\n\n" + "\n\n".join(lines) + more)
+            try:
+                await self.deliver(worker, "harness", text)
+            except Exception:  # noqa: BLE001 - keep the list; the next duty turn tries again
+                log.exception("worklog: delivery of %d held message(s) to %s failed", len(msgs), worker)
+                continue
+            log.info("worklog: %d message(s) held by the wake limit delivered to %s", len(msgs), worker)
+            del held[worker]
+            changed = True
+        if changed:
+            self._set_meta("wake_held", json.dumps(held))
 
     # ------------------------------------------------------------- harness duties
     def my_workers(self) -> set[str]:
@@ -703,6 +770,7 @@ class WorklogService:
             await self._check_claims()
         self.sync_lease_flags()
         await self._tell_lease_waiters()
+        await self.deliver_wake_held()
         if coordinated:
             return  # the coordinator dispatches to this machine's agents (#1811)
         if self.hold_work is not None and self.hold_work():
