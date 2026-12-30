@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import os
 import tempfile
 import time
 import unittest
@@ -393,7 +394,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
                 31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e",
                 35: "7e03e2a759482a7d", 36: "b6121fb5f9ecc7c1", 37: "7a7ecf3e834b8ae8", 38: "fbbfc41612631f45",
                 39: "3537de313065227f",
-                40: "2a1cbceb8e358b1f"}
+                40: "2a1cbceb8e358b1f", 41: "66e5979482d88374"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         if bot.BRIEF_VERSION >= 39:  # #2583: the remote-node paragraph is part of the onboarding text too
             text += "\0" + "".join(bot._REMOTE_NODE_TEXT.values()) + bot._REMOTE_NODES_RULES
@@ -415,6 +416,8 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         # #2583: msi-gp66 and zbox are reachable only from the host whose ssh config has their Host entries.
         self.assertGreaterEqual(bot.BRIEF_VERSION, 39)
         self.assertIn("{remote_nodes}", bot._HARNESS_BRIEF)
+        if "HARNESS_REMOTE_NODES" not in os.environ:  # #2587: the default names pf-mac too
+            self.assertEqual(config.REMOTE_NODES, ["msi-gp66", "zbox", "pf-mac"])
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config"
             with mock.patch.object(config, "REMOTE_NODES_SSH_CONFIG", cfg), \
@@ -437,6 +440,22 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(bot._remote_nodes(), "")
                 with mock.patch.object(config, "REMOTE_NODES", ["zbox"]):
                     self.assertNotIn("msi-gp66", bot._remote_nodes())
+                # #2587: pf-mac (the user's MacBook) shows only with its Host entry, with the macnode guard.
+                self.assertNotIn("pf-mac", bot._remote_nodes())
+                with mock.patch.object(config, "REMOTE_NODES", ["msi-gp66", "zbox", "pf-mac"]):
+                    self.assertNotIn("`ssh pf-mac`", bot._remote_nodes())
+                    cfg.write_text("Host zbox\nHost pf-mac\n  HostName 100.94.211.72\n")
+                    text = " ".join(bot._remote_nodes().split())
+                    self.assertIn("`ssh pf-mac`", text)
+                    self.assertIn("`~/agent-work/bin/macnode run --mem-mb <estimated MB> -- <command>`", text)
+                    self.assertIn("If `~/agent-work/bin/macnode check` fails, do not use the Mac", text)
+                    self.assertIn("not on the user's phone hotspot (johnnyFi)", text)
+                    self.assertIn("at least 1 GB of physical RAM available", text)
+                    self.assertIn("Lease `node-pf-mac`", text)
+                    self.assertIn("`ssh zbox`", text)
+                    self.assertIn("CUDA works", text)
+                    self.assertNotIn("msi-gp66", text)
+                    cfg.write_text("Host msi-gp66\n  User AcradeProfile\nhost=zbox\n")
                 with mock.patch.object(bot.files, "files_dir", return_value=mock.MagicMock()), \
                         mock.patch.object(bot.files, "link_base", return_value=(None, False)), \
                         mock.patch.object(bot.store, "put"):

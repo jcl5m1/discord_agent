@@ -773,7 +773,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 40
+BRIEF_VERSION = 41
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -904,8 +904,17 @@ _REMOTE_NODE_TEXT: dict[str, str] = {
   Use it for PyTorch, ONNX, OpenCV and ffmpeg (not vLLM or Triton). The laptop can sleep or go offline.
   GPU order with this node: 1. the local GPU; 2. msi-gp66 (if the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai.
 """,
-    "zbox": """- `ssh zbox`: a Linux mini PC (Ubuntu), 4 CPU cores, 7 GB RAM, Python 3.14. Its GTX 1050 Mobile GPU has no NVIDIA driver yet,
-  so CUDA does not work. Use it for small CPU jobs only. Work in ~/agent-work/<agent>-<item>.
+    "zbox": """- `ssh zbox`: a Linux mini PC (Ubuntu), 4 CPU cores, 7 GB RAM, Python 3.14. GPU: GTX 1050 Mobile, 2 GB VRAM,
+  NVIDIA driver 580, CUDA works. Use it for ffmpeg NVDEC/NVENC video decode and encode, small CUDA jobs and small CPU jobs.
+  The GPU is Pascal (sm_61): current torch cu128 wheels do not support it. Work in ~/agent-work/<agent>-<item>.
+  The Pixel 10a is on zbox USB (adb works there). Placeframe manages that phone: ask placeframe before you use it.
+""",
+    "pf-mac": """- `ssh pf-mac`: the user's MacBook Air M3 (macOS, Xcode), 8 CPU cores, 8 GB RAM total. Use it for iOS builds, compute and
+  configuration. Use it only when it is plugged in (AC power) and not on the user's phone hotspot (johnnyFi), and keep
+  at least 1 GB of physical RAM available. So jobs must be small. It is the user's laptop: it can sleep or go offline.
+  Run every job through `~/agent-work/bin/macnode run --mem-mb <estimated MB> -- <command>`: it pauses or stops the job
+  when the conditions fail. If `~/agent-work/bin/macnode check` fails, do not use the Mac. Lease `node-pf-mac`.
+  Work in ~/agent-work/<agent>-<item>. Placeframe builds its iOS app in ~/pf_build: do not change it.
 """,
 }
 _REMOTE_NODES_RULES = """\

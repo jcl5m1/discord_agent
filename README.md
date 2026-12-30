@@ -1988,15 +1988,16 @@ python3 scripts/ubuntu/make-autoinstall-usb.py [--iso <file>] [--rebuild] [--no-
   `sudo bash boot-usb-once.sh` there. It starts the stick on the next restart only.
 - Tailscale log on the new machine: `journalctl -u tailscale-firstboot`.
 
-## Remote compute nodes over SSH (`msi-gp66`, `zbox`)
+## Remote compute nodes over SSH (`msi-gp66`, `zbox`, `pf-mac`)
 
-Work item 2583. Agents on 28palomas-rtx3090 can run jobs on two more machines over SSH.
+Work items 2583 and 2587. Agents on 28palomas-rtx3090 can run jobs on three more machines over SSH.
 The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
 
 | Node | Access | Hardware | Software | Use it for |
 |---|---|---|---|---|
 | `msi-gp66` | `ssh msi-gp66` (user AcradeProfile, key login, PQC kex only) | Windows 11 laptop, RTX 3080 Laptop GPU 8 GB, about 1.1 TB free on C: | Windows PowerShell 5.1 (no bash, no WSL), Python 3.12, uv | PyTorch, ONNX, OpenCV, ffmpeg |
-| `zbox` | `ssh zbox` (user johnny) | Linux mini PC, Intel i5-7500T (4 cores), 7 GB RAM, 97 GB free, NVIDIA GTX 1050 Mobile (Pascal, sm_61), no NVIDIA driver yet (nouveau), so no CUDA | Ubuntu 26.04, Python 3.14 | small CPU jobs only |
+| `zbox` | `ssh zbox` (user johnny) | Linux mini PC, Intel i5-7500T (4 cores), 7 GB RAM, 97 GB free, NVIDIA GTX 1050 Mobile, 2 GB VRAM (Pascal, sm_61); a Pixel 10a on USB | Ubuntu 26.04, Python 3.14, NVIDIA driver 580 (CUDA works), adb | ffmpeg NVDEC/NVENC, small CUDA jobs, small CPU jobs |
+| `pf-mac` | `ssh pf-mac` (user pfbuild, not an admin, key login, PQC kex) | the user's MacBook Air M3, 8 CPU cores, 8 GB RAM, about 45 GB free | macOS 27, Xcode 27.3 | iOS builds, small compute jobs, configuration, always through `macnode` |
 
 - **msi-gp66:** a base venv with torch 2.11+cu128 and numpy is in
   `C:\Users\AcradeProfile\agent-work\smoke\.venv`. Put work in
@@ -2004,22 +2005,64 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
   breaks over SSH: send a script on stdin (`ssh msi-gp66 'python -' < script.py`)
   or copy files with `scp`. It has no WSL, so vLLM, Triton and bash do not work.
   It is the user's laptop: it can sleep or go offline.
-- **zbox:** put work in `~/agent-work/<agent>-<item>`.
+- **zbox:** put work in `~/agent-work/<agent>-<item>`. The GPU is Pascal (sm_61):
+  current torch cu128 wheels do not support it. The Pixel 10a is on zbox USB
+  (adb works there); placeframe manages that phone.
+- **pf-mac:** the user's laptop (user rule of 12-30). Use it only when it is on AC
+  power and not on the user's phone hotspot (johnnyFi), and keep at least 1 GB of
+  physical RAM available. Run every job through the guard
+  `~/agent-work/bin/macnode run --mem-mb <estimated MB> -- <command>`. If
+  `~/agent-work/bin/macnode check` fails, do not use the Mac. Put work in
+  `~/agent-work/<agent>-<item>`. Placeframe builds its iOS app in `~/pf_build`.
 - **GPU order** (where msi-gp66 is reachable): 1. the local GPU; 2. msi-gp66 (if
   the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai.
 - **Sharing:** one job per node at a time. Take a lease first:
-  `wl lease node-msi-gp66 --ttl 3600 --why "..."` (or `node-zbox`). Renew it for a
+  `wl lease node-msi-gp66 --ttl 3600 --why "..."` (or `node-zbox`, `node-pf-mac`). Renew it for a
   long job, and `wl unlease` it at the end. Delete your work folder on the node
   when the work item is done.
 - **System changes:** never change system settings or install system-wide on a
   node. Ask the coordinator (harness-2).
 - **Gating:** the onboarding names a node only if `HARNESS_REMOTE_NODES`
-  (default `msi-gp66,zbox`; empty removes the paragraph) names it and the ssh
+  (default `msi-gp66,zbox,pf-mac`; empty removes the paragraph) names it and the ssh
   config of the host (`REMOTE_NODES_SSH_CONFIG`, default `~/.ssh/config`) has a
   `Host` entry for it. So only 28palomas shows the paragraph. To add a node, add
   its text to `_REMOTE_NODE_TEXT` and raise `BRIEF_VERSION`.
 - Setup scripts: [Windows](#windows-machines-for-agents-over-ssh-scriptswindows),
   [Ubuntu Server](#ubuntu-server-machines-scriptsubuntu).
+
+### The Mac guard: `macnode` (`scripts/mac/macnode.sh`)
+
+`scripts/mac/macnode.sh` is deployed on pf-mac as `~/agent-work/bin/macnode`
+(copy it with `scp`). It is bash 3.2 and needs no installs and no sudo.
+
+- `macnode check [--mem-mb N]`: exit 0 only if the Mac is on AC power, is not on
+  the phone hotspot, and available RAM minus N is at least 1024 MB. Else it prints
+  one line with the reason and exits 75.
+- `macnode run [--mem-mb N] -- cmd...`: does the check, then starts the command in
+  its own process group and checks every 5 s:
+  - available RAM below 1024 MB: SIGSTOP to the job's process group; SIGCONT when
+    it is at 1536 MB or more again. Below 1024 MB for 120 s: stop the job.
+  - AC power lost or the hotspot found: pause the job the same way.
+  - paused for 10 min (any reason): stop the job.
+  - "Stop" is SIGTERM, then SIGKILL after 10 s. macnode exits with the job's code.
+    It sends signals only to the process group of the job that it started.
+- `macnode avail`: the available RAM in MB.
+- **Available RAM** = (free + inactive + speculative + purgeable pages) × page
+  size, from `vm_stat`. This is less than the "free percentage" of
+  `memory_pressure -Q` (`kern.memorystatus_level`), because that also counts
+  compressible memory. Example on 12-30: `vm_stat` gave about 2.1 GB,
+  `memory_pressure` 51 % (4.2 GB). macnode uses the safer value.
+- **Hotspot detection:** macOS hides the Wi-Fi SSID from this user (location
+  privacy). An iPhone Personal Hotspot always gives an address in
+  172.20.10.0/28 with router 172.20.10.1. So macnode checks each physical
+  interface with an IPv4 address (not utun, which is Tailscale): the address,
+  the router (`ipconfig getoption <if> router`) and the hardware port name
+  (`iPhone USB`, `Bluetooth PAN`: a tethered phone). It also compares the SSID
+  from `ipconfig getsummary en0` with johnnyFi when macOS shows it.
+- Test overrides (not for real jobs): `MACNODE_MIN_MB`, `MACNODE_RESUME_MB`,
+  `MACNODE_INTERVAL`, `MACNODE_LOW_GRACE`, `MACNODE_COND_GRACE`, and
+  `MACNODE_FAKE_FILE` (when the file exists, its first line is a fake failure
+  such as `on battery power`, or `avail N` for a fake available RAM of N MB).
 
 ## External triggers (CI failures, GitHub Actions, webhooks)
 
