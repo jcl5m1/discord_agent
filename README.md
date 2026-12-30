@@ -2014,6 +2014,30 @@ powershell -ExecutionPolicy Bypass -File enable-agent-ssh.ps1 [-PublicKey '<line
 - The summary shows hostname, whoami, tailscale IP, OpenSSH version,
   effective kex, GPU and the `ssh` command to test from 28palomas.
 
+### Turn on when mains power returns, without BIOS setup (`power-on-ac.ps1`)
+
+`scripts/windows/power-on-ac.ps1` is only for a Gigabyte B550M K with a Ryzen 5 5500
+(`arcade-rtx5070`). It sets the power-failure option of the AMD chipset register PMx5B
+(`0xFED8035B`) to "always on" through the Gigabyte WMI class `GSA1_ACPIMethod`.
+The register values are `0x44` (always off, from the BIOS) and `0x55` (always on).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File power-on-ac.ps1 -Check     # read only
+powershell -ExecutionPolicy Bypass -File power-on-ac.ps1 -Install   # as administrator
+powershell -ExecutionPolicy Bypass -File C:\ProgramData\power-on-ac\power-on-ac.ps1 -Remove
+```
+
+- The BIOS writes its own value at each boot. The task `power-on-ac` runs as SYSTEM at startup,
+  after a resume and one time each day, and writes "always on" again.
+- If the power fails after the BIOS starts and before the task runs, the PC stays off.
+- The script does nothing if the board, the CPU, the chipset id or the register pattern is wrong.
+  Log: `C:\ProgramData\power-on-ac\power-on-ac.log`.
+- The iTE Super I/O chip can also control the restart. The script does not read or write it.
+- The permanent solution is the BIOS option Settings > Platform Power > AC BACK = Always On.
+- `arcade-rtx5070` also has these Windows settings, so that it recovers without a person:
+  `bootstatuspolicy ignoreallfailures`, `recoveryenabled no`, Tailscale `--unattended=true`,
+  and restart actions for `sshd`.
+
 ## Ubuntu Server machines (`scripts/ubuntu`)
 
 `scripts/ubuntu/make-autoinstall-usb.py` makes a USB stick that installs Ubuntu
@@ -2589,7 +2613,7 @@ bin/wl, bin/wl.cmd      # the `wl` command agents use (stdlib Python)
 bin/gdoc, bin/gmail     # the `gdoc` and `gmail` commands agents use
 run.sh                  # starts the harness and the watchdog on Linux
 run.ps1                 # starts the harness and the watchdog on Windows
-scripts/windows/        # enable-agent-ssh.ps1: Windows machine for agents over SSH
+scripts/windows/        # enable-agent-ssh.ps1: Windows machine for agents over SSH; power-on-ac.ps1: turn on after a power loss
 scripts/ubuntu/         # make-autoinstall-usb.py: USB stick that installs Ubuntu Server with no questions
 scripts/bench/          # compute_bench.py (one-machine benchmark, JSON line) and make_report.py (HTML report)
 tools/nonraw/           # pfnonraw-launch and setup_nonraw_user.sh (non-raw provider user, #1431)
