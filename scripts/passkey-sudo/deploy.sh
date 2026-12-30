@@ -11,7 +11,8 @@ set -euo pipefail
 
 host=${1:?usage: bash deploy.sh <ssh host> [fingerprint]}
 fingerprint=${2:-}
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# $0, not BASH_SOURCE: passkey sudo runs a root-owned copy of this script with $0 set to the original path.
+here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 keys=${PASSKEY_SUDO_KEYS:-$HOME/.local/state/passkey-sudo/keys.json}
 [ -f "$keys" ] || { echo "No key file $keys: enroll a passkey in the dashboard first (More, Passkey)." >&2; exit 1; }

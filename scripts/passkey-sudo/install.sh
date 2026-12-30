@@ -11,7 +11,8 @@
 # Run it again to update the helper; enrolled passkeys stay.
 set -euo pipefail
 
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# $0, not BASH_SOURCE: passkey sudo runs a root-owned copy of this script with $0 set to the original path.
+here=$(cd "$(dirname "$0")" && pwd)
 helper=""
 keys=""
 fingerprint=""
