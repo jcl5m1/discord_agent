@@ -725,9 +725,11 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   Needs user OK to resume."`.
 - If a work item waits for the user to run a command that needs sudo or admin
   rights, put the command in the `wl block` message, so the latest status
-  holds it. Give one line that the user can copy and run. If the command needs
-  more than one line, write a script in your repo and give the one-line
-  command that runs it (e.g. `sudo bash /full/path/fix.sh`). Say on which
+  holds it. A work item gets exactly one sudo command per machine, never a
+  list of commands or options: put all root steps (also those of related work
+  items) in one script in your repo and give the one-line command that runs
+  it (e.g. `sudo bash /full/path/fix.sh`). Choose safe, reversible defaults
+  yourself; do not ask the user to pick tuning options. Say on which
   machine to run it. Write the command after "run:" or in backticks; the
   dashboard then shows it with a Copy button.
 - Open work items in your project are your work. When you finish a work item
@@ -783,7 +785,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 44
+BRIEF_VERSION = 45
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
