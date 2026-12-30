@@ -850,6 +850,9 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .passkey-hosts label { display: inline-flex; gap: 4px; align-items: center; margin: 0; color: var(--text); font-size: 13px; }
 .passkey-row { margin: 8px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; }
 .passkey-row.refused { border-color: var(--red); }
+.passkey-toast { position: fixed; right: 12px; bottom: 12px; z-index: 50; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: min(560px, 94vw); padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius); color: var(--text); background: var(--panel-strong); font-size: 13px; }
+.passkey-toast.error { border-color: var(--red); }
+.passkey-toast.error #passkey-toast-text { color: var(--red); }
 .term-backlog { margin: 0 0 10px; }
 .term-backlog-head { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .term-backlog-list { margin: 0; padding: 0; list-style: none; }
@@ -1153,6 +1156,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <button id="passkey-cancel" class="new-cancel" type="button">Close</button>
   </div>
 </dialog>
+<div id="passkey-toast" class="passkey-toast" role="status" hidden>
+  <span id="passkey-toast-text"></span>
+  <button id="passkey-toast-show" class="new-cancel" type="button">Show output</button>
+  <button id="passkey-toast-close" class="new-cancel" type="button" aria-label="Close">✕</button>
+</div>
 <details id="todo" class="todo" aria-label="Work items for you" hidden>
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
   <div id="todo-groups" class="todo-groups"></div>
@@ -1514,6 +1522,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // The page shows each host's command, script, warnings and hash before the approval.
   const passkeyDialog = document.getElementById('passkey-dialog');
   let passkeyGroup = null;
+  // The dialog closes by itself 1.5 s after each host accepts the approval (#2696). A toast on the page then
+  // shows the state, and the final result when it comes; "Show output" opens the dialog with that result again.
+  // passkeyShown counts the contents of the dialog: an approval changes the dialog only while it shows it.
+  let passkeyShown = 0;
+  let passkeyLast = null;
 
   function bytesToB64u(buffer) {
     const bytes = new Uint8Array(buffer);
@@ -1662,6 +1675,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   function passkeyOpen(opts) {
     passkeyGroup = null;
+    passkeyShown++;
     document.getElementById('passkey-command').value = opts.command || '';
     document.getElementById('passkey-num').value = opts.num ? String(opts.num) : '';
     document.getElementById('passkey-cwd').value = '';
@@ -1790,10 +1804,28 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const status = node('p', '', (r.helper_host || r.host) + ': ' + (r.ok ? 'approved, it runs…' : 'refused: ' + (r.text || '?')));
       row.append(status);
       row.dataset.id = r.id;
-      return {row: row, status: status, result: r, done: !r.ok};
+      return {row: row, status: status, result: r, done: !r.ok, ok: !!r.ok, exit: null, timedOut: false};
     });
     document.getElementById('passkey-results').replaceChildren(...rows.map(r => r.row));
-    setPasskeyStatus('passkey-dialog-status', '', 'Approved on ' + results.filter(r => r.ok).length + ' of ' + results.length + ' host(s).');
+    const shown = passkeyShown;
+    const last = {body: Array.from(document.getElementById('passkey-body').children || []), rows: rows.map(r => r.row),
+      kind: '', text: ''};
+    passkeyLast = last;
+    const setStatus = (kind, text) => {
+      last.kind = kind;
+      last.text = text;
+      if (passkeyShown === shown) setPasskeyStatus('passkey-dialog-status', kind, text);
+    };
+    const accepted = results.filter(r => r.ok).length;
+    setStatus('', 'Approved on ' + accepted + ' of ' + results.length + ' host(s).');
+    if (accepted === results.length) {
+      // Each host accepted: the dialog closes by itself, unless a host failed or the dialog shows other contents by then.
+      setStatus('', 'Approved on ' + accepted + ' host(s). It runs; this dialog closes.');
+      passkeyToast(rows, group, last);
+      window.setTimeout(() => {
+        if (passkeyShown === shown && passkeyDialog.open && rows.every(r => r.ok)) passkeyDialog.close();
+      }, 1500);
+    }
     const started = Date.now();
     while (rows.some(r => !r.done) && Date.now() - started < 720000) {
       await new Promise(resolve => window.setTimeout(resolve, 2000));
@@ -1802,16 +1834,56 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         try { result = await passkeyPost('passkey-result', {id: r.result.id}); } catch (error) { return; }
         if (result.state !== 'done') return;
         r.done = true;
-        const ok = result.exit_code === 0 && !result.timed_out;
-        r.row.classList.toggle('refused', !ok);
+        r.exit = result.exit_code;
+        r.timedOut = !!result.timed_out;
+        r.ok = result.exit_code === 0 && !result.timed_out;
+        r.row.classList.toggle('refused', !r.ok);
         r.status.textContent = (r.result.helper_host || r.result.host) + ': ' + (result.timed_out ? 'timed out' : 'exit code ' + result.exit_code);
         r.row.append(node('pre', '', result.output_tail || '(no output)'));
       }));
+      if (last.toast) passkeyToast(rows, group, last);
     }
-    const failed = rows.filter(r => r.row.classList.contains('refused')).length;
-    setPasskeyStatus('passkey-dialog-status', failed ? 'error' : 'success', rows.some(r => !r.done)
+    const failed = rows.filter(r => !r.ok).length;
+    setStatus(failed ? 'error' : 'success', rows.some(r => !r.done)
       ? 'No result yet from some hosts. Check later.'
       : 'Done on ' + (rows.length - failed) + ' of ' + rows.length + ' host(s).' + (group.num ? ' The results go to #' + group.num + ' as notes.' : ''));
+    if (last.toast) passkeyToast(rows, group, last);
+  }
+
+  // The toast of an approval (#2696): "Approved on <host>: it runs…", then "ran OK, exit 0" or the failure.
+  function passkeyToast(rows, group, last) {
+    last.toast = true;
+    if (passkeyLast !== last) return;  // a later approval owns the toast
+    const hosts = rows.map(r => r.result.helper_host || r.result.host);
+    const where = 'Approved on ' + (hosts.length === 1 ? hosts[0] : hosts.length + ' hosts') + (group.num ? ' (#' + group.num + ')' : '') + ': ';
+    const failed = rows.filter(r => r.done && !r.ok);
+    const waiting = rows.filter(r => !r.done).length;
+    let text;
+    if (failed.length) {
+      text = where + failed.map(r => (hosts.length > 1 ? (r.result.helper_host || r.result.host) + ' ' : '') +
+        (r.timedOut ? 'timed out' : 'failed, exit ' + r.exit)).join(', ') + (waiting ? ' (' + waiting + ' still run)' : '') + '.';
+    } else if (waiting) {
+      text = where + 'it runs…' + (rows.length - waiting ? ' (' + (rows.length - waiting) + ' ran OK)' : '');
+    } else {
+      text = where + 'ran OK, exit 0' + (hosts.length > 1 ? ' on each' : '') + '.';
+    }
+    const toast = document.getElementById('passkey-toast');
+    toast.className = 'passkey-toast' + (failed.length ? ' error' : '');
+    document.getElementById('passkey-toast-text').textContent = text;
+    toast.hidden = false;
+  }
+
+  // "Show output" of the toast: the dialog with the last approval and its results again.
+  function passkeyShowLast() {
+    const last = passkeyLast;
+    if (!last) return;
+    passkeyGroup = null;
+    passkeyShown++;
+    passkeyStep('busy');
+    document.getElementById('passkey-body').replaceChildren(...last.body);
+    document.getElementById('passkey-results').replaceChildren(...last.rows);
+    setPasskeyStatus('passkey-dialog-status', last.kind, last.text);
+    if (!passkeyDialog.open) passkeyDialog.showModal();
   }
 
   async function loadPasskeyInfo() {
@@ -1893,6 +1965,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     document.getElementById('passkey-approve').addEventListener('click', () => void passkeyApprove());
     document.getElementById('passkey-edit').addEventListener('click', () => { passkeyGroup = null; passkeyStep('form'); });
     document.getElementById('passkey-cancel').addEventListener('click', () => { passkeyGroup = null; passkeyDialog.close(); });
+    document.getElementById('passkey-toast-show').addEventListener('click', passkeyShowLast);
+    document.getElementById('passkey-toast-close').addEventListener('click', () => { document.getElementById('passkey-toast').hidden = true; });
   }
 
   // The number of work items with a command that waits to run on a host (#1665).

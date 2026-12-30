@@ -1178,15 +1178,15 @@ const document = {
   querySelectorAll() { return []; },
   createTextNode(text) { return {textContent: text}; },
 };
-['passkey-approve', 'passkey-edit'].forEach(id => { document.getElementById(id).hidden = true; });
+['passkey-approve', 'passkey-edit', 'passkey-toast'].forEach(id => { document.getElementById(id).hidden = true; });
 function node(tag, className, text) { const el = fake(tag); el.className = className || ''; el.textContent = text || ''; return el; }
 async function readJson(response) { return response.json(); }
 const termHostList = [];
 async function loadTermHosts() {}
 const window = {PublicKeyCredential: function () {}, setTimeout: f => f()};
 const replies = {'passkey-multi-request': scenario.request,
-  'passkey-multi-approve': {ok: true, results: [{ok: true, id: 'r1', host: 'h1', helper_host: 'h1'}]},
-  'passkey-result': {ok: true, state: 'done', exit_code: 0, output_tail: 'fine'}};
+  'passkey-multi-approve': scenario.approve || {ok: true, results: [{ok: true, id: 'r1', host: 'h1', helper_host: 'h1'}]},
+  'passkey-result': scenario.result || {ok: true, state: 'done', exit_code: 0, output_tail: 'fine'}};
 async function fetch(path, init) {
   events.push('fetch:' + path);
   if (path === 'passkey-multi-request') events.push('body:' + init.body);
@@ -1209,7 +1209,13 @@ ONE_TAP_RUN = r"""
   console.log(JSON.stringify({events: events, status: g('passkey-dialog-status').textContent,
     approveHidden: g('passkey-approve').hidden, formHidden: g('passkey-form').hidden,
     reviewHidden: g('passkey-review').hidden, open: g('passkey-dialog').open,
-    body: text(g('passkey-body'))}));
+    body: text(g('passkey-body')), toastHidden: g('passkey-toast').hidden, toast: g('passkey-toast-text').textContent,
+    toastClass: g('passkey-toast').className, results: text(g('passkey-results'))}));
+  if (scenario.showLast) {
+    passkeyShowLast();
+    console.error(JSON.stringify({open: g('passkey-dialog').open, results: text(g('passkey-results')),
+      status: g('passkey-dialog-status').textContent}));
+  }
 })();
 """
 
@@ -1223,7 +1229,7 @@ class PasskeyOneTapTest(unittest.TestCase):
     """#2694: the block's "Approve with passkey" button is one tap, then the OS passkey prompt. The test runs the
     page's passkey code in node with a fake DOM, fetch and navigator.credentials."""
 
-    def run_tap(self, request, get="ok"):
+    def run_tap(self, request, get="ok", **more):
         import shutil
         import subprocess
         node = shutil.which("node")
@@ -1232,10 +1238,13 @@ class PasskeyOneTapTest(unittest.TestCase):
         html = page()
         code = html[html.index("  const passkeyDialog = "):html.index("  async function loadPasskeyInfo(")]
         script = ONE_TAP_HARNESS + code + ONE_TAP_RUN
-        out = subprocess.run([node, "-e", script], input=json.dumps({"request": request, "get": get}),
+        out = subprocess.run([node, "-e", script], input=json.dumps({"request": request, "get": get, **more}),
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
-        return json.loads(out.stdout)
+        got = json.loads(out.stdout)
+        if more.get("showLast"):
+            got["shown"] = json.loads(out.stderr)
+        return got
 
     def test_one_tap_asks_the_block_host_then_the_passkey(self):
         got = self.run_tap(GOOD_REQUEST)
@@ -1248,7 +1257,32 @@ class PasskeyOneTapTest(unittest.TestCase):
         self.assertIn("sudo systemctl restart foo", got["body"])  # the review stays visible
         self.assertIn("SHA-256 abc", got["body"])
         self.assertIn("Done on 1 of 1 host(s).", got["status"])
+
+    def test_success_closes_the_dialog_and_shows_a_toast(self):
+        # #2696: each host accepts, so the dialog closes by itself; the toast gives the final result.
+        got = self.run_tap(GOOD_REQUEST, showLast=True)
+        self.assertFalse(got["open"])
+        self.assertFalse(got["toastHidden"])
+        self.assertEqual(got["toast"], "Approved on h1 (#7): ran OK, exit 0.")
+        self.assertNotIn("error", got["toastClass"])
+        # "Show output" opens the dialog with the result again.
+        self.assertTrue(got["shown"]["open"])
+        self.assertIn("h1: exit code 0", got["shown"]["results"])
+        self.assertIn("fine", got["shown"]["results"])
+        self.assertIn("Done on 1 of 1 host(s).", got["shown"]["status"])
+
+    def test_failed_run_gives_an_error_toast(self):
+        got = self.run_tap(GOOD_REQUEST, result={"ok": True, "state": "done", "exit_code": 2, "output_tail": "boom"})
+        self.assertEqual(got["toast"], "Approved on h1 (#7): failed, exit 2.")
+        self.assertIn("error", got["toastClass"])
+        self.assertIn("Done on 0 of 1 host(s).", got["status"])
+
+    def test_refused_approval_keeps_the_dialog_open(self):
+        got = self.run_tap(GOOD_REQUEST, approve={"ok": False, "results": [
+            {"ok": False, "id": "r1", "host": "h1", "helper_host": "h1", "text": "bad signature"}]})
         self.assertTrue(got["open"])
+        self.assertTrue(got["toastHidden"])
+        self.assertIn("refused: bad signature", got["results"])
 
     def test_cancel_keeps_the_dialog_with_approve(self):
         got = self.run_tap(GOOD_REQUEST, get="cancel")
