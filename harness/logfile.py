@@ -125,6 +125,9 @@ def export(lines: int, header: list[str] | None = None) -> str:
     restart = _tail("restart", lines)  # Windows restarts (install-windows-tasks.ps1 -Start)
     if restart:
         parts += [f"## restart.log (last {len(restart)} lines)", *restart, ""]
+    run = _tail("run", lines)  # Windows: each stop of the bot, with its last output (run.ps1)
+    if run:
+        parts += [f"## run.log (last {len(run)} lines)", *run, ""]
     journal = _journal(lines)
     if journal:
         parts += ["## systemd journal", journal]

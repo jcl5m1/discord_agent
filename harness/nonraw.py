@@ -23,13 +23,17 @@ from __future__ import annotations
 import json
 import logging
 import os
-import pwd
 import secrets
 import stat
 import subprocess
 import time
 
 from . import config
+
+try:
+    import pwd
+except ImportError:  # Windows: no OS user to switch to, so check() refuses (#2775)
+    pwd = None
 
 log = logging.getLogger("discord_agent.nonraw")
 
@@ -76,6 +80,10 @@ def check(now: float | None = None) -> tuple[bool, str]:
     if _ready is not None and now - _ready[2] < (READY_OK_TTL if _ready[0] else READY_FAIL_TTL):
         return _ready[0], _ready[1]
     ok, why = False, ""
+    if pwd is None:
+        _ready = (False, "this OS has no pwd module (Windows): the wall needs a Unix OS user", now)
+        log.warning("non-raw providers %s refused: %s", ",".join(config.NONRAW_PROVIDERS), _ready[1])
+        return _ready[0], _ready[1]
     try:
         pwd.getpwnam(config.NONRAW_USER)
     except KeyError:
@@ -102,7 +110,7 @@ def require(cli: str) -> None:
     if not ok:
         raise NonrawRefused(
             f"{cli} is a non-raw provider and runs only as the OS user {config.NONRAW_USER} (#1431), "
-            f"but that is not ready: {why}. Nothing was started as {pwd.getpwuid(os.getuid()).pw_name}.")
+            f"but that is not ready: {why}. Nothing was started as the harness user.")
 
 
 def new_run_id() -> str:

@@ -234,8 +234,9 @@ class WindowsTaskScriptTests(unittest.TestCase):
             self.assertNotIn("Stop-Process", source)
             self.assertNotIn("taskkill.exe /IM", source)
         self.assertNotIn("Get-CimInstance", self.runner)
-        self.assertIn("& taskkill.exe /T /F /PID $watchdog.Id", self.runner)
-        self.assertIn("if (-not $watchdog.HasExited)", self.runner)
+        self.assertIn("foreach ($process in @($bot, $watchdog))", self.runner)
+        self.assertIn("& taskkill.exe /T /F /PID $process.Id", self.runner)
+        self.assertIn("if ($process -and -not $process.HasExited)", self.runner)
 
 
 if __name__ == "__main__":

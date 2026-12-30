@@ -308,7 +308,12 @@ For a manual setup, edit `windows.env.example`, then run `.\save-token.ps1` to
 create `.env` and securely save the token. An optional `windows.config.local`
 (Git-ignored) overrides the template's machine-specific defaults. `.\run.ps1`
 starts the bot and watchdog; `.\install-windows-tasks.ps1 -Start` installs and
-starts the logon tasks. The manual dependency commands are:
+starts the logon tasks. When the bot ends (an error, or no network after a boot),
+`run.ps1` starts it again after 10 s; the wait doubles up to 5 min, and it is 10 s
+again after a run of 10 min. Task Scheduler does not do this: its restart setting
+does not apply to a script that ends with an error code. `data\logs\run.log` has each
+stop with the exit code and the last output of the bot. The tasks start at logon, so
+a PC that must recover without a person needs automatic sign-in. The manual dependency commands are:
 
 ```powershell
 py -3.12 -m venv .venv

@@ -5329,7 +5329,11 @@ def main() -> None:
             log.warning("systemd units updated: %s (env changes apply on next restart)", ", ".join(changed))
     except Exception:
         log.exception("systemd unit sync failed")
-    client.run(config.BOT_TOKEN)
+    try:
+        client.run(config.BOT_TOKEN)
+    except Exception:  # e.g. no network at the login after a boot: the service or run.ps1 starts the bot again
+        log.exception("harness stopped by an error")
+        raise
 
 
 if __name__ == "__main__":
