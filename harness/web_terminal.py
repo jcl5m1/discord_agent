@@ -9,8 +9,8 @@ check applies. Each request must also come from a Tailscale login in DASHBOARD_T
 
 The host picker: <token>/terminal-hosts lists this machine, the online Tailscale peers and the Host
 names of ~/.ssh/config. <token>/terminal-open {"host"} opens (or selects) a tmux window for a host
-of that list: `ssh -- <host>` as an argv, never through a shell. <token>/terminal-select {"window"}
-selects an open window.
+of that list: `ssh -- <host>` as an argv, never through a shell. The page has no list of windows: the host
+drop-down opens the host's window at once (an ended window starts again, #2697).
 
 Command backlog (#1576): terminal-hosts also gives the commands that blocked work items ask the user to
 run (worklog_dashboard.command_backlog: one parser, block_commands), each with the host of the list it
@@ -268,10 +268,6 @@ def capture_text(lines: int = CAPTURE_LINES) -> str:
     return "\n".join(line.rstrip() for line in out.splitlines()).strip("\n")
 
 
-def select_window(index: int) -> None:
-    tmux("select-window", "-t", f"={SESSION}:{index}")
-
-
 # ---- routes --------------------------------------------------------------------------------------
 
 def _json(data: dict, status: int = 200) -> web.Response:
@@ -334,20 +330,6 @@ async def run_route(request):
         return _json({"ok": False, "text": str(e)}, 409)
     log.info("terminal-run: %s typed #%s command %s on %s", login(request), body.get("num"), body.get("index"), host)
     return _json({"ok": True, "host": host, "windows": await asyncio.to_thread(windows)})
-
-
-async def select_route(request):
-    """POST <token>/terminal-select {"window": <index>}."""
-    if not allowed(request):
-        return _forbidden()
-    index = (await _body(request)).get("window")
-    if type(index) is not int or not 0 <= index < 10000:
-        return _json({"ok": False, "text": "window index required"}, 400)
-    try:
-        await asyncio.to_thread(select_window, index)
-    except TmuxError as e:
-        return _json({"ok": False, "text": str(e)}, 409)
-    return _json({"ok": True, "windows": await asyncio.to_thread(windows)})
 
 
 async def capture_route(request):
@@ -478,7 +460,6 @@ async def _proxy_ws(request):
 def add_routes(app: web.Application, token: str) -> None:
     app.router.add_get(f"/{token}/terminal-hosts", hosts_route)
     app.router.add_post(f"/{token}/terminal-open", open_route)
-    app.router.add_post(f"/{token}/terminal-select", select_route)
     app.router.add_post(f"/{token}/terminal-run", run_route)
     app.router.add_post(f"/{token}/terminal-capture", capture_route)
     app.router.add_get(f"/{token}/terminal", redirect_route)

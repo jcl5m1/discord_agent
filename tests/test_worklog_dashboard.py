@@ -366,8 +366,21 @@ class StatusLoadPageTests(unittest.TestCase):
 
     def test_terminal_page_is_prefetched(self):
         # #2697: ttyd's page comes into the browser cache before the user opens the terminal.
-        self.assertIn("    if (isOpen('terminal')) showTerminal(true, false);\n    else prefetchTerm();", self.html)
+        self.assertIn("    if (isOpen('terminal')) showTerminal(true, false, true);\n    else prefetchTerm();", self.html)
         self.assertIn("if (!termFrame.getAttribute('src')) fetch(termSrc()).catch(() => {});", self.html)
+
+    def test_terminal_host_select_opens_it(self):
+        # #2697: no "Open" button and no window chips; the drop-down opens the host's window at once, and the
+        # first open of the panel shows the last host (else local).
+        self.assertNotIn('id="term-open"', self.html)
+        self.assertNotIn('id="term-windows"', self.html)
+        self.assertNotIn("terminal-select", self.html)
+        self.assertIn("termHost.addEventListener('change', () => { renderTermBacklog(); void openTermHost(termHost.value); });", self.html)
+        self.assertIn("termToggle.addEventListener('click', () => showTerminal(termBox.hidden, true, true));", self.html)
+        self.assertIn("return termHostList.some(h => h.name === host) ? host : 'local';", self.html)
+        self.assertIn("if (!(response.status === 409 && /does not run/.test(data.text || '')))", self.html)
+        for keep in ('id="term-keys"', 'id="term-full"', 'id="term-font-toggle"'):
+            self.assertIn(keep, self.html)
 
     def test_a_new_chip_loads_its_items(self):
         toggle = self.html[self.html.index("function toggleStatus(key)"):self.html.index("function missingAny()")]
@@ -1367,7 +1380,6 @@ const termBox = fake('terminal-box');
 termBox.scrollIntoView = () => {};
 const termHost = fake('term-host');
 function showTerminal(open) { events.push('terminal:' + open); }
-function renderTermWindows() {}
 function setTermStatus(kind, text) { events.push('termstatus:' + text); }
 function copyBlock(text) { return node('pre', '', text); }
 const FP = 'aaaa-bbbb-cccc-dddd';

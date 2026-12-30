@@ -68,6 +68,19 @@ class HostTests(unittest.TestCase):
             web_terminal.open_window("local")  # it is open: selected, not opened again
         self.assertEqual([c[3] for c in calls], ["list-windows", "select-window"])
 
+    def test_open_starts_an_ended_window_again(self):
+        # #2697: the page shows no ended windows; selecting the host starts its window again.
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            out = "0\tlocal\t1\t0\n2\tgx10\t0\t1\n" if "list-windows" in argv else ""
+            return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+        with mock.patch.object(web_terminal.subprocess, "run", side_effect=run):
+            web_terminal.open_window("gx10")
+        self.assertEqual([c[3:] for c in calls[1:]], [["respawn-window", "-k", "-t", "=web:2"], ["select-window", "-t", "=web:2"]])
+
 
 def backlog_state() -> Worklog:
     state = Worklog()
@@ -189,7 +202,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.get(path, allow_redirects=False)).status, 403, path)  # no header
             self.assertEqual((await self.client.get(path, headers=OTHER, allow_redirects=False)).status, 403, path)
             self.assertEqual((await self.client.get("/x" + path[4:], headers=OWNER)).status, 404, path)  # no token
-        for path in ("/tok/terminal-open", "/tok/terminal-select", "/tok/terminal-run", "/tok/terminal-capture"):
+        for path in ("/tok/terminal-open", "/tok/terminal-run", "/tok/terminal-capture"):
             self.assertEqual((await self.client.post(path, json={"host": "local"}, headers=OTHER)).status, 403)
         self.assertEqual((await self.client.get("/tok/terminal/", headers={**OWNER, "Tailscale-Funnel-Request": "?1"})).status, 403)
         with mock.patch.object(config, "DASHBOARD_TERMINAL_USERS", frozenset()):  # empty: off for everyone
@@ -255,9 +268,8 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.post("/tok/terminal-open", json={"host": "msi"}, headers=OWNER)
             self.assertEqual(response.status, 200)
             open_window.assert_called_once_with("msi")
-        for body in ({"window": "1"}, {"window": -1}, {"window": True}):
-            response = await self.client.post("/tok/terminal-select", json=body, headers=OWNER)
-            self.assertEqual(response.status, 400, body)
+        # #2697: no route to select a window by number; the host drop-down opens the host's window.
+        self.assertEqual((await self.client.post("/tok/terminal-select", json={"window": 1}, headers=OWNER)).status, 404)
 
     async def test_run_types_only_a_worklog_command(self):
         hosts = web_terminal.host_list("box", ["msi"], [])

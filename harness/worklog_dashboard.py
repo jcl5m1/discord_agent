@@ -778,10 +778,6 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .terminal-box .section-head { margin-top: 0; }
 .term-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
 .term-bar select { width: auto; min-width: 12em; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
-.term-windows { display: flex; flex-wrap: wrap; gap: 6px; }
-.term-windows button { padding: 4px 10px; cursor: pointer; font-size: 12px; }
-.term-windows button[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .22); }
-.term-windows button.dead { color: var(--red); }
 .term-frame { display: block; width: 100%; height: 70vh; min-height: 320px; border: 1px solid var(--line); border-radius: 9px; background: #2b2b2b; color-scheme: dark; }
 .term-close { margin-left: auto; }
 /* The key bar (#2648): keys that a phone keyboard does not have. A press does not take the focus from the terminal. */
@@ -1129,9 +1125,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 </section>
 <section id="terminal-box" class="terminal-box" aria-label="Terminal" hidden>
   <div class="term-bar">
-    <select id="term-host" aria-label="Host" title="Host"></select>
-    <button id="term-open" class="reply-submit" type="button">Open</button>
-    <div id="term-windows" class="term-windows" role="group" aria-label="Open sessions"></div>
+    <select id="term-host" aria-label="Host" title="The terminal shows this machine"></select>
     <button id="term-close" class="new-cancel term-close" type="button" title="Close the terminal" aria-label="Close the terminal">✕</button>
   </div>
   <p id="term-status" class="reply-status" role="status"></p>
@@ -2050,7 +2044,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         (reply.data.text || 'HTTP ' + reply.status) + '). Run the command below in a terminal.');
       return;
     }
-    if (reply.data.windows) renderTermWindows(reply.data.windows);
     setPasskeyStatus('passkey-status', 'success', made + 'The enroll command runs in the terminal: type your sudo password there. ' +
       'The fingerprint there must be ' + data.fingerprint + '.');
     setTermStatus('success', 'Enroll of passkey ' + data.fingerprint + ': type your sudo password in the terminal.');
@@ -4322,17 +4315,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     });
   }
 
-  function renderTermWindows(windows) {
-    document.getElementById('term-windows').replaceChildren(...(windows || []).map(w => {
-      const button = node('button', w.dead ? 'dead' : '', w.index + ': ' + w.name + (w.dead ? ' (ended)' : ''));
-      button.type = 'button';
-      button.setAttribute('aria-pressed', w.active ? 'true' : 'false');
-      button.title = w.dead ? 'The session ended. Open the host again to start it again.' : 'Show this session';
-      button.addEventListener('click', () => void termPost('terminal-select', {window: w.index}));
-      return button;
-    }));
-  }
-
   async function loadTermHosts() {
     termHostsAt = Date.now();
     let response;
@@ -4342,7 +4324,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!response.ok) return false;
     const data = await response.json();
     const chosen = termHost.value;
-    renderTermWindows(data.windows);
     const sig = JSON.stringify([termHostList, termBacklog]);
     termHostList = (data.hosts || []).map(h => ({name: h.name, label: h.label}));
     termBacklog = Array.isArray(data.backlog) ? data.backlog : [];
@@ -4410,6 +4391,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     showTerminal(true);
     if (!host) { setTermStatus('error', 'Pick the host for the command of #' + num + ', then press Copy to terminal again.'); return; }
     termHost.value = host;
+    saveTermHost(host);
     termItem = num;
     showTermReplyTarget();
     renderTermBacklog();
@@ -4426,7 +4408,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         body: JSON.stringify({num: num, index: index, host: host})});
       const data = await response.json();
       if (!data.ok) { setTermStatus('error', data.text || 'failed'); return; }
-      renderTermWindows(data.windows);
       setTermStatus('success', 'Typed the command of #' + num + ' on ' + host + '. Check it, then press Enter in the terminal.');
       termFrame.focus();
     } catch (err) {
@@ -4504,18 +4485,42 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       '. It is not sent: check it, then send it.');
   }
 
-  async function termPost(path, body) {
-    setTermStatus('', 'Working…');
-    try {
-      const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-      const data = await response.json();
-      if (!data.ok) { setTermStatus('error', data.text || 'failed'); return; }
-      renderTermWindows(data.windows);
-      setTermStatus('', '');
-      termFrame.focus();
-    } catch (err) {
-      setTermStatus('error', 'The request failed: ' + err);
+  // The host drop-down (#2697): the terminal always shows the selected machine. A select opens its tmux window
+  // (terminal-open: the server selects the host's window, starts an ended one again, or makes a new one). The
+  // last host is kept in this browser; the first open of the panel shows it (else this machine, "local").
+  const TERM_HOST_KEY = 'worklog-term-host';
+  let termHostShown = false;  // the first open of the panel selected the last host
+
+  function saveTermHost(host) {
+    try { localStorage.setItem(TERM_HOST_KEY, host); } catch (err) { /* not kept */ }
+  }
+
+  function storedTermHost() {
+    let host = null;
+    try { host = localStorage.getItem(TERM_HOST_KEY); } catch (err) { /* none */ }
+    return termHostList.some(h => h.name === host) ? host : 'local';
+  }
+
+  // Open the host's window. While ttyd's page loads, the tmux session does not run yet: try again.
+  async function openTermHost(host) {
+    if (!host) return;
+    saveTermHost(host);
+    setTermStatus('', 'Opening ' + host + '…');
+    for (let i = 0; i < 8; i++) {
+      if (termHost.value !== host) return;  // the user picked another host
+      try {
+        const response = await fetch('terminal-open', {method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({host: host})});
+        const data = await response.json();
+        if (data.ok) { setTermStatus('', ''); termFrame.focus(); return; }
+        if (!(response.status === 409 && /does not run/.test(data.text || ''))) { setTermStatus('error', data.text || 'failed'); return; }
+      } catch (err) {
+        setTermStatus('error', 'The request failed: ' + err);
+        return;
+      }
+      await new Promise(resolve => window.setTimeout(resolve, 1500));
     }
+    setTermStatus('error', 'The terminal did not start. Close it and open it again.');
   }
 
   // ttyd's page (#2657). disableResizeOverlay: ttyd shows a light grey "colsxrows" box for 0.3 s after each resize;
@@ -4673,11 +4678,20 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     try { termFrame.contentWindow.addEventListener('resize', termToBottom); } catch (err) { /* not ttyd's page */ }
   }
 
-  function showTerminal(open, user = true) {
+  // pick: show the last host (the toggle and a reload with the panel open; not when a command picks the host).
+  function showTerminal(open, user = true, pick = false) {
     termBox.hidden = !open;
     termToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (open && !termFrame.getAttribute('src')) termFrame.setAttribute('src', termSrc());
-    if (open) { void loadTermHosts(); showTermReplyTarget(); queueFitTermBox(); }
+    if (open) {
+      const hosts = loadTermHosts();
+      if (pick && !termHostShown) {
+        termHostShown = true;
+        void hosts.then(() => { termHost.value = storedTermHost(); renderTermBacklog(); void openTermHost(termHost.value); });
+      }
+      showTermReplyTarget();
+      queueFitTermBox();
+    }
     if (!open && termFull) setTermFull(false);
     if (user) setOpen('terminal', open);
   }
@@ -4711,19 +4725,16 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   async function initTerminal() {
     if (!(await loadTermHosts())) return;  // off, or not for this login
     termToggle.hidden = false;
-    termToggle.addEventListener('click', () => showTerminal(termBox.hidden));
+    termToggle.addEventListener('click', () => showTerminal(termBox.hidden, true, true));
     document.getElementById('term-close').addEventListener('click', () => { showTerminal(false); termToggle.focus(); });  // also leaves full screen
-    termHost.addEventListener('change', renderTermBacklog);
+    termHost.addEventListener('change', () => { renderTermBacklog(); void openTermHost(termHost.value); });
     termReply.addEventListener('click', () => void copyTermToReply());
     initTermKeys();
     initTermLayout();
     initPasskey();
     termReply.addEventListener('mouseenter', showTermReplyTarget);
     termReply.addEventListener('focus', showTermReplyTarget);
-    document.getElementById('term-open').addEventListener('click', () => {
-      if (termHost.value) void termPost('terminal-open', {host: termHost.value});
-    });
-    if (isOpen('terminal')) showTerminal(true, false);
+    if (isOpen('terminal')) showTerminal(true, false, true);
     else prefetchTerm();
   }
 
