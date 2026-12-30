@@ -386,6 +386,65 @@ class MultiRouteTests(RouteBase):
         self.assertEqual(status, 200)
         self.assertEqual([(r["host"], r["ok"]) for r in out["results"]], [("msi", False), ("pf-linux", True)])
 
+    async def settle(self):
+        await asyncio.sleep(0)
+        while passkey_web.WATCHERS:
+            await asyncio.gather(*list(passkey_web.WATCHERS), return_exceptions=True)
+
+    async def test_request_failure_of_a_work_item_writes_a_note(self):
+        """#2704: no host gave a request (helper not reachable): one "[passkey failed]" note; the agent is told."""
+        self.state = self.live_owner_state
+        self.replies["request"] = {"ok": False, "text": "ssh msi failed: timed out"}
+        status, data = await self.post("passkey-multi-request", {"command": "sudo true", "num": 8, "hosts": ["msi"]})
+        self.assertEqual((status, data["noted"]), (409, True))
+        await self.settle()
+        (note,) = self.notes
+        self.assertTrue(note[2].startswith("[passkey failed] Passkey sudo at "), note[2])
+        self.assertIn("msi: ssh msi failed: timed out. Nothing ran.", note[2])
+        self.assertEqual([argv[:2] for _, argv in self.wl], [["send", "w@msi"]])
+        # A working folder to pick is no failure; no work item: no note.
+        self.notes.clear()
+        status, data = await self.post("passkey-multi-request", {"command": "sudo true", "hosts": ["msi"]})
+        self.assertFalse(data["noted"])
+        self.replies["request"] = {"ok": False, "text": "relative", "need_cwd": "ops/x.sh"}
+        status, data = await self.post("passkey-multi-request", {"command": "sudo sh ops/x.sh", "num": 8,
+                                                                 "hosts": ["msi"], "cwd": "/nope"})
+        self.assertFalse(data["noted"])
+        await self.settle()
+        self.assertEqual(self.notes, [])
+
+    async def test_request_time_refusal_goes_into_the_run_note(self):
+        self.state = self.live_owner_state
+        base = self.replies["request"]
+        self.replies["request"] = lambda host, msg: ({"ok": False, "text": "not enrolled"} if host == "pf-linux"
+                                                     else base(host, msg))
+        _, data = await self.post("passkey-multi-request", {"command": "sudo true", "num": 8, "hosts": ["msi", "pf-linux"]})
+        await self.post("passkey-multi-approve", {"group": data["group"], "credential": {}})
+        for _ in range(200):
+            if self.notes:
+                break
+            await asyncio.sleep(0.01)
+        await self.settle()
+        (note,) = self.notes
+        self.assertTrue(note[2].startswith("[passkey failed]"), note[2])
+        self.assertIn("pf-linux: refused (not enrolled)", note[2])
+
+    async def test_report_route(self):
+        self.state = self.live_owner_state
+        body = {"num": 8, "command": "sudo true", "hosts": ["msi"], "reason": "the passkey prompt failed: x"}
+        status, _ = await self.post("passkey-report", body, headers=OTHER)
+        self.assertEqual(status, 403)
+        for bad in ({**body, "num": "8"}, {**body, "reason": " "}, {**body, "hosts": [1]}, {**body, "num": 12345}):
+            status, _ = await self.post("passkey-report", bad)
+            self.assertEqual(status, 400, bad)
+        status, data = await self.post("passkey-report", body)
+        self.assertEqual((status, data), (200, {"ok": True}))
+        await self.settle()
+        (note,) = self.notes
+        self.assertEqual(note[:2], ("owner@example.com", 8))
+        self.assertIn("msi: the passkey prompt failed: x. Nothing ran. The block stays.", note[2])
+        self.assertEqual([argv[:2] for _, argv in self.wl], [["send", "w@msi"]])
+
     async def test_multi_request_refusals(self):
         for body in ({"command": "", "hosts": ["msi"]}, {"command": "sudo true", "hosts": []},
                      {"command": "sudo true", "hosts": ["evil; x"]}, {"command": "sudo true", "hosts": ["other"]},

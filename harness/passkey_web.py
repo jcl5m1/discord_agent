@@ -271,6 +271,30 @@ async def finish_run(run: dict) -> None:
         run["did"] = did
 
 
+# A failure before a run (#2704): a request that no host gave (helper not reachable, refused), an unknown
+# group, or an error in the browser (no passkey, the prompt refused after a retry, a network error: the page
+# posts passkey-report). Each attempt gets one "[passkey failed]" note, and the owner agent gets it (#2701).
+# A run of the helper (finish_run) writes its own note; request-time refusals of a batch go into that note.
+
+def failure_note(login: str, command: str, parts: list[tuple[str, str]], when: str) -> str:
+    return (f"{worklog_dashboard.PASSKEY_FAILED} Passkey sudo at {when}: "
+            f"{'; '.join(f'{h}: {r}' for h, r in parts)}. Nothing ran. The block stays. Asked by {login}. "
+            f"Command: `{command}`.")
+
+
+async def report_failure(num: int, login: str, command: str, parts: list[tuple[str, str]]) -> None:
+    text = failure_note(login, command, parts, time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()))
+    await asyncio.to_thread(NOTE_WRITER, login, num, text)
+    did = await asyncio.to_thread(after_failed_run, num, login, text)
+    log.info("passkey: #%s failed before a run: told %s", num, did or "nobody")
+
+
+def spawn_failure(num: int, login: str, command: str, parts: list[tuple[str, str]]) -> None:
+    task = asyncio.get_running_loop().create_task(report_failure(num, login, command, parts))
+    WATCHERS.add(task)
+    task.add_done_callback(WATCHERS.discard)
+
+
 async def _run_result(issued: dict, rid: str, result: dict) -> None:
     run = issued["run"]
     run["results"][rid] = result
@@ -510,7 +534,7 @@ async def multi_request_route(request):
             replies[i] = r
     prune()
     login = web_terminal.login(request)
-    rows, batch, seen, allow, rp_ids = [], [], {}, None, set()
+    rows, batch, seen, allow, rp_ids, refused = [], [], {}, None, set(), []
     for host, reply in zip(hosts, replies):
         row = {**reply, "host": host, "helper_host": reply.get("host", "")}
         if reply.get("ok") and isinstance(reply.get("id"), str):
@@ -527,20 +551,33 @@ async def multi_request_route(request):
                 allow = ids if allow is None else allow & ids
         elif reply.get("need_cwd"):
             row["choices"] = choices
+        else:
+            refused.append((host, str(reply.get("text") or "refused")[:300]))
         rows.append(row)
     out = {"ok": bool(batch), "requests": rows, "cwd_guess": guess, "command": command, "num": num}
+
+    def failed(text: str, parts: list[tuple[str, str]]) -> web.Response:
+        # A work item's command that no host can run: one note, the agent is told (#2704). A working folder
+        # to pick is no failure: the page asks for it.
+        noted = num is not None and not any(r.get("need_cwd") for r in rows)
+        if noted:
+            spawn_failure(num, login, command, parts)
+        return _json({**out, "ok": False, "text": text, "noted": noted}, 409)
+
     if not batch:
-        out["text"] = "no host gave a request: " + "; ".join(f"{r['host']}: {r.get('text', '?')}" for r in rows)
-        return _json(out, 409)
+        return failed("no host gave a request: " + "; ".join(f"{r['host']}: {r.get('text', '?')}" for r in rows),
+                      refused or [(r["host"], str(r.get("text", "?"))) for r in rows])
     if len(rp_ids) != 1:
-        return _json({**out, "ok": False, "text": "the hosts have different rpIds: one passkey cannot approve them all"}, 409)
+        text = "the hosts have different rpIds: one passkey cannot approve them all"
+        return failed(text, [(", ".join(hosts), text)])
     try:
         # One host: sign the helper's own challenge, so a helper from before #2674 (no batch support) works too.
         challenge = batch[0]["challenge"] if len(batch) == 1 else passkey_sudo.b64u(passkey_sudo.batch_challenge(batch))
     except passkey_sudo.Refused as e:
-        return _json({**out, "ok": False, "text": str(e)}, 409)
+        return failed(str(e), [(", ".join(hosts), str(e))])
     gid = secrets.token_hex(16)
-    GROUPS[gid] = {"ids": [e["id"] for e in batch], "batch": batch, "login": login, "at": time.time()}
+    GROUPS[gid] = {"ids": [e["id"] for e in batch], "batch": batch, "login": login, "at": time.time(),
+                   "refused": refused}  # the hosts that gave no request: in the note of the run
     log.info("passkey: %s asked to run %r on %s (group %s)", login, command, ", ".join(e["host"] for e in batch), gid)
     return _json({**out, "group": gid, "batch": batch, "challenge": challenge, "rp_id": rp_ids.pop(),
                   "allow_credentials": sorted(allow or [])})
@@ -575,7 +612,8 @@ async def multi_approve_route(request):
                "hosts": {rid: (ISSUED.get(rid) or {}).get("helper_host") or (ISSUED.get(rid) or {}).get("host", "")
                          for rid in group["ids"]},
                "refused": [((ISSUED.get(rid) or {}).get("host", "?"), reply.get("text", "?"))
-                           for rid, reply in zip(group["ids"], replies) if not reply.get("ok")],
+                           for rid, reply in zip(group["ids"], replies) if not reply.get("ok")]
+               + [tuple(r) for r in group.get("refused", [])],
                "results": {}}
     results = []
     for rid, reply in zip(group["ids"], replies):
@@ -595,8 +633,34 @@ async def multi_approve_route(request):
         task = asyncio.get_running_loop().create_task(finish_run(run))
         WATCHERS.add(task)
         task.add_done_callback(WATCHERS.discard)
-    return _json({"ok": ok, "results": results, **({} if ok else {"text": "; ".join(
+    return _json({"ok": ok, "results": results, "noted": run is not None, **({} if ok else {"text": "; ".join(
         f"{r['host']}: {r.get('text', '?')}" for r in results)})}, 200 if ok else 409)
+
+
+REASON_MAX = 500
+
+
+async def report_route(request):
+    """POST <token>/passkey-report {"num", "command", "hosts", "reason"} (#2704): an "Approve with passkey" of a
+    work item failed in the browser (no passkey, the prompt refused after a retry, a network error, an unknown
+    group). One "[passkey failed]" note on the item; its agent gets it."""
+    refused = _guard(request)
+    if refused:
+        return refused
+    from .dashboard_server import load_state
+    body = await web_terminal._body(request)
+    num, command, reason, hosts = body.get("num"), body.get("command"), body.get("reason"), body.get("hosts") or []
+    if (type(num) is not int or not isinstance(command, str) or not command.strip()
+            or len(command) > passkey_sudo.COMMAND_MAX or not isinstance(reason, str) or not reason.strip()
+            or not isinstance(hosts, list) or len(hosts) > passkey_sudo.BATCH_MAX
+            or not all(isinstance(h, str) and 0 < len(h) <= 64 for h in hosts)):
+        return _json({"ok": False, "text": "num, command, reason and hosts required"}, 400)
+    state = await asyncio.to_thread(load_state)
+    if num not in state.tasks:
+        return _json({"ok": False, "text": f"no work item #{num}"}, 400)
+    spawn_failure(num, web_terminal.login(request), command.strip(),
+                  [(", ".join(hosts) or "the browser", " ".join(reason.split())[:REASON_MAX])])
+    return _json({"ok": True})
 
 
 def add_routes(app: web.Application, token: str) -> None:
@@ -608,3 +672,4 @@ def add_routes(app: web.Application, token: str) -> None:
     app.router.add_post(f"/{token}/passkey-result", result_route)
     app.router.add_post(f"/{token}/passkey-multi-request", multi_request_route)
     app.router.add_post(f"/{token}/passkey-multi-approve", multi_approve_route)
+    app.router.add_post(f"/{token}/passkey-report", report_route)

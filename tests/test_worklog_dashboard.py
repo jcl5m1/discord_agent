@@ -1338,10 +1338,12 @@ async function copyText() {}
 const window = {PublicKeyCredential: function () {}, setTimeout: f => f()};
 const replies = {'passkey-multi-request': scenario.request,
   'passkey-multi-approve': scenario.approve || {ok: true, results: [{ok: true, id: 'r1', host: 'h1', helper_host: 'h1'}]},
-  'passkey-result': scenario.result || {ok: true, state: 'done', exit_code: 0, output_tail: 'fine'}};
+  'passkey-result': scenario.result || {ok: true, state: 'done', exit_code: 0, output_tail: 'fine'},
+  'passkey-report': {ok: true}};
 async function fetch(path, init) {
   events.push('fetch:' + path);
   if (path === 'passkey-multi-request') events.push('body:' + init.body);
+  if (path === 'passkey-report') events.push('report:' + init.body);
   const data = replies[path];
   return {ok: !!data.ok, status: data.ok ? 200 : 409, json: async () => data};
 }
@@ -1362,7 +1364,8 @@ ONE_TAP_RUN = r"""
   const text = el => [el.textContent || '', ...(el.children || []).map(text)].join('|');
   await passkeyInlineRun(run);
   const first = {phase: run.phase, button: run.button.textContent};
-  if (scenario.retap) { scenario.get = 'ok'; await passkeyInlineRun(run); }
+  if (scenario.retap) { scenario.get = scenario.retapGet || 'ok'; await passkeyInlineRun(run); }
+  if (scenario.again) await passkeyInlineRun(run);
   const g = id => document.getElementById(id);
   console.log(JSON.stringify({events: events, phase: run.phase, first: first, button: run.button.textContent,
     disabled: run.button.disabled, row: text(run.el), rowClass: run.el.className, controls: controls.length,
@@ -1487,6 +1490,34 @@ class PasskeyOneTapTest(unittest.TestCase):
         self.assertFalse(got["termHidden"])
         self.assertIn("nope", got["term"])
         self.assertIn("Error sent to the agent (#7)", got["term"])
+
+    @staticmethod
+    def reports(got):
+        return [json.loads(e[7:]) for e in got["events"] if e.startswith("report:")]
+
+    def test_browser_failures_go_to_the_work_item_once(self):
+        """#2704: a failure in the browser posts passkey-report once for each attempt."""
+        got = self.run_tap({**GOOD_REQUEST, "allow_credentials": []})
+        (report,) = self.reports(got)
+        self.assertEqual((report["num"], report["command"], report["hosts"]), (7, "sudo systemctl restart foo", ["h1"]))
+        self.assertIn("No passkey is enrolled on h1", report["reason"])
+        self.assertIn("Sent to #7 and its agent.", got["row"])
+        # The first cancel gives "Tap to approve" and no note; a second cancel is a failure; a third tap adds none.
+        self.assertEqual(self.reports(self.run_tap(GOOD_REQUEST, get="cancel")), [])
+        got = self.run_tap(GOOD_REQUEST, get="cancel", retap=True, retapGet="cancel", again=True)
+        (report,) = self.reports(got)
+        self.assertIn("NotAllowedError", report["reason"])
+        # An unknown group (the server did not note it) is reported; refusals that the server noted are not.
+        got = self.run_tap(GOOD_REQUEST, approve={"ok": False, "text": "unknown group: ask again"})
+        self.assertIn("unknown group", self.reports(got)[0]["reason"])
+        got = self.run_tap(GOOD_REQUEST, approve={"ok": False, "noted": True, "text": "h1: bad", "results": [
+            {"ok": False, "id": "r1", "host": "h1", "helper_host": "h1", "text": "bad"}]})
+        self.assertEqual(self.reports(got), [])
+        self.assertIn("Sent to #7 and its agent.", got["row"])
+        got = self.run_tap({"ok": False, "noted": True, "text": "no host gave a request: h1: down", "requests": []})
+        self.assertEqual(self.reports(got), [])
+        got = self.run_tap({"ok": False, "text": "no host gave a request: h1: down", "requests": []})
+        self.assertEqual(len(self.reports(got)), 1)
 
     def test_page_has_the_inline_flow(self):
         html = page()

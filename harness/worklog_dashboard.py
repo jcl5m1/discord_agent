@@ -1961,6 +1961,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
   }
 
+  // A failure in the browser goes to the work item and its agent (#2704): one "[passkey failed]" note for each
+  // attempt (passkey-report). The server notes the failures that it sees itself (reply.noted).
+  function passkeyReport(run, hosts, reason) {
+    if (!run.num || run.reported) return '';
+    run.reported = true;
+    void passkeyFetch('passkey-report', {num: run.num, command: run.command, hosts: hosts, reason: reason}).catch(() => {});
+    return ' Sent to #' + run.num + ' and its agent.';
+  }
+
   // A tap on the row's button (or "Approve" of the picker: pick = {hosts, cwd}).
   async function passkeyInlineRun(run, pick) {
     if (run.phase === 'busy' || run.phase === 'running') return;
@@ -1969,13 +1978,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       box.replaceChildren(run.el);
       box.hidden = false;
     }
-    if (run.phase === 'tap' && run.group && !pick) { await passkeyInlineApprove(run, run.group); return; }
+    if (run.phase === 'tap' && run.group && !pick) { await passkeyInlineApprove(run, run.group, true); return; }
     const hosts = pick ? pick.hosts : [run.hostOf()].filter(Boolean);
     const cwd = pick ? pick.cwd : '';
     run.meta = null;
     run.group = null;
+    if (!(pick && pick.again)) run.reported = false;  // a new attempt
     if (!window.PublicKeyCredential || !navigator.credentials) {
-      passkeySet(run, 'error', 'error', 'This browser has no passkey support here (it needs the HTTPS tailnet link).');
+      const why = 'This browser has no passkey support here (it needs the HTTPS tailnet link).';
+      passkeySet(run, 'error', 'error', why + passkeyReport(run, hosts, why));
       return;
     }
     if (!hosts.length) { passkeyPicker(run, null, 'Pick the host to run it on.'); return; }
@@ -1984,7 +1995,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     try {
       reply = await passkeyFetch('passkey-multi-request', {command: run.command, hosts: hosts, num: run.num, cwd: cwd || null});
     } catch (error) {
-      passkeySet(run, 'error', 'error', error.message);
+      passkeySet(run, 'error', 'error', error.message + passkeyReport(run, hosts, 'The request failed: ' + error.message));
       return;
     }
     const data = reply.data;
@@ -1993,19 +2004,24 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const choices = need.choices || [];
       if (choices.length === 1 && !cwd) {  // one folder has it: ask again with it (no picker)
         run.phase = 'idle';
-        await passkeyInlineRun(run, {hosts: hosts, cwd: choices[0]});
+        await passkeyInlineRun(run, {hosts: hosts, cwd: choices[0], again: true});
         return;
       }
       passkeyPicker(run, {hosts: hosts, need: need.need_cwd, choices: choices}, 'The script path ' + need.need_cwd +
         ' is relative: pick the working folder, then approve.');
       return;
     }
-    if (!reply.ok) { passkeySet(run, 'error', 'error', data.text || ('HTTP ' + reply.status)); return; }
+    if (!reply.ok) {
+      const why = data.text || ('HTTP ' + reply.status);
+      if (data.noted && run.num) run.reported = true;
+      passkeySet(run, 'error', 'error', why + (data.noted && run.num ? ' Sent to #' + run.num + ' and its agent.' : passkeyReport(run, hosts, why)));
+      return;
+    }
     run.meta = passkeyMeta(data);
     const good = data.requests.filter(r => r.ok);
     if (!(data.allow_credentials || []).length) {
-      passkeySet(run, 'error', 'error', 'No passkey is enrolled on ' + good.map(r => r.helper_host || r.host).join(', ') +
-        '. Enroll one: More, Passkey.');
+      const why = 'No passkey is enrolled on ' + good.map(r => r.helper_host || r.host).join(', ') + '.';
+      passkeySet(run, 'error', 'error', why + ' Enroll one: More, Passkey.' + passkeyReport(run, hosts, why));
       return;
     }
     const refused = data.requests.filter(r => !r.ok);
@@ -2018,8 +2034,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     await passkeyInlineApprove(run, data);
   }
 
-  async function passkeyInlineApprove(run, group) {
+  async function passkeyInlineApprove(run, group, retry) {
     run.group = group;
+    const asked = group.requests.filter(r => r.ok).map(r => r.helper_host || r.host);
     passkeySet(run, 'busy', '', 'Waiting for your passkey…');
     let cred;
     try {
@@ -2028,11 +2045,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         allowCredentials: (group.allow_credentials || []).map(id => ({type: 'public-key', id: b64uToBytes(id)}))}});
     } catch (error) {
       // NotAllowedError: the user cancelled, it timed out, or the browser wants a new tap (no user activation
-      // after the request). The request stays valid: "Tap to approve" tries again with it.
-      passkeySet(run, 'tap', error && error.name === 'NotAllowedError' ? '' : 'error',
-        error && error.name === 'NotAllowedError'
-          ? 'No approval yet (cancelled, timed out, or the browser wants one more tap). Tap to approve.'
-          : 'No approval: ' + (error && error.message ? error.message : error) + '. Tap to approve.');
+      // after the request). The request stays valid: "Tap to approve" tries again with it. A second refusal
+      // (or another error) goes to the work item.
+      const allowed = error && error.name === 'NotAllowedError';
+      const why = allowed ? 'the passkey prompt was cancelled or timed out (NotAllowedError) after a retry'
+        : 'the passkey prompt failed: ' + (error && error.message ? error.message : error);
+      const sent = !allowed || retry ? passkeyReport(run, asked, why) : '';
+      passkeySet(run, 'tap', allowed && !retry ? '' : 'error', allowed
+        ? 'No approval yet (cancelled, timed out, or the browser wants one more tap). Tap to approve.' + sent
+        : 'No approval: ' + (error && error.message ? error.message : error) + '. Tap to approve.' + sent);
       return;
     }
     run.group = null;  // one attempt for each challenge
@@ -2044,12 +2065,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         id: bytesToB64u(cred.rawId), client_data_json: bytesToB64u(cred.response.clientDataJSON),
         authenticator_data: bytesToB64u(cred.response.authenticatorData), signature: bytesToB64u(cred.response.signature)}});
     } catch (error) {
-      passkeySet(run, 'error', 'error', 'Refused: ' + error.message);
+      passkeySet(run, 'error', 'error', 'Refused: ' + error.message + passkeyReport(run, asked, 'The approval failed: ' + error.message));
       return;
     }
     const results = reply.data.results || [];
     if (!results.some(r => r.ok)) {
-      passkeySet(run, 'error', 'error', 'Refused: ' + (reply.data.text || results.map(r => (r.helper_host || r.host) + ': ' + (r.text || '?')).join('; ') || 'no result'));
+      const why = reply.data.text || results.map(r => (r.helper_host || r.host) + ': ' + (r.text || '?')).join('; ') || 'no result';
+      if (reply.data.noted && run.num) run.reported = true;  // the server noted the refusals
+      passkeySet(run, 'error', 'error', 'Refused: ' + why + (reply.data.noted && run.num
+        ? ' Sent to #' + run.num + ' and its agent.' : passkeyReport(run, asked, 'Refused: ' + why)));
       return;
     }
     const rows = results.map(r => ({host: r.helper_host || r.host, id: r.id, done: !r.ok, ok: !!r.ok,
