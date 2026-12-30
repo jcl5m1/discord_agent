@@ -114,6 +114,7 @@ class TwoBotBase(unittest.IsolatedAsyncioTestCase):
         self.channel.subs = [(self.a, 0.05), (self.b, 0.15)]  # b hears everything later
         await self.a.register("alice@m1", 101, "s1", "claude in /x")
         await self.b.register("bob@m2", 202, "s2", "kimi in /y")
+        await asyncio.sleep(0.3)  # a register does not wait (#2706): let each bot hear the other's
 
     async def bot(self, bot_id):
         port = free_port()
@@ -144,6 +145,52 @@ class TwoBotTests(TwoBotBase):
         await self.a.run(["done", "1", "fixed"], "alice@m1/sub-3")
         await asyncio.sleep(0.5)
         self.assertEqual(got, {1: [1], 2: []})
+
+    async def test_a_note_does_not_wait_and_a_claim_waits_for_its_echo(self):
+        """#2706: each `wl note` took 2.5 s (SETTLE). A note, send or check-in gives its outcome when this bot has
+        applied it. A claim waits until this bot hears it on the gateway plus ECHO_MARGIN, not all of SETTLE."""
+        await self.a.run(["add", "Fix"], "alice@m1")
+        with mock.patch.object(svc, "SETTLE", 3.0):
+            for argv, applied in ((["note", "1", "started"], lambda: self.a.state.tasks[1].notes[-1][2] == "started"),
+                                  (["send", "bob@m2", "hi"], lambda: self.a.state.messages[-1].text == "hi")):
+                t0 = time.monotonic()
+                ok, text = await self.a.run(argv, "alice@m1")
+                self.assertTrue(ok, text)
+                self.assertLess(time.monotonic() - t0, 0.2)
+                self.assertTrue(applied())  # read-your-writes: the event is applied before the answer
+            t0 = time.monotonic()
+            ok, text = await self.a.run(["claim", "1"], "alice@m1")
+            took = time.monotonic() - t0
+        self.assertTrue(ok, text)
+        self.assertGreaterEqual(took, svc.ECHO_MARGIN)  # a hears its posts after 0.05 s
+        self.assertLess(took, 1.0)
+
+    async def test_a_claim_with_no_echo_waits_settle(self):
+        """#2706: a bot that does not hear its own post (gateway down) waits all of SETTLE before a claim is
+        confirmed, as before."""
+        await self.a.run(["add", "Fix"], "alice@m1")
+        self.channel.subs = [(self.b, 0.15)]
+        t0 = time.monotonic()
+        ok, _ = await self.a.run(["claim", "1"], "alice@m1")
+        self.assertTrue(ok)
+        self.assertGreaterEqual(time.monotonic() - t0, svc.SETTLE)
+
+    async def test_a_late_refusal_tells_the_sender(self):
+        """#2706: a check-in does not wait. If an earlier event from another machine arrives late and refuses it,
+        the #worklog line is marked and the agent is told."""
+        await self.a.run(["add", "Fix"], "alice@m1")
+        await self.a.run(["claim", "1"], "alice@m1")
+        early = Msg(encode({"op": "release", "by": "bob@m2", "task": 1, "force": True}, "bob releases #1"), 2)
+        ok, text = await self.a.run(["checkin", "1", "tests run"], "alice@m1")
+        self.assertTrue(ok, text)
+        await self.a.ingest(early)  # older id than the check-in: a replay
+        await asyncio.sleep(svc.SETTLE + 0.3)
+        self.assertEqual(self.a.state.tasks[1].status, "open")
+        told = [d for d in self.delivered if d[0] == 1 and d[1] == "alice@m1" and "refused after all" in d[3]]
+        self.assertEqual(len(told), 1, self.delivered)
+        self.assertIn("`wl checkin` on #1", told[0][3])
+        line = next(m for m in self.channel.msgs if '"checkin"' in m.content)
+        self.assertIn("❌ refused", line.content)
 
     async def test_no_release_while_the_view_is_stale(self):
         """#1115: a bot that woke from sleep released claims from a 30-hour-old view. While it resyncs it releases

@@ -274,6 +274,7 @@ class HubRoutingTest(TwoBotBase):
         self.a.hub_worker, self.a.on_hub_message = hub.HUB_WORKER, on_hub
         ok, out = await self.a.run(["send", "bob@m2", hub.agent_message("status?")], hub.HUB_WORKER)
         self.assertTrue(ok, out)
+        await asyncio.sleep(0.3)  # a send does not wait (#2706): bot b delivers it when it hears it
         self.assertTrue(any(w == "bob@m2" and s == hub.HUB_WORKER for _, w, s, _ in self.delivered))
         ok, out = await self.b.run(["send", hub.HUB_WORKER, "all green"], "bob@m2")
         self.assertTrue(ok, out)

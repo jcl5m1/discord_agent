@@ -6,8 +6,12 @@
   arrives out of order (an earlier id after a later one) triggers a full replay.
 - Local API: agents' `wl` command (bin/wl) posts its arguments to this bot on
   127.0.0.1, with a token from data/worklog_token, so agents never hold the bot
-  token. Changes are posted to #worklog and confirmed after SETTLE seconds, so
-  a competing event from another machine has time to arrive first.
+  token. Changes are posted to #worklog. An event whose outcome can depend on a
+  competing event from another machine (SETTLE_OPS: claim, add, lease, ...) is
+  confirmed when this bot hears its own message on the gateway plus ECHO_MARGIN
+  (at most SETTLE seconds), so a competing earlier event has time to arrive first.
+  Other events (note, send, check-in, ...) are confirmed when this bot has applied
+  them; a check in the background tells the agent if one is refused later (#2706).
 - Harness duties, for the workers this bot runs: register them, deliver messages
   sent to them (into the running turn, or as a new turn), remind them to check in,
   release a claim that has gone CHECKIN_EVERY without a check-in, and put open work
@@ -55,7 +59,14 @@ DASHBOARD_WORKER = "human:dashboard"
 UPDATE_CATCH_UP = 6 * 3600  # a machine that was offline still runs an `/update all` this recent
 EVENTS_PING = 25  # seconds between keep-alive lines on the dashboard's live-update stream
 EVENTS_GATHER = 0.3  # wait this long after a change, so a burst of events sends one notice
-SETTLE = 2.5  # seconds after posting before a change is confirmed
+SETTLE = 2.5  # at most this many seconds after posting before a change is confirmed
+# The events whose outcome an earlier event from another machine can change (#2706): a claim, a task number, a lease,
+# a status change. They wait for this bot's own message on the gateway (the earlier events of the channel arrived
+# before it), plus ECHO_MARGIN, at most SETTLE. Other events (note, send, check-in, ...) do not wait: the caller gets
+# the outcome when this bot has applied the event (before: 2.5 s per `wl note`, now about the Discord post time).
+SETTLE_OPS = frozenset({"add", "claim", "release", "done", "block", "drop", "reopen", "lease", "unlease", "update"})
+ECHO_MARGIN = 0.25  # seconds after this bot hears its own message before a SETTLE_OPS event is confirmed
+HEARD_KEEP = 1000  # gateway message ids kept, to see if a posted message was heard before its post returned
 REMIND_AT = CHECKIN_EVERY - 5 * 60  # remind this long after the last check-in
 # A resync (after a reconnect, a sleep, or a failed DB write) reads again this much of #worklog before the newest
 # event it has, and adds the events it lacks (#1340: a gap after the newest event was never filled).
@@ -173,6 +184,10 @@ class WorklogService:
         self._nonraw_token: str | None = self._nonraw_path.read_text().strip() if self._nonraw_path.exists() else None
         self._version = 0  # counts state changes, for the dashboard's live updates
         self._changed = asyncio.Event()
+        self._heard: set[int] = set()  # ids of #worklog messages heard on the gateway (the last HEARD_KEEP)
+        self._heard_order: deque = deque()
+        self._heard_event = asyncio.Event()
+        self._confirms: set[asyncio.Task] = set()  # background checks of events that did not wait (#2706)
         self.url = f"http://127.0.0.1:{config.WORKLOG_PORT}"
 
     # ------------------------------------------------------------- storage
@@ -407,8 +422,36 @@ class WorklogService:
         return ev
 
     # ------------------------------------------------------------- events
-    async def ingest(self, msg: discord.Message) -> None:
-        """A message in #worklog, from the gateway or our own post."""
+    def _hear(self, msg_id: int) -> None:
+        """A #worklog message came on the gateway (or a history read): post() waits for its own (#2706)."""
+        if msg_id in self._heard:
+            return
+        self._heard.add(msg_id)
+        self._heard_order.append(msg_id)
+        while len(self._heard_order) > HEARD_KEEP:
+            self._heard.discard(self._heard_order.popleft())
+        heard, self._heard_event = self._heard_event, asyncio.Event()
+        heard.set()
+
+    async def _settle(self, msg_id: int, limit: float) -> None:
+        """Wait until this bot heard message msg_id on the gateway, plus ECHO_MARGIN; at most `limit` seconds. The
+        gateway gives a channel's messages in order: a competing earlier event arrived before this one."""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + limit
+        while msg_id not in self._heard:
+            left = end - loop.time()
+            if left <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._heard_event.wait(), left)
+            except asyncio.TimeoutError:
+                return
+        await asyncio.sleep(max(0.0, min(ECHO_MARGIN, end - loop.time())))
+
+    async def ingest(self, msg: discord.Message, gateway: bool = True) -> None:
+        """A message in #worklog, from the gateway or our own post (gateway=False)."""
+        if gateway:
+            self._hear(msg.id)
         if not self.ready.is_set() or msg.id in self.state.results:
             return
         try:
@@ -471,11 +514,14 @@ class WorklogService:
         }, settle=0)
 
     async def post(self, ev: dict, settle: float | None = None) -> tuple[bool, str]:
-        """Post an event, wait for it to settle (SETTLE seconds if `settle` is None), and report its outcome.
-        SETTLE is read at call time, not bound as a default, so a test can patch it (#1557)."""
+        """Post an event and report its outcome. With settle=None, a SETTLE_OPS event waits until this bot hears it
+        on the gateway plus ECHO_MARGIN (at most SETTLE seconds); another event gives the outcome when this bot has
+        applied it, and a background check tells its sender if it is refused later (#2706). A number: wait that
+        many seconds. SETTLE is read at call time, not bound as a default, so a test can patch it (#1557)."""
         assert self.channel is not None
         if CANON.version:  # the canon rules (renumbering) do not apply to this event (#1340)
             ev = dict(ev, canon=CANON.version)
+        t0 = time.monotonic()
         sent = []
         try:
             async with self._post_lock:  # a long event's parts go out together, in order
@@ -485,10 +531,20 @@ class WorklogService:
             # Parts sent before this are not used: no event follows them.
             log.warning("worklog: Discord refused a %s event: %s", ev.get("op"), e)
             return False, f"Discord refused the event: {e}"
+        t1 = time.monotonic()
         for msg, _, _ in sent:
-            await self.ingest(msg)
-        await asyncio.sleep(SETTLE if settle is None else settle)
+            await self.ingest(msg, gateway=False)
+        t2 = time.monotonic()
         msg, last, line = sent[-1]
+        wait = settle is not None or ev.get("op") in SETTLE_OPS
+        if settle is not None:
+            await asyncio.sleep(settle)
+        elif wait:
+            await self._settle(msg.id, SETTLE)
+        t3 = time.monotonic()
+        (log.info if t3 - t0 > 1.0 else log.debug)(
+            "worklog: %s event in %.0f ms (Discord post %.0f, apply %.0f, settle %.0f)", ev.get("op"),
+            (t3 - t0) * 1000, (t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000)
         if msg.id not in self.state.results and self._refetch:
             # Posted, but this bot could not store it: it applies at the next resync. Not "refused": a retry
             # would add it twice (#1340: 3 work items were added twice so).
@@ -496,11 +552,39 @@ class WorklogService:
                            "resync. Do not post it again.")
         ok, text = self.state.results.get(msg.id, (False, "not applied"))
         if not ok:
-            try:  # so the #worklog line doesn't read as if it happened
-                await msg.edit(content=encode(last, f"❌ refused: {line} ({text})"))
-            except discord.HTTPException:
-                pass
+            await self._mark_refused(msg, last, line, text)
+        elif not wait:
+            task = asyncio.get_running_loop().create_task(self._confirm_late(ev, msg, last, line))
+            self._confirms.add(task)
+            task.add_done_callback(self._confirms.discard)
         return ok, text
+
+    async def _mark_refused(self, msg, last: dict, line: str, text: str) -> None:
+        try:  # so the #worklog line doesn't read as if it happened
+            await msg.edit(content=encode(last, f"❌ refused: {line} ({text})"))
+        except discord.HTTPException:
+            pass
+
+    async def _confirm_late(self, ev: dict, msg, last: dict, line: str) -> None:
+        """An event that did not wait (#2706): after SETTLE, check that a competing earlier event did not make it
+        refused. If it did, mark its #worklog line and tell its sender (one of this bot's agents)."""
+        await asyncio.sleep(SETTLE)
+        ok, text = self.state.results.get(msg.id, (True, ""))
+        if ok:
+            return
+        await self._mark_refused(msg, last, line, text)
+        by = str(ev.get("by", ""))
+        log.warning("worklog: %s by %s was refused after it was confirmed: %s", ev.get("op"), by, text)
+        to, mine = by, self.my_workers()
+        if to not in mine and to.split("/")[0] in mine:
+            to = to.split("/")[0]
+        if to in mine:
+            what = f"`wl {ev.get('op')}`" + (f" on #{ev['task']}" if ev.get("task") else "")
+            try:
+                await self.deliver(to, "harness", f"Your {what} was refused after all ({text}): an earlier event "
+                                   "from another machine came first. Check the item (`wl show`) and try again.")
+            except Exception:  # noqa: BLE001 - the notice is best effort; the log has it
+                log.exception("worklog: could not tell %s of a refused %s", to, ev.get("op"))
 
     async def _side_effects(self, ev: dict, new_messages: list) -> None:
         mine = self.my_workers()
