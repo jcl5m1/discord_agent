@@ -416,6 +416,25 @@
   },
   "msi-gp66": {
    "bench_version": 1,
+   "gpu": {
+    "bf16_tflops": 41.2,
+    "cc": "8.6",
+    "cuda": "12.8",
+    "dev_copy_gbs": 406.8,
+    "fp16_tflops": 40.99,
+    "fp32_tflops": 10.51,
+    "h2d_gbs": 21.8,
+    "matmul_n": 4096,
+    "name": "NVIDIA GeForce RTX 3080 Laptop GPU",
+    "peak_alloc_gib": 0.51,
+    "resnet50_fp16_b32_img_s": null,
+    "resnet50_note": "torchvision missing",
+    "seconds": 1.1,
+    "sm_count": 48,
+    "torch": "2.11.0+cu128",
+    "vram_free_gib": 6.9,
+    "vram_total_gib": 8.0
+   },
    "machine": "msi-gp66",
    "net": {
     "from": "28palomas-rtx3090",
@@ -424,11 +443,9 @@
     "to": "msi-gp66"
    },
    "notes": [
-    "NOT TESTED: a game (Assetto Corsa Competizione) ran with GPU 100 %, 7.7 of 8 GB VRAM; test later",
-    "Status: not tested. At 18:42 PST a game (Assetto Corsa Competizione) used the GPU (100 %, 7.7 of 8 GB). Benchmark later. Link from 28palomas: about 0.1 MB/s (placeframe #2585)."
+    "GPU test 2026-12-29 19:42 PST (work item 2605): the game was closed, nvidia-smi showed 927 MiB used (desktop only), 0 % load. Base venv agent-work\\smoke\\.venv (torch 2.11.0+cu128). It has no torchvision, so there is no ResNet-50 score. Only the GPU part ran (no CPU, disk or scp test). Link from 28palomas: about 0.1 MB/s (placeframe #2585)."
    ],
    "role": "Windows gaming laptop, remote site",
-   "status": "busy, test later",
    "sys": {
     "arch": "AMD64",
     "cpu_cores": null,
@@ -456,7 +473,7 @@
     "torch": "2.11.0+cu128",
     "torch_cuda": "12.8"
    },
-   "time_utc": "2026-12-30T02:42:42Z"
+   "time_utc": "2026-12-30T03:42:55Z"
   },
   "msi-gt72s": {
    "bench_version": 1,
@@ -474,8 +491,47 @@
     "size_mb": 1024,
     "write_mbs": 389.2
    },
+   "ffmpeg": {
+    "build": "BtbN static ffmpeg n8.1.4 (2026-12-29); the master build needs driver 610+ for NVENC",
+    "clip": "testsrc2 1080p30, 30 s (900 frames); H.264 8 Mb/s (libx264 veryfast), HEVC 6 Mb/s (libx265 ultrafast)",
+    "encode_note": "NVENC: H.264 1080p clip decoded with NVDEC, encoded at 8 Mb/s (HEVC 6 Mb/s), frames stay on the GPU. x264: the same transcode on the CPU, all cores.",
+    "h264_cpu_dec_1thread_fps": 199.2,
+    "h264_cpu_dec_cpu_pct": 622,
+    "h264_cpu_dec_fps": 727.6,
+    "h264_nvdec_cpu_pct": 48,
+    "h264_nvdec_fps": 415.6,
+    "h264_nvdec_to_host_fps": 418.7,
+    "h264_nvenc_p1_fps": 417.8,
+    "h264_nvenc_p4_cpu_pct": 38,
+    "h264_nvenc_p4_fps": 217.3,
+    "h264_nvenc_p4_from_testsrc2_fps": 203.4,
+    "hevc_cpu_dec_1thread_fps": 157.6,
+    "hevc_cpu_dec_cpu_pct": 630,
+    "hevc_cpu_dec_fps": 606.6,
+    "hevc_nvdec_fps": null,
+    "hevc_nvdec_note": "not supported by this GPU (GM204 has no HEVC NVDEC); ffmpeg falls back to CPU",
+    "hevc_nvenc_p4_fps": 193.6,
+    "method": "fps = 900 frames / wall time, mean of 2 runs for decode; cpu_pct = ffmpeg CPU time / wall time (100 = 1 core)",
+    "x264_medium_cpu_fps": 76.7,
+    "x264_veryfast_cpu_fps": 143.6
+   },
    "gpu": {
-    "skipped": "torch missing"
+    "bf16_tflops": 2.21,
+    "cc": "5.2",
+    "cuda": "12.6",
+    "dev_copy_gbs": 192.6,
+    "fp16_tflops": 3.04,
+    "fp32_tflops": 3.61,
+    "h2d_gbs": 12.9,
+    "matmul_n": 4096,
+    "name": "NVIDIA GeForce GTX 980",
+    "peak_alloc_gib": 0.51,
+    "resnet50_fp16_b32_img_s": 266.4,
+    "seconds": 10.2,
+    "sm_count": 16,
+    "torch": "2.14.1+cu126",
+    "vram_free_gib": 7.8,
+    "vram_total_gib": 7.9
    },
    "machine": "msi-gt72s",
    "net": {
@@ -486,8 +542,9 @@
     "to": "msi-gt72s"
    },
    "notes": [
-    "GPU not usable: NVML driver/library version mismatch (needs a reboot)",
-    "System numpy (Ubuntu package) gave only 4.1 GFLOPS (reference BLAS). The score here uses numpy from PyPI (OpenBLAS) in a temporary venv."
+    "System numpy (Ubuntu package) gave only 4.1 GFLOPS (reference BLAS). The score here uses numpy from PyPI (OpenBLAS) in a temporary venv.",
+    "GPU test 2026-12-29 after the reboot (work item 2605): torch 2.14.1+cu126 in a temporary uv venv (Python 3.12), sm_50 code on Maxwell sm_52. No tensor cores: fp16 is slower than fp32. No emulator ran during the test.",
+    "NVDEC: H.264 only (about 415 fps, half a core). The GTX 980 (GM204) has no HEVC NVDEC. The 8-thread CPU decodes faster (about 730 fps H.264, 600 fps HEVC) but uses 6 cores. NVENC H.264 p4: about 215 fps, 1.5x x264 veryfast on 8 threads."
    ],
    "role": "Linux laptop",
    "sys": {
@@ -514,7 +571,7 @@
     "ram_total_gib": 30.0,
     "torch": null
    },
-   "time_utc": "2026-12-30T02:19:20Z"
+   "time_utc": "2026-12-30T03:45:35Z"
   },
   "pf-core-1 (DO-VPS)": {
    "machine": "pf-core-1 (DO-VPS)",
@@ -539,6 +596,49 @@
     "size_mb": 1024,
     "write_mbs": 413.3
    },
+   "ffmpeg": {
+    "build": "BtbN static ffmpeg n8.1.4 (2026-12-29); the master build needs driver 610+ for NVENC",
+    "clip": "testsrc2 1080p30, 30 s (900 frames); H.264 8 Mb/s (libx264 veryfast), HEVC 6 Mb/s (libx265 ultrafast)",
+    "encode_note": "NVENC: H.264 1080p clip decoded with NVDEC, encoded at 8 Mb/s (HEVC 6 Mb/s), frames stay on the GPU. x264: the same transcode on the CPU, all cores.",
+    "h264_cpu_dec_1thread_fps": 180.0,
+    "h264_cpu_dec_cpu_pct": 300,
+    "h264_cpu_dec_fps": 463.1,
+    "h264_nvdec_cpu_pct": 44,
+    "h264_nvdec_fps": 390.2,
+    "h264_nvdec_to_host_fps": 400.6,
+    "h264_nvenc_p1_fps": 415.9,
+    "h264_nvenc_p4_cpu_pct": 38,
+    "h264_nvenc_p4_fps": 245.3,
+    "h264_nvenc_p4_from_testsrc2_fps": 240.9,
+    "hevc_cpu_dec_1thread_fps": 140.3,
+    "hevc_cpu_dec_cpu_pct": 302,
+    "hevc_cpu_dec_fps": 386.1,
+    "hevc_nvdec_cpu_pct": 52,
+    "hevc_nvdec_fps": 470.6,
+    "hevc_nvdec_to_host_fps": 404.2,
+    "hevc_nvenc_p4_fps": 281.1,
+    "method": "fps = 900 frames / wall time, mean of 2 runs for decode; cpu_pct = ffmpeg CPU time / wall time (100 = 1 core)",
+    "x264_medium_cpu_fps": 54.5,
+    "x264_veryfast_cpu_fps": 95.8
+   },
+   "gpu": {
+    "bf16_tflops": 0.98,
+    "cc": "6.1",
+    "cuda": "12.6",
+    "dev_copy_gbs": 92.3,
+    "fp16_tflops": 1.31,
+    "fp32_tflops": 1.64,
+    "h2d_gbs": 12.3,
+    "matmul_n": 4096,
+    "name": "NVIDIA GeForce GTX 1050",
+    "peak_alloc_gib": 0.51,
+    "resnet50_fp16_b32_img_s": 95.6,
+    "seconds": 15.2,
+    "sm_count": 5,
+    "torch": "2.14.1+cu126",
+    "vram_free_gib": 1.9,
+    "vram_total_gib": 1.9
+   },
    "machine": "zbox-en51050",
    "net": {
     "from": "28palomas-rtx3090",
@@ -549,8 +649,10 @@
     "to": "zbox"
    },
    "notes": [
-    "nvidia-smi shows a GeForce GTX 1050 (2 GB). Not tested: Pascal (sm_61) is not in current torch builds, and 2 GB is too small for most jobs.",
-    "A placeframe network test ran on zbox at about the same time as the first run; the CPU, disk and network tests were done again after it."
+    "A placeframe network test ran on zbox at about the same time as the first run; the CPU, disk and network tests were done again after it.",
+    "GPU test 2026-12-29 (work item 2605): torch 2.14.1+cu126 in a temporary uv venv (Python 3.12). Its arch list has sm_60, not sm_61, but sm_60 code runs on sm_61. Pascal has no tensor cores and slow fp16: fp16 is slower than fp32, as expected.",
+    "The NVIDIA driver is headless (no libnvidia-decode/encode package, no sudo). The test used the user-space libraries from the libnvidia-decode/encode-580-server 580.196.11 .deb files (apt-get download, no install). They stay in ~/agent-work/lib with a static ffmpeg 8.1; use ~/agent-work/bin/ffmpeg.",
+    "NVDEC decodes 1080p at about 390 fps (H.264) and 470 fps (HEVC) with about half a CPU core. The CPU decodes at about the same speed but uses 3 of the 4 cores. NVENC H.264 p4 encodes 1080p at about 245 fps, 2.6x x264 veryfast on all 4 cores."
    ],
    "role": "mini PC, remote site",
    "sys": {
@@ -583,11 +685,11 @@
     "ram_total_gib": 7.2,
     "torch": null
    },
-   "time_utc": "2026-12-30T02:41:53Z"
+   "time_utc": "2026-12-30T03:44:43Z"
   }
  },
  "test_date": "2026-12-29 (PST), 2026-12-30 (UTC)",
- "updated": "2026-12-30T02:46:55Z",
+ "updated": "2026-12-30T03:50:00Z",
  "version": 1,
  "work_item": 2584
 }

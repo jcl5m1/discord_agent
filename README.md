@@ -2006,7 +2006,13 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
   or copy files with `scp`. It has no WSL, so vLLM, Triton and bash do not work.
   It is the user's laptop: it can sleep or go offline.
 - **zbox:** put work in `~/agent-work/<agent>-<item>`. The GPU is Pascal (sm_61):
-  current torch cu128 wheels do not support it. The Pixel 10a is on zbox USB
+  current torch cu128 wheels do not support it. Use a uv venv with Python 3.12 and
+  torch from the cu126 index only (`--index-url https://download.pytorch.org/whl/cu126`,
+  no PyPI extra index: uv then takes the cu132 wheel). Its sm_60 code runs on sm_61.
+  The driver is headless (no NVDEC/NVENC libraries): use `~/agent-work/bin/ffmpeg`,
+  a static ffmpeg 8.1 with the user-space NVDEC/NVENC libraries of driver 580.196.11
+  (work item 2605). If the driver version changes, these libraries must change too.
+  The Pixel 10a is on zbox USB
   (adb works there); placeframe manages that phone.
 - **pf-mac:** the user's laptop (user rule of 12-30). Use it only when it is on AC
   power and not on the user's phone hotspot (johnnyFi), and keep at least 1 GB of

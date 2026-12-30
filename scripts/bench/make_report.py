@@ -25,11 +25,25 @@ other users share the GPU and the CPU, and there is no GPU lock yet (work item 2
 <li><b>Google Colab T4</b>: 24 fp16 TFLOPS, 15 GB, startup about 20 s, about 1.3 CU/h. Good for burst jobs when
 local GPUs are busy and the input is under 200 MB (heavy upload limit). Do not use bf16 on T4.
 <b>Colab L4</b> had no capacity (HTTP 503, two times): do not count on it; a failed try costs about 3.5 min.</li>
+<li><b>msi-gp66</b> (RTX 3080 Laptop, 8 GB): 41 fp16 TFLOPS, second to the RTX 3090 for jobs under 8 GB. But it is the
+user's Windows gaming laptop (no WSL), it can sleep, a game can take the GPU, and the link from 28palomas is about
+0.1 MB/s. Use it for compute-bound jobs with very small inputs, and check <code>nvidia-smi</code> first.</li>
+<li><b>msi-gt72s</b> (GTX 980, 8 GB, Maxwell): 3.6 fp32 TFLOPS, fp16 is slower (no tensor cores). It is on the home LAN
+(70 MB/s scp), so it can take small fp32 or inference jobs with large inputs. It needs torch cu126 (sm_50 code).
+The placeframe emulator runs there: do not use the GPU when an emulator runs.</li>
 <li><b>acerhelios300</b> (GTX 1660 Ti, 6 GB): small fp32 jobs only (2.2 TFLOPS; fp16 is slow, no tensor cores).</li>
 <li><b>MacBook Air M3</b> (MPS, 2.4 TFLOPS): not for GPU jobs. It is the user's laptop and the iOS build host.</li>
 </ol>
-<p>Not ranked: msi-gp66 (RTX 3080 Laptop, 8 GB; busy with a game, test later), arcade-rtx5070 (offline, test later),
-zbox (GTX 1050 2 GB, not usable with current torch), msi-gt72s (driver mismatch: reboot needed).</p>
+<p>Not ranked: arcade-rtx5070 (offline, test later). zbox (GTX 1050, 2 GB, 1.6 fp32 TFLOPS) is not for torch jobs:
+see Video decode and encode.</p>
+<h3>Video decode and encode</h3>
+<ul>
+<li><b>zbox</b> is a video decode/encode node: NVDEC decodes 1080p H.264 at about 390 fps and HEVC at about 470 fps
+with about half a CPU core, and NVENC H.264 encodes at about 245 fps (p4), 2.6x x264 veryfast on its 4 cores. Use
+<code>~/agent-work/bin/ffmpeg</code> there. The link is slow, so send it only small clips or video that is already there.</li>
+<li><b>msi-gt72s</b>: NVDEC H.264 only (no HEVC on the GTX 980); NVENC H.264 about 215 fps. Its 8-thread CPU decodes
+faster than NVDEC, but NVDEC leaves the CPU free.</li>
+</ul>
 <h3>CPU jobs</h3>
 <ol>
 <li><b>28palomas-rtx3090</b> for jobs with local data (116 GFLOPS while busy; use <code>heavy</code> ml-cpu).</li>
@@ -43,7 +57,7 @@ Accelerate, but 8 GB RAM and the user's laptop).</li>
 </ol>
 <h3>Rules from this test</h3>
 <ul>
-<li>The link is often the limit: all remote nodes except msi-gt72s get 0.5 to 1.7 MB/s from 28palomas.
+<li>The link is often the limit: all remote nodes except msi-gt72s get 0.1 to 1.7 MB/s from 28palomas.
 A job with 1 GB of input needs 10 to 30 min of transfer to them. Put the transfer time in the placement cost.</li>
 <li>Count startup: local heavy jobs start at once when a slot is free; Colab T4 about 20 s; a GPU job on
 28palomas can wait many minutes for GPU memory (this test waited about 20 min in gpu-short with --gpu-mem 5; with --gpu-mem 2 it started in 2 min).</li>
@@ -145,6 +159,28 @@ def main(src, dst):
         bars("scp throughput from 28palomas, MB/s", "MB/s", [(r[0], r[13]) for r in rows]),
     ])
 
+    fcols = (("H.264 NVDEC fps", "h264_nvdec_fps"), ("H.264 CPU dec fps", "h264_cpu_dec_fps"),
+             ("HEVC NVDEC fps", "hevc_nvdec_fps"), ("HEVC CPU dec fps", "hevc_cpu_dec_fps"),
+             ("NVENC H.264 p4 fps", "h264_nvenc_p4_fps"), ("NVENC H.264 p1 fps", "h264_nvenc_p1_fps"),
+             ("NVENC HEVC p4 fps", "hevc_nvenc_p4_fps"), ("x264 veryfast fps", "x264_veryfast_cpu_fps"),
+             ("x264 medium fps", "x264_medium_cpu_fps"))
+    ffk = [k for k in order if isinstance(tested[k].get("ffmpeg"), dict)]
+    fftable = ""
+    if ffk:
+        fftable = ["<table><thead><tr><th>Machine</th><th>GPU</th>" + "".join(f"<th>{h}</th>" for h, _ in fcols)
+                   + "</tr></thead><tbody>"]
+        for k in ffk:
+            f = tested[k]["ffmpeg"]
+            fftable.append(f"<tr><td><b>{html.escape(k)}</b></td><td>{html.escape(gpu_name(tested[k]))}</td>"
+                           + "".join(f"<td>{fmt(f.get(c)) if f.get(c) is not None else 'n/a'}</td>" for _, c in fcols)
+                           + "</tr>")
+        fftable.append("</tbody></table>")
+        f0 = tested[ffk[0]]["ffmpeg"]
+        fftable = ("<h2>Video decode and encode (ffmpeg)</h2>" + "".join(fftable)
+                   + f"<p class=\"meta\">{html.escape(f0.get('build', ''))}. Clip: {html.escape(f0.get('clip', ''))}. "
+                   f"{html.escape(f0.get('method', ''))}. {html.escape(f0.get('encode_note', ''))} "
+                   "CPU decode uses all cores; NVDEC uses about half a core. n/a: not supported by the GPU.</p>")
+
     notes = []
     for k in list(order) + list(other):
         e = ms[k]
@@ -190,6 +226,7 @@ Script: <code>scripts/bench/compute_bench.py</code>. Go to <a href="#use">Use in
 <p class="meta">Startup: the time from the job request to the script start (Colab: runtime allocation and upload).
 Local and SSH runs start at once when the machine has room. Ping and scp: from 28palomas over the tailnet (200 MB file).</p>
 <h2>Charts</h2><div class="charts">{charts}</div>
+{fftable}
 <h2>Test conditions</h2>
 <ul>
 <li>Most machines were shared or busy during the test: see the notes per machine. A busy GPU or CPU gives a lower score.</li>
