@@ -2099,6 +2099,70 @@ Re-run for one machine (for example arcade-rtx5070 when it is online again):
    Remove the `status` of the machine in the JSON if it was "offline, test later". Commit the JSON.
 5. Delete the script, the venv and `~/bench-scratch` on the node. Release the lease.
 
+## Worklog disaster recovery (`harness/wldr.py`)
+
+Work item 2608: the worklog data of 28palomas-rtx3090 stays safe if that machine is lost.
+A standby server (a machine that takes over at once) is a later step; this part keeps the data and tests the restore.
+
+**What is backed up, and where**
+
+| What | How | Where | History |
+|---|---|---|---|
+| `data/worklog.db` | Litestream, continuous (about 1 s behind), unit `worklog-litestream.service` | `zbox:~/worklog-dr/litestream` (SFTP) | 7 days |
+| `data/worklog.db` (SQLite backup API copy), `data/instances.json`, `data/worklog_token`, `data/worklog_token_nonraw`, `.env` | `python -m harness.wldr snapshot`: one tar, zstd, encrypted with `age`; timer `worklog-dr-snapshot.timer` (daily 03:30) | `zbox:~/worklog-dr/snapshots` and Google Drive folder `worklog-dr` (rclone remote `gdrive`) | one a day for 30 days, one a week for 1 year |
+
+- The age public key is `harness/wldr_recipient.txt` (a post-quantum age key: decrypt with age v1.3 or newer).
+  The private key is `~/.config/worklog-dr/age.key` (mode 600) on 28palomas, a copy at `zbox:~/.config/worklog-dr/age.key`
+  (outside the backup folder), and an offline copy with the user (password manager). Never print it.
+- `zbox:~/worklog-dr/bin` has `age`, `age-keygen` and `litestream` (Linux x86_64), so a restore needs no download.
+- Litestream sets `worklog.db` to WAL mode and does the checkpoints itself; the worklog server needs no change.
+  Litestream adds the tables `_litestream_seq` and `_litestream_lock` and keeps its state in `data/.worklog.db-litestream/`.
+  Never copy a live `worklog.db` with `cp`: use the backup API (`wldr snapshot`) or `litestream restore`.
+- The restore test, `python -m harness.wldr verify` (timer `worklog-dr-verify.timer`, daily 15:30), runs on 28palomas.
+  For zbox and Drive, it downloads the newest snapshot, decrypts it, runs `PRAGMA integrity_check` and counts the work items.
+  It restores the Litestream replica to a file under `~/.cache/worklog-dr/` and makes sure that it has all events of the live database.
+  It posts a Discord alert (as the health monitor) only when the newest snapshot is older than 26 h, a restore fails or a check fails.
+  It posts nothing on success. `python -m harness.wldr status` shows the last results (`data/wldr_state.json`).
+- Install (28palomas only, not on every machine): `python -m harness.wldr install --enable` writes
+  `~/.config/worklog-dr/litestream.yml` and the units, then starts them. The DR host is `WLDR_HOST` (default `zbox`, an `~/.ssh/config` name).
+- Each bot also keeps its own `worklog.db` from the `#worklog` Discord channel (see "Transport"). Thus the events are also on
+  every other machine that runs the bot (gx10-645d). The backups add what is only on 28palomas: the local tables
+  (`reads`, `meta`, `dispatches`), the agent instances, the tokens and `.env`.
+
+**Restore on a new machine**
+
+1. Install the harness (section "Install in one line" or "Setup"), but do not start it yet:
+   `git clone ... ~/github/jcl5m1/discord_agent`, then `./setup.sh`. Stop the units if setup started them:
+   `systemctl --user stop discord-agent.service worklog-dashboard-preview.service`.
+2. Get the tools: `scp zbox:worklog-dr/bin/{age,litestream} ~/.local/bin/` (or the GitHub releases of
+   FiloSottile/age v1.3 or newer and benbjohnson/litestream). Do not use the age of Ubuntu 26.04 (v1.2): it cannot read the key.
+3. Get the private key: `install -d -m 700 ~/.config/worklog-dr`, then
+   `scp zbox:.config/worklog-dr/age.key ~/.config/worklog-dr/` (or paste the offline copy), `chmod 600 ~/.config/worklog-dr/age.key`.
+4. Get and decrypt the newest snapshot (from zbox, or from Drive: `rclone copy gdrive:worklog-dr/<name> .`):
+   ```bash
+   mkdir -p ~/wldr-restore && cd ~/wldr-restore
+   scp zbox:worklog-dr/snapshots/$(ssh zbox 'ls ~/worklog-dr/snapshots | tail -1') .
+   age -d -i ~/.config/worklog-dr/age.key worklog-*.tar.zst.age | zstd -d | tar -x
+   ```
+5. Put the files in place (`R=~/github/jcl5m1/discord_agent`):
+   `cp data/instances.json data/worklog_token* $R/data/`, `cp .env $R/.env`, `chmod 600 $R/data/worklog_token* $R/.env`.
+   Check `.env` for paths of the old machine (`DEFAULT_WORKDIR`, `DISK_OFFLOAD_TO`, `GDOC_*`).
+6. The database: the Litestream replica is newer than the snapshot (seconds, not up to a day). Make a config for it:
+   on 28palomas it was `~/.config/worklog-dr/litestream.yml`; `cat` it from the snapshot machine or write it again with
+   `python -m harness.wldr install` (with `path:` the new `data/worklog.db`). Then
+   `litestream restore -config ~/.config/worklog-dr/litestream.yml -o $R/data/worklog.db $R/data/worklog.db`.
+   Without the replica, use the snapshot: `cp worklog.db $R/data/worklog.db`. Check it:
+   `sqlite3 $R/data/worklog.db 'pragma integrity_check'` (must print `ok`).
+7. Start the harness: `systemctl --user start discord-agent.service worklog-dashboard-preview.service`.
+   The bot replays the `#worklog` channel and adds the events that came after the backup. Check with `wl status`.
+8. Start the backups on the new machine: `python -m harness.wldr install --enable`.
+   Litestream must start a new replica for the new database: move the old replica folder first
+   (`ssh zbox 'mv ~/worklog-dr/litestream ~/worklog-dr/litestream-old'`).
+9. Other machines: each bot uses its own worklog server (`WORKLOG_URL` is `http://127.0.0.1:8091` by default), so
+   nothing changes there. If a machine or tool has `WORKLOG_URL` set to the old machine, set it to the new machine's
+   tailnet name and restart it. Update the 28palomas names in the onboarding (shared files link, dashboard link) if the name changes.
+10. Delete `~/wldr-restore` (it holds plain secrets).
+
 ## External triggers (CI failures, GitHub Actions, webhooks)
 
 Other systems can start or continue an agent turn by calling a token-protected
@@ -2314,6 +2378,7 @@ harness/
 ├── worklog.py          # shared worklog: event rules and the `wl` commands
 ├── gdoc.py            # `gdoc`: Markdown reports as Google Docs; gdoc_sync.py edits Docs in place
 ├── gmail.py           # `gmail`: Gmail drafts for the owner (never sends)
+├── wldr.py             # worklog disaster recovery: snapshots, restore test, Litestream units
 ├── worklog_service.py  # its #worklog transport, local API for `wl`, check-ins, mail delivery
 ├── dashboard_server.py # standalone worklog dashboard (unit worklog-dashboard-preview.service)
 ├── web_terminal.py    # web terminal of the dashboard (proxy to ttyd, host picker, command backlog)
