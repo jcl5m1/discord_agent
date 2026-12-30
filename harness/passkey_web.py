@@ -14,6 +14,10 @@ Routes (under <token>/):
   key and registration data, base64url) in the key file KEYS_FILE. The key is not trusted by that: root
   enrolls it with `sudo bash scripts/passkey-sudo/install.sh` (this machine) or deploy.sh (another machine),
   which shows the fingerprint and asks y/N.
+- POST passkey-enroll-terminal {fingerprint} (#2696): types the enroll command of that key of the key file
+  (install.sh --enroll FP, made here: no command text from the page) in the local window of the web
+  terminal, with Enter. sudo asks for the password there. The page uses it for the first passkey of this
+  machine; with a passkey enrolled, the page approves the same command with that passkey.
 - POST passkey-request {num, index, host}: the command `index` of blocked work item `num` (as "Copy to
   terminal": no command text from the page) goes to the helper of `host`. The answer has the request id,
   the challenge, the hash, the script text and the helper's host name.
@@ -279,6 +283,24 @@ async def enroll_route(request):
                   "deploy": deploy_command("<host>", fp)})
 
 
+async def enroll_terminal_route(request):
+    refused = _guard(request)
+    if refused:
+        return refused
+    fp = (await web_terminal._body(request)).get("fingerprint")
+    if not isinstance(fp, str) or not FP_RE.fullmatch(fp):
+        return _json({"ok": False, "text": "fingerprint required"}, 400)
+    if fp not in {key_summary(e)["fingerprint"] for e in await asyncio.to_thread(read_key_file)}:
+        return _json({"ok": False, "text": f"no passkey {fp} in the key file"}, 404)
+    command = install_command(fp)
+    try:
+        await asyncio.to_thread(web_terminal.type_command, LOCAL, command, True)
+    except web_terminal.TmuxError as e:
+        return _json({"ok": False, "text": str(e), "install": command}, 409)
+    log.info("passkey: %s typed the enroll command of %s in the terminal", web_terminal.login(request), fp)
+    return _json({"ok": True, "host": LOCAL, "install": command, "windows": await asyncio.to_thread(web_terminal.windows)})
+
+
 async def request_route(request):
     refused = _guard(request)
     if refused:
@@ -463,6 +485,7 @@ async def multi_approve_route(request):
 def add_routes(app: web.Application, token: str) -> None:
     app.router.add_get(f"/{token}/passkey-info", info_route)
     app.router.add_post(f"/{token}/passkey-enroll", enroll_route)
+    app.router.add_post(f"/{token}/passkey-enroll-terminal", enroll_terminal_route)
     app.router.add_post(f"/{token}/passkey-request", request_route)
     app.router.add_post(f"/{token}/passkey-approve", approve_route)
     app.router.add_post(f"/{token}/passkey-result", result_route)

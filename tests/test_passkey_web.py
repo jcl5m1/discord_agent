@@ -124,7 +124,7 @@ class RouteBase(unittest.IsolatedAsyncioTestCase):
 class RouteTests(RouteBase):
     async def test_access(self):
         for path in ("passkey-request", "passkey-approve", "passkey-result", "passkey-enroll",
-                     "passkey-multi-request", "passkey-multi-approve"):
+                     "passkey-enroll-terminal", "passkey-multi-request", "passkey-multi-approve"):
             status, _ = await self.post(path, {}, OTHER)
             self.assertEqual(status, 403, path)
         response = await self.client.get("/tok/passkey-info", headers=OTHER)
@@ -210,6 +210,26 @@ class RouteTests(RouteBase):
         info = await response.json()
         self.assertEqual([k["label"] for k in info["keys"]], ["Pixel"])
         self.assertIn("install.sh", info["install"])
+
+
+    async def test_enroll_terminal_types_the_server_command_with_enter(self):
+        # #2696: the first passkey of this machine: the enroll command runs in the local terminal window.
+        (self.dir / "keys.json").write_text(json.dumps([{"spki": b64u(b"spki-bytes"), "label": "Pixel"}]))
+        fp = passkey_sudo.fingerprint(b"spki-bytes")
+        typed = []
+        with mock.patch.object(web_terminal, "type_command", side_effect=lambda *a: typed.append(a)), \
+                mock.patch.object(web_terminal, "windows", return_value=[]):
+            status, data = await self.post("passkey-enroll-terminal", {"fingerprint": fp})
+            self.assertEqual(status, 200, data)
+            self.assertEqual(typed, [("local", passkey_web.install_command(fp), True)])
+            self.assertTrue(data["install"].endswith("install.sh --enroll " + fp))
+            for body, code in (({"fingerprint": "0000-0000-0000-0000"}, 404), ({"fingerprint": "x; reboot"}, 400), ({}, 400)):
+                status, _ = await self.post("passkey-enroll-terminal", body)
+                self.assertEqual(status, code, body)
+            self.assertEqual(len(typed), 1)
+        with mock.patch.object(web_terminal, "type_command", side_effect=web_terminal.TmuxError("no prompt")):
+            status, data = await self.post("passkey-enroll-terminal", {"fingerprint": fp})
+        self.assertEqual((status, data["text"]), (409, "no prompt"))
 
 
 class MultiRouteTests(RouteBase):

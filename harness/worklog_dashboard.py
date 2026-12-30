@@ -1939,8 +1939,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
     const spki = cred.response.getPublicKey ? cred.response.getPublicKey() : null;
     if (!spki) { setPasskeyStatus('passkey-status', 'error', 'This browser does not give the public key (getPublicKey).'); return; }
+    let data;
     try {
-      const data = await passkeyPost('passkey-enroll', {id: bytesToB64u(cred.rawId), spki: bytesToB64u(spki),
+      data = await passkeyPost('passkey-enroll', {id: bytesToB64u(cred.rawId), spki: bytesToB64u(spki),
         client_data_json: bytesToB64u(cred.response.clientDataJSON),
         authenticator_data: bytesToB64u(cred.response.getAuthenticatorData()),
         label: (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || 'passkey'});
@@ -1954,7 +1955,53 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       void loadPasskeyInfo();
     } catch (error) {
       setPasskeyStatus('passkey-status', 'error', error.message);
+      return;
     }
+    await passkeyConfirmEnroll(data);
+  }
+
+  // After a new passkey (#2696), root confirms it: install.sh --enroll FP (the server makes the command). With a
+  // passkey enrolled on this machine, that passkey approves the command at once (the one-tap flow; a phone
+  // through the QR code works too). With none (the first passkey), the command runs in the local window of the
+  // web terminal, and sudo asks for the password there. The fingerprint stays in the status line to compare.
+  async function passkeyConfirmEnroll(data) {
+    const made = 'Passkey made. Fingerprint ' + data.fingerprint + '. ';
+    let local = {};
+    try {
+      const info = await readJson(await fetch('passkey-info', {headers: {'Accept': 'application/json'}}));
+      local = (info && info.local) || {};
+    } catch (error) { local = {}; }
+    if (local.ok && (local.credentials || []).length) {
+      setPasskeyStatus('passkey-status', 'success', made + 'Approve the enroll command with a passkey that is enrolled here. ' +
+        'The command must end with ' + data.fingerprint + '.');
+      await passkeyOneTap({command: data.install, num: null, host: 'local'});
+      return;
+    }
+    setPasskeyStatus('passkey-status', '', made + 'The enroll command starts in the terminal…');
+    const fresh = !termFrame.getAttribute('src');
+    showTerminal(true);
+    termHost.value = 'local';
+    termBox.scrollIntoView({block: 'start', behavior: 'smooth'});
+    if (fresh) {  // the terminal page starts the tmux session: wait for it
+      await new Promise(resolve => {
+        termFrame.addEventListener('load', () => window.setTimeout(resolve, 1500), {once: true});
+        window.setTimeout(resolve, 8000);
+      });
+    }
+    let reply;
+    try {
+      reply = await passkeyFetch('passkey-enroll-terminal', {fingerprint: data.fingerprint});
+    } catch (error) { reply = {ok: false, data: {text: error.message}}; }
+    if (!reply.ok) {
+      setPasskeyStatus('passkey-status', 'error', made + 'The terminal did not start the enroll command (' +
+        (reply.data.text || 'HTTP ' + reply.status) + '). Run the command below in a terminal.');
+      return;
+    }
+    if (reply.data.windows) renderTermWindows(reply.data.windows);
+    setPasskeyStatus('passkey-status', 'success', made + 'The enroll command runs in the terminal: type your sudo password there. ' +
+      'The fingerprint there must be ' + data.fingerprint + '.');
+    setTermStatus('success', 'Enroll of passkey ' + data.fingerprint + ': type your sudo password in the terminal.');
+    termFrame.focus();
   }
 
   function initPasskey() {

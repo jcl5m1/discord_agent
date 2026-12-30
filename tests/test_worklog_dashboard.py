@@ -1316,5 +1316,89 @@ class PasskeyOneTapTest(unittest.TestCase):
         self.assertIn(">Other hosts…</button>", page())
 
 
+ENROLL_EXTRA = r"""
+const termFrame = fake('term-frame');
+termFrame.getAttribute = () => 'src';
+const termBox = fake('terminal-box');
+termBox.scrollIntoView = () => {};
+const termHost = fake('term-host');
+function showTerminal(open) { events.push('terminal:' + open); }
+function renderTermWindows() {}
+function setTermStatus(kind, text) { events.push('termstatus:' + text); }
+function copyBlock(text) { return node('pre', '', text); }
+const FP = 'aaaa-bbbb-cccc-dddd';
+const INSTALL = 'sudo bash /x/install.sh --enroll ' + FP;
+replies['passkey-enroll'] = {ok: true, fingerprint: FP, install: INSTALL, deploy: 'bash deploy.sh <host> ' + FP};
+replies['passkey-info'] = {ok: true, keys: [], local: scenario.local};
+replies['passkey-enroll-terminal'] = scenario.terminal || {ok: true, host: 'local', install: INSTALL, windows: []};
+replies['passkey-multi-request'] = {...scenario.request, command: INSTALL};
+navigator.credentials.create = async () => {
+  events.push('create');
+  const b = new Uint8Array([1, 2]).buffer;
+  return {rawId: b, response: {clientDataJSON: b, getPublicKey: () => b, getAuthenticatorData: () => b}};
+};
+navigator.platform = 'Linux';
+window.location = {hostname: 'x.ts.net'};
+const origFetch = fetch;
+fetch = async (path, init) => {
+  if (path === 'passkey-multi-request') events.push('command:' + JSON.parse(init.body).command);
+  return origFetch(path, init);
+};
+"""
+
+ENROLL_RUN = r"""
+(async () => {
+  await passkeyEnroll();
+  const g = id => document.getElementById(id);
+  console.log(JSON.stringify({events: events, status: g('passkey-status').textContent,
+    open: g('passkey-dialog').open, dialogStatus: g('passkey-dialog-status').textContent}));
+})();
+"""
+
+
+class PasskeyEnrollConfirmTest(unittest.TestCase):
+    """#2696: after a new passkey, root confirms it: an enrolled passkey approves install.sh --enroll FP, or (the
+    first passkey) the command runs in the web terminal. The page's code runs in node with a fake DOM."""
+
+    def run_enroll(self, local, terminal=None):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node")
+        html = page()
+        code = html[html.index("  const passkeyDialog = "):html.index("  function initPasskey(")]
+        script = (ONE_TAP_HARNESS.replace("async function fetch(", "let fetch = async function (")
+                  + ENROLL_EXTRA + code + ENROLL_RUN)
+        out = subprocess.run([node, "-e", script], input=json.dumps(
+            {"request": GOOD_REQUEST, "get": "ok", "local": local, "terminal": terminal}),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_enrolled_passkey_approves_the_enroll_command(self):
+        got = self.run_enroll({"ok": True, "host": "box", "credentials": [{"fingerprint": "1111-2222-3333-4444"}]})
+        ev = got["events"]
+        self.assertIn("command:sudo bash /x/install.sh --enroll aaaa-bbbb-cccc-dddd", ev)
+        self.assertIn("get:x.ts.net", ev)
+        self.assertIn("fetch:passkey-multi-approve", ev)
+        self.assertNotIn("fetch:passkey-enroll-terminal", ev)
+        self.assertIn("aaaa-bbbb-cccc-dddd", got["status"])
+
+    def test_first_passkey_runs_the_command_in_the_terminal(self):
+        for local in ({"ok": True, "host": "box", "credentials": []}, {"ok": False, "text": "not running"}):
+            got = self.run_enroll(local)
+            ev = got["events"]
+            self.assertIn("terminal:true", ev)
+            self.assertIn("fetch:passkey-enroll-terminal", ev)
+            self.assertFalse(any(e.startswith("get:") for e in ev))
+            self.assertIn("type your sudo password there", got["status"])
+            self.assertIn("aaaa-bbbb-cccc-dddd", got["status"])
+
+    def test_terminal_failure_keeps_the_command_to_copy(self):
+        got = self.run_enroll({"ok": False}, terminal={"ok": False, "text": "no empty shell prompt"})
+        self.assertIn("no empty shell prompt", got["status"])
+        self.assertIn("aaaa-bbbb-cccc-dddd", got["status"])
+
 if __name__ == "__main__":
     unittest.main()

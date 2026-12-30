@@ -120,6 +120,13 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(sent, [["tmux", "-S", str(web_terminal.tmux_socket()), "send-keys", "-t", "=web:3", "-l", "--", command]])
         self.assertTrue(all(isinstance(c, list) for c in calls))
 
+    def test_type_command_with_enter(self):
+        calls, run = self.run_tmux("user@msi:~$ \n")
+        with mock.patch.object(web_terminal.subprocess, "run", side_effect=run):
+            web_terminal.type_command("msi-gt72s", "sudo true", enter=True)
+        sent = [c[3:] for c in calls if "send-keys" in c]
+        self.assertEqual(sent, [["send-keys", "-t", "=web:3", "-l", "--", "sudo true"], ["send-keys", "-t", "=web:3", "Enter"]])
+
     def test_type_command_waits_for_a_prompt(self):
         for pane in ("user@msi's password:", "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
                      "user@msi:~$ ls -la", "top - 10:00:00 up 3 days", ""):

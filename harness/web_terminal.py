@@ -230,8 +230,9 @@ def at_prompt(target: str) -> bool:
     return bool(lines) and bool(PROMPT_RE.search(lines[-1])) and not QUESTION_RE.search(lines[-1])
 
 
-def type_command(host: str, command: str) -> None:
-    """Open (or select) the window of `host` and type `command` at its prompt, without Enter.
+def type_command(host: str, command: str, enter: bool = False) -> None:
+    """Open (or select) the window of `host` and type `command` at its prompt, without Enter (enter: with
+    Enter, only for a command that the server made, as the passkey enroll command).
 
     `host` must come from valid_host() and `command` from find_command(). The keys go only to an empty
     shell prompt: a password or host key question, a running program or typed text gets TmuxError.
@@ -251,6 +252,8 @@ def type_command(host: str, command: str) -> None:
                             "a running program, or typed text). Answer or clear it in the terminal, then try again.")
         time.sleep(0.25)
     tmux("send-keys", "-t", target, "-l", "--", command)
+    if enter:
+        tmux("send-keys", "-t", target, "Enter")
 
 
 CAPTURE_LINES = 200  # scrollback lines that terminal-capture gives, above the screen
