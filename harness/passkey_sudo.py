@@ -38,12 +38,16 @@ dashboard can show one command and ask the passkey to approve another. The appro
 display, like a sudo password that the user types into a terminal of the agent user. A run is logged, and
 the signed challenge binds the hash of what ran.
 
-Portability: the platform parts are peer_uid() (SO_PEERCRED), read_as_agent(), default_runner() and the
-service files of scripts/passkey-sudo/. A macOS (launchd) or Windows (elevated service, named pipe) port
-replaces those and keeps the protocol and the WebAuthn checks.
+Portability: the platform parts are peer_uid(), the default paths and the service files of
+scripts/passkey-sudo/. Linux: SO_PEERCRED, /run/passkey-sudo/sock, /var/lib/passkey-sudo, a systemd unit
+(install.sh). macOS (#2650): LOCAL_PEERCRED (the kernel side of getpeereid), /var/run/passkey-sudo/sock,
+/var/db/passkey-sudo, a launchd daemon and a root-owned venv with `cryptography` (install-macos.sh).
+`check-python --agent USER` lists the files of the running Python that the agent user can change (the install
+scripts refuse such a Python). A Windows port (elevated service, named pipe) would replace the same parts.
 
 Commands (root): passkey-sudo serve | client | enroll [--keys FILE] [FINGERPRINT] | list | revoke FINGERPRINT
 `client` reads one JSON request on stdin, sends it to the socket and prints the answer (used over ssh).
+`check-python --agent USER` (no root needed) is for the install scripts.
 """
 
 from __future__ import annotations
@@ -70,9 +74,12 @@ from pathlib import Path
 
 DEFAULT_RP_ID = "28palomas-rtx3090.tail3fa327.ts.net"
 DEFAULT_ORIGIN = "https://28palomas-rtx3090.tail3fa327.ts.net:8100"
+DARWIN = sys.platform == "darwin"
 CONFIG_FILE = Path("/etc/passkey-sudo/config.json")
-STATE_DIR = Path("/var/lib/passkey-sudo")
-SOCKET_PATH = Path("/run/passkey-sudo/sock")
+STATE_DIR = Path("/var/db/passkey-sudo" if DARWIN else "/var/lib/passkey-sudo")
+SOCKET_PATH = Path("/var/run/passkey-sudo/sock" if DARWIN else "/run/passkey-sudo/sock")
+ROOT_HOME = "/var/root" if DARWIN else "/root"
+ROOT_LANG = "en_US.UTF-8" if DARWIN else "C.UTF-8"  # macOS has no C.UTF-8 locale
 REQUEST_TTL = 300  # seconds: a request waits this long for its approval
 RUN_TIMEOUT = 600  # seconds
 OUTPUT_HEAD = 16 * 1024  # bytes of output kept from the start ...
@@ -795,8 +802,8 @@ class Helper:
         rid = req["id"]
         copy = Path(req["copy"]) if req["copy"] else None
         argv, executable, extra = run_argv(req["plan"], req["command"], copy)
-        env = {"PATH": SAFE_PATH, "HOME": "/root", "USER": "root", "LOGNAME": "root", "SHELL": "/bin/bash",
-               "LANG": "C.UTF-8", "TERM": "dumb", "PASSKEY_SUDO_REQUEST": rid, **extra}
+        env = {"PATH": SAFE_PATH, "HOME": ROOT_HOME, "USER": "root", "LOGNAME": "root", "SHELL": "/bin/bash",
+               "LANG": ROOT_LANG, "TERM": "dumb", "PASSKEY_SUDO_REQUEST": rid, **extra}
         cwd = "/"
         try:
             uid, gid, _, home = self.cfg.agent()
@@ -922,10 +929,62 @@ def revoke(cfg: Config, fp: str, say=print) -> bool:
 
 # ---- socket server and client --------------------------------------------------------------------
 
-def peer_uid(sock: socket.socket) -> int:
-    """The uid of the process at the other end of a UNIX socket (Linux SO_PEERCRED)."""
-    creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    return struct.unpack("3i", creds)[1]
+SOL_LOCAL = 0  # macOS <sys/un.h>: the level of LOCAL_PEERCRED (the socket module has no name for it)
+LOCAL_PEERCRED = getattr(socket, "LOCAL_PEERCRED", 0x001)
+XUCRED_VERSION = 0
+XUCRED = struct.Struct("=IIh2x16I")  # struct xucred: cr_version, cr_uid, cr_ngroups, cr_groups[16]
+
+
+def peer_uid(sock: socket.socket, platform: str = sys.platform) -> int:
+    """The uid of the process at the other end of a UNIX socket. Linux: SO_PEERCRED (pid, uid, gid).
+    macOS and the BSDs: LOCAL_PEERCRED, a struct xucred (getpeereid(3) reads the same). Another system:
+    OSError (the helper then refuses the connection)."""
+    if platform.startswith("linux"):
+        creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        return struct.unpack("3i", creds)[1]
+    if platform == "darwin" or "bsd" in platform:
+        return xucred_uid(sock.getsockopt(SOL_LOCAL, LOCAL_PEERCRED, XUCRED.size))
+    raise OSError(f"no peer credential check on {platform}")
+
+
+def xucred_uid(data: bytes) -> int:
+    """cr_uid of a struct xucred; OSError if the data is short or has another version."""
+    if len(data) < 8:
+        raise OSError("LOCAL_PEERCRED: short answer")
+    version, uid = struct.unpack_from("=II", data)
+    if version != XUCRED_VERSION:
+        raise OSError(f"LOCAL_PEERCRED: xucred version {version}")
+    return uid
+
+
+def python_risks(uid: int, groups: list[int], executable: str | None = None, stdlib: str | None = None,
+                 limit: int = 20, extra=()) -> list[str]:
+    """The paths that a user (uid, groups) can change and that a root `python -I` loads: the real executable,
+    the standard library (all its files), the paths of `extra` (the path that the install script runs, which can
+    be a wrapper or a link) and each folder above them. [] means: safe to run as root.
+    (Homebrew's Python belongs to the user that installed Homebrew: refused for that user.)"""
+    executable = os.path.realpath(executable or sys.executable)
+    stdlib = os.path.realpath(stdlib or os.path.dirname(os.__file__))
+    found: list[str] = []
+
+    def check(path: str) -> None:
+        if len(found) < limit and path not in found and writable_by(path, uid, groups):
+            found.append(path)
+
+    for start in (executable, stdlib, *extra):
+        path = os.path.abspath(start)
+        while True:
+            check(path)
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+    for folder, dirs, files in os.walk(stdlib):
+        for name in dirs + files:
+            check(os.path.join(folder, name))
+        if len(found) >= limit:
+            break
+    return found
 
 
 def read_line(sock: socket.socket, limit: int = MSG_MAX) -> bytes:
@@ -940,8 +999,9 @@ def read_line(sock: socket.socket, limit: int = MSG_MAX) -> bytes:
     return bytes(data).split(b"\n", 1)[0]
 
 
-def serve(cfg: Config) -> None:
-    helper = Helper(cfg)
+def serve(cfg: Config, runner=default_runner) -> None:
+    """Listen on cfg.socket_path. Not root: a test run (no chown); runner: the command runner (tests)."""
+    helper = Helper(cfg, runner=runner)
     uid, gid, _, _ = cfg.agent()
     allowed = {0, uid}
 
@@ -1015,7 +1075,17 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("list", help="list the enrolled passkeys")
     p = sub.add_parser("revoke", help="remove an enrolled passkey")
     p.add_argument("fingerprint")
+    p = sub.add_parser("check-python", help="list the files of this Python that a user can change (install)")
+    p.add_argument("--agent", required=True)
+    p.add_argument("--path", action="append", default=[], help="also check this path (the python that runs)")
     args = parser.parse_args(argv)
+    if args.cmd == "check-python":
+        import pwd
+        entry = pwd.getpwnam(args.agent)
+        risks = python_risks(entry.pw_uid, os.getgrouplist(entry.pw_name, entry.pw_gid), extra=args.path)
+        for path in risks:
+            print(f"{args.agent} can change {path}")
+        return 1 if risks else 0
     cfg = Config.load(args.config)
     if args.cmd == "client":
         return client_main(cfg)

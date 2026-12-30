@@ -174,7 +174,11 @@ def waits_for_user(state: Worklog) -> list:
 
 
 def block_reason(task) -> str:
-    return (task.result or task.progress or "").strip()
+    """The text of the latest block: the result of the `wl block` that blocked the task. A block without a text
+    does not reuse the result of an earlier block or done (#2650): its commands (and "Approve with passkey")
+    are old. Then the owner's latest check-in line (progress) is the reason."""
+    result = task.result if getattr(task, "result_at", 0) >= getattr(task, "blocked_at", 0) else ""
+    return (result or task.progress or "").strip()
 
 
 def blocked_by(task) -> str:

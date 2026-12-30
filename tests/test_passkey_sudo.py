@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -700,8 +701,10 @@ class DeployAllTest(unittest.TestCase):
     def test_parse_probe(self):
         self.assertEqual(self.da.parse_probe(255, "")["state"], "unreachable")
         self.assertEqual(self.da.parse_probe(None, "")["state"], "unreachable")
-        self.assertEqual(self.da.parse_probe(0, "Darwin\npf-mac\nNO-HELPER\n"), {"state": "not-linux", "os": "Darwin"})
-        self.assertEqual(self.da.parse_probe(1, "")["state"], "not-linux")  # Windows cmd: no uname
+        p = self.da.parse_probe(0, "Darwin\njohnnys-macbook-air-m3\nNO-HELPER\n")  # macOS (#2650)
+        self.assertEqual((p["state"], p["os"], p["hostname"], p["info"]), ("ok", "Darwin", "johnnys-macbook-air-m3", None))
+        self.assertEqual(self.da.parse_probe(0, "FreeBSD\nbsd\n"), {"state": "unsupported", "os": "FreeBSD"})
+        self.assertEqual(self.da.parse_probe(1, "")["state"], "unsupported")  # Windows cmd: no uname
         p = self.da.parse_probe(0, "Linux\nzbox\nNO-HELPER\n")
         self.assertEqual((p["state"], p["hostname"], p["info"]), ("ok", "zbox", None))
         p = self.da.parse_probe(0, 'Linux\nzbox\n{"ok": true, "version": "v"}\n')
@@ -716,14 +719,14 @@ class DeployAllTest(unittest.TestCase):
         self.assertIn("does not run", self.da.helper_status({"ok": False}, self.version, wanted)[1])
 
     def test_plan(self):
-        probes = {"pf-mac": {"state": "not-linux", "os": "Darwin"}, "acer": {"state": "unreachable"},
+        probes = {"win": {"state": "unsupported", "os": "?"}, "acer": {"state": "unreachable"},
                   "zbox": {"state": "ok", "hostname": "zbox", "info": None},
                   "zbox-en5105": {"state": "ok", "hostname": "zbox", "info": None},
                   "msi": {"state": "ok", "hostname": "msi", "info": self.info()},
                   "self": {"state": "ok", "hostname": "box", "info": None}}
         rows = self.da.plan(list(probes), "box", self.version, {"aaaa-bbbb-cccc-dddd"}, self.info(), probes)
         self.assertEqual([(r["host"], r["action"]) for r in rows],
-                         [("local", "skip"), ("pf-mac", "skip"), ("acer", "skip"), ("zbox", "install"),
+                         [("local", "skip"), ("win", "skip"), ("acer", "skip"), ("zbox", "install"),
                           ("zbox-en5105", "skip"), ("msi", "skip"), ("self", "skip")])
         self.assertIn("same machine as zbox", rows[4]["why"])
         self.assertIn("this machine", rows[6]["why"])
@@ -740,7 +743,8 @@ class DeployAllTest(unittest.TestCase):
             calls.append(argv)
             if argv[0] == "ssh":
                 host = argv[-2]
-                out = {"zbox": "Linux\nzbox\nNO-HELPER\n", "mac": "Darwin\nmac\n"}.get(host, "")
+                out = {"zbox": "Linux\nzbox\nNO-HELPER\n", "mac": "Darwin\nmac\nNO-HELPER\n",
+                       "win": "\r\n"}.get(host, "")
                 return subprocess.CompletedProcess(argv, 0 if out else 255, out, "")
             if argv[0] == self.da.CLIENT:
                 return subprocess.CompletedProcess(argv, 0, json.dumps(self.info(fps=(fp,))), "")
@@ -750,12 +754,225 @@ class DeployAllTest(unittest.TestCase):
                 unittest.mock.patch.object(self.da.os, "access", return_value=True), \
                 unittest.mock.patch.object(self.da.os, "geteuid", return_value=1000), \
                 unittest.mock.patch("builtins.print"):
-            self.assertEqual(self.da.main(["--repo", str(REPO), "--dry-run", "zbox", "mac", "gone"], run=run), 0)
+            self.assertEqual(self.da.main(["--repo", str(REPO), "--dry-run", "zbox", "mac", "win", "gone"], run=run), 0)
             self.assertFalse([c for c in calls if c[0] == "bash"])
             calls.clear()
-            self.da.main(["--repo", str(REPO), "zbox", "mac", "gone"], run=run)
+            self.da.main(["--repo", str(REPO), "zbox", "mac", "win", "gone"], run=run)
+        deploy = str(REPO / "scripts" / "passkey-sudo" / "deploy.sh")
         deploys = [c for c in calls if c[0] in ("bash", "sudo")]
-        self.assertEqual(deploys, [["bash", str(REPO / "scripts" / "passkey-sudo" / "deploy.sh"), "zbox", fp]])
+        self.assertEqual(deploys, [["bash", deploy, "zbox", fp], ["bash", deploy, "mac", fp]])
+
+    def test_mac_without_admin_is_manual_not_failed(self):
+        """#2650: deploy.sh exits 3 when the Mac's ssh user cannot use sudo; deploy-all shows MANUAL, exit 0."""
+        tmp = Path(tempfile.mkdtemp(dir=Path.home() / ".cache"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        keys = tmp / "keys.json"
+        keys.write_text(json.dumps([{"spki": b64u(b"spki")}]))
+        fp = ps.fingerprint(b"spki")
+        printed = []
+
+        def run(argv, **kwargs):
+            if argv[0] == "ssh":
+                return subprocess.CompletedProcess(argv, 0, "Darwin\nmac\nNO-HELPER\n", "")
+            if argv[0] == self.da.CLIENT:
+                return subprocess.CompletedProcess(argv, 0, json.dumps(self.info(fps=(fp,))), "")
+            return subprocess.CompletedProcess(argv, 3 if argv[0] == "bash" else 0, "", "")
+
+        with unittest.mock.patch.dict(os.environ, {"PASSKEY_SUDO_KEYS": str(keys)}), \
+                unittest.mock.patch.object(self.da.os, "access", return_value=True), \
+                unittest.mock.patch.object(self.da.os, "geteuid", return_value=1000), \
+                unittest.mock.patch("builtins.print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            self.assertEqual(self.da.main(["--repo", str(REPO), "mac"], run=run), 0)
+        self.assertTrue([line for line in printed if "MANUAL" in line and "mac" in line], printed)
+
+
+class MacPeerTest(unittest.TestCase):
+    """#2650: the peer uid on macOS (LOCAL_PEERCRED, struct xucred), with a mock socket."""
+
+    class Sock:
+        def __init__(self, data):
+            self.data, self.asked = data, []
+
+        def getsockopt(self, level, name, size):
+            self.asked.append((level, name, size))
+            return self.data
+
+    def xucred(self, uid, version=0, groups=(20, 12)):
+        return ps.XUCRED.pack(version, uid, len(groups), *(list(groups) + [0] * (16 - len(groups))))
+
+    def test_darwin_reads_xucred(self):
+        sock = self.Sock(self.xucred(503))
+        self.assertEqual(ps.XUCRED.size, 76)
+        self.assertEqual(ps.peer_uid(sock, "darwin"), 503)
+        self.assertEqual(sock.asked, [(0, 1, 76)])  # SOL_LOCAL, LOCAL_PEERCRED, sizeof(struct xucred)
+        self.assertEqual(ps.peer_uid(self.Sock(self.xucred(0)), "freebsd14"), 0)
+
+    def test_darwin_refuses_bad_answers(self):
+        with self.assertRaises(OSError):
+            ps.peer_uid(self.Sock(b"\0\0\0"), "darwin")
+        with self.assertRaises(OSError):
+            ps.peer_uid(self.Sock(self.xucred(503, version=7)), "darwin")
+        with self.assertRaises(OSError):
+            ps.peer_uid(self.Sock(b""), "win32")
+
+    def test_linux_reads_so_peercred(self):
+        if not hasattr(ps.socket, "SO_PEERCRED"):
+            self.skipTest("no SO_PEERCRED here")
+        sock = self.Sock(struct.pack("3i", 4321, 1000, 1000))
+        self.assertEqual(ps.peer_uid(sock, "linux"), 1000)
+
+    def test_real_socket_pair(self):
+        import socket
+        a, b = socket.socketpair(socket.AF_UNIX)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        if sys.platform.startswith("linux") or sys.platform == "darwin":
+            self.assertEqual(ps.peer_uid(a), os.getuid())
+
+    def test_serve_refuses_a_peer_that_is_not_allowed(self):
+        """The server answers "may not use" when peer_uid() gives another uid (darwin path, mocked)."""
+        import pwd
+        import threading
+        scratch = Path.home() / ".cache" / "passkey-sudo-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=scratch))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        me = pwd.getpwuid(os.getuid()).pw_name
+        cfg = ps.Config(agent_user=me, host="mac", state_dir=tmp / "state", socket_path=tmp / "run" / "sock")
+        servers = []
+        real = ps.socketserver.UnixStreamServer.server_activate
+
+        def activate(server):
+            servers.append(server)
+            real(server)
+
+        for uid, ok in ((os.getuid(), True), (os.getuid() + 12345, False)):
+            servers.clear()
+            with unittest.mock.patch.object(ps, "peer_uid", return_value=uid), \
+                    unittest.mock.patch.object(ps.socketserver.UnixStreamServer, "server_activate", activate):
+                thread = threading.Thread(target=ps.serve, args=(cfg,), daemon=True)
+                thread.start()
+                for _ in range(100):
+                    if cfg.socket_path.exists() and servers:
+                        break
+                    time.sleep(0.02)
+                reply = ps.call_socket({"op": "info"}, cfg.socket_path)
+                servers[0].shutdown()
+                servers[0].server_close()
+                thread.join(5)
+            self.assertEqual(reply["ok"], ok, reply)
+            if not ok:
+                self.assertIn("may not use", reply["text"])
+        self.assertEqual(oct(cfg.socket_path.stat().st_mode & 0o777), "0o660")
+
+
+class PythonCheckTest(unittest.TestCase):
+    """#2650: install-macos.sh refuses a Python that the agent user can change (passkey_sudo.py check-python)."""
+
+    def test_own_files_are_risks(self):
+        scratch = Path.home() / ".cache" / "passkey-sudo-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=scratch))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "lib").mkdir()
+        (tmp / "lib" / "os.py").write_text("")
+        (tmp / "python3").write_text("")
+        risks = ps.python_risks(os.getuid(), os.getgroups(), str(tmp / "python3"), str(tmp / "lib"))
+        self.assertIn(str(tmp / "python3"), risks)
+        self.assertIn(str(tmp / "lib" / "os.py"), risks)
+        # Another user (no group of ours) cannot change them unless they are writable for all.
+        self.assertEqual(ps.python_risks(os.getuid() + 12345, [], str(tmp / "python3"), str(tmp / "lib")), [])
+        (tmp / "lib" / "os.py").chmod(0o666)
+        self.assertEqual(ps.python_risks(os.getuid() + 12345, [], str(tmp / "python3"), str(tmp / "lib")),
+                         [str(tmp / "lib" / "os.py")])
+
+    def test_system_python_is_safe(self):
+        if not os.path.exists(SYSTEM_PYTHON) or os.stat(os.path.realpath(SYSTEM_PYTHON)).st_uid != 0:
+            self.skipTest("no root-owned /usr/bin/python3")
+        r = subprocess.run([SYSTEM_PYTHON, "-I", str(REPO / "harness" / "passkey_sudo.py"), "check-python", "--agent",
+                            __import__("pwd").getpwuid(os.getuid()).pw_name], capture_output=True, text=True, timeout=60)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+
+class MacInstallPlanTest(unittest.TestCase):
+    """#2650: install-macos.sh --plan shows each step and changes nothing (no root needed)."""
+
+    def plan(self, *args):
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        env = {k: v for k, v in os.environ.items() if k != "SUDO_USER"}
+        return subprocess.run(["bash", str(REPO / "scripts" / "passkey-sudo" / "install-macos.sh"), "--plan",
+                               "--agent", me, *args], capture_output=True, text=True, timeout=60, env=env), me
+
+    def test_plan(self):
+        if not os.path.exists(SYSTEM_PYTHON):
+            self.skipTest("no /usr/bin/python3")
+        r, me = self.plan("--enroll", "aaaa-bbbb-cccc-dddd", "--keys", "/x/keys.json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        steps = [line for line in out.splitlines() if line.startswith("+ ")]
+        want = ["+ install -d -o root -g wheel -m 0755 /opt/passkey-sudo /etc/passkey-sudo /usr/local/sbin /usr/local/bin",
+                f"+ {SYSTEM_PYTHON} -I -m venv --clear /opt/passkey-sudo/venv",
+                "+ install -o root -g wheel -m 0644 " + str(REPO / "harness" / "passkey_sudo.py") + " /opt/passkey-sudo/passkey_sudo.py",
+                "+ write /usr/local/sbin/passkey-sudo (root:wheel 0755):",
+                "+ write /usr/local/bin/passkey-sudo-client (root:wheel 0755):",
+                "+ write /etc/passkey-sudo/config.json (root:wheel 0644):",
+                "+ install -d -o root -g wheel -m 0700 /var/db/passkey-sudo",
+                "+ install -o root -g wheel -m 0644 " + str(REPO / "scripts" / "passkey-sudo" / "passkey-sudo.plist")
+                + " /Library/LaunchDaemons/com.placeframe.passkey-sudo.plist",
+                "+ launchctl bootstrap system /Library/LaunchDaemons/com.placeframe.passkey-sudo.plist",
+                "+ /usr/local/sbin/passkey-sudo enroll --keys /x/keys.json aaaa-bbbb-cccc-dddd"]
+        for line in want:
+            self.assertIn(line, steps)
+        self.assertLess(steps.index(want[1]), steps.index(want[8]))  # the venv comes before the daemon starts
+        pip = next(line for line in steps if " pip install " in line)
+        for part in ("env -i HOME=/var/root", "PIP_CONFIG_FILE=/dev/null", "/opt/passkey-sudo/venv/bin/python3 -I -m pip",
+                     "--only-binary :all:", "--no-cache-dir", "cryptography>=42"):
+            self.assertIn(part, pip)
+        self.assertNotIn("apt", out)
+        self.assertNotIn("systemctl", out)
+        self.assertIn('exec /opt/passkey-sudo/venv/bin/python3 -I /opt/passkey-sudo/passkey_sudo.py client', out)
+        config = json.loads(out.split("config.json (root:wheel 0644):\n", 1)[1].split("\n+ ", 1)[0])
+        self.assertEqual((config["agent_user"], config["state_dir"], config["socket_path"]),
+                         (me, "/var/db/passkey-sudo", "/var/run/passkey-sudo/sock"))
+
+    def test_refusals(self):
+        bad = subprocess.run(["bash", str(REPO / "scripts" / "passkey-sudo" / "install-macos.sh"), "--plan"],
+                             capture_output=True, text=True, timeout=60,
+                             env={k: v for k, v in os.environ.items() if k != "SUDO_USER"})
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("--agent", bad.stderr)
+        r, _ = self.plan("--enroll", "x;rm")
+        self.assertEqual(r.returncode, 2)
+        # A Python that the agent user can change (here: a copy in our scratch folder) is refused.
+        scratch = Path.home() / ".cache" / "passkey-sudo-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(dir=scratch))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        fake = tmp / "python3"
+        fake.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+        fake.chmod(0o755)
+        r, me = self.plan("--python", str(fake))
+        # sys.executable of the test may itself be user-owned (uv): either way the fake is not root-owned.
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Refused", r.stderr)
+
+    def test_install_sh_runs_the_mac_script_on_darwin(self):
+        text = (REPO / "scripts" / "passkey-sudo" / "install.sh").read_text()
+        self.assertIn('if [ "$(uname -s)" = Darwin ]; then\n  exec /bin/bash "$here/install-macos.sh" "$@"', text)
+        plist = (REPO / "scripts" / "passkey-sudo" / "passkey-sudo.plist").read_text()
+        for part in ("<string>/opt/passkey-sudo/venv/bin/python3</string>", "<string>-I</string>",
+                     "<string>serve</string>", "<key>KeepAlive</key>", "com.placeframe.passkey-sudo"):
+            self.assertIn(part, plist)
+        import plistlib
+        data = plistlib.loads(plist.encode())
+        self.assertEqual(data["ProgramArguments"], ["/opt/passkey-sudo/venv/bin/python3", "-I",
+                                                    "/opt/passkey-sudo/passkey_sudo.py", "serve"])
+        self.assertEqual(data["Umask"], 0o77)
+
+    def test_root_env_on_darwin(self):
+        self.assertEqual(ps.ROOT_HOME, "/var/root" if sys.platform == "darwin" else "/root")
+        self.assertEqual(str(ps.STATE_DIR), "/var/db/passkey-sudo" if sys.platform == "darwin" else "/var/lib/passkey-sudo")
 
 
 if __name__ == "__main__":

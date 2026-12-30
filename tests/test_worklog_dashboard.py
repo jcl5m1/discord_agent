@@ -408,6 +408,47 @@ class TodoTests(unittest.TestCase):
         self.assertEqual(found, {"approve": [5], "run": [2], "device": [1], "hardware": [6],
                                  "accounts": [3], "decide": [4], "later": [7], "other": [8]})
 
+    def test_sudo_commands_only_from_the_latest_block(self):
+        """#2650: "Approve with passkey" reads the commands of the latest block only. A block without a text
+        does not reuse the result of an earlier block (an old note), and the notes are never read."""
+        from harness.web_terminal import find_command
+        from harness.worklog import run_command
+        from harness.worklog_dashboard import block_reason, command_backlog
+        st = Worklog()
+        base = (int(1.8e12) - 1420070400000) << 22
+        steps = [(["add", "Disk tune"], "a@b"), (["claim", "1", "tuning"], "a@b"),
+                 (["note", "1", "Earlier idea: run: sudo bash /home/u/old_note.sh"], "a@b"),
+                 (["block", "1", "Run: sudo bash /home/u/first.sh"], "a@b"),
+                 (["claim", "1", "applied first.sh; checking"], "a@b"),
+                 (["checkin", "1", "measuring the disk again"], "a@b")]
+        for i, (argv, who) in enumerate(steps):
+            self.assertTrue(st.apply(base + (i << 22), run_command(st, argv, who, set())[1])[0], argv)
+
+        def commands(text_block):
+            self.assertTrue(st.apply(base + (len(steps) << 22), run_command(st, text_block, "a@b", set())[1])[0])
+            steps.append(None)
+            items = [item for group in todo(st) for item in group["items"]]
+            rows = command_backlog(st, [], "local")
+            return items[0]["commands"], items[0]["reason"], [r["command"] for r in rows]
+
+        # The first block: its own command.
+        self.assertEqual(block_reason(st.tasks[1]), "Run: sudo bash /home/u/first.sh")
+        # A new block without a text: the old block's command is gone; the latest check-in is the reason.
+        cmds, reason, backlog = commands(["block", "1"])
+        self.assertEqual((cmds, reason, backlog), ([], "measuring the disk again", []))
+        self.assertNotIn("sudo", reason)
+        self.assertIsNone(find_command(st, 1, 0))  # the passkey-request route: no command index 0
+        # A new block with a text: only its command; never the note's or the first block's.
+        self.assertTrue(st.apply(base + (len(steps) << 22), run_command(st, ["claim", "1", "again"], "a@b", set())[1])[0])
+        steps.append(None)
+        cmds, reason, backlog = commands(["block", "1", "Run: sudo bash /home/u/second.sh"])
+        self.assertEqual((cmds, backlog), (["sudo bash /home/u/second.sh"], ["sudo bash /home/u/second.sh"]))
+        self.assertNotIn("old_note", reason + "".join(cmds))
+        # A done then a reopen and a block without a text: the done text is not a block reason either.
+        st.tasks[2] = Task(2, "Old", status="blocked", owner="a@b", result="Run: sudo reboot",
+                           result_at=10.0, blocked_at=20.0)
+        self.assertEqual(block_reason(st.tasks[2]), "")
+
     def test_run_items_split_command_from_action(self):
         self.add(2, "Need SSH to host-a (key rejected). On host-a, as Administrator, run this one line: Add-Content $f $k")
         self.add(3, "Kernel module missing. Run: sudo bash /home/u/fix.sh")

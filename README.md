@@ -2141,15 +2141,24 @@ A root service on the target machine checks the passkey and runs the exact comma
    It copies the helper and the public key file over ssh, then runs `install.sh` there with sudo.
    sudo asks for the password of that machine. install.sh shows the fingerprint and asks y/N.
    The same passkey works on all machines.
-5. All Linux hosts with one command (#2674): on 28palomas, run
+5. All Linux and macOS hosts with one command (#2674): on 28palomas, run
    `bash ~/github/jcl5m1/discord_agent/scripts/passkey-sudo/deploy-all.sh` (not with sudo).
    It probes the hosts of `~/.ssh/config` and the tailnet hosts (msi-gt72s, gx10-645d, zbox, acerhelios300,
-   arcade-rtx5070) over ssh in BatchMode. It skips a host that does not answer, a host that is not Linux, a second
+   arcade-rtx5070) over ssh in BatchMode. It skips a host that does not answer, a host that is not Linux or macOS, a second
    name of the same machine, and a host that runs the current helper (SHA-256 of `harness/passkey_sudo.py`) with
    your passkey. For each other host it runs `install.sh` (28palomas) or `deploy.sh` (another host).
    sudo asks for the password of each such machine once. Then it checks each host again.
    `--dry-run` shows the plan only. `--enroll <fingerprint>` picks the passkey. Host names as arguments
    replace the default list. Run it again after a helper update.
+6. macOS (#2650, for example pf-mac): `deploy.sh pf-mac` (or `deploy-all.sh`) copies the files to
+   `~/agent-work/passkey-sudo-install/` on the Mac. The ssh user (pfbuild) is the agent user. It is not an admin,
+   so it cannot use sudo. deploy.sh then prints one command and exits with code 3 (deploy-all shows MANUAL).
+   On the Mac, in a Terminal of an admin account, run that command:
+   `sudo bash /Users/pfbuild/agent-work/passkey-sudo-install/install.sh --agent pfbuild --keys /Users/pfbuild/agent-work/passkey-sudo-install/keys.json`.
+   install.sh runs `install-macos.sh`. It makes a root-owned venv `/opt/passkey-sudo/venv` with `/usr/bin/python3`
+   (Xcode or the Command Line Tools) and installs `cryptography` in it as root (pip, wheels only). It installs the
+   launchd daemon `/Library/LaunchDaemons/com.placeframe.passkey-sudo.plist` and starts it, then asks y/N for the
+   passkey. `bash install-macos.sh --plan --agent pfbuild` shows each step and changes nothing.
 
 **Use**
 
@@ -2180,9 +2189,11 @@ A root service on the target machine checks the passkey and runs the exact comma
   text. The dialog warns that the whole line runs as root, and names the parts that had no sudo
   (for example `git pull` then makes root-owned files). Scripts in such a line are not frozen.
 - A command that has `sudo` only inside quotes (`ssh host 'sudo ...'`) is not offered and is refused.
-- macOS (`sudo xcodebuild ...` on pf-mac) and Windows are not supported: the helper is Linux only.
+- macOS (pf-mac, #2650): the same command forms. The command runs with `/bin/bash` (bash 3.2) as root, with
+  `HOME=/var/root`. Windows is not supported.
 - Root commands on a machine: `sudo passkey-sudo list`, `sudo passkey-sudo revoke <fingerprint>`,
-  `sudo passkey-sudo enroll [--keys FILE] [fingerprint]`. The log is `/var/lib/passkey-sudo/log.jsonl`.
+  `sudo passkey-sudo enroll [--keys FILE] [fingerprint]`. The log is `/var/lib/passkey-sudo/log.jsonl`
+  (macOS: `/var/db/passkey-sudo/log.jsonl`; daemon output `/var/log/passkey-sudo.log`).
 
 **Security model**
 
@@ -2223,9 +2234,17 @@ A root service on the target machine checks the passkey and runs the exact comma
   command and its hash.
 - Only logins in `DASHBOARD_TERMINAL_USERS` can use the passkey routes.
 
-**Platforms.** Linux with systemd only. macOS (launchd) and Windows (an elevated service over OpenSSH) are not
-done yet. The protocol and the WebAuthn checks are portable. A port replaces the socket peer check, the script
-reader, the runner and the service files.
+**Platforms.** Linux with systemd, and macOS with launchd (#2650). Windows (an elevated service over OpenSSH) is
+not done yet. The protocol and the WebAuthn checks are the same on each system.
+
+- macOS peer check: `LOCAL_PEERCRED` (a `struct xucred`, the data of `getpeereid`), not `SO_PEERCRED`.
+- macOS paths: socket `/var/run/passkey-sudo/sock` (a root-owned folder, mode 0750, group of the agent user).
+  The group is usually `staff`, so other local users can connect, but the peer check refuses them.
+  State `/var/db/passkey-sudo` (mode 0700).
+- macOS Python: a root-owned venv `/opt/passkey-sudo/venv` with `cryptography`. The install refuses a Python that
+  the agent user can change (`passkey_sudo.py check-python --agent USER --path PYTHON` lists such files).
+  Homebrew's Python belongs to the user that installed Homebrew, so the install does not use it.
+- An Xcode update can change `/usr/bin/python3`. If the venv then breaks, run the install command again.
 
 ## Worklog disaster recovery (`harness/wldr.py`)
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Passkey sudo (#2649): install the root helper on this Linux machine, and enroll passkeys.
+# Passkey sudo (#2649): install the root helper on this machine (Linux; macOS: install-macos.sh), and enroll passkeys.
 #
 #   sudo bash install.sh [--keys FILE] [--enroll FINGERPRINT] [--helper FILE]
 #
@@ -9,10 +9,14 @@
 # With --keys (or a key file in the agent user's ~/.local/state/passkey-sudo/keys.json), it then shows each
 # new passkey of the file with its fingerprint and asks y/N. --enroll: only the passkey with that fingerprint.
 # Run it again to update the helper; enrolled passkeys stay.
+# macOS (#2650): it runs install-macos.sh (launchd, a root-owned venv); that one also takes --agent USER.
 set -euo pipefail
 
 # $0, not BASH_SOURCE: passkey sudo runs a root-owned copy of this script with $0 set to the original path.
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "$(uname -s)" = Darwin ]; then
+  exec /bin/bash "$here/install-macos.sh" "$@"
+fi
 helper=""
 keys=""
 fingerprint=""

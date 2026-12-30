@@ -308,6 +308,8 @@ class Task:
     progress: str = ""  # the owner's latest check-in line
     via: int = 0  # the bot that posted the latest claim or check-in (it releases a lapsed one)
     result: str = ""
+    result_at: float = 0.0  # when `result` was set (wl done / wl block with a text)
+    blocked_at: float = 0.0  # the latest `wl block`, with or without a text (#2650: a stale result)
     notes: list[tuple[float, str, str]] = field(default_factory=list)
     after: list[int] = field(default_factory=list)  # tasks that must be done (or dropped) before this one
     passes: dict[str, str] = field(default_factory=dict)  # worker -> why it didn't take this task
@@ -552,10 +554,12 @@ class Worklog:
             task.open_since = t
         task.status, task.updated = status, t
         task.owner = "" if status == "open" else (task.owner or by)
+        if status == "blocked":
+            task.blocked_at = t
         if text:
             task.notes.append((t, by, f"[{verb}] {text}"))
             if status in ("done", "blocked"):
-                task.result = text
+                task.result, task.result_at = text, t
         if task.created_by and task.created_by != by and status in ("done", "blocked"):
             self.messages.append(Message(-len(self.messages) - 1, by, task.created_by, task.num, t,
                                          f"#{task.num} '{task.title}' {verb}: {text}"))

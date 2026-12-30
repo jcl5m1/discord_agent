@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Passkey sudo (#2674): install or update the helper on every available Linux host, with one command.
+"""Passkey sudo (#2674, #2650): install or update the helper on every available Linux or macOS host, with one command.
 
     bash scripts/passkey-sudo/deploy-all.sh [--dry-run] [--enroll FINGERPRINT] [HOST ...]
 
 Run it as the agent user (not with sudo) on the machine of the dashboard. It probes each host over ssh
 (BatchMode, read-only: uname, hostname and the helper's "info" answer). Default hosts: the fixed Host names of
-~/.ssh/config and TAILNET_HOSTS. It skips a host that does not answer, a host that does not run Linux, a second
+~/.ssh/config and TAILNET_HOSTS. It skips a host that does not answer, a host that runs neither Linux nor macOS, a second
 name of a machine that it saw already, and a host whose helper runs the current version (the SHA-256 of
 harness/passkey_sudo.py) with your passkey enrolled. For each other host it runs install.sh (this machine:
 `sudo bash install.sh`) or deploy.sh (another host). sudo asks for the password of each such machine once;
 install.sh shows the passkey fingerprint and asks y/N. --dry-run: only the probe and the plan.
+A Mac whose ssh user is not an admin cannot use sudo over ssh: deploy.sh copies the files, prints the command to
+run on the Mac from an admin account, and exits with code 3 (MANUAL).
 """
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ FP_RE = re.compile(r"[0-9a-f]{4}(?:-[0-9a-f]{4}){3}")
 PROBE = ("uname -s; hostname -s 2>/dev/null || hostname; "
          f"if [ -x {CLIENT} ]; then echo '{{\"op\":\"info\"}}' | {CLIENT}; else echo NO-HELPER; fi")
 PROBE_TIMEOUT = 30
+SYSTEMS = {"Linux", "Darwin"}  # Darwin: macOS (install-macos.sh, #2650)
+MANUAL = 3  # deploy.sh: the files are there; the user runs install.sh on the Mac from an admin account
 
 
 def ssh_config_hosts(text: str) -> list[str]:
@@ -80,19 +84,19 @@ def key_fingerprints(path: Path) -> list[str]:
 
 
 def parse_probe(returncode: int | None, stdout: str) -> dict:
-    """{"state": "unreachable" | "not-linux" | "ok", "os", "hostname", "info"} of one probe."""
+    """{"state": "unreachable" | "unsupported" | "ok", "os", "hostname", "info"} of one probe."""
     lines = stdout.strip().splitlines()
     if returncode is None or (returncode == 255 and not lines):
         return {"state": "unreachable"}
-    if not lines or lines[0].strip() != "Linux":
-        return {"state": "not-linux", "os": lines[0].strip()[:40] if lines else "?"}
+    if not lines or lines[0].strip() not in SYSTEMS:
+        return {"state": "unsupported", "os": lines[0].strip()[:40] if lines else "?"}
     info = None
     if len(lines) > 2 and lines[2].strip() != "NO-HELPER":
         try:
             info = json.loads(lines[-1])
         except ValueError:
             info = {"ok": False}
-    return {"state": "ok", "os": "Linux", "hostname": lines[1].strip() if len(lines) > 1 else "", "info": info}
+    return {"state": "ok", "os": lines[0].strip(), "hostname": lines[1].strip() if len(lines) > 1 else "", "info": info}
 
 
 def helper_status(info: dict | None, version: str, wanted: set[str]) -> tuple[bool, str]:
@@ -141,8 +145,8 @@ def plan(hosts: list[str], local_name: str, version: str, wanted: set[str], loca
         if p["state"] == "unreachable":
             rows.append({"host": host, "action": "skip", "why": "no answer over ssh (BatchMode)"})
             continue
-        if p["state"] == "not-linux":
-            rows.append({"host": host, "action": "skip", "why": f"not Linux ({p.get('os') or '?'})"})
+        if p["state"] == "unsupported":
+            rows.append({"host": host, "action": "skip", "why": f"not Linux or macOS ({p.get('os') or '?'})"})
             continue
         name = (p.get("hostname") or host).lower()
         if name in seen:
@@ -198,7 +202,7 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
         return 0
     fp = sorted(wanted)[0] if len(wanted) == 1 else ""
     print(f"\n{len(todo)} host(s) to install. sudo asks for the password of each one; install.sh asks y/N for the passkey.")
-    failed = []
+    failed, manual = [], []
     for r in todo:
         name = local_name if r["host"] == "local" else r["host"]
         print(f"\n=== {name} ===", flush=True)
@@ -206,7 +210,10 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
             cmd = ["sudo", "bash", str(here / "install.sh")] + (["--enroll", fp] if fp else [])
         else:
             cmd = ["bash", str(here / "deploy.sh"), r["host"]] + ([fp] if fp else [])
-        if run(cmd).returncode != 0:
+        code = run(cmd).returncode
+        if code == MANUAL and r["host"] != "local":
+            manual.append(r["host"])
+        elif code != 0:
             failed.append(name)
     print("\nCheck after the install:")
     local = local_info(run)
@@ -216,6 +223,9 @@ def main(argv: list[str] | None = None, run=subprocess.run) -> int:
     for r in todo:
         info = local if r["host"] == "local" else (after.get(r["host"]) or {}).get("info")
         ok, why = helper_status(info, version, wanted)
+        if not ok and r["host"] in manual:
+            print(f"  MANUAL  {r['host']:<26} {why}: run the printed install command on that Mac")
+            continue
         print(f"  {'ok  ' if ok else 'FAIL'}  {local_name if r['host'] == 'local' else r['host']:<28} {why}")
         if not ok and r["host"] not in failed:
             failed.append(r["host"])
