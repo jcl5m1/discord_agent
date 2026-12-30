@@ -22,6 +22,10 @@ one literal argument (`send-keys -l -- <command>`), never through a shell.
 Copy to reply (#1590): <token>/terminal-capture gives the text of the active window (the screen and up to
 CAPTURE_LINES lines of its scrollback). The page puts it into the reply box of a work item; the user
 checks it and sends it. Nothing is sent from here.
+
+Dark page (#2657): ttyd's page has no background and no color-scheme. In the dashboard (color-scheme: dark) the
+browser paints such a frame white until the terminal draws, and around it. The proxy adds a dark color-scheme and
+the terminal background to the head of ttyd's page.
 """
 
 from __future__ import annotations
@@ -48,6 +52,8 @@ HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")  # no wildcard, space, 
 SKIP_OS = {"android", "ios", "tvos"}  # Tailscale peers without an SSH server
 HEADERS = {"Cache-Control": "no-store", "X-Frame-Options": "SAMEORIGIN", "Referrer-Policy": "no-referrer"}
 SSH_CONFIG = Path.home() / ".ssh" / "config"
+# ttyd's theme background (#2b2b2b): the page is dark before the terminal draws (#2657).
+DARK_HEAD = b'<meta name="color-scheme" content="dark"><style>html,body{background:#2b2b2b}</style>'
 
 
 def login(request) -> str:
@@ -394,7 +400,14 @@ async def proxy_route(request):
                 status, ctype = upstream.status, upstream.headers.get("Content-Type", "application/octet-stream")
     except (aiohttp.ClientError, OSError):
         return _not_running()
+    if tail == "" and status == 200 and ctype.startswith("text/html"):
+        body = dark_page(body)
     return web.Response(status=status, body=body, headers={**HEADERS, "Content-Type": ctype})
+
+
+def dark_page(body: bytes) -> bytes:
+    """ttyd's page with DARK_HEAD at the start of its head (#2657); a page without <head> stays as it is."""
+    return body.replace(b"<head>", b"<head>" + DARK_HEAD, 1)
 
 
 async def _pump(src, dst) -> None:

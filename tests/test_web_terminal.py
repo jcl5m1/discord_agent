@@ -167,7 +167,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 async for msg in ws:
                     await ws.send_bytes(b"echo:" + msg.data)
                 return ws
-            return web.Response(text="ttyd page " + request.path, content_type="text/html")
+            return web.Response(text="<head>ttyd page " + request.path, content_type="text/html")
 
         app = web.Application()
         app.router.add_get("/{tail:.*}", page)
@@ -195,13 +195,22 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((response.status, response.headers["Location"]), (302, "/tok/terminal/"))
         response = await self.client.get("/tok/terminal/token", headers=OWNER)
         self.assertEqual(response.status, 200)
-        self.assertEqual(await response.text(), "ttyd page /token")
+        self.assertEqual(await response.text(), "<head>ttyd page /token")  # only the page gets the dark head
         self.assertEqual(response.headers["X-Frame-Options"], "SAMEORIGIN")
         self.assertEqual(self.seen, ["owner@example.com"])
         ws = await self.client.ws_connect("/tok/terminal/ws", headers=OWNER, protocols=("tty",))
         await ws.send_bytes(b"1ls")
         self.assertEqual((await ws.receive()).data, b"echo:1ls")
         await ws.close()
+
+    async def test_page_is_dark(self):
+        # #2657: ttyd's page has no background; in the dark dashboard the frame showed white. The proxy adds one.
+        await self.fake_ttyd()
+        response = await self.client.get("/tok/terminal/?disableResizeOverlay=true", headers=OWNER)
+        self.assertEqual(await response.text(), "<head>" + web_terminal.DARK_HEAD.decode() + "ttyd page /")
+        self.assertIn(b'content="dark"', web_terminal.DARK_HEAD)
+        self.assertIn(b"background:#2b2b2b", web_terminal.DARK_HEAD)
+        self.assertEqual(web_terminal.dark_page(b"no head"), b"no head")
 
     async def test_cross_origin_websocket_refused(self):
         await self.fake_ttyd()

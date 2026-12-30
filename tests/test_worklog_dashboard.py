@@ -571,11 +571,48 @@ class BlockCommandTests(unittest.TestCase):
         self.assertIn("ch.charCodeAt(0) & 0x1f", html)
         # Help, Copy to reply, Full page and the backlog are in the collapsed "More"; the terminal fills a phone.
         more = html.split('<details id="term-more" class="term-more">', 1)[1].split("</details>", 1)[0]
-        for part in ('id="term-reply"', 'href="terminal/"', 'id="term-backlog"', 'class="term-help"'):
+        for part in ('id="term-reply"', 'href="terminal/?disableResizeOverlay=true"', 'id="term-backlog"', 'class="term-help"'):
             self.assertIn(part, more)
         phone = html.split("@media (max-width: 560px) {", 1)[1].split("}\n}", 1)[0]
         self.assertIn(".term-frame { height: calc(100dvh - 140px);", phone)
         self.assertIn("interactive-widget=resizes-content", html)
+
+    def test_terminal_on_a_phone(self):
+        # #2657: no white flash, the prompt line in view above the phone keyboard, full screen with the key bar.
+        html = page()
+        # ttyd's light resize box flashed at each resize: off. The frame is dark before ttyd draws.
+        self.assertIn("'terminal/?disableResizeOverlay=true'", html)
+        self.assertIn("termFrame.setAttribute('src', termSrc())", html)
+        self.assertIn("background: #2b2b2b; color-scheme: dark; }", html.split(".term-frame {", 1)[1].split("\n", 1)[0])
+        # The height comes from the visible viewport, never from the frame itself; a fit waits for the next frame.
+        fit = html.split("function fitTermBox() {", 1)[1].split("function queueFitTermBox()", 1)[0]
+        self.assertIn("viewportHeight() - around", fit)
+        self.assertIn("Math.abs(height - frame.height) >= 2", fit)
+        self.assertIn("window.visualViewport ? window.visualViewport.height : window.innerHeight", html)
+        self.assertIn("(window.visualViewport || window).addEventListener('resize', queueFitTermBox);", html)
+        self.assertIn("window.requestAnimationFrame(fitTermBox);", html)
+        self.assertIn("term.scrollToBottom()", html)
+        # Full screen keeps the key bar: the box fills the screen; the frame takes the rest.
+        keys = html.split('<div id="term-keys"', 1)[1].split("</div>", 1)[0]
+        self.assertIn('<button id="term-full"', keys)  # in the key bar: it stays in full screen
+        self.assertIn('id="term-font-toggle"', keys)
+        self.assertIn("document.querySelectorAll('#term-keys button[data-key]')", html)  # they type no bytes
+        full = html.split(".terminal-box.term-full {", 1)[1].split("}", 1)[0]
+        self.assertIn("position: fixed;", full)
+        self.assertIn("flex-direction: column;", full)
+        self.assertIn(".term-full .term-frame { flex: 1 1 auto;", html)
+        self.assertNotIn(".term-full .term-keys { display: none", html)
+        self.assertIn("termBox.requestFullscreen({navigationUI: 'hide'})", html)
+        self.assertIn("if (!document.fullscreenElement && termFull) setTermFull(false);", html)
+        # Font size: normal up to 2 times, kept in localStorage, the terminal fits again after a change.
+        self.assertIn("const TERM_FONT_SIZES = [1, 1.25, 1.5, 1.75, 2].map(f => Math.round(TERM_FONT_BASE * f));", html)
+        font = html.split('<div id="term-font"', 1)[1].split("</div>", 1)[0]
+        for part in ('id="term-font-down"', 'id="term-font-up"', 'id="term-font-reset"'):
+            self.assertIn(part, font)
+        self.assertIn(".term-font button { min-width: 44px; min-height: 44px;", html)
+        self.assertIn("localStorage.setItem(TERM_FONT_KEY, String(size));", html)
+        self.assertIn("term.options.fontSize = size;", html)
+        self.assertIn("termFrame.contentWindow.dispatchEvent(new Event('resize'));", html)
 
     def test_command_layout_on_a_phone(self):
         # #1590: on a narrow screen a command takes the full width; Copy, host and Run go on a row below it.

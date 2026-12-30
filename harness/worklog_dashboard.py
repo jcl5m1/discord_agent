@@ -730,7 +730,7 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .term-windows button { padding: 4px 10px; cursor: pointer; font-size: 12px; }
 .term-windows button[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .22); }
 .term-windows button.dead { color: var(--red); }
-.term-frame { display: block; width: 100%; height: 70vh; min-height: 320px; border: 1px solid var(--line); border-radius: 9px; background: #000; }
+.term-frame { display: block; width: 100%; height: 70vh; min-height: 320px; border: 1px solid var(--line); border-radius: 9px; background: #2b2b2b; color-scheme: dark; }
 .term-close { margin-left: auto; }
 /* The key bar (#2648): keys that a phone keyboard does not have. A press does not take the focus from the terminal. */
 .term-keys { display: flex; gap: 6px; margin-top: 6px; overflow-x: auto; scrollbar-width: none; }
@@ -740,6 +740,20 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .term-more { margin-top: 8px; color: var(--muted); font-size: 12px; }
 .term-more summary { cursor: pointer; }
 .term-help { margin: 6px 0; }
+/* Full screen (#2657): the box fills the screen (the visible part above the phone keyboard); the key bar stays. */
+.term-keys .term-tool { color: var(--muted); }
+.term-keys .term-tool + button[data-key] { margin-left: 8px; }
+.term-keys .term-tool[aria-pressed="true"], .term-keys .term-tool[aria-expanded="true"] { border-color: var(--accent); color: var(--text);
+  background: #0e1623; }
+.term-font { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.term-font button { min-width: 44px; min-height: 44px; padding: 0 10px; cursor: pointer; font-size: 15px; }
+.term-font-size { min-width: 4.5em; text-align: center; color: var(--muted); }
+.terminal-box.term-full { position: fixed; z-index: 1000; top: 0; left: 0; right: 0; height: 100dvh; margin: 0; padding: 6px;
+  border: 0; border-radius: 0; background: var(--bg); display: flex; flex-direction: column; }
+.term-full .term-frame { flex: 1 1 auto; height: auto; min-height: 0; }
+.term-full .term-keys { flex: 0 0 auto; }
+.term-full .term-more { display: none; }
+html.term-full-on, html.term-full-on body { overflow: hidden; }
 .auto { display: flex; align-items: center; gap: 8px; min-height: 41px; color: var(--muted); white-space: nowrap; cursor: pointer; font-size: 12px; }
 .auto input { width: 16px; height: 16px; accent-color: var(--accent); }
 .notice { margin: 14px 0 0; padding: 12px 15px; border: 1px solid #70454d; border-radius: 10px; background: rgba(93, 39, 47, .28); color: var(--red); }
@@ -999,7 +1013,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   /* A command takes the full width; its buttons (host, Copy to terminal, Reply 'X done') go on a row below it (#1590). */
   .copy-block code { flex-basis: 100%; }
   .fields { grid-template-columns: 1fr; }
-  /* The terminal takes most of the screen height; the key bar stays on screen below it (#2648). */
+  /* The terminal takes most of the screen height; the key bar stays on screen below it (#2648). The script sets the
+     height from the visible viewport (above the phone keyboard, #2657); this is the height before the script runs. */
   .terminal-box { padding: 8px; }
   .term-bar { margin-bottom: 6px; }
   .term-bar select { min-width: 0; max-width: 40vw; }
@@ -1057,7 +1072,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   </div>
   <p id="term-status" class="reply-status" role="status"></p>
   <iframe id="term-frame" class="term-frame" title="Terminal"></iframe>
+  <div id="term-font" class="term-font" role="group" aria-label="Font size" hidden>
+    <button id="term-font-down" class="new-cancel" type="button" title="Smaller text" aria-label="Smaller text">A−</button>
+    <span id="term-font-size" class="term-font-size"></span>
+    <button id="term-font-up" class="new-cancel" type="button" title="Larger text" aria-label="Larger text">A+</button>
+    <button id="term-font-reset" class="new-cancel" type="button" title="Normal text size">Reset</button>
+  </div>
   <div id="term-keys" class="term-keys" role="toolbar" aria-label="Keys for the terminal">
+    <button id="term-full" class="term-tool" type="button" aria-pressed="false" title="Full screen (the key bar stays)" aria-label="Full screen">⛶</button>
+    <button id="term-font-toggle" class="term-tool" type="button" aria-expanded="false" aria-controls="term-font" title="Font size">Aa</button>
     <button type="button" data-key="ctrl" aria-pressed="false" title="Ctrl: applies to the next key, then turns off">Ctrl</button>
     <button type="button" data-key="esc">Esc</button>
     <button type="button" data-key="tab">Tab</button>
@@ -1075,7 +1098,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       The key bar types into the terminal. Ctrl applies to the next key that you type, then turns off.</p>
     <div class="term-bar">
       <button id="term-reply" class="new-cancel" type="button" title="Put the terminal text (the selection, or the screen and its scrollback) into the reply box of the work item. It does not send: check the reply, then send it.">Copy to reply</button>
-      <a href="terminal/" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
+      <a href="terminal/?disableResizeOverlay=true" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
     </div>
     <div id="term-backlog" class="term-backlog" aria-label="Commands to run on this host"></div>
     <details id="passkey-box" class="passkey-box">
@@ -3870,7 +3893,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   function initTermKeys() {
-    document.querySelectorAll('#term-keys button').forEach(button => {
+    document.querySelectorAll('#term-keys button[data-key]').forEach(button => {
       button.addEventListener('pointerdown', event => {
         event.preventDefault();  // keep the focus in the terminal
         termKey(button.dataset.key);
@@ -4075,22 +4098,169 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     }
   }
 
+  // ttyd's page (#2657). disableResizeOverlay: ttyd shows a light grey "colsxrows" box for 0.3 s after each resize;
+  // on a phone each keyboard open or close, and each show or hide of the address bar, resizes the terminal, so the
+  // box flashed white. fontSize: the saved font size from the first paint (ttyd reads its options from the query).
+  function termSrc() {
+    const size = termFontSize();
+    return 'terminal/?disableResizeOverlay=true' + (size === TERM_FONT_BASE ? '' : '&fontSize=' + size);
+  }
+
+  // Font size (#2657): from the normal size (ttyd: 13 px) up to 2 times it. The dashboard page keeps it (localStorage).
+  const TERM_FONT_BASE = 13;
+  const TERM_FONT_SIZES = [1, 1.25, 1.5, 1.75, 2].map(f => Math.round(TERM_FONT_BASE * f));
+  const TERM_FONT_KEY = 'worklog-dashboard-term-font';
+
+  function termFontSize() {
+    let size = TERM_FONT_BASE;
+    try { size = parseInt(localStorage.getItem(TERM_FONT_KEY) || '', 10) || TERM_FONT_BASE; } catch (err) { /* no storage */ }
+    return TERM_FONT_SIZES.includes(size) ? size : TERM_FONT_BASE;
+  }
+
+  function showTermFontSize() {
+    const size = termFontSize();
+    const i = TERM_FONT_SIZES.indexOf(size);
+    document.getElementById('term-font-size').textContent = Math.round(100 * size / TERM_FONT_BASE) + '%';
+    document.getElementById('term-font-down').disabled = i <= 0;
+    document.getElementById('term-font-up').disabled = i >= TERM_FONT_SIZES.length - 1;
+  }
+
+  // step: -1 smaller, +1 larger, 0 normal. The terminal gets the size, then fits its rows and columns again: ttyd
+  // fits on a resize event of its window and tells tmux the new size. The last line stays in view.
+  function setTermFont(step) {
+    const i = TERM_FONT_SIZES.indexOf(termFontSize());
+    const size = step === 0 ? TERM_FONT_BASE : TERM_FONT_SIZES[Math.max(0, Math.min(TERM_FONT_SIZES.length - 1, i + step))];
+    try { localStorage.setItem(TERM_FONT_KEY, String(size)); } catch (err) { /* no storage: this page only */ }
+    showTermFontSize();
+    const term = termObject();
+    if (!term) return;
+    if (term.options.fontSize !== size) {
+      term.options.fontSize = size;
+      try {
+        // ttyd reads the query again at each reconnect: it must name the new size. No reload.
+        termFrame.contentWindow.history.replaceState(null, '', new URL(termSrc(), location.href).href);
+        termFrame.contentWindow.dispatchEvent(new Event('resize'));
+      } catch (err) { /* not loaded */ }
+    }
+    termToBottom();
+    term.focus();
+  }
+
+  function termToBottom() {
+    window.setTimeout(() => { const term = termObject(); if (term && typeof term.scrollToBottom === 'function') term.scrollToBottom(); }, 60);
+  }
+
+  // The terminal height (#2657). On a phone (or in full screen) the terminal and the key bar fit in the visible
+  // viewport (window.visualViewport: the part above the phone keyboard), so the prompt line stays in view. Only the
+  // viewport size and the bars above and below the frame set the height, never the frame itself: no resize loop.
+  const termPhone = window.matchMedia('(max-width: 560px), (pointer: coarse)');
+  let termFull = false;
+  let termFitQueued = false;
+
+  function viewportHeight() {
+    return window.visualViewport ? window.visualViewport.height : window.innerHeight;
+  }
+
+  function fitTermBox() {
+    termFitQueued = false;
+    if (termBox.hidden) return;
+    if (termFull) {
+      termBox.style.top = (window.visualViewport ? window.visualViewport.offsetTop : 0) + 'px';
+      termBox.style.height = viewportHeight() + 'px';
+      termFrame.style.height = '';
+      return;
+    }
+    termBox.style.top = termBox.style.height = '';
+    if (!termPhone.matches) { termFrame.style.height = ''; return; }
+    const box = termBox.getBoundingClientRect();
+    const frame = termFrame.getBoundingClientRect();
+    const keys = document.getElementById('term-keys').getBoundingClientRect();
+    const around = (frame.top - box.top) + (keys.bottom - frame.bottom) + 8;
+    const height = Math.max(160, Math.floor(viewportHeight() - around));
+    if (Math.abs(height - frame.height) >= 2) termFrame.style.height = height + 'px';
+    // The phone keyboard opened or closed while the user types: show the whole box (the prompt and the key bar).
+    if (document.activeElement === termFrame) {
+      const top = termBox.getBoundingClientRect().top;
+      if (Math.abs(top) >= 2) window.scrollBy(0, top);
+    }
+  }
+
+  function queueFitTermBox() {
+    if (termFitQueued) return;
+    termFitQueued = true;
+    window.requestAnimationFrame(fitTermBox);
+  }
+
+  // Full screen (#2657): the box fills the screen with the key bar at the bottom (not ttyd on its own page, which has
+  // no key bar). The browser's full screen also hides the address bar where it can; leaving it leaves this mode.
+  function setTermFull(on) {
+    termFull = on;
+    termBox.classList.toggle('term-full', on);
+    document.documentElement.classList.toggle('term-full-on', on);
+    const button = document.getElementById('term-full');
+    button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    button.title = on ? 'Leave full screen' : 'Full screen (the key bar stays)';
+    button.setAttribute('aria-label', on ? 'Leave full screen' : 'Full screen');
+    if (on && termBox.requestFullscreen && !document.fullscreenElement) {
+      termBox.requestFullscreen({navigationUI: 'hide'}).catch(() => {});  // not allowed: the box still fills the page
+    } else if (!on && document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+    fitTermBox();
+    termToBottom();
+    const term = termObject();
+    if (term) term.focus();
+  }
+
+  // Each load of ttyd's page: after each resize of the terminal, the last line in view.
+  function onTermFrameLoad() {
+    try { termFrame.contentWindow.addEventListener('resize', termToBottom); } catch (err) { /* not ttyd's page */ }
+  }
+
   function showTerminal(open, user = true) {
     termBox.hidden = !open;
     termToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-    if (open && !termFrame.getAttribute('src')) termFrame.setAttribute('src', 'terminal/');
-    if (open) { void loadTermHosts(); showTermReplyTarget(); }
+    if (open && !termFrame.getAttribute('src')) termFrame.setAttribute('src', termSrc());
+    if (open) { void loadTermHosts(); showTermReplyTarget(); queueFitTermBox(); }
+    if (!open && termFull) setTermFull(false);
     if (user) setOpen('terminal', open);
+  }
+
+  function initTermLayout() {
+    termFrame.addEventListener('load', onTermFrameLoad);
+    (window.visualViewport || window).addEventListener('resize', queueFitTermBox);
+    window.addEventListener('orientationchange', queueFitTermBox);
+    termPhone.addEventListener('change', queueFitTermBox);
+    // The bars above the frame can change height (the session buttons wrap): fit again.
+    if (window.ResizeObserver) new ResizeObserver(queueFitTermBox).observe(termBox.querySelector('.term-bar'));
+    // Full screen and font size act on click (the browser's full screen needs one); pointerdown keeps the focus in the terminal.
+    document.querySelectorAll('#term-full, #term-font button, #term-font-toggle').forEach(button =>
+      button.addEventListener('pointerdown', event => event.preventDefault()));
+    document.getElementById('term-full').addEventListener('click', () => setTermFull(!termFull));
+    document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && termFull) setTermFull(false); });
+    const fontToggle = document.getElementById('term-font-toggle');
+    const fontBox = document.getElementById('term-font');
+    fontToggle.addEventListener('click', () => {
+      fontBox.hidden = !fontBox.hidden;
+      fontToggle.setAttribute('aria-expanded', fontBox.hidden ? 'false' : 'true');
+      showTermFontSize();
+      queueFitTermBox();
+    });
+    document.getElementById('term-font-down').addEventListener('click', () => setTermFont(-1));
+    document.getElementById('term-font-up').addEventListener('click', () => setTermFont(1));
+    document.getElementById('term-font-reset').addEventListener('click', () => setTermFont(0));
+    showTermFontSize();
   }
 
   async function initTerminal() {
     if (!(await loadTermHosts())) return;  // off, or not for this login
     termToggle.hidden = false;
     termToggle.addEventListener('click', () => showTerminal(termBox.hidden));
-    document.getElementById('term-close').addEventListener('click', () => { showTerminal(false); termToggle.focus(); });
+    document.getElementById('term-close').addEventListener('click', () => { showTerminal(false); termToggle.focus(); });  // also leaves full screen
     termHost.addEventListener('change', renderTermBacklog);
     termReply.addEventListener('click', () => void copyTermToReply());
     initTermKeys();
+    initTermLayout();
     initPasskey();
     termReply.addEventListener('mouseenter', showTermReplyTarget);
     termReply.addEventListener('focus', showTermReplyTarget);
