@@ -574,7 +574,7 @@ class BlockCommandTests(unittest.TestCase):
         for part in ('id="term-reply"', 'href="terminal/?disableResizeOverlay=true"', 'id="term-backlog"', 'class="term-help"'):
             self.assertIn(part, more)
         phone = html.split("@media (max-width: 560px) {", 1)[1].split("}\n}", 1)[0]
-        self.assertIn(".term-frame { height: calc(100dvh - 140px);", phone)
+        self.assertIn(".term-frame { height: calc(100vh - 140px); height: calc(100svh - 140px);", phone)
         self.assertIn("interactive-widget=resizes-content", html)
 
     def test_terminal_on_a_phone(self):
@@ -585,12 +585,12 @@ class BlockCommandTests(unittest.TestCase):
         self.assertIn("termFrame.setAttribute('src', termSrc())", html)
         self.assertIn("background: #2b2b2b; color-scheme: dark; }", html.split(".term-frame {", 1)[1].split("\n", 1)[0])
         # The height comes from the visible viewport, never from the frame itself; a fit waits for the next frame.
-        fit = html.split("function fitTermBox() {", 1)[1].split("function queueFitTermBox()", 1)[0]
-        self.assertIn("viewportHeight() - around", fit)
+        fit = html.split("function fitTermBox(force = true) {", 1)[1].split("function queueFitTermBox()", 1)[0]
+        self.assertIn("view.height - around", fit)
         self.assertIn("Math.abs(height - frame.height) >= 2", fit)
         self.assertIn("window.visualViewport ? window.visualViewport.height : window.innerHeight", html)
-        self.assertIn("(window.visualViewport || window).addEventListener('resize', queueFitTermBox);", html)
-        self.assertIn("window.requestAnimationFrame(fitTermBox);", html)
+        self.assertIn("(window.visualViewport || window).addEventListener('resize', onViewportResize);", html)
+        self.assertIn("window.requestAnimationFrame(() => { termFitQueued = false; fitTermBox(true); });", html)
         self.assertIn("term.scrollToBottom()", html)
         # Full screen keeps the key bar: the box fills the screen; the frame takes the rest.
         keys = html.split('<div id="term-keys"', 1)[1].split("</div>", 1)[0]
@@ -613,6 +613,27 @@ class BlockCommandTests(unittest.TestCase):
         self.assertIn("localStorage.setItem(TERM_FONT_KEY, String(size));", html)
         self.assertIn("term.options.fontSize = size;", html)
         self.assertIn("termFrame.contentWindow.dispatchEvent(new Event('resize'));", html)
+
+    def test_terminal_does_not_refit_on_a_page_scroll(self):
+        # #2663: on a phone a page scroll shows or hides the address bar. The terminal must not fit again (flicker).
+        html = page()
+        # The height uses the small viewport (100svh: the address bar shown); the address bar does not change it.
+        self.assertIn('<div id="term-svh" class="term-svh" aria-hidden="true"></div>', html)
+        self.assertIn("height: 100vh; height: 100svh; visibility: hidden;", html.split(".term-svh {", 1)[1].split("}", 1)[0])
+        self.assertIn("Math.min(visible, small)", html)
+        self.assertNotIn("100dvh", html)
+        # A viewport resize fits once after the changes stop; a small change (the address bar) does not fit.
+        self.assertIn("const TERM_FIT_DELAY = 200;", html)
+        self.assertIn("const TERM_FIT_STEP = 100;", html)
+        resize = html.split("function onViewportResize() {", 1)[1].split("}", 1)[0]
+        self.assertIn("window.clearTimeout(termFitTimer);", resize)
+        self.assertIn("window.setTimeout(() => fitTermBox(false), TERM_FIT_DELAY);", resize)
+        fit = html.split("function fitTermBox(force = true) {", 1)[1].split("function queueFitTermBox()", 1)[0]
+        self.assertIn("Math.abs(view.height - last.height) < TERM_FIT_STEP) return;", fit)
+        # visualViewport 'scroll' events never fit; the page scrolls to the box only when the keyboard opens or closes.
+        self.assertNotIn("addEventListener('scroll', queueFitTermBox", html)
+        self.assertNotIn("addEventListener('scroll', onViewportResize", html)
+        self.assertIn("if (!force && last && document.activeElement === termFrame) {", fit)
 
     def test_command_layout_on_a_phone(self):
         # #1590: on a narrow screen a command takes the full width; Copy, host and Run go on a row below it.

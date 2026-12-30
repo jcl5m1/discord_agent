@@ -748,12 +748,14 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .term-font { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
 .term-font button { min-width: 44px; min-height: 44px; padding: 0 10px; cursor: pointer; font-size: 15px; }
 .term-font-size { min-width: 4.5em; text-align: center; color: var(--muted); }
-.terminal-box.term-full { position: fixed; z-index: 1000; top: 0; left: 0; right: 0; height: 100dvh; margin: 0; padding: 6px;
+.terminal-box.term-full { position: fixed; z-index: 1000; top: 0; left: 0; right: 0; height: 100vh; height: 100svh; margin: 0; padding: 6px;
   border: 0; border-radius: 0; background: var(--bg); display: flex; flex-direction: column; }
 .term-full .term-frame { flex: 1 1 auto; height: auto; min-height: 0; }
 .term-full .term-keys { flex: 0 0 auto; }
 .term-full .term-more { display: none; }
 html.term-full-on, html.term-full-on body { overflow: hidden; }
+/* The small viewport height (the address bar shown, #2663): the script reads it; it does not change on a page scroll. */
+.term-svh { position: fixed; top: 0; left: 0; width: 0; height: 100vh; height: 100svh; visibility: hidden; pointer-events: none; }
 .auto { display: flex; align-items: center; gap: 8px; min-height: 41px; color: var(--muted); white-space: nowrap; cursor: pointer; font-size: 12px; }
 .auto input { width: 16px; height: 16px; accent-color: var(--accent); }
 .notice { margin: 14px 0 0; padding: 12px 15px; border: 1px solid #70454d; border-radius: 10px; background: rgba(93, 39, 47, .28); color: var(--red); }
@@ -1018,7 +1020,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   .terminal-box { padding: 8px; }
   .term-bar { margin-bottom: 6px; }
   .term-bar select { min-width: 0; max-width: 40vw; }
-  .term-frame { height: calc(100dvh - 140px); min-height: 200px; }
+  .term-frame { height: calc(100vh - 140px); height: calc(100svh - 140px); min-height: 200px; }
   .field.wide { grid-column: auto; }
 }
 </style>
@@ -1072,6 +1074,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   </div>
   <p id="term-status" class="reply-status" role="status"></p>
   <iframe id="term-frame" class="term-frame" title="Terminal"></iframe>
+  <div id="term-svh" class="term-svh" aria-hidden="true"></div>
   <div id="term-font" class="term-font" role="group" aria-label="Font size" hidden>
     <button id="term-font-down" class="new-cancel" type="button" title="Smaller text" aria-label="Smaller text">A−</button>
     <span id="term-font-size" class="term-font-size"></span>
@@ -4153,20 +4156,48 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // The terminal height (#2657). On a phone (or in full screen) the terminal and the key bar fit in the visible
   // viewport (window.visualViewport: the part above the phone keyboard), so the prompt line stays in view. Only the
   // viewport size and the bars above and below the frame set the height, never the frame itself: no resize loop.
+  //
+  // No refit on a page scroll (#2663). On a phone, a page scroll shows or hides the address bar (about 56 px). Each
+  // show or hide changed the viewport height, so the terminal got a new height: xterm fitted again, ttyd told tmux
+  // the new size and tmux drew the screen again (the flicker). The fit also scrolled the page back to the terminal
+  // while the user scrolled. Now:
+  // - The height is the smaller of the visible viewport and the small viewport (100svh: the address bar shown).
+  //   The address bar does not change it; the phone keyboard does.
+  // - A viewport resize fits once, TERM_FIT_DELAY ms after the last resize event (the address bar and the keyboard
+  //   move in steps). A change smaller than TERM_FIT_STEP (more than the address bar, less than a keyboard) does
+  //   not fit. visualViewport 'scroll' events do not fit.
+  // - The page scrolls to the terminal only when the keyboard opens or closes while the terminal has the focus.
+  // - xterm (ttyd's fit) changes its rows and columns only when they change; after a fit the last line is in view.
   const termPhone = window.matchMedia('(max-width: 560px), (pointer: coarse)');
+  const TERM_FIT_DELAY = 200;  // ms
+  const TERM_FIT_STEP = 100;  // px: the address bar is about 56 px; a phone keyboard is 250 px or more
   let termFull = false;
   let termFitQueued = false;
+  let termFitTimer = 0;
+  let termView = null;  // {width, height} of the viewport at the last fit
 
   function viewportHeight() {
-    return window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    const visible = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    const small = document.getElementById('term-svh').getBoundingClientRect().height;
+    return Math.floor(small > 0 ? Math.min(visible, small) : visible);
   }
 
-  function fitTermBox() {
-    termFitQueued = false;
+  function viewportWidth() {
+    return Math.round(window.visualViewport ? window.visualViewport.width : window.innerWidth);
+  }
+
+  // force: the layout of the box changed (open, full screen, font bar, bars that wrap); else a viewport resize.
+  function fitTermBox(force = true) {
     if (termBox.hidden) return;
+    const view = {width: viewportWidth(), height: viewportHeight()};
+    const last = termView;
+    // A small change on a phone or tablet is the address bar: no fit. A desktop window has no address bar that moves.
+    if (!force && last && last.width === view.width && termPhone.matches
+        && Math.abs(view.height - last.height) < TERM_FIT_STEP) return;
+    termView = view;
     if (termFull) {
       termBox.style.top = (window.visualViewport ? window.visualViewport.offsetTop : 0) + 'px';
-      termBox.style.height = viewportHeight() + 'px';
+      termBox.style.height = view.height + 'px';
       termFrame.style.height = '';
       return;
     }
@@ -4176,19 +4207,27 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const frame = termFrame.getBoundingClientRect();
     const keys = document.getElementById('term-keys').getBoundingClientRect();
     const around = (frame.top - box.top) + (keys.bottom - frame.bottom) + 8;
-    const height = Math.max(160, Math.floor(viewportHeight() - around));
+    const height = Math.max(160, Math.floor(view.height - around));
     if (Math.abs(height - frame.height) >= 2) termFrame.style.height = height + 'px';
     // The phone keyboard opened or closed while the user types: show the whole box (the prompt and the key bar).
-    if (document.activeElement === termFrame) {
+    // Not on other fits: the page stays where the user scrolled it (#2663).
+    if (!force && last && document.activeElement === termFrame) {
       const top = termBox.getBoundingClientRect().top;
       if (Math.abs(top) >= 2) window.scrollBy(0, top);
     }
   }
 
+  // The layout of the box changed: fit on the next frame.
   function queueFitTermBox() {
     if (termFitQueued) return;
     termFitQueued = true;
-    window.requestAnimationFrame(fitTermBox);
+    window.requestAnimationFrame(() => { termFitQueued = false; fitTermBox(true); });
+  }
+
+  // The viewport changed size (address bar, keyboard, rotation): one fit when the changes stop.
+  function onViewportResize() {
+    window.clearTimeout(termFitTimer);
+    termFitTimer = window.setTimeout(() => fitTermBox(false), TERM_FIT_DELAY);
   }
 
   // Full screen (#2657): the box fills the screen with the key bar at the bottom (not ttyd on its own page, which has
@@ -4228,8 +4267,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   function initTermLayout() {
     termFrame.addEventListener('load', onTermFrameLoad);
-    (window.visualViewport || window).addEventListener('resize', queueFitTermBox);
-    window.addEventListener('orientationchange', queueFitTermBox);
+    (window.visualViewport || window).addEventListener('resize', onViewportResize);  // not 'scroll' (#2663)
+    window.addEventListener('orientationchange', onViewportResize);
     termPhone.addEventListener('change', queueFitTermBox);
     // The bars above the frame can change height (the session buttons wrap): fit again.
     if (window.ResizeObserver) new ResizeObserver(queueFitTermBox).observe(termBox.querySelector('.term-bar'));
