@@ -1353,7 +1353,7 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   units (CU), not on this machine (`harness/heavy_colab.py`, the `colab` CLI google-colab-cli). Local GPU first: use
   Colab when the job does not fit the local GPU or the GPU is busy for hours. GPU order for all agents (also
   placeframe jobs, which run on 28palomas): 1. the local GPU, 2. Colab (on 28palomas through the DO-VPS relay, below),
-  3. Vast.ai (`vastio`).
+  3. Vast.ai (`vastio`). On 28palomas, the remote node msi-gp66 comes before Colab (see Remote compute nodes over SSH).
   - **Steps:** `colab new -s heavy-colab-<pid> --gpu G`, upload, `colab exec` (the log streams to heavy's output; the
     exit code is the job's), download, `colab stop`. The runtime is always stopped: at the end, on failure, on
     SIGTERM/SIGINT/SIGHUP, and on `heavy stop` (it sends SIGTERM to the colab job's heavy process). Runtimes that heavy
@@ -1987,6 +1987,39 @@ python3 scripts/ubuntu/make-autoinstall-usb.py [--iso <file>] [--rebuild] [--no-
 - **No keyboard on the machine:** if it runs Linux, plug in the stick and run
   `sudo bash boot-usb-once.sh` there. It starts the stick on the next restart only.
 - Tailscale log on the new machine: `journalctl -u tailscale-firstboot`.
+
+## Remote compute nodes over SSH (`msi-gp66`, `zbox`)
+
+Work item 2583. Agents on 28palomas-rtx3090 can run jobs on two more machines over SSH.
+The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
+
+| Node | Access | Hardware | Software | Use it for |
+|---|---|---|---|---|
+| `msi-gp66` | `ssh msi-gp66` (user AcradeProfile, key login, PQC kex only) | Windows 11 laptop, RTX 3080 Laptop GPU 8 GB, about 1.1 TB free on C: | Windows PowerShell 5.1 (no bash, no WSL), Python 3.12, uv | PyTorch, ONNX, OpenCV, ffmpeg |
+| `zbox` | `ssh zbox` (user johnny) | Linux mini PC, Intel i5-7500T (4 cores), 7 GB RAM, 97 GB free, Intel iGPU only (no NVIDIA) | Ubuntu 26.04, Python 3.14 | small CPU jobs only |
+
+- **msi-gp66:** a base venv with torch 2.11+cu128 and numpy is in
+  `C:\Users\AcradeProfile\agent-work\smoke\.venv`. Put work in
+  `C:\Users\AcradeProfile\agent-work\<agent>-<item>`. Inline `python -c` quoting
+  breaks over SSH: send a script on stdin (`ssh msi-gp66 'python -' < script.py`)
+  or copy files with `scp`. It has no WSL, so vLLM, Triton and bash do not work.
+  It is the user's laptop: it can sleep or go offline.
+- **zbox:** put work in `~/agent-work/<agent>-<item>`.
+- **GPU order** (where msi-gp66 is reachable): 1. the local GPU; 2. msi-gp66 (if
+  the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai.
+- **Sharing:** one job per node at a time. Take a lease first:
+  `wl lease node-msi-gp66 --ttl 3600 --why "..."` (or `node-zbox`). Renew it for a
+  long job, and `wl unlease` it at the end. Delete your work folder on the node
+  when the work item is done.
+- **System changes:** never change system settings or install system-wide on a
+  node. Ask the coordinator (harness-2).
+- **Gating:** the onboarding names a node only if `HARNESS_REMOTE_NODES`
+  (default `msi-gp66,zbox`; empty removes the paragraph) names it and the ssh
+  config of the host (`REMOTE_NODES_SSH_CONFIG`, default `~/.ssh/config`) has a
+  `Host` entry for it. So only 28palomas shows the paragraph. To add a node, add
+  its text to `_REMOTE_NODE_TEXT` and raise `BRIEF_VERSION`.
+- Setup scripts: [Windows](#windows-machines-for-agents-over-ssh-scriptswindows),
+  [Ubuntu Server](#ubuntu-server-machines-scriptsubuntu).
 
 ## External triggers (CI failures, GitHub Actions, webhooks)
 

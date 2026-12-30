@@ -306,6 +306,13 @@ HEALTH_AGENT: str = os.environ.get("HEALTH_AGENT", "")  # instance name; default
 # heavy (bin/heavy): machine-wide slots per job class, and the default memory limit of a job.
 HEAVY_SLOTS: str = os.environ.get("HEAVY_SLOTS", "video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,colab=1,default=3")
 HEAVY_MEM: str = os.environ.get("HEAVY_MEM", "8G")
+# Remote compute nodes (work item 2583): ssh host names that the onboarding tells agents about (bot._remote_nodes).
+# The onboarding names a node only if REMOTE_NODES_SSH_CONFIG on this host has a Host entry for it, so only the
+# host with those SSH entries (28palomas) shows them. HARNESS_REMOTE_NODES="" removes the paragraph.
+REMOTE_NODES: list[str] = [n.strip() for n in os.environ.get("HARNESS_REMOTE_NODES", "msi-gp66,zbox").split(",")
+                           if n.strip()]
+REMOTE_NODES_SSH_CONFIG: Path = Path(os.path.expanduser(
+    os.environ.get("REMOTE_NODES_SSH_CONFIG", "") or "~/.ssh/config"))
 # Disk IO budget of heavy disk jobs (work item 2535, harness/heavy_io.py). heavy reads these at each check;
 # data/heavy/overrides.json and the environment win over these defaults. MB/s, 1 MB = 1e6 bytes.
 HEAVY_DISK_MODE: str = "on"  # on (admission and throttle) | admit (admission only) | off

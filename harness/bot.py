@@ -617,7 +617,7 @@ Colab compute units cost the user real money: keep jobs short, and A100/H100 onl
 If Colab can not do it either (more VRAM or more GPUs), rent on Vast.ai with `vastio` only
 (rentals labelled `agent:<you>:<job>:<expiry>`; caps 20 hosts, 100 USD/day; prepaid real money):
 destroy each host when its job ends.
-Scratch space: /tmp is a RAM disk on Linux (tmpfs: each GB in it takes a GB of RAM or swap).
+{remote_nodes}Scratch space: /tmp is a RAM disk on Linux (tmpfs: each GB in it takes a GB of RAM or swap).
 Put git worktrees, clones, builds, APKs and other large output on the SSD: a worktree in
 `~/github/<repo>-wt-<name>`, other scratch in a folder under your home folder (the project may name
 one). Never in /tmp. Delete them when the work item is done. A timer removes /tmp folders of done
@@ -773,7 +773,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 38
+BRIEF_VERSION = 39
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -894,6 +894,55 @@ def _files_served(files_url: str | None, tailnet: bool = False) -> str:
             "tailnet name), so give the user file paths.")
 
 
+# Remote compute nodes (work item 2583): the onboarding text of each node in config.REMOTE_NODES. _remote_nodes
+# shows a node only where this host's ssh config has a Host entry for it. tests/test_fallback.py pins this text too.
+_REMOTE_NODE_TEXT: dict[str, str] = {
+    "msi-gp66": r"""- `ssh msi-gp66`: the user's Windows 11 laptop, RTX 3080 Laptop GPU (8 GB). The shell is Windows
+  PowerShell 5.1 (no bash, no WSL). It has Python 3.12, uv and a venv with torch (CUDA) and numpy:
+  C:\Users\AcradeProfile\agent-work\smoke\.venv. Work in C:\Users\AcradeProfile\agent-work\<agent>-<item>.
+  Send scripts on stdin (`ssh msi-gp66 'python -' < job.py`) or copy them with scp: `python -c` quoting breaks.
+  Use it for PyTorch, ONNX, OpenCV and ffmpeg (not vLLM or Triton). The laptop can sleep or go offline.
+  GPU order with this node: 1. the local GPU; 2. msi-gp66 (if the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai.
+""",
+    "zbox": """- `ssh zbox`: a Linux mini PC (Ubuntu), 4 CPU cores, 7 GB RAM, no NVIDIA GPU, Python 3.14. Use it for
+  small CPU jobs only. Work in ~/agent-work/<agent>-<item>.
+""",
+}
+_REMOTE_NODES_RULES = """\
+One job per node at a time: first `wl lease node-<name> --ttl 3600 --why "..."`, renew it for a long job,
+and `wl unlease node-<name>` at the end. Delete your work folder on the node when the work item is done.
+Never change system settings or install system-wide on a node: ask the coordinator (harness-2).
+"""
+
+
+def _ssh_hosts(path: Path) -> set[str]:
+    """The host names of the Host lines of an ssh config file (no patterns), or an empty set."""
+    try:
+        lines = Path(path).read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return set()
+    hosts: set[str] = set()
+    for line in lines:
+        parts = line.replace("=", " ", 1).split()
+        if len(parts) > 1 and parts[0].lower() == "host":
+            hosts.update(h for h in parts[1:] if not any(c in h for c in "*?!"))
+    return hosts
+
+
+def _remote_nodes() -> str:
+    """The onboarding paragraph on the remote compute nodes (work item 2583), or "" where no node is reachable.
+
+    A node shows only if config.REMOTE_NODES names it and this host's ssh config has a Host entry for it."""
+    if not config.REMOTE_NODES:
+        return ""
+    hosts = _ssh_hosts(config.REMOTE_NODES_SSH_CONFIG)
+    nodes = [n for n in config.REMOTE_NODES if n in hosts and n in _REMOTE_NODE_TEXT]
+    if not nodes:
+        return ""
+    return ("Remote compute nodes (SSH from this machine):\n"
+            + "".join(_REMOTE_NODE_TEXT[n] for n in nodes) + _REMOTE_NODES_RULES)
+
+
 def _report_link(files_url: str | None, tailnet: bool = False) -> str:
     """How the user opens an internal HTML report, for the onboarding (#2407, #2408)."""
     if files_url and not tailnet:
@@ -931,6 +980,7 @@ def _harness_brief(inst: Instance) -> str:
         files_dir=folder,
         files_served=_files_served(files_url, tailnet),
         report_link=_report_link(files_url, tailnet),
+        remote_nodes=_remote_nodes(),
         turn_max=_fmt_duration(config.AGENT_TURN_MAX) if config.AGENT_TURN_MAX > 0 else "a few hours",
     )
 

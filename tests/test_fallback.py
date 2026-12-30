@@ -391,8 +391,11 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         import hashlib
         pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71",
                 31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e",
-                35: "7e03e2a759482a7d", 36: "b6121fb5f9ecc7c1", 37: "7a7ecf3e834b8ae8", 38: "fbbfc41612631f45"}
+                35: "7e03e2a759482a7d", 36: "b6121fb5f9ecc7c1", 37: "7a7ecf3e834b8ae8", 38: "fbbfc41612631f45",
+                39: "3537de313065227f"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
+        if bot.BRIEF_VERSION >= 39:  # #2583: the remote-node paragraph is part of the onboarding text too
+            text += "\0" + "".join(bot._REMOTE_NODE_TEXT.values()) + bot._REMOTE_NODES_RULES
         self.assertEqual(pins.get(bot.BRIEF_VERSION), hashlib.sha256(text.encode()).hexdigest()[:16],
                          "the onboarding text changed: raise bot.BRIEF_VERSION and pin the new text here")
 
@@ -406,6 +409,45 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Reports are Google Docs", brief)
         self.assertIn("https://h/agents/a/t/files/reports/<topic>.html", bot._report_link("https://h/agents/a/t/files/"))
         self.assertIn("no stable link here yet", bot._report_link(None))
+
+    def test_remote_nodes_show_only_where_the_ssh_config_has_them(self):
+        # #2583: msi-gp66 and zbox are reachable only from the host whose ssh config has their Host entries.
+        self.assertGreaterEqual(bot.BRIEF_VERSION, 39)
+        self.assertIn("{remote_nodes}", bot._HARNESS_BRIEF)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config"
+            with mock.patch.object(config, "REMOTE_NODES_SSH_CONFIG", cfg), \
+                    mock.patch.object(config, "REMOTE_NODES", ["msi-gp66", "zbox"]):
+                self.assertEqual(bot._remote_nodes(), "")  # no ssh config: no paragraph
+                cfg.write_text("Host pf-mac\n  HostName 1.2.3.4\nHost *\n  User x\n")
+                self.assertEqual(bot._remote_nodes(), "")  # no node entry (a pattern does not count)
+                cfg.write_text("Host pf-mac\nHost zbox zbox-en5105\n  User johnny\n")
+                text = " ".join(bot._remote_nodes().split())
+                self.assertIn("`ssh zbox`", text)
+                self.assertNotIn("msi-gp66", text)
+                self.assertIn("wl lease node-<name>", text)
+                cfg.write_text("Host msi-gp66\n  User AcradeProfile\nhost=zbox\n")
+                text = " ".join(bot._remote_nodes().split())
+                self.assertIn("`ssh msi-gp66`", text)
+                self.assertIn("2. msi-gp66 (if the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai", text)
+                self.assertIn("`ssh zbox`", text)
+                self.assertIn("ask the coordinator (harness-2)", text)
+                with mock.patch.object(config, "REMOTE_NODES", []):  # HARNESS_REMOTE_NODES=""
+                    self.assertEqual(bot._remote_nodes(), "")
+                with mock.patch.object(config, "REMOTE_NODES", ["zbox"]):
+                    self.assertNotIn("msi-gp66", bot._remote_nodes())
+                with mock.patch.object(bot.files, "files_dir", return_value=mock.MagicMock()), \
+                        mock.patch.object(bot.files, "link_base", return_value=(None, False)), \
+                        mock.patch.object(bot.store, "put"):
+                    inst = mock.MagicMock()
+                    inst.name = "x"
+                    inst.ensure_web_token.return_value = "t"
+                    self.assertIn("destroy each host when its job ends.\nRemote compute nodes",
+                                  _REAL_HARNESS_BRIEF(inst))
+                    cfg.unlink()
+                    brief = _REAL_HARNESS_BRIEF(inst)
+                    self.assertNotIn("Remote compute nodes", brief)
+                    self.assertIn("destroy each host when its job ends.\nScratch space:", brief)
 
     def test_report_link_falls_back_to_the_tailnet_files_link(self):
         # #2408: where PUBLIC_BASE_URL is unset (28palomas), the dashboard server serves the folder on the tailnet.
