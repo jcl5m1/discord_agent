@@ -412,7 +412,8 @@ async def multi_request_route(request):
     if len(rp_ids) != 1:
         return _json({**out, "ok": False, "text": "the hosts have different rpIds: one passkey cannot approve them all"}, 409)
     try:
-        challenge = passkey_sudo.b64u(passkey_sudo.batch_challenge(batch))
+        # One host: sign the helper's own challenge, so a helper from before #2674 (no batch support) works too.
+        challenge = batch[0]["challenge"] if len(batch) == 1 else passkey_sudo.b64u(passkey_sudo.batch_challenge(batch))
     except passkey_sudo.Refused as e:
         return _json({**out, "ok": False, "text": str(e)}, 409)
     gid = secrets.token_hex(16)
@@ -437,8 +438,10 @@ async def multi_approve_route(request):
         issued = ISSUED.get(rid)
         if issued is None:
             return {"ok": False, "text": "unknown request"}
-        return call(issued["host"], {"op": "approve", "id": rid, "host": issued["helper_host"], "hash": issued["hash"],
-                                     "credential": credential, "batch": group["batch"]})
+        msg = {"op": "approve", "id": rid, "host": issued["helper_host"], "hash": issued["hash"], "credential": credential}
+        if len(group["batch"]) > 1:
+            msg["batch"] = group["batch"]
+        return call(issued["host"], msg)
 
     replies = await asyncio.gather(*(asyncio.to_thread(approve, rid) for rid in group["ids"]))
     results = []
