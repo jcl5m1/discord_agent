@@ -265,6 +265,28 @@ class Escalation(unittest.TestCase):
             self.assertTrue(sh.tuned(r))
 
 
+class Containers(unittest.TestCase):
+    """Work item 2798: a container that hangs is reported to its owner, else to the user."""
+
+    def tick(self, problem, held=(), ok=True):
+        from harness import heavy, heavy_gov
+        wl, seen = mock.Mock(return_value=(ok, "[]")), {"c1": {"since": 0, "told": True}}
+        with mock.patch.object(heavy_gov, "check_containers", return_value=[problem] if problem else []), \
+                mock.patch.object(heavy, "holders", return_value=list(held)), \
+                mock.patch.object(sh, "write_log"), mock.patch.object(sh, "load_rules", return_value=[]), \
+                mock.patch.object(sh, "me", return_value="harness-2@m1"):
+            sh.containers_tick(seen, M, False, 0, wl)
+        return [c.args[0][:2] for c in wl.call_args_list if c.args[0][0] != "links"], seen["c1"]["told"]
+
+    def test_owner_or_block(self):
+        p = {"cid": "c1", "name": "box", "unit": "heavy-gpu-1", "text": "x"}
+        held = [{"unit": "heavy-gpu-1", "who": "placeframe@m1/sub-3"}]
+        self.assertEqual(self.tick(p, held), ([["send", "placeframe@m1"]], True))
+        self.assertEqual(self.tick(p), ([["block", str(sh.ITEM)]], True))
+        self.assertEqual(self.tick(p, held, ok=False)[1], False)  # sent again at the next tick
+        self.assertEqual(self.tick(None)[0], [])
+
+
 class Execute(unittest.TestCase):
     def test_dry_run_sends_nothing_and_logs(self):
         with tempfile.TemporaryDirectory() as d:

@@ -11,8 +11,8 @@ Design:
   the time of the last action.
 - Pause: when the node is over the profile (pressure.track) and a reason itself held over_hold_s, at most one job is
   paused per settle_s. Each job checks whether it is the first candidate; only that job pauses, and it pauses only
-  itself: cgroup.freeze of its own scope heavy-<class>-<pid> and `docker pause` of the containers labelled with its
-  unit. Never prod jobs (HEAVY_GOV_EXEMPT_PRIOS, default prod), holds, Colab jobs, or jobs of an older heavy (they do
+  itself: cgroup.freeze of its own scope heavy-<class>-<pid> and SIGSTOP of all processes of the running containers
+  labelled with its unit (work item 2798, "containers" below). Never prod jobs (HEAVY_GOV_EXEMPT_PRIOS, default prod), holds, Colab jobs, or jobs of an older heavy (they do
   not mark their slot "gov"). Candidates, lowest rank first (heavy.rank), then the newest:
   - memory or swap reason: every job.
   - IO pressure or a saturated disk (work item 2724): only a job that causes it in a real share, as measured in the
@@ -32,8 +32,17 @@ Design:
   min_run_s (5 min). Memory and swap reasons pause it at any time.
   A paused job of an older heavy knows none of these rules. After max_pause_s a newer heavy thaws it (rescue) and keeps
   its record, marked "thawed", for cooldown_s: the older heavy does not pause a job that has a record.
-  heavy thaws its scope and unpauses its containers before every stop (also `heavy stop`, a yield and the end of the
+  heavy thaws its scope and continues its containers before every stop (also `heavy stop`, a yield and the end of the
   job). A paused job does not time out: --max-wait applies only to the wait before the start.
+- Containers (work item 2798): not `docker pause`. When a process waits for IO (state D) for over 10 s, the pause
+  fails, but cgroup.freeze stays 1 and docker says Paused=false. Then docker unpause, pause, exec, update and SIGCONT
+  do not thaw it (tests 12-30); only root or a kill can. SIGSTOP has no such state, and SIGCONT also clears a stop
+  that waits. `docker kill --signal` reaches only PID 1, so `docker exec` sends the signal to all other processes
+  (kill -1). Never kill -1 in a container that shares the PID namespace of the host or of another container: only its
+  PID 1 gets the signal. The ids are in the record ("ctrs") before the first signal, so another heavy or the check can
+  continue them after a crash. The resume reads the process states from /proc; a container that does not continue goes
+  into "stuck" in governor.json and is tried again by its heavy and by check_containers (the self-heal loop).
+  Only containers that heavy stopped get SIGCONT; a container that someone paused with docker stays paused.
 - "watch" in governor.json (_watch): for each number since when it is over, and when it was last not calm after it was
   over ("hot": swap between its two levels does not count while only a disk was over).
 - Admission: a job that is not prod or a hold does not start while memory or swap is over or not calm again. While only
@@ -54,6 +63,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -65,6 +75,11 @@ HIST_S = 300.0  # the readings kept for the effect of a pause
 EFFECT_S = 60.0  # avg60 shows a pause only after this long; also the time before the pause that it is compared with
 GPU_IDLE_PCT = 5.0
 GPU_IDLE_LOG_S = 60.0  # log the idle GPU after this long
+DOCKER_S = 20.0  # timeout of one docker command for a pause or a resume
+STUCK_RETRY_S = 30.0  # a container that did not continue is tried again after this; doubled each time, max 10 min
+STUCK_ALERT_S = 600.0
+FROZEN_S = 110.0  # work item 2798: report a container that is frozen without a pause and uses no CPU for this long
+                  # (the self-heal loop looks each 120 s: the report comes after 2 to 4 min)
 
 
 def state_path() -> Path:
@@ -105,13 +120,23 @@ def device_of(disk: str | None) -> str | None:
 
 # ------------------------------------------------------------- shared state
 class _lock:
+    """governor.lock. Reentrant: heavy's signal handler (stop, then Gov.thaw) can run while Gov.step holds the lock."""
+    owner: int | None = None
+
     def __enter__(self):
+        self.nested = _lock.owner == threading.get_ident()
+        if self.nested:
+            return self
         heavy.DIR.mkdir(parents=True, exist_ok=True)
         self.fd = os.open(heavy.DIR / "governor.lock", os.O_RDWR | os.O_CREAT, 0o644)
         fcntl.flock(self.fd, fcntl.LOCK_EX)
+        _lock.owner = threading.get_ident()
         return self
 
     def __exit__(self, *exc):
+        if self.nested:
+            return
+        _lock.owner = None
         fcntl.flock(self.fd, fcntl.LOCK_UN)
         os.close(self.fd)
 
@@ -260,16 +285,24 @@ def _refresh(st: dict, p: dict, now: float, sampler, sleep) -> dict:
             numbers=n)
     st.update(sample=cur, numbers=n, track=tr)
     _watch(st, p)
+    _drop_gone(st)
     paused = st.get("paused") or {}
-    for unit in [u for u, j in paused.items() if not _alive(j.get("pid"))]:  # the heavy process ended hard
-        thaw_unit(unit)
-        paused.pop(unit)
-        log("gone", unit=unit)
     for unit in [u for u, j in paused.items() if j.get("thawed") and now - j["thawed"] >= p["cooldown_s"]]:
         paused.pop(unit)  # a job of older code that rescue() thawed: the governor may pause it again
     st["nopause"] = {u: x for u, x in (st.get("nopause") or {}).items() if x.get("until", 0) > now}
     st["paused"] = paused
     return st
+
+
+def _drop_gone(st: dict) -> list[str]:
+    """Thaw each paused job whose heavy process ended hard and drop its record (changes st; under the lock)."""
+    paused = st.get("paused") or {}
+    gone = [u for u, j in paused.items() if not _alive(j.get("pid"))]
+    for unit in gone:
+        thaw_unit(unit, st)
+        paused.pop(unit)
+        log("gone", unit=unit)
+    return gone
 
 
 def refresh(now: float | None = None, sampler=pressure.sample, sleep=time.sleep) -> dict:
@@ -412,7 +445,7 @@ def rescue(st: dict, p: dict, now: float) -> str | None:
     if unit is None or not _old(st["paused"][unit]):
         return None
     rec = st["paused"][unit]
-    thaw_unit(unit)
+    thaw_unit(unit, st)
     rec["thawed"] = st["last_action"] = now
     why = f"it was paused for {p['max_pause_s'] / 60:.0f} min or more, the longest pause; thawed by a newer heavy"
     log("resume", unit=unit, why=why, by=os.getpid(), paused_s=round(now - float(rec.get("since") or now)),
@@ -447,25 +480,127 @@ def _scope_dirs(unit: str) -> list[Path]:
     return list(heavy.CGROUP_ROOT.glob(f"user.slice/user-*.slice/user@*.service/app.slice/{unit}.scope"))
 
 
-def _docker(action: str, unit: str, status: str | None = None) -> list[str]:
-    """docker pause|unpause of the containers labelled heavy.unit=<unit> (only those). Returns their ids."""
+def _docker(*args: str) -> tuple[int, str]:
+    """(exit code, output or error) of a docker command; -1: no docker, or a timeout. Never raises."""
     if not shutil.which("docker"):
-        return []
+        return -1, "no docker"
     try:
-        args = ["docker", "ps", "-q", "--filter", f"label=heavy.unit={unit}"]
-        if status:
-            args += ["--filter", f"status={status}"]
-        ids = subprocess.run(args, capture_output=True, text=True, timeout=30).stdout.split()
-        if ids:
-            subprocess.run(["docker", action, *ids], capture_output=True, timeout=60)
-        return ids
-    except (OSError, subprocess.SubprocessError):
-        return []
+        r = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=DOCKER_S)
+        return r.returncode, (r.stdout if r.returncode == 0 else r.stderr or r.stdout).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        return -1, str(e)[:200]
 
 
-def thaw_unit(unit: str) -> None:
-    """Thaw a heavy scope (by its name heavy-<class>-<pid>, never a unit found by a pid lookup) and unpause its
-    labelled containers. For heavy._stop_unit: a frozen scope does not handle SIGTERM."""
+def _running(unit: str) -> list[str]:
+    """The full ids of the containers labelled heavy.unit=<unit> that run (not one that someone paused)."""
+    rc, out = _docker("ps", "-q", "--no-trunc", "--filter", f"label=heavy.unit={unit}", "--filter", "status=running")
+    return out.split() if rc == 0 else []
+
+
+def _ctr_cgroup(cid: str) -> Path:
+    return heavy.CGROUP_ROOT / f"system.slice/docker-{cid}.scope"
+
+
+def _states(cid: str, proc: Path = Path("/proc")) -> list[str] | None:
+    """The state letter of each process of the container (None: the container does not run)."""
+    cg = _ctr_cgroup(cid)
+    if not cg.is_dir():
+        return None
+    out = []
+    for f in cg.rglob("cgroup.procs"):
+        try:
+            pids = f.read_text().split()
+        except OSError:
+            continue
+        for pid in pids:
+            try:
+                out.append((proc / pid / "stat").read_text().rsplit(")", 1)[1].split()[0])
+            except (OSError, IndexError):
+                pass
+    return out
+
+
+def _signal_ctr(cid: str, sig: str, user: str | None = None) -> str | None:
+    """STOP or CONT to all processes of the container. None: sent to all; else what failed."""
+    rc, pid_mode = _docker("inspect", "-f", "{{.HostConfig.PidMode}}", cid)
+    if rc:
+        return f"docker inspect: {pid_mode}"
+    errs = []
+
+    def first() -> None:
+        rc, out = _docker("kill", "--signal", sig, cid)
+        if rc:
+            errs.append(f"docker kill: {out}")
+
+    def others() -> None:
+        if pid_mode not in ("", "private"):  # kill -1 would reach the processes of the host or of another container
+            errs.append(f"PID namespace {pid_mode}: only PID 1 gets the signal")
+            return
+        rc, out = _docker("exec", *(["--user", user] if user else []), cid, "sh", "-c", f"kill -{sig} -1")
+        if rc and "no such process" not in out.lower():  # PID 1 is the only process
+            errs.append(f"docker exec: {out or rc}")
+
+    for send in (first, others) if sig == "STOP" else (others, first):
+        send()
+    return "; ".join(errs)[:300] or None
+
+
+def _stop_ctr(cid: str) -> str | None:
+    """SIGSTOP of the whole container. None: all processes stopped; else why some still run: the caller continues it."""
+    err = None
+    for user in (None, None, "0"):  # again: a process can fork between the signals; "0": processes of other users
+        err = _signal_ctr(cid, "STOP", user)
+        if not any(s in "RS" for s in _states(cid) or []):  # D: it stops when its IO ends
+            return None
+    return err or "some processes still run"
+
+
+def _cont_ctr(cid: str) -> str | None:
+    """SIGCONT of the whole container, then a look at the process states. None: it runs (or it is gone)."""
+    err = None
+    for user in (None, "0"):
+        if _states(cid) is None:
+            return None
+        err = _signal_ctr(cid, "CONT", user)
+        states = _states(cid)
+        if states is None or not ("T" in states or (err and "D" in states)):  # D: a stop can wait for the end of its IO
+            return None
+    return err or "some processes are still stopped"
+
+
+def _cont_ctrs(st: dict, unit: str, ids) -> None:
+    """Continue the containers; st["stuck"] keeps those that do not run (changes st; the caller saves it)."""
+    stuck, now = st.setdefault("stuck", {}), time.time()
+    for cid in ids:
+        err = _cont_ctr(cid)
+        old = stuck.pop(cid, None)
+        if err:
+            n = (old or {}).get("tries", 0) + 1
+            stuck[cid] = {"unit": unit, "since": (old or {}).get("since", now), "t": now, "tries": n, "err": err}
+            log("thaw_failed", unit=unit, container=cid[:12], tries=n, why=err)
+        elif old:
+            log("thaw_repaired", unit=unit, container=cid[:12], after_s=round(now - old["since"]))
+
+
+def repair_stuck(unit: str | None = None) -> None:
+    """Try the containers again that did not continue at a resume (of one unit, or all). Under the lock: the job must
+    not be paused again meanwhile."""
+    def due(st: dict) -> list[tuple[str, dict]]:
+        now = time.time()
+        return [(c, x) for c, x in (st.get("stuck") or {}).items() if unit in (None, x["unit"])
+                and now - x["t"] >= min(600.0, STUCK_RETRY_S * 2 ** min(x["tries"] - 1, 10))]
+    if not due(load()):
+        return
+    with _lock():
+        st = load()
+        for cid, x in due(st):
+            _cont_ctrs(st, x["unit"], [cid])
+        _save(st)
+
+
+def thaw_unit(unit: str, st: dict | None = None) -> None:
+    """Thaw a heavy scope (by its name heavy-<class>-<pid>, never a unit found by a pid lookup) and continue the
+    containers that heavy stopped. For heavy._stop_unit (st None): a frozen scope does not handle SIGTERM."""
     if not heavy._JOB_UNIT.fullmatch(unit):
         return
     for cg in _scope_dirs(unit):
@@ -474,7 +609,88 @@ def thaw_unit(unit: str) -> None:
                 (cg / "cgroup.freeze").write_text("0")
         except OSError:
             pass
-    _docker("unpause", unit, status="paused")
+    st = load() if st is None else st
+    rec = (st.get("paused") or {}).get(unit) or {}
+    if rec and "ctrs" not in rec:  # a heavy with code from before work item 2798 used docker pause
+        rc, out = _docker("ps", "-q", "--filter", f"label=heavy.unit={unit}", "--filter", "status=paused")
+        if rc == 0 and out:
+            rc, out = _docker("unpause", *out.split())
+            if rc:
+                log("thaw_failed", unit=unit, why=f"docker unpause: {out[:300]}")
+    stuck = [c for c, x in (st.get("stuck") or {}).items() if x["unit"] == unit]
+    _cont_ctrs(st, unit, dict.fromkeys([*(rec.get("ctrs") or []), *stuck]))
+
+
+def _frozen() -> list[str]:
+    """The ids of the running containers with cgroup.freeze = 1 (paused by docker, or left frozen)."""
+    out = []
+    for f in heavy.CGROUP_ROOT.glob("system.slice/docker-*.scope/cgroup.freeze"):
+        try:
+            if f.read_text().strip() == "1":
+                out.append(f.parent.name.removeprefix("docker-").removesuffix(".scope"))
+        except OSError:
+            pass
+    return out
+
+
+def _cpu(cid: str) -> int | None:
+    """The CPU time of the container so far, in us."""
+    try:
+        text = (_ctr_cgroup(cid) / "cpu.stat").read_text()
+        return int(dict(x.split() for x in text.splitlines())["usage_usec"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def check_containers(seen: dict, now: float | None = None) -> list[dict]:
+    """The regular check (selfheal.run, work item 2798). It continues the containers of a heavy that ended hard and
+    those that did not continue at a resume. Returns {cid, name, unit, text} for each new problem that needs a person or an agent: a
+    container that still does not continue, or one that is frozen and uses no CPU while neither docker nor the governor
+    pauses it (no docker command can thaw it). seen: {id: {"since", "told", "cpu"}}, kept by the caller."""
+    now = time.time() if now is None else now
+    if any(not _alive(j.get("pid")) for j in (load().get("paused") or {}).values()):
+        with _lock():
+            st = load()
+            _drop_gone(st)
+            _save(st)
+    repair_stuck()
+    st, out = load(), []
+    stuck = {c: x for c, x in (st.get("stuck") or {}).items() if now - x["since"] >= STUCK_ALERT_S}
+    frozen = _frozen()
+    for cid in [c for c in seen if c not in frozen and c not in stuck]:
+        if seen.pop(cid)["told"]:
+            log("container_ok", container=cid[:12])
+    for cid in dict.fromkeys([*frozen, *stuck]):
+        cpu = _cpu(cid)
+        s = seen.setdefault(cid, {"since": now, "told": False, "cpu": cpu})
+        if s["cpu"] != cpu:  # it ran since the last look (a short freeze by docker exec or update)
+            s.update(since=now, cpu=cpu)
+        if s["told"] or (cid not in stuck and now - s["since"] < FROZEN_S):
+            continue
+        rc, info = _docker("inspect", "-f", '{{.State.Paused}} {{.Name}} {{index .Config.Labels "heavy.unit"}}', cid)
+        if rc:
+            continue  # it ended, or docker does not answer: the next check looks again
+        paused, name, unit = (info.split() + [""])[:3]
+        name = name.lstrip("/")
+        if paused == "true":  # someone paused it on purpose
+            s["since"] = now
+            continue
+        rec = (st.get("paused") or {}).get(unit)
+        if cid not in stuck and rec and not rec.get("thawed"):
+            s["since"] = now  # the governor keeps this job paused now
+            continue
+        s["told"] = True
+        who = f"container {name} ({cid[:12]}{', heavy job ' + unit if unit else ''})"
+        if cid in frozen:
+            why = f"cgroup.freeze is 1 for {(now - s['since']) / 60:.0f} min or more and it uses no CPU, but it is not paused"
+            text = (f"{who} hangs: {why}. No docker command can thaw it (#2798). Root can: `echo 0 | sudo tee "
+                    f"{_ctr_cgroup(cid)}/cgroup.freeze`. Or `docker kill {name}` ends it, and its work is lost.")
+        else:
+            why = f"SIGCONT failed {stuck[cid]['tries']} times: {stuck[cid].get('err')}"
+            text = (f"{who} is still stopped after the resume of its job: {why}. heavy tries again (#2798).")
+        log("container_hangs", container=cid[:12], name=name, unit=unit or None, why=why)
+        out.append({"cid": cid, "name": name, "unit": unit, "text": text})
+    return out
 
 
 class Gov:
@@ -502,6 +718,8 @@ class Gov:
     def step(self, pid: int, slot=None, ctrs: dict | None = None, now: float | None = None) -> None:
         """One poll: measure (shared), then pause or resume this job if it is its turn."""
         from . import heavy_io
+        if not self.paused:
+            repair_stuck(self.unit)  # work item 2798: a container that did not continue at the last resume
         m = mode()
         if m == "off":
             if self.paused:
@@ -528,7 +746,9 @@ class Gov:
             act, why = decide(self.unit, st, held, p, now)
             if act == "pause" and m == "compute-bound" and self.cg is not None and self._freeze(True):
                 self.paused = True
-                self.ctrs = _docker("pause", self.unit)
+                self.ctrs = _running(self.unit)
+                for cid in self.ctrs:
+                    (st.get("stuck") or {}).pop(cid, None)  # stopped on purpose again
                 me = next((h for h in held if h.get("unit") == self.unit), {})
                 kinds = {r["kind"] for r in active_reasons(st, p)}
                 rate = me.get("gov_io_mbs") if me.get("gov_io_mbs") is not None else me.get("io_mbs")
@@ -542,11 +762,21 @@ class Gov:
                     "mem": bool(kinds & {"mem", "swap"}),
                     "base": _means(st, [k for k in _by_key(active_reasons(st, p)) if k not in ("mem", "swap")],
                                    st["numbers"]["t"] - EFFECT_S, st["numbers"]["t"]),
-                    "containers": len(self.ctrs)}
+                    "containers": len(self.ctrs), "ctrs": self.ctrs}
                 st["last_action"] = now
+                _save(st)  # before the first signal: after a crash of this process the ids are known (#2798)
+                errs = {}
+                for cid in self.ctrs:
+                    if not self.paused:  # a signal handler stopped the job meanwhile
+                        break
+                    err = _stop_ctr(cid)
+                    if err:  # a known state: the whole container is stopped, or it runs
+                        errs[cid[:12]] = f"it runs on: {err}"
+                        _cont_ctrs(st, self.unit, [cid])
                 log("pause", unit=self.unit, why=why, prio=self.info.get("prio"), who=self.info.get("who"),
-                    numbers=st.get("numbers"), containers=len(self.ctrs), io=me.get("gov_io"))
-                print(f"heavy: PAUSED (cgroup.freeze) by the {m} profile: {why}; it resumes when the node is calm, "
+                    numbers=st.get("numbers"), containers=len(self.ctrs), io=me.get("gov_io"),
+                    **({"ctr_errors": errs} if errs else {}))
+                print(f"heavy: PAUSED (cgroup.freeze, SIGSTOP of its containers) by the {m} profile: {why}; it resumes when the node is calm, "
                       f"when the pause does not help, or after {p['max_pause_s'] / 60:.0f} min if the node does not "
                       f"swap (work items 2676, 2724)",
                       file=sys.stderr, flush=True)
@@ -558,7 +788,7 @@ class Gov:
             elif act == "resume":
                 since = float((st.get("paused") or {}).get(self.unit, {}).get("since") or now)
                 st.setdefault("nopause", {})[self.unit] = {"until": now + no_pause_s(self.unit, st, p, now)}
-                self._thaw_now()
+                self._thaw_now(st)
                 st["paused"].pop(self.unit, None)
                 st["last_action"] = now
                 log("resume", unit=self.unit, why=why, paused_s=round(now - since), numbers=st.get("numbers"))
@@ -570,26 +800,28 @@ class Gov:
                 rescue(st, p, now)
             _save(st)
 
-    def _thaw_now(self) -> None:
+    def _thaw_now(self, st: dict) -> None:
         self._freeze(False)
-        _docker("unpause", self.unit, status="paused")
         self.paused = False
+        _cont_ctrs(st, self.unit, self.ctrs)
         self.use, self.io = heavy_use.Use(), None  # measure again: the paused time is not a rate
 
     def thaw(self, why: str = "the job stops") -> None:
-        """Before a stop and at the end: thaw the scope and unpause the containers; drop the state record."""
+        """Before a stop and at the end: thaw the scope and continue the containers; drop the state record."""
         if not self.paused:
             return
-        self._thaw_now()
+        self._freeze(False)  # also when the lock fails
         try:
             with _lock():
                 st = load()
+                self._thaw_now(st)
                 rec = (st.get("paused") or {}).pop(self.unit, None)
+                _save(st)
                 if rec is not None:
-                    _save(st)
                     log("resume", unit=self.unit, why=why, paused_s=round(time.time() - float(rec.get("since") or 0)))
         except OSError:
-            pass
+            if self.paused:
+                self._thaw_now({})
 
 
 # ------------------------------------------------------------- admission

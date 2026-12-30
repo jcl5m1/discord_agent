@@ -31,7 +31,13 @@ Every TICK_S (120 s):
    not applied yet (scripts/disk-tuning/apply-recommended.sh), else the stop of the top culprit. Never a Discord post.
    At most one escalation per RATE_S.
 
-The loop never stops, pauses or freezes a unit itself. It only measures, logs and sends worklog messages.
+7. Containers (work item 2798, heavy_gov.check_containers): it continues the containers that heavy stopped (SIGSTOP)
+   and did not continue: the heavy process ended hard, or the SIGCONT failed. A running container with cgroup.freeze
+   = 1 that docker does not see as paused hangs, and only root can thaw it: one `wl send` to its owner (the owner of
+   the heavy job, else owner_of), or one `wl block` of ITEM when it has no owner.
+
+The loop never stops, pauses or freezes a unit itself. Except for the SIGCONT of 7, it only measures, logs and sends
+worklog messages.
 
 State: data/heavy/selfheal.json. Log: data/heavy/selfheal.jsonl (detect, send, block = the escalation, calm). `heavy status`
 shows status_lines(). SELFHEAL_MODE (environment or data/heavy/overrides.json): on (default) | dry (log, no message)
@@ -492,6 +498,25 @@ def tick(st: dict, prev: dict, cur: dict, now: float, machine: str, dry: bool, w
     return st, execute(acts, machine, dry, now, wl)
 
 
+def containers_tick(seen: dict, machine: str, dry: bool, now: float, wl=None) -> list[str]:
+    """Continue the containers that heavy left stopped, and report each container that hangs once (work item 2798)."""
+    from . import heavy, heavy_gov
+    out = []
+    problems = heavy_gov.check_containers(seen, now)
+    if not problems:
+        return out
+    links, rules, held = unit_links(machine, wl), load_rules(), heavy.holders()
+    for x in problems:
+        who = next((str(h.get("who") or "") for h in held if x["unit"] and h.get("unit") == x["unit"]), "")
+        owner = parent_worker(who) if "@" in who else owner_of({"key": x["name"]}, links, rules, machine)[0]
+        act = {"do": "send", "to": owner} if owner else {"do": "block"}
+        lines = execute([{**act, "text": x["text"], "container": x["name"]}], machine, dry, now, wl)
+        if any("FAILED" in line for line in lines):
+            seen[x["cid"]]["told"] = False  # the next tick sends it again
+        out += lines
+    return out
+
+
 async def run(stop, append_event=None) -> None:
     import asyncio
     if not sys.platform.startswith("linux") or mode() == "off":
@@ -499,7 +524,7 @@ async def run(stop, append_event=None) -> None:
     machine = host()
     log.info("selfheal: every %.0f s; hold %.0f min; rate 1 per owner per cause per %.0f h (work item %d)",
              TICK_S, HOLD_S / 60, RATE_S / 3600, ITEM)
-    prev = pressure.sample()
+    prev, seen = pressure.sample(), {}
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), TICK_S)
@@ -519,6 +544,11 @@ async def run(stop, append_event=None) -> None:
                 log.info("selfheal: %s", line)
         except Exception:
             log.exception("selfheal tick failed")
+        try:
+            for line in await asyncio.to_thread(containers_tick, seen, machine, m == "dry", time.time()):
+                log.info("selfheal: container: %s", line)
+        except Exception:
+            log.exception("selfheal container check failed")
 
 
 # ------------------------------------------------------------- status

@@ -594,7 +594,7 @@ class GovStepTests(unittest.TestCase):
         self.cg.mkdir()
         (self.cg / "cgroup.freeze").write_text("0")
         for p in (mock.patch.object(heavy, "DIR", self.dir / "heavy"),
-                  mock.patch.object(heavy_gov, "_docker", return_value=[]),
+                  mock.patch.object(heavy_gov, "_docker", return_value=(0, "")),
                   mock.patch.object(heavy_gov, "_alive", return_value=True),
                   mock.patch("harness.heavy_io.scope_cgroup", return_value=self.cg),
                   mock.patch("harness.heavy_io.scope_bytes", return_value=0),
@@ -655,7 +655,7 @@ class GovStepTests(unittest.TestCase):
                 mock.patch.object(heavy_gov, "thaw_unit") as thaw, \
                 mock.patch.object(heavy, "holders", return_value=[]):
             g.step(1, now=time.time())
-        thaw.assert_called_once_with("heavy-gpu-2")
+        thaw.assert_called_once_with("heavy-gpu-2", mock.ANY)
         self.assertTrue(heavy_gov.load()["paused"]["heavy-gpu-2"]["thawed"])
 
     def test_shadow_logs_only(self):
@@ -686,7 +686,7 @@ class GovStepTests(unittest.TestCase):
                 mock.patch.object(heavy_gov, "thaw_unit") as thaw, \
                 mock.patch.object(pressure, "sample", return_value={"t": time.time(), "swap": 0, "disks": {}}):
             st = heavy_gov.refresh()
-        thaw.assert_called_once_with(self.unit)
+        thaw.assert_called_once_with(self.unit, mock.ANY)
         self.assertEqual(st["paused"], {})
 
     def test_thaw_unit_by_name_only(self):
@@ -699,6 +699,210 @@ class GovStepTests(unittest.TestCase):
             self.assertEqual((scope / "cgroup.freeze").read_text(), "1")
             heavy_gov.thaw_unit("heavy-default-7")
         self.assertEqual((scope / "cgroup.freeze").read_text(), "0")
+
+
+class FakeDocker:
+    """Containers with a fake cgroup folder and fake /proc states; kill and exec change the states as docker does."""
+
+    def __init__(self, root: Path):
+        self.root, self.c, self.calls, self.fail = root, {}, [], set()
+
+    def add(self, cid, unit="heavy-default-1", states="SSS", pid_mode="", paused=False, freeze="0"):
+        d = self.root / f"system.slice/docker-{cid}.scope"
+        d.mkdir(parents=True)
+        (d / "cgroup.freeze").write_text(freeze)
+        self.c[cid] = {"unit": unit, "st": list(states), "pid_mode": pid_mode, "paused": paused}
+
+    def states(self, cid):
+        return list(self.c[cid]["st"]) if cid in self.c else None
+
+    def __call__(self, *a):
+        self.calls.append(a)
+        if a[0] in self.fail:
+            return 1, "it failed"
+        if a[0] == "ps":
+            unit = next(x for x in a if x.startswith("label=")).split("=", 2)[2]
+            want = "status=paused" in a
+            return 0, "\n".join(k for k, v in self.c.items() if v["unit"] == unit and v["paused"] == want)
+        cid = next((x for x in a if x in self.c), None)
+        if cid is None:
+            return 1, "no such container"
+        c = self.c[cid]
+        if a[0] == "inspect":
+            return 0, c["pid_mode"] if "PidMode" in a[2] else f"{str(c['paused']).lower()} /n-{cid} {c['unit']}"
+        if a[0] == "unpause":
+            c["paused"] = False
+            return 0, cid
+        new = "T" if "STOP" in " ".join(a) else "S"
+        which = range(1) if a[0] == "kill" else range(1, len(c["st"]))
+        for i in which:
+            c["st"][i] = new
+        return 0, cid
+
+
+class ContainerTests(GovStepTests):
+    """Work item 2798: SIGSTOP and SIGCONT of the whole container, retries, and the regular check."""
+
+    def setUp(self):
+        super().setUp()
+        self.d = FakeDocker(self.dir / "cg")
+        for p in (mock.patch.object(heavy, "CGROUP_ROOT", self.dir / "cg"),
+                  mock.patch.object(heavy_gov, "_docker", side_effect=self.d),
+                  mock.patch.object(heavy_gov, "_states", side_effect=self.d.states)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def pause(self):
+        g = heavy_gov.Gov(self.unit, self.info)
+        self.put(over_state())
+        with mock.patch.object(heavy, "holders", return_value=[{**self.info, "slot": "default.0"}]):
+            g.step(1, now=time.time())
+        self.assertTrue(g.paused)
+        return g
+
+    def events(self):
+        return [json.loads(x)["event"] for x in heavy_gov.log_path().read_text().splitlines()]
+
+    def test_all_processes_stop_and_continue(self):
+        self.d.add("a")
+        self.d.add("other", unit="heavy-default-2")
+        self.d.add("theirs", paused=True)  # someone paused it: it stays paused
+        g = self.pause()
+        self.assertEqual(self.d.states("a"), ["T"] * 3)
+        self.assertEqual(self.d.states("other"), ["S"] * 3)
+        self.assertEqual(heavy_gov.load()["paused"][self.unit]["ctrs"], ["a"])
+        g.thaw()
+        self.assertEqual(self.d.states("a"), ["S"] * 3)
+        self.assertTrue(self.d.c["theirs"]["paused"])
+        self.assertFalse([c for c in self.d.calls if c[0] in ("pause", "unpause") or "theirs" in c])
+
+    def test_the_ids_are_saved_before_the_first_signal(self):
+        self.d.add("a")
+        with mock.patch.object(heavy_gov, "_stop_ctr", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.pause()
+        self.assertEqual(heavy_gov.load()["paused"][self.unit]["ctrs"], ["a"])
+
+    def test_a_shared_pid_namespace_never_gets_kill_all(self):
+        for cid, m in (("a", "host"), ("b", "container:x")):
+            self.d.add(cid, pid_mode=m)
+        g = self.pause()
+        g.thaw()
+        self.assertFalse([c for c in self.d.calls if c[0] == "exec"])
+        self.assertEqual(self.d.states("a"), ["S"] * 3)
+        self.d.fail = {"inspect"}  # the namespace is not known: no signal at all
+        self.d.calls.clear()
+        self.assertIn("inspect", heavy_gov._signal_ctr("a", "STOP"))
+        self.assertEqual([c[0] for c in self.d.calls], ["inspect"])
+
+    def test_a_failed_resume_is_logged_and_tried_again(self):
+        self.d.add("a")
+        g = self.pause()
+        self.d.fail = {"exec"}
+        g.thaw()
+        self.assertEqual(self.d.states("a"), ["S", "T", "T"])
+        st = heavy_gov.load()
+        self.assertEqual((st["paused"], st["stuck"]["a"]["unit"]), ({}, self.unit))
+        self.d.fail = set()
+        heavy_gov.repair_stuck()  # not due yet
+        self.assertEqual(self.d.states("a"), ["S", "T", "T"])
+        st["stuck"]["a"]["t"] -= heavy_gov.STUCK_RETRY_S
+        self.put(st)
+        heavy_gov.repair_stuck("heavy-default-2")  # another unit
+        self.assertEqual(self.d.states("a"), ["S", "T", "T"])
+        heavy_gov.repair_stuck(self.unit)
+        self.assertEqual(self.d.states("a"), ["S"] * 3)
+        self.assertEqual(heavy_gov.load()["stuck"], {})
+        self.assertEqual(self.events(), ["pause", "thaw_failed", "resume", "thaw_repaired"])
+
+    def test_a_stop_that_fails_leaves_the_container_running(self):
+        self.d.add("a")
+        self.d.fail = {"exec"}  # only PID 1 stops
+        g = self.pause()
+        self.assertEqual(self.d.states("a"), ["S"] * 3)
+        rec = json.loads(heavy_gov.log_path().read_text().splitlines()[-1])
+        self.assertIn("it runs on", rec["ctr_errors"]["a"])
+        self.assertEqual(heavy_gov.load()["stuck"], {})
+        g.thaw()
+
+    def test_a_container_that_uses_cpu_is_not_reported(self):
+        self.d.add("a", unit="", freeze="1")
+        seen, f = {}, self.dir / "cg/system.slice/docker-a.scope/cpu.stat"
+        for n, want in ((1, 0), (2, 0), (2, 1)):
+            f.write_text(f"usage_usec {n}\nuser_usec 0\n")
+            now = seen.get("a", {}).get("now", 1000) + 120 * n
+            out = heavy_gov.check_containers(seen, now + (120 if want else 0))
+            self.assertEqual(len(out), want)
+
+    def test_a_container_that_ended_is_not_stuck(self):
+        self.d.add("a")
+        g = self.pause()
+        del self.d.c["a"]
+        g.thaw()
+        self.assertEqual(heavy_gov.load().get("stuck"), {})
+
+    def test_the_check_continues_the_containers_of_a_dead_heavy(self):
+        self.d.add("a")
+        self.pause()
+        self.assertEqual(heavy_gov.check_containers({}), [])  # heavy lives: it stays paused
+        self.assertEqual(self.d.states("a"), ["T"] * 3)
+        with mock.patch.object(heavy_gov, "_alive", return_value=False):
+            self.assertEqual(heavy_gov.check_containers({}), [])
+        self.assertEqual(self.d.states("a"), ["S"] * 3)
+        self.assertEqual(heavy_gov.load()["paused"], {})
+
+    def test_a_record_of_older_code_is_unpaused(self):
+        self.d.add("a", paused=True)
+        self.put({"paused": {self.unit: {"pid": 1}}})
+        heavy_gov.thaw_unit(self.unit)
+        self.assertFalse(self.d.c["a"]["paused"])
+
+    def test_a_stop_signal_during_the_pause_does_not_block(self):
+        self.d.add("a")
+        g = heavy_gov.Gov(self.unit, self.info)
+        self.put(over_state())
+        real = heavy_gov._stop_ctr
+
+        def stop(cid):
+            real(cid)
+            g.thaw()  # as heavy's SIGTERM handler, while step holds the lock
+
+        with mock.patch.object(heavy, "holders", return_value=[{**self.info, "slot": "default.0"}]), \
+                mock.patch.object(heavy_gov, "_stop_ctr", side_effect=stop):
+            g.step(1, now=time.time())
+        self.assertFalse(g.paused)
+        self.assertEqual(self.d.states("a"), ["S"] * 3)
+        self.assertIsNone(heavy_gov._lock.owner)
+
+    def test_the_check_reports_a_frozen_container_once(self):
+        self.d.add("bad", unit="", freeze="1")
+        self.d.add("theirs", unit="", freeze="1", paused=True)
+        self.d.add("old", unit="heavy-default-7", freeze="1")  # an older heavy keeps this job paused
+        self.d.add("fine", unit="")
+        self.put({"paused": {"heavy-default-7": {"pid": 7}}})
+        seen = {}
+        self.assertEqual(heavy_gov.check_containers(seen, 1000), [])
+        self.assertEqual(heavy_gov.check_containers(seen, 1000 + heavy_gov.FROZEN_S - 1), [])
+        out = heavy_gov.check_containers(seen, 1000 + heavy_gov.FROZEN_S)
+        self.assertEqual([x["cid"] for x in out], ["bad"])
+        self.assertIn("cgroup.freeze", out[0]["text"])
+        self.assertEqual(heavy_gov.check_containers(seen, 9000), [])
+        (self.dir / "cg/system.slice/docker-bad.scope/cgroup.freeze").write_text("0")
+        heavy_gov.check_containers(seen, 9100)
+        self.assertNotIn("bad", seen)
+        self.assertEqual(self.events(), ["container_hangs", "container_ok"])
+
+    def test_states_from_proc(self):
+        mock.patch.stopall()
+        proc, cg = self.dir / "proc", self.dir / "cg/system.slice/docker-x.scope"
+        for pid, s in ((5, "T"), (6, "S")):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / "stat").write_text(f"{pid} (a) b) {s} 1 2")
+        cg.mkdir(parents=True)
+        (cg / "cgroup.procs").write_text("5\n6\n7\n")
+        with mock.patch.object(heavy, "CGROUP_ROOT", self.dir / "cg"):
+            self.assertEqual(heavy_gov._states("x", proc), ["T", "S"])
+            self.assertIsNone(heavy_gov._states("gone", proc))
 
 
 class WaitSlotTests(unittest.TestCase):

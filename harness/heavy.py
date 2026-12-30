@@ -2039,7 +2039,7 @@ def _stop_unit(unit: str) -> bool:
         heavy_gpu.thaw_if_paused(unit)
     except Exception:  # noqa: BLE001  a stop must not fail on this
         pass
-    try:  # work item 2676: a job paused by the pressure governor (cgroup.freeze, docker pause) is thawed first
+    try:  # work item 2676: a job paused by the pressure governor (cgroup.freeze, SIGSTOP of its containers) is thawed first
         from . import heavy_gov
         heavy_gov.thaw_unit(unit)
     except Exception:  # noqa: BLE001  a stop must not fail on this
