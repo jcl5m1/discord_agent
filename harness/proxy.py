@@ -8,6 +8,10 @@ dispatches each request to the agent server by path:
     /agents/<instance-slug>/<token>/<port>/<rest...>
         -> http://127.0.0.1:<port>/<rest...>
 
+Only agent page ports are reachable: AGENT_PORT_START..AGENT_PORT_END (8100-8999), minus the
+private harness ports (the dashboard, this proxy). Other ports get 403 (#2664). The proxy strips
+the Tailscale-* identity headers and X-Web-Terminal-User from each request.
+
 The per-instance token (stored in the instance record) keeps random people on
 the internet from walking the URL space. HTTP only — websocket upgrades
 (vite-style live reload) are not proxied in v1.
@@ -44,6 +48,7 @@ from collections.abc import Awaitable, Callable
 from aiohttp import ClientSession, ClientTimeout, web
 
 from . import config, files, triggers
+from .access_log import RedactingAccessLogger, redact
 from .instances import InstanceManager
 
 # bot callback: (trigger, event) -> result dict for the HTTP response
@@ -53,6 +58,28 @@ _MAX_EVENT_BYTES = 64 * 1024
 log = logging.getLogger("discord_agent.proxy")
 
 _PATH_RE = re.compile(r"/agents/(?P<slug>[\w-]+)/(?P<token>\w+)/(?P<port>\d+)(?P<rest>/.*)?$")
+
+# Request headers that the public proxy never forwards (#2664). Private harness services trust
+# them as proof of identity: the dashboard and the web terminal read the Tailscale-* headers that
+# Tailscale Serve adds, and ttyd reads X-Web-Terminal-User. A request from the internet must not set them.
+_IDENTITY_HEADERS = {"x-web-terminal-user", "x-worklog-token"}
+
+
+def _forwardable(name: str) -> bool:
+    """True if the proxy may pass this request header on to an agent server."""
+    low = name.lower()
+    return low not in _HOP_BY_HOP and low not in _IDENTITY_HEADERS and not low.startswith("tailscale-")
+
+
+def _private_ports() -> set[int]:
+    """Harness ports that the public proxy must never reach, also when they are in the agent range."""
+    return {config.DASHBOARD_PORT, config.PROXY_PORT, config.WORKLOG_PORT, config.FEED_PORT}
+
+
+def port_allowed(port: int) -> bool:
+    """True only for an agent page port: in AGENT_PORT_START..AGENT_PORT_END and not a private harness port (#2664)."""
+    return config.AGENT_PORT_START <= port <= config.AGENT_PORT_END and port not in _private_ports()
+
 
 _HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -254,15 +281,13 @@ def build_app(store: InstanceManager, on_trigger: OnTrigger | None = None) -> we
         inst = next((i for i in store.all() if _slug(i.name) == slug), None)
         if inst is None or inst.web_token is None or token != inst.web_token:
             return web.Response(status=403, text="bad token")
-        if not (1024 <= port <= 65535):
-            return web.Response(status=400, text="bad port")
+        if not port_allowed(port):  # all methods and WebSocket upgrades (#2664)
+            return web.Response(status=403, text="port not allowed")
 
         url = f"http://127.0.0.1:{port}{rest}"
         if request.query_string:
             url += "?" + request.query_string
-        headers = {
-            k: v for k, v in request.headers.items() if k.lower() not in _HOP_BY_HOP
-        }
+        headers = {k: v for k, v in request.headers.items() if _forwardable(k)}
         body = await request.read()  # buffered; agent demos are small
         session: ClientSession = request.app["session"]
         try:
@@ -313,6 +338,17 @@ def build_app(store: InstanceManager, on_trigger: OnTrigger | None = None) -> we
     return app
 
 
+class _ProxyAccessLogger(RedactingAccessLogger):
+    """Also hides the short instance token (16 hex characters) in /agents/<slug>/<token>/... paths."""
+
+    def log(self, request, response, time: float) -> None:
+        parts = redact(request.path).split("/")
+        if len(parts) > 3 and parts[1] == "agents":
+            parts[3] = "<redacted>"
+        self.logger.info('%s "%s %s" %s %.3fs', request.remote, request.method, "/".join(parts),
+                         response.status, time)
+
+
 def _slug(name: str) -> str:
     s = re.sub(r"[^a-z0-9-_]", "-", name.lower()).strip("-")
     return s or "agent"
@@ -321,7 +357,7 @@ def _slug(name: str) -> str:
 async def start_proxy(store: InstanceManager, on_trigger: OnTrigger | None = None) -> None:
     global _runner
     app = build_app(store, on_trigger)
-    _runner = web.AppRunner(app)
+    _runner = web.AppRunner(app, access_log_class=_ProxyAccessLogger)  # no tokens in the log
     await _runner.setup()
     site = web.TCPSite(_runner, "127.0.0.1", config.PROXY_PORT)
     await site.start()

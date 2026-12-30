@@ -1,0 +1,123 @@
+"""The public agent proxy reaches only agent page ports, never private harness ports, and never
+forwards identity headers (#2664)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from harness import config, proxy
+from harness.instances import Instance, InstanceManager
+
+BASE = "/agents/livekit/tok123"
+
+
+def _upstream_app(hits: list) -> web.Application:
+    async def echo(request: web.Request) -> web.Response:
+        hits.append(request.method)
+        return web.json_response({"method": request.method, "headers": dict(request.headers)})
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", echo)
+    return app
+
+
+class ProxyPorts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = InstanceManager(Path(self.tmp.name) / "inst.json")
+        self.store.put(Instance(channel_id=1, name="LiveKit", provider="claude", workdir=self.tmp.name,
+                                web_token="tok123"))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_case(self, requests, *, in_range=True, dashboard=False):
+        """Start an upstream server, set the agent range to include it or not, send the requests
+        through the proxy. Return the (status, body) list and the methods the upstream received."""
+        hits: list = []
+
+        async def go():
+            async with TestServer(_upstream_app(hits)) as up:
+                port = up.port
+                lo, hi = (port, port) if in_range else (port + 1, port + 10)
+                patches = [mock.patch.object(config, "AGENT_PORT_START", lo),
+                           mock.patch.object(config, "AGENT_PORT_END", hi),
+                           mock.patch.object(config, "DASHBOARD_PORT", port if dashboard else 1)]
+                for p in patches:
+                    p.start()
+                try:
+                    async with TestClient(TestServer(proxy.build_app(self.store))) as c:
+                        out = []
+                        for method, headers in requests:
+                            r = await c.request(method, f"{BASE}/{port}/x", headers=headers,
+                                                data=b"body" if method == "POST" else None)
+                            out.append((r.status, await r.read()))
+                        return out
+                finally:
+                    for p in patches:
+                        p.stop()
+
+        return asyncio.run(go()), hits
+
+    WS = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+          "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+
+    def test_port_outside_range_refused_for_every_method(self):
+        res, hits = self.run_case([("GET", {}), ("POST", {}), ("PUT", {}), ("GET", self.WS)], in_range=False)
+        self.assertEqual([s for s, _ in res], [403, 403, 403, 403])
+        self.assertEqual(hits, [])
+
+    def test_dashboard_port_refused(self):
+        res, hits = self.run_case([("GET", {}), ("POST", {}), ("GET", self.WS)], dashboard=True)
+        self.assertEqual([s for s, _ in res], [403, 403, 403])
+        self.assertEqual(hits, [])
+
+    def test_port_in_range_works(self):
+        res, hits = self.run_case([("GET", {}), ("POST", {})])
+        self.assertEqual([s for s, _ in res], [200, 200])
+        self.assertEqual(hits, ["GET", "POST"])
+
+    def test_identity_headers_not_forwarded(self):
+        forged = {"Tailscale-User-Login": "owner@example.com", "Tailscale-User-Name": "Owner",
+                  "Tailscale-Funnel-Request": "?0", "X-Web-Terminal-User": "owner@example.com",
+                  "X-Worklog-Token": "forged", "X-Kept": "yes"}
+        res, _ = self.run_case([("GET", forged)])
+        self.assertEqual(res[0][0], 200)
+        got = {k.lower() for k in json.loads(res[0][1])["headers"]}
+        self.assertIn("x-kept", got)
+        for name in forged:
+            if name != "X-Kept":
+                self.assertNotIn(name.lower(), got)
+
+    def test_port_allowed_excludes_private_ports(self):
+        with mock.patch.object(config, "AGENT_PORT_START", 8100), \
+                mock.patch.object(config, "AGENT_PORT_END", 8999), \
+                mock.patch.object(config, "DASHBOARD_PORT", 8100), \
+                mock.patch.object(config, "PROXY_PORT", 8471):
+            self.assertFalse(proxy.port_allowed(8100))
+            self.assertFalse(proxy.port_allowed(8471))
+            self.assertFalse(proxy.port_allowed(8099))
+            self.assertFalse(proxy.port_allowed(9000))
+            self.assertFalse(proxy.port_allowed(7391))
+            self.assertTrue(proxy.port_allowed(8101))
+            self.assertTrue(proxy.port_allowed(8999))
+
+    def test_access_log_hides_token(self):
+        logger = mock.Mock()
+        request = mock.Mock(remote="127.0.0.1", method="GET", path="/agents/livekit/0123456789abcdef/8101/x")
+        proxy._ProxyAccessLogger(logger, "").log(request, mock.Mock(status=403), 0.0)
+        line = logger.info.call_args[0][0] % logger.info.call_args[0][1:]
+        self.assertNotIn("0123456789abcdef", line)
+        self.assertIn("/agents/livekit/<redacted>/8101/x", line)
+
+
+if __name__ == "__main__":
+    unittest.main()
