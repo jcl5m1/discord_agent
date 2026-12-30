@@ -1405,6 +1405,18 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   compiler run in the job's scope, not in a Gradle or Kotlin daemon that runs outside the limit and
   stays after the job. A choice already in the command, `GRADLE_OPTS` or `ORG_GRADLE_PROJECT_*` is kept.
 
+### Video Annotation check (work item 2572)
+
+`harness/annotmon.py` (in the uptime monitor) checks the public route of the Video Annotation tool
+every 60 s from 28palomas. This is the one monitor of that route (agreed with Arnab's devops-agent).
+A round is good only if `/` has the title "Video Annotator" and `/api/auth-config` gives JSON with
+`google_enabled` (10 s deadline, certificate check, no redirects, no cache). Two bad rounds give one
+down alert, two good rounds give one recovery alert. If the internet of 28palomas is down too, the
+round is unknown and does not count. Alerts go to Johnny on Discord and to the agent-mail mailbox
+`devops-agent` (through `agentmail-bridge@gx10-645d`; the worklog keeps the message while gx10 is
+down). The check never restarts anything. State: `data/annotmon_state.json`. `ANNOT_MONITOR=0`
+turns it off.
+
 ### GPU watch (automatic reboot for a lost GPU)
 
 A GPU that falls off the PCIe bus (NVIDIA Xid 79) comes back only after a reboot,
@@ -2134,6 +2146,7 @@ harness/
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
 ├── nonraw.py           # kimi/muse as the OS user pfnonraw, through sudo and the launcher (#1431)
 ├── uptime.py           # separate unit: internet/system up-down event log + /uptime stats
+├── annotmon.py         # in the uptime unit: 60 s public check of Video Annotation (#2572)
 └── providers/
     ├── base.py         # AgentProvider ABC + registry
     ├── claude.py       # Claude Code CLI provider

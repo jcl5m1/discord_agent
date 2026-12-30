@@ -20,6 +20,8 @@ with a "last alive" timestamp. Only *state changes* are appended to the log
     mem_low         available memory under 10% (memmon) {avail_pct, swap_used_pct, top}
     mem_ok          available memory back over 15%    {avail_pct}
     net_up          internet back               {down_since}
+    annot_down      Video Annotation public check down (annotmon) {incident, kind}
+    annot_up        Video Annotation public check up again        {incident, kind}
 
 A reboot is detected on startup by a changed kernel boot id: the system was
 down from the previous run's last-alive time (or its clean-stop time) to this
@@ -38,7 +40,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import config, diskcare, gpumon, gpuguard, logfile, memmon
+from . import annotmon, config, diskcare, gpumon, gpuguard, logfile, memmon
 
 log = logging.getLogger("uptime")
 
@@ -215,6 +217,7 @@ async def run() -> None:
     care = asyncio.ensure_future(diskcare.run(stop, _append))
     reaper = asyncio.ensure_future(_heavy_sweeps(stop))
     guard = asyncio.ensure_future(gpuguard.run(stop, _append))
+    annot = asyncio.ensure_future(annotmon.run(stop, _append))
 
     while not stop.is_set():
         t = time.time()
@@ -244,7 +247,7 @@ async def run() -> None:
             pass
 
     try:
-        await asyncio.wait_for(asyncio.gather(gpu, mem, care, reaper, guard), 10)
+        await asyncio.wait_for(asyncio.gather(gpu, mem, care, reaper, guard, annot), 10)
     except (asyncio.TimeoutError, Exception):
         log.exception("gpumon didn't stop cleanly")
     now = time.time()
