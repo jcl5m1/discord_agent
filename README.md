@@ -2522,6 +2522,15 @@ stops a whole agent session or the harness: stop only the job (`heavy stop
 `heavy` or `systemd-run --user --unit=<name>`.
 /restart and `wl update` restart the harness.
 
+**Agents can't open raw recordings.** A second PreToolUse hook
+(`harness/rawguard.py`; `RAW_GUARD`, default true) refuses Read and Bash calls
+that open raw (unblurred) recordings. The check itself is
+`placeframe-nav/ops/raw_watch.py hook` (`RAW_GUARD_SCRIPT`, default
+`~/github/placeframe-nav/ops/raw_watch.py`). A session gets the hook only if
+that file exists when the session starts. If the check is missing, fails or
+takes longer than 10 s, the hook allows the call. Only Claude sessions have
+these hooks.
+
 ## Repository layout
 
 ```
@@ -2533,6 +2542,7 @@ harness/
 ├── logfile.py          # log files for each process, and the /logs export
 ├── guard.py            # keeps slash commands to this bot's own channels
 ├── unitguard.py        # hook: agents can't freeze, stop or kill the harness's own units
+├── rawguard.py         # hook: agents can't open raw recordings (runs placeframe-nav's check)
 ├── pending.py          # queued messages: edits and deletes reach the agent
 ├── whatsapp.py         # optional WhatsApp mirror: one group per instance (neonize)
 ├── whatsapp_hub.py     # WhatsApp Agents hub: @agent, add:, todo ... via the worklog

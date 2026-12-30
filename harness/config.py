@@ -106,6 +106,11 @@ AGENT_TURN_MAX: float = float(os.environ.get("AGENT_TURN_MAX", str(4 * 3600)))
 # Claude sessions get a PreToolUse hook that refuses Bash commands that freeze, stop or kill the
 # harness's own units (harness/unitguard.py, placeframe #1069). false turns it off.
 UNIT_GUARD: bool = os.environ.get("UNIT_GUARD", "true").lower() not in {"0", "false", "no"}
+# Claude sessions get a PreToolUse hook that refuses Read and Bash calls that open raw (unblurred) recordings
+# (harness/rawguard.py, #2746). RAW_GUARD_SCRIPT makes the check; without that file there is no hook.
+RAW_GUARD: bool = os.environ.get("RAW_GUARD", "true").lower() not in {"0", "false", "no"}
+RAW_GUARD_SCRIPT: str = os.path.expanduser(
+    os.environ.get("RAW_GUARD_SCRIPT") or str(Path.home() / "github/placeframe-nav/ops/raw_watch.py"))
 # Watchdog (#1068, placeframe #1070): a harness unit frozen this long (0: at the first check) is reported,
 # and thawed when WATCHDOG_AUTO_THAW is on. The bot's Discord gateway down this long (while its
 # heartbeat is fresh) is reported as "alive but not processing".

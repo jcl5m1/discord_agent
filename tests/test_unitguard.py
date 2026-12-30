@@ -133,7 +133,8 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("discord-agent.service,", hook["hooks"][0]["command"])
 
     def test_off(self):
-        with mock.patch.object(claude.config, "UNIT_GUARD", False):
+        with mock.patch.object(claude.config, "UNIT_GUARD", False), \
+                mock.patch.object(claude.config, "RAW_GUARD", False):
             self.assertNotIn("--settings", claude.ClaudeProvider()._build_cmd(None, None))
         with mock.patch.object(claude.sys, "platform", "win32"):
             self.assertIsNone(claude.guard_settings())

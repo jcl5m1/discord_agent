@@ -37,16 +37,26 @@ _UNREAD_GRACE = 20
 
 
 def guard_settings() -> str | None:
-    """The --settings JSON with the PreToolUse hook that refuses Bash commands that would freeze, stop or
-    kill the harness's own units (harness/unitguard.py, placeframe #1069). None off Linux (no systemd)."""
-    if not sys.platform.startswith("linux") or not config.UNIT_GUARD:
+    """The --settings JSON with the PreToolUse hooks, or None when no hook is active (always off Linux).
+    UNIT_GUARD: refuse Bash commands that would freeze, stop or kill the harness's own units
+    (harness/unitguard.py, placeframe #1069). RAW_GUARD: refuse Read and Bash calls that open raw recordings
+    (harness/rawguard.py, #2746), when its script exists."""
+    if not sys.platform.startswith("linux"):
         return None
-    from .. import service  # the unit names: one source
-    units = [service.BOT_UNIT, service.WATCHDOG_UNIT, service.UPTIME_UNIT, service.DASHBOARD_UNIT]
-    script = Path(__file__).resolve().parent.parent / "unitguard.py"
-    command = f"{shlex.quote(sys.executable)} -I {shlex.quote(str(script))} --units {','.join(units)}"
-    return json.dumps({"hooks": {"PreToolUse": [
-        {"matcher": "Bash", "hooks": [{"type": "command", "command": command, "timeout": 15}]}]}})
+    hooks = []
+
+    def add(matcher: str, script: str, *args: str) -> None:
+        path = Path(__file__).resolve().parent.parent / script
+        command = shlex.join([sys.executable, "-I", str(path), *args])
+        hooks.append({"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 15}]})
+
+    if config.UNIT_GUARD:
+        from .. import service  # the unit names: one source
+        units = [service.BOT_UNIT, service.WATCHDOG_UNIT, service.UPTIME_UNIT, service.DASHBOARD_UNIT]
+        add("Bash", "unitguard.py", "--units", ",".join(units))
+    if config.RAW_GUARD and os.path.isfile(config.RAW_GUARD_SCRIPT):
+        add("Bash|Read", "rawguard.py", config.RAW_GUARD_SCRIPT)
+    return json.dumps({"hooks": {"PreToolUse": hooks}}) if hooks else None
 
 
 _SCAN_FILES = 200  # newest transcripts read per listing, so autocomplete stays fast
