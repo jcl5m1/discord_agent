@@ -376,6 +376,10 @@ HEAVY_RAM_NOHIST_FALLBACK_GIB: float = 2.0
 # still need to reach their peaks (#2221) - at most HEAVY_RAM_HOLD_WAIT_GIB of what holds may still grow covers its
 # own expected peak; 0: no limit
 HEAVY_RAM_WAIT_MAX_MIN: float = 30.0
+# #2784 (harness/heavy_ram.py): MemAvailable below HEALTH_WARN_PCT for this many minutes: one --resumable job that uses
+# at least HEAVY_RAM_PREEMPT_GIB stops and waits again; 0: off
+HEAVY_RAM_PREEMPT_MIN: float = 0.5
+HEAVY_RAM_PREEMPT_GIB: float = 1.0
 HEAVY_RAM_HOLD_WAIT_GIB: float = 2.0
 # #2141: jobs of these --prio need only MemAvailable - floor >= their expected peak (no reserves): no starvation by
 # smaller jobs

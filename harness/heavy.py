@@ -182,6 +182,13 @@ Every agent on the machine shares it, so jobs stop colliding:
   stopped job waits again behind the waiter, and it can later stop only jobs of a lower rank by this rule. It does not
   start while the node is over its pressure profile, also for a disk that it does not declare and with no time limit.
   12-30: a low signage VLM job, paused for IO, held 11.2 GiB while a gpu-short job waited.
+- RAM preemption (#2784, scenario 19, harness/heavy_ram.py; all classes): when MemAvailable stays below
+  HEAVY_RAM_PREEMPT_PCT % (default HEALTH_WARN_PCT, 10) of the RAM for HEAVY_RAM_PREEMPT_MIN minutes (0.5; 0: off),
+  one running job stops and goes back into the queue with no back-off ("preempts", "preempt_why"). The job must be
+  --resumable, not prod, not --preempt never, run for at least 5 min and use at least HEAVY_RAM_PREEMPT_GIB (1) GiB of
+  RAM. The lowest rank goes first, then the job that uses the most. The next stop comes 2 min later at the earliest. A job is
+  stopped at most 2 times per hour. It starts again when the health gate and the RAM rule allow it and MemAvailable
+  covers its RAM, the low level and 1 GiB for 5 min; this last condition ends 30 min after the stop.
 - Measured RAM admission (#2102, user 12-24; HEAVY_RAM_ADMIT = off | shadow (default: log only) | on, read at each
   check from data/heavy/overrides.json, the environment, then harness/config.py). on: a big job starts when its expected
   peak (learned RAM peak x HEAVY_RAM_PEAK_FACTOR 1.2, at most --mem; no history: --mem, capped by
@@ -2368,6 +2375,9 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
     while True:
         blocked = None
         why = None if force else gate()
+        if why is None and not force and info.get("ram_requeued"):  # #2784: no stop and start in turns
+            from . import heavy_ram
+            why = heavy_ram.wait_why(info)
         if why is None:
             paging_s = time.time() - paging_since if paging_since else 0.0
             why = room(cls, mem, kind=info.get("kind"), prio=prio, paging_s=paging_s, info=info)  # checked before the slot, so a waiting job does not keep a slot
@@ -2596,7 +2606,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         block_prio: str = "", pausable: bool = False, preempt: str | None = None, until: float | None = None,
         block_classes: str = "", resumable: bool = False, disk: str | None = None, io_mb: float | None = None) -> int:
     cls = _cls(cls)
-    from . import heavy_gpu, heavy_gov, heavy_io
+    from . import heavy_gpu, heavy_gov, heavy_io, heavy_ram
     disk_none = disk is not None and disk.strip().lower() in ("", "none")  # work item 2676: declares no disk IO
     disk = heavy_io.job_disk(cls, disk)  # work item 2535: --disk, else the default disk of the class
     if heavy_io.mode() == "off":
@@ -2654,6 +2664,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             pass
 
     thr: list = [None]  # work item 2535: the disk throttle of the current run
+    ram_give = heavy_ram.eligible(info)  # work item 2784: this job may stop itself when the RAM is low
     gov: list = [None]  # work item 2676: the pressure governor of the current run
 
     def stop(signum, frame):
@@ -2684,7 +2695,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                   f"--gpu-mem (#1906)", file=sys.stderr, flush=True)
             return NOFIT_RC
         waited += time.time() - w0
-        for k in ("queue_since", "gov_requeued"):  # #2757: only for the wait after such a stop
+        for k in ("queue_since", "gov_requeued", "ram_requeued"):  # #2757, #2784: only for the wait after such a stop
             info.pop(k, None)
         if slot is None:
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
@@ -2696,6 +2707,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                                  *no_expand(), *props, "--", *cmd], env=env, preexec_fn=pdeathsig)
         old_handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
         yielded, t_run = None, time.time()
+        ram_mark, frozen = None, False  # #2784
         cores = cpus or None  # #2189: the CPUQuota of the scope now (None: no limit)
         thr[0] = heavy_io.Throttle(unit, disk, share, prio, hold=name.startswith("hold:")) if disk else None
         gov[0] = None if name.startswith("hold:") or heavy_gov.exempt(info) else heavy_gov.Gov(unit, info, thr[0])
@@ -2722,6 +2734,10 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                             gov[0].step(proc.pid, slot, ctrs)
                         except Exception as e:  # noqa: BLE001  the governor must not fail the job
                             print(f"heavy: pressure governor: {_why(e)}", file=sys.stderr, flush=True)
+                    ram_mark = heavy_ram.poll(info, slot, proc, ctrs) if ram_give else None
+                    if ram_mark:
+                        frozen = gov[0] is not None and gov[0].paused
+                        break
                     w = yield_to(cls, prio, info["pid"])
                     if w:
                         yielded = (f"yielding the {cls} slot to the prod job {w.get('who')} "
@@ -2753,9 +2769,11 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             for sig, h in old_handlers.items():  # a signal while it waits again stops heavy, as before the run
                 signal.signal(sig, h)
         mark = heavy_gpu.take_requeue_mark(info["pid"]) if cls in GPU_CLASSES else None
+        mark = ram_mark or mark
         preempted = False
         if mark and not yielded and rc not in (0, None) and not _stop_mark(info["pid"]).exists():  # #1906: the GPU scheduler requeued it
-            yielded = f"requeued by the GPU scheduler (scenario {mark.get('scenario')}): {mark.get('why')}"
+            yielded = (f"requeued by the {'RAM rule' if ram_mark else 'GPU scheduler'} (scenario "
+                       f"{mark.get('scenario')}): {mark.get('why')}")
             preempted = mark.get("scenario") in heavy_gpu.PREEMPTS
             if preempted:  # #2357: a resumable job stopped for a prod GPU job goes back into the queue at once
                 info["preempts"] = int(info.get("preempts") or 0) + 1
@@ -2763,6 +2781,10 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                 if mark.get("scenario") == heavy_gpu.PAUSED_PREEMPT:  # #2757: behind the waiter, and only on a calm node
                     info.update(queue_since=time.time(), gov_requeued=True,
                                 paused_stops=int(info.get("paused_stops") or 0) + 1)
+                if ram_mark:  # #2784: a job that the pressure governor had paused also waits for a calm node
+                    heavy_ram.requeued(info, ram_mark)
+                    if frozen:
+                        info["gov_requeued"] = True
                 print(f"heavy: {yielded}; this job resumes when there is room (no back-off)", file=sys.stderr,
                       flush=True)
             else:
@@ -3086,6 +3108,11 @@ def status() -> str:
     lines.append(f"RAM admission (#2102, HEAVY_RAM_ADMIT): {ram_mode()}")
     if ram_mode() == "fit":
         lines.append(ram_fit_status())
+    try:
+        from . import heavy_ram
+        lines += heavy_ram.status_lines()
+    except Exception as e:  # noqa: BLE001  status must not fail on this part
+        lines.append(f"RAM preemption: ? ({e})")
     if _gpu_mode() != "off":  # #1906
         try:
             from . import heavy_gpu
@@ -3187,10 +3214,11 @@ def main(argv: list[str] | None = None) -> int:
                     "(with HEAVY_GPU_SCHED=on a GPU job waits for --block-prio only if its class is named here)")
     ap.add_argument("--until", default="", help="hold only (#1906): the hold's end, a Unix time or a duration "
                     "(90m, 6h, 2d); default HEAVY_HOLD_DEFAULT_H (12 h) when HEAVY_GPU_SCHED=on")
-    ap.add_argument("--resumable", action="store_true", help="GPU job (#2357): the job resumes its work when it runs "
+    ap.add_argument("--resumable", action="store_true", help="(#2357) the job resumes its work when it runs "
                     "again (e.g. it skips the outputs it has): a prod GPU job that waited HEAVY_GPU_PROD_PREEMPT_MIN for "
                     "GPU memory may stop it, and it goes back into the queue at once; so may any GPU job that does not "
-                    "rank below it while the pressure governor has it paused (HEAVY_GPU_PAUSED_PREEMPT_MIN, #2757). It "
+                    "rank below it while the pressure governor has it paused (HEAVY_GPU_PAUSED_PREEMPT_MIN, #2757). A job of any "
+                    "class may be stopped while the available RAM stays low (HEAVY_RAM_PREEMPT_MIN, #2784). It "
                     "gets SIGTERM and must not exit 0 then, else it counts as done (default: $HEAVY_RESUMABLE=1)")
     ap.add_argument("--pausable", action="store_true", help="GPU job (#1906): the job tolerates a pause (CUDA "
                     "checkpoint + SIGSTOP) when the GPU memory runs low: no live network streams, no cross-job "

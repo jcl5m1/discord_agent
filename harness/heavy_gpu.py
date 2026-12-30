@@ -79,10 +79,13 @@ DEADLOCKS = {
     18: "a job paused by the pressure governor keeps its GPU memory and another job waits for it (#2757): after "
         "HEAVY_GPU_PAUSED_PREEMPT_MIN the paused --resumable job is stopped and goes back into the queue, behind the "
         "waiter; it never stops a job of its own rank after that (no turns)",
+    19: "a --resumable job keeps RAM while the available RAM stays low (#2784, harness/heavy_ram.py; also CPU classes): "
+        "it stops itself and goes back into the queue; it starts again when its RAM fits next to the low level",
 }
 PROD_PREEMPT = 17
 PAUSED_PREEMPT = 18
-PREEMPTS = (PROD_PREEMPT, PAUSED_PREEMPT)  # the stopped job waits again at once, with no back-off
+RAM_PREEMPT = 19
+PREEMPTS = (PROD_PREEMPT, PAUSED_PREEMPT, RAM_PREEMPT)  # the stopped job waits again at once, with no back-off
 
 
 # ------------------------------------------------------------------ settings
@@ -667,7 +670,8 @@ def log_preempt_stop(a: dict, held: list[dict] | None = None) -> None:
     """A preemption in heavy's stops log (stops.jsonl, `heavy status`), as a `heavy stop` would write it."""
     h = next((h for h in (H.holders() if held is None else held) if h.get("unit") == a["unit"]), {})
     paused = a["scenario"] == PAUSED_PREEMPT
-    rec = {"ts": time.time(), "by": f"heavy gpu scheduler ({'#2757' if paused else '#2357'})", "why": a["why"], "unit": a["unit"],
+    rec = {"ts": time.time(), "by": "heavy RAM rule (#2784)" if a["scenario"] == RAM_PREEMPT else
+           f"heavy gpu scheduler ({'#2757' if paused else '#2357'})", "why": a["why"], "unit": a["unit"],
            "pid": h.get("pid"), "class": str(h.get("slot", "")).split(".")[0] or None, "prio": h.get("prio"),
            "who": h.get("who"), "name": h.get("name"), "cmd": h.get("cmd"),
            "state": "paused" if paused else "running",

@@ -1357,6 +1357,14 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     waiter then starts. The stopped job waits again behind the waiter. After that, it can stop only jobs of a lower
     rank by this rule, so two equal jobs do not stop each other in turns. It starts again only when the node is not
     over its pressure profile. The job gets SIGTERM: it can save its state, but it must not exit 0 (0 means done).
+  - RAM preemption (on, #2784, `harness/heavy_ram.py`, all classes): when less than `HEAVY_RAM_PREEMPT_PCT` % (default
+    `HEALTH_WARN_PCT`, 10) of the RAM is available for `HEAVY_RAM_PREEMPT_MIN` minutes (0.5; 0: off), one running job
+    stops and goes back into the queue. The job must be `--resumable`, not prod, not `--preempt never`, run for at
+    least 5 min and use at least `HEAVY_RAM_PREEMPT_GIB` (1). The lowest rank goes first, then the job that uses the
+    most RAM. There is at most one stop in 2 min, and at most 2 stops of one job per hour. The job starts again when
+    the health gate and the RAM rule allow it, and its RAM, the low level and 1 GiB are available for 5 min. This last
+    condition ends 30 min after the stop. The stops are in `data/heavy/stops.jsonl`, `data/heavy/governor.jsonl`
+    (`ram_stop`) and `heavy status`. A setting in `data/heavy/overrides.json` applies at once.
   - Compute yield (on, placeframe #2509): the monitor reads the SM % of each GPU process (`nvidia-smi pmon`). A
     running GPU job of `HEAVY_GPU_COMPUTE_PRIOS` (`low`) gets SIGSTOP (its whole scope) while a GPU process of a higher
     rank uses at least `HEAVY_GPU_COMPUTE_SM_PCT` (10; 0: off) % SM in half of the last `HEAVY_GPU_COMPUTE_BUSY_S`
