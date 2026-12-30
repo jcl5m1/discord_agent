@@ -810,6 +810,19 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .copy-block .run-host { flex: none; max-width: 11em; padding: 3px 5px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: #0e1623; font-size: 11px; }
 .copy.run { border-color: #3f6e91; }
 .copy.done-reply { border-color: #3f8a5e; }
+/* Passkey approval (#2649) */
+.copy.passkey { border-color: #8a6d3f; }
+.passkey-box { margin-top: 8px; }
+.passkey-box summary { cursor: pointer; }
+.passkey-keys { margin: 6px 0; padding-left: 18px; }
+.passkey-dialog { width: min(760px, 96vw); max-height: 92vh; padding: 14px; border: 1px solid var(--line); border-radius: var(--radius); color: var(--text); background: var(--panel-strong); }
+.passkey-dialog::backdrop { background: rgba(0, 0, 0, .6); }
+.passkey-dialog h2 { margin: 0 0 8px; font-size: 16px; }
+.passkey-dialog .passkey-host { color: var(--amber); }
+.passkey-dialog pre { max-height: 40vh; margin: 6px 0; padding: 8px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; background: #0a111b; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.passkey-dialog .passkey-warn { color: var(--amber); font-size: 12px; }
+.passkey-dialog .passkey-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.passkey-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .term-backlog { margin: 0 0 10px; }
 .term-backlog-head { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .term-backlog-list { margin: 0; padding: 0; list-style: none; }
@@ -1065,8 +1078,28 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       <a href="terminal/" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
     </div>
     <div id="term-backlog" class="term-backlog" aria-label="Commands to run on this host"></div>
+    <details id="passkey-box" class="passkey-box">
+      <summary>Passkey</summary>
+      <p class="term-help">Approve a sudo command with your passkey: the button "Approve with passkey" next to a
+        sudo command. A root service on the target machine checks the passkey and runs the command. Enroll a passkey
+        once here, then confirm it with one sudo command on each machine.</p>
+      <div id="passkey-info"></div>
+      <div class="term-bar"><button id="passkey-enroll" class="new-cancel" type="button">Enroll a passkey</button></div>
+      <p id="passkey-status" class="reply-status" role="status"></p>
+      <div id="passkey-next"></div>
+    </details>
   </details>
 </section>
+<dialog id="passkey-dialog" class="passkey-dialog" aria-labelledby="passkey-title">
+  <h2 id="passkey-title">Approve a sudo command</h2>
+  <div id="passkey-body"></div>
+  <p id="passkey-dialog-status" class="reply-status" role="status"></p>
+  <pre id="passkey-output" hidden></pre>
+  <div class="passkey-buttons">
+    <button id="passkey-approve" class="reply-submit" type="button">Approve with passkey</button>
+    <button id="passkey-cancel" class="new-cancel" type="button">Close</button>
+  </div>
+</dialog>
 <details id="todo" class="todo" aria-label="Work items for you" hidden>
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
   <div id="todo-groups" class="todo-groups"></div>
@@ -1420,6 +1453,218 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return run;
   }
 
+  // Passkey approval (#2649, harness/passkey_web.py). The root helper of the target machine gives the request:
+  // its id, challenge (16 random bytes + the command hash), the script text. The page shows all of it; the
+  // passkey signs the challenge (rpId of the helper, user verification required); the helper checks the
+  // assertion and runs the command. The page names the command only by work item and index.
+  const passkeyDialog = document.getElementById('passkey-dialog');
+  let passkeyReq = null;
+
+  function bytesToB64u(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let text = '';
+    for (let i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+    return btoa(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function b64uToBytes(text) {
+    const b64 = String(text).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
+    return Uint8Array.from(raw, ch => ch.charCodeAt(0));
+  }
+
+  async function passkeyPost(path, body) {
+    const response = await fetch(path, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)});
+    const data = await readJson(response);
+    if (!response.ok || !data.ok) throw new Error(data.text || (path + ' returned HTTP ' + response.status));
+    return data;
+  }
+
+  function setPasskeyStatus(id, kind, text) {
+    const el = document.getElementById(id);
+    el.className = 'reply-status' + (kind ? ' ' + kind : '');
+    el.textContent = text;
+  }
+
+  function isSudoCommand(text) { return /^\s*sudo\s/.test(String(text || '')); }
+
+  function passkeyButton(num, index, hostOf) {
+    const button = node('button', 'copy passkey', 'Approve with passkey');
+    button.type = 'button';
+    button.title = 'Run this sudo command as root on the host after you approve it with your passkey. You see the full command and script first.';
+    button.addEventListener('click', event => { event.preventDefault(); void passkeyRequest(num, index, hostOf()); });
+    return button;
+  }
+
+  async function passkeyRequest(num, index, host) {
+    const body = document.getElementById('passkey-body');
+    const approve = document.getElementById('passkey-approve');
+    const output = document.getElementById('passkey-output');
+    passkeyReq = null;
+    output.hidden = true;
+    approve.hidden = false;
+    approve.disabled = true;
+    body.replaceChildren(node('p', '', 'Asking the helper' + (host ? ' on ' + host : '') + '…'));
+    setPasskeyStatus('passkey-dialog-status', '', '');
+    if (!passkeyDialog.open) passkeyDialog.showModal();
+    if (!host) { setPasskeyStatus('passkey-dialog-status', 'error', 'Pick the host for the command of #' + num + ' first.'); body.replaceChildren(); return; }
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      setPasskeyStatus('passkey-dialog-status', 'error', 'This browser has no passkey support here (it needs the HTTPS tailnet link).');
+      return;
+    }
+    let req;
+    try {
+      req = await passkeyPost('passkey-request', {num: num, index: index, host: host});
+    } catch (error) {
+      body.replaceChildren();
+      setPasskeyStatus('passkey-dialog-status', 'error', error.message);
+      return;
+    }
+    passkeyReq = req;
+    const parts = [];
+    const where = node('p', '');
+    where.append(document.createTextNode('#' + num + ' · runs as root on '), node('span', 'passkey-host', req.helper_host || host),
+      document.createTextNode(host !== req.helper_host && host !== 'local' ? ' (host ' + host + ')' : ''));
+    parts.push(where, node('div', 'passkey-meta', 'Command:'), node('pre', '', req.command));
+    if (req.script !== null && req.script !== undefined) {
+      parts.push(node('div', 'passkey-meta', 'Script ' + req.script_path + ' (this copy runs, not a later change):'),
+        node('pre', '', req.script));
+    }
+    (req.warnings || []).forEach(text => parts.push(node('p', 'passkey-warn', text)));
+    parts.push(node('p', 'passkey-meta', 'SHA-256 ' + req.hash + ' · expires in ' + Math.round(req.expires_in / 60) +
+      ' min · timeout ' + Math.round(req.timeout / 60) + ' min · request ' + req.id));
+    if (!(req.allow_credentials || []).length) {
+      parts.push(node('p', 'passkey-warn', 'No passkey is enrolled on ' + (req.helper_host || host) +
+        '. Enroll one: More, Passkey.'));
+    }
+    body.replaceChildren(...parts);
+    approve.disabled = false;
+    approve.focus();
+  }
+
+  async function passkeyApprove() {
+    const req = passkeyReq;
+    if (!req) return;
+    const approve = document.getElementById('passkey-approve');
+    approve.disabled = true;
+    setPasskeyStatus('passkey-dialog-status', '', 'Waiting for your passkey…');
+    let cred;
+    try {
+      cred = await navigator.credentials.get({publicKey: {
+        challenge: b64uToBytes(req.challenge), rpId: req.rp_id, userVerification: 'required', timeout: 120000,
+        allowCredentials: (req.allow_credentials || []).map(id => ({type: 'public-key', id: b64uToBytes(id)}))}});
+    } catch (error) {
+      setPasskeyStatus('passkey-dialog-status', 'error', 'No approval: ' + (error && error.message ? error.message : error) +
+        '. Close, then ask again.');
+      return;
+    }
+    passkeyReq = null;  // one attempt for each challenge
+    setPasskeyStatus('passkey-dialog-status', '', 'Checking the approval on ' + req.helper_host + '…');
+    try {
+      await passkeyPost('passkey-approve', {id: req.id, host: req.host, hash: req.hash, credential: {
+        id: bytesToB64u(cred.rawId), client_data_json: bytesToB64u(cred.response.clientDataJSON),
+        authenticator_data: bytesToB64u(cred.response.authenticatorData), signature: bytesToB64u(cred.response.signature)}});
+    } catch (error) {
+      setPasskeyStatus('passkey-dialog-status', 'error', 'Refused: ' + error.message);
+      return;
+    }
+    approve.hidden = true;
+    setPasskeyStatus('passkey-dialog-status', '', 'Approved. The command runs on ' + req.helper_host + '…');
+    const started = Date.now();
+    while (Date.now() - started < (req.timeout + 120) * 1000) {
+      await new Promise(resolve => window.setTimeout(resolve, 2000));
+      let result;
+      try { result = await passkeyPost('passkey-result', {id: req.id}); }
+      catch (error) { continue; }
+      if (result.state !== 'done') continue;
+      const output = document.getElementById('passkey-output');
+      output.textContent = result.output_tail || '(no output)';
+      output.hidden = false;
+      const ok = result.exit_code === 0 && !result.timed_out;
+      setPasskeyStatus('passkey-dialog-status', ok ? 'success' : 'error', (result.timed_out ? 'Timed out' :
+        'Exit code ' + result.exit_code) + ' on ' + result.host + '. The output end is below; a note goes to #' + result.num + '.');
+      return;
+    }
+    setPasskeyStatus('passkey-dialog-status', 'error', 'No result yet. Check the work item later.');
+  }
+
+  async function loadPasskeyInfo() {
+    const box = document.getElementById('passkey-info');
+    let data;
+    try {
+      const response = await fetch('passkey-info', {headers: {'Accept': 'application/json'}});
+      data = await readJson(response);
+      if (!response.ok || !data.ok) throw new Error(data.text || ('HTTP ' + response.status));
+    } catch (error) { box.replaceChildren(node('p', '', 'Passkey info failed: ' + error.message)); return; }
+    const parts = [];
+    const local = data.local || {};
+    if (local.ok) {
+      parts.push(node('p', '', 'Root helper on this machine (' + local.host + '): ' + (local.credentials || []).length +
+        ' passkey(s) enrolled' + ((local.credentials || []).length ? ': ' + local.credentials.map(c => c.fingerprint + ' ' + (c.label || '')).join(', ') : '') + '.'));
+    } else {
+      parts.push(node('p', '', 'The root helper does not run on this machine. Install it in a terminal:'), copyBlock(data.install));
+    }
+    const keys = data.keys || [];
+    parts.push(node('p', '', keys.length ? 'Passkeys made here (public keys in the key file):' : 'No passkey made here yet.'));
+    if (keys.length) {
+      const list = node('ul', 'passkey-keys');
+      keys.forEach(k => list.append(node('li', '', k.fingerprint + ' · ' + (k.label || '') + ' · ' + (k.created || ''))));
+      parts.push(list, node('p', '', 'Another Linux machine: run this here (the ssh host name instead of <host>); it asks for sudo there and shows the fingerprint:'),
+        copyBlock(data.deploy));
+    }
+    box.replaceChildren(...parts);
+  }
+
+  async function passkeyEnroll() {
+    const next = document.getElementById('passkey-next');
+    next.replaceChildren();
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      setPasskeyStatus('passkey-status', 'error', 'This browser has no passkey support here (it needs the HTTPS tailnet link).');
+      return;
+    }
+    setPasskeyStatus('passkey-status', '', 'Make the passkey on your device…');
+    let cred;
+    try {
+      const user = crypto.getRandomValues(new Uint8Array(16));
+      cred = await navigator.credentials.create({publicKey: {
+        rp: {id: window.location.hostname, name: 'Passkey sudo'},
+        user: {id: user, name: 'passkey-sudo', displayName: 'Passkey sudo (' + window.location.hostname.split('.')[0] + ')'},
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [{type: 'public-key', alg: -7}, {type: 'public-key', alg: -8}, {type: 'public-key', alg: -257}],
+        authenticatorSelection: {userVerification: 'required', residentKey: 'preferred'},
+        attestation: 'none', timeout: 120000}});
+    } catch (error) {
+      setPasskeyStatus('passkey-status', 'error', 'No passkey made: ' + (error && error.message ? error.message : error));
+      return;
+    }
+    const spki = cred.response.getPublicKey ? cred.response.getPublicKey() : null;
+    if (!spki) { setPasskeyStatus('passkey-status', 'error', 'This browser does not give the public key (getPublicKey).'); return; }
+    try {
+      const data = await passkeyPost('passkey-enroll', {id: bytesToB64u(cred.rawId), spki: bytesToB64u(spki),
+        client_data_json: bytesToB64u(cred.response.clientDataJSON),
+        authenticator_data: bytesToB64u(cred.response.getAuthenticatorData()),
+        label: (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || 'passkey'});
+      setPasskeyStatus('passkey-status', 'success', 'Passkey made. Fingerprint ' + data.fingerprint +
+        '. It is not active yet: confirm it as root.');
+      next.replaceChildren(
+        node('p', '', 'This machine: run this in a terminal. It installs (or updates) the root helper, shows the fingerprint ' + data.fingerprint + ' and asks y/N:'),
+        copyBlock(data.install),
+        node('p', '', 'Another Linux machine: run this here (the ssh host name instead of <host>):'),
+        copyBlock(data.deploy));
+      void loadPasskeyInfo();
+    } catch (error) {
+      setPasskeyStatus('passkey-status', 'error', error.message);
+    }
+  }
+
+  function initPasskey() {
+    document.getElementById('passkey-box').addEventListener('toggle', event => { if (event.target.open) void loadPasskeyInfo(); });
+    document.getElementById('passkey-enroll').addEventListener('click', () => void passkeyEnroll());
+    document.getElementById('passkey-approve').addEventListener('click', () => void passkeyApprove());
+    document.getElementById('passkey-cancel').addEventListener('click', () => { passkeyReq = null; passkeyDialog.close(); });
+  }
+
   // The number of work items with a command that waits to run on a host (#1665).
   function hostItemCount(name) {
     return new Set(termBacklog.filter(entry => entry.host === name).map(entry => entry.num)).size;
@@ -1493,7 +1738,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     none.value = '';
     select.append(none, ...termHostList.map(hostOption));
     select.value = entry && entry.host ? entry.host : '';
-    row.append(node('code', '', text), select, runButton(num, index, () => select.value), ...replies);
+    row.append(node('code', '', text), select, runButton(num, index, () => select.value));
+    if (isSudoCommand(text)) row.append(passkeyButton(num, index, () => select.value));
+    row.append(...replies);
     return row;
   }
 
@@ -3690,6 +3937,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       line.append(link, document.createTextNode(' · ' + (entry.why || '')));
       const code = node('div', 'copy-block');
       code.append(node('code', '', entry.command), runButton(entry.num, entry.index, () => termHost.value));
+      if (isSudoCommand(entry.command)) code.append(passkeyButton(entry.num, entry.index, () => termHost.value));
       const lastOfItem = !rows.slice(i + 1).some(other => other.num === entry.num);
       if (lastOfItem) code.append(...replyButtons(entry.num, result => {
         if (result) setTermStatus(result.kind, result.text);
@@ -3843,6 +4091,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     termHost.addEventListener('change', renderTermBacklog);
     termReply.addEventListener('click', () => void copyTermToReply());
     initTermKeys();
+    initPasskey();
     termReply.addEventListener('mouseenter', showTermReplyTarget);
     termReply.addEventListener('focus', showTermReplyTarget);
     document.getElementById('term-open').addEventListener('click', () => {

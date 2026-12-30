@@ -1,0 +1,211 @@
+"""Passkey approval routes of the dashboard (harness/passkey_web.py, #2649): access, host routing over ssh
+(a fake ssh runner), only worklog sudo commands, the approval goes only to the host of its request, wl note.
+
+    .venv/bin/python -m unittest tests.test_passkey_web
+"""
+
+import asyncio
+import base64
+import json
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from harness import config, dashboard_server, passkey_sudo, passkey_web, web_terminal
+from harness.worklog import Task, Worker, Worklog
+
+OWNER = {"Tailscale-User-Login": "owner@example.com"}
+OTHER = {"Tailscale-User-Login": "other@example.com"}
+ID = "0123456789abcdef0123456789abcdef"
+
+
+def state() -> Worklog:
+    s = Worklog()
+    s.workers["w@msi"] = Worker("w@msi", machine="msi")
+    s.tasks[8] = Task(8, "Install", status="blocked", owner="w@msi",
+                      result="On msi run: sudo bash /home/u/install.sh --yes. Then reply done.")
+    s.tasks[9] = Task(9, "Keys", status="blocked", owner="w@msi", result="Run: echo k >> ~/.ssh/authorized_keys")
+    return s
+
+
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+class TransportTests(unittest.TestCase):
+    def test_remote_host_goes_over_ssh_with_stdin(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, stdout='{"ok": true, "host": "msi"}\n', stderr="")
+
+        with mock.patch.object(passkey_web.subprocess, "run", side_effect=run):
+            reply = passkey_web.transport("msi", {"op": "info"})
+        self.assertEqual(reply, {"ok": True, "host": "msi"})
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "msi", passkey_web.CLIENT])
+        self.assertEqual(json.loads(kwargs["input"]), {"op": "info"})
+        self.assertNotIn("shell", kwargs)
+
+    def test_remote_host_without_helper(self):
+        def run(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 127, stdout="", stderr="sh: passkey-sudo-client: not found")
+
+        with mock.patch.object(passkey_web.subprocess, "run", side_effect=run):
+            reply = passkey_web.transport("msi", {"op": "info"})
+        self.assertFalse(reply["ok"])
+        self.assertIn("deploy.sh msi", reply["text"])
+
+    def test_bad_host_name_never_reaches_ssh(self):
+        with mock.patch.object(passkey_web.subprocess, "run") as run:
+            self.assertFalse(passkey_web.transport("-oProxyCommand=x", {})["ok"])
+            run.assert_not_called()
+
+    def test_local_uses_the_socket(self):
+        with mock.patch.object(passkey_web.passkey_sudo, "call_socket", return_value={"ok": True}) as call, \
+                mock.patch.object(passkey_web.subprocess, "run") as run:
+            self.assertEqual(passkey_web.transport("local", {"op": "info"}), {"ok": True})
+        call.assert_called_once()
+        run.assert_not_called()
+        with mock.patch.object(passkey_web.passkey_sudo, "call_socket", side_effect=FileNotFoundError()):
+            reply = passkey_web.transport("local", {"op": "info"})
+        self.assertIn("install.sh", reply["text"])
+
+
+class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path.home() / ".cache") if (Path.home() / ".cache").is_dir() \
+            else tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        db = self.dir / "worklog.db"
+        with sqlite3.connect(db) as conn:
+            conn.execute("create table events(id integer primary key, json text not null)")
+        self.calls = []
+        self.notes = []
+        self.replies = {}
+        hosts = web_terminal.host_list("box", ["msi", "pf-linux"], [])
+
+        def fake_transport(host, msg):
+            self.calls.append((host, msg))
+            reply = self.replies.get(msg["op"])
+            return dict(reply(host, msg) if callable(reply) else reply or {"ok": False, "text": "no reply"})
+
+        for patcher in (mock.patch.object(dashboard_server, "WORKLOG_DB", db),
+                        mock.patch.object(dashboard_server, "load_state", side_effect=state),
+                        mock.patch.object(config, "DASHBOARD_TERMINAL_USERS", frozenset({"owner@example.com"})),
+                        mock.patch.object(web_terminal, "current_hosts", return_value=hosts),
+                        mock.patch.object(passkey_web, "TRANSPORT", fake_transport),
+                        mock.patch.object(passkey_web, "NOTE_WRITER", lambda *a: self.notes.append(a)),
+                        mock.patch.object(passkey_web, "WATCH_EVERY", 0.01),
+                        mock.patch.object(passkey_web, "KEYS_FILE", self.dir / "keys.json"),
+                        mock.patch.dict(passkey_web.ISSUED, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = TestClient(TestServer(dashboard_server.make_app("tok")))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+        self.replies["request"] = lambda host, msg: {"ok": True, "id": ID, "host": host + "-real", "hash": "h",
+                                                     "challenge": "c", "command": msg["command"]}
+
+    async def post(self, path, body, headers=OWNER):
+        response = await self.client.post(f"/tok/{path}", json=body, headers=headers)
+        return response.status, await response.json(content_type=None) if response.status != 403 else None
+
+    async def test_access(self):
+        for path in ("passkey-request", "passkey-approve", "passkey-result", "passkey-enroll"):
+            status, _ = await self.post(path, {}, OTHER)
+            self.assertEqual(status, 403, path)
+        response = await self.client.get("/tok/passkey-info", headers=OTHER)
+        self.assertEqual(response.status, 403)
+        status, _ = await self.post("passkey-request", {"num": 8, "index": 0, "host": "msi"},
+                                    {**OWNER, "Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.calls, [])
+
+    async def test_request_routes_worklog_command_to_host(self):
+        status, data = await self.post("passkey-request", {"num": 8, "index": 0, "host": "pf-linux",
+                                                           "command": "sudo rm -rf /"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.calls, [("pf-linux", {"op": "request", "num": 8, "command": "sudo bash /home/u/install.sh --yes"})])
+        self.assertEqual((data["host"], data["helper_host"]), ("pf-linux", "pf-linux-real"))
+
+    async def test_request_refusals(self):
+        for body, code in (({"num": 9, "index": 0, "host": "msi"}, 400),  # not sudo
+                           ({"num": 8, "index": 1, "host": "msi"}, 404),
+                           ({"num": 99, "index": 0, "host": "msi"}, 404),
+                           ({"num": 8, "index": 0, "host": "evil; x"}, 400),
+                           ({"num": 8, "index": 0, "host": "other"}, 400)):
+            status, _ = await self.post("passkey-request", body)
+            self.assertEqual(status, code, body)
+        self.assertEqual(self.calls, [])
+
+    async def test_approve_only_on_the_host_of_the_request(self):
+        await self.post("passkey-request", {"num": 8, "index": 0, "host": "msi"})
+        self.calls.clear()
+        self.replies["approve"] = {"ok": True, "state": "running"}
+        status, data = await self.post("passkey-approve", {"id": ID, "host": "pf-linux", "hash": "h", "credential": {}})
+        self.assertEqual(status, 409)
+        self.assertIn("for msi", data["text"])
+        status, _ = await self.post("passkey-approve", {"id": "f" * 32, "host": "msi", "hash": "h", "credential": {}})
+        self.assertEqual(status, 404)
+        self.assertEqual(self.calls, [])
+
+    async def test_approve_forwards_and_writes_a_note(self):
+        await self.post("passkey-request", {"num": 8, "index": 0, "host": "msi"})
+        self.replies["approve"] = {"ok": True, "state": "running"}
+        self.replies["result"] = {"ok": True, "state": "done", "exit_code": 0, "timed_out": False,
+                                  "output_tail": "installed\n", "num": 8, "host": "msi-real"}
+        cred = {"id": "x", "client_data_json": "y", "authenticator_data": "z", "signature": "s"}
+        status, data = await self.post("passkey-approve", {"id": ID, "host": "msi", "hash": "h", "credential": cred})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.calls[-1], ("msi", {"op": "approve", "id": ID, "host": "msi-real", "hash": "h",
+                                                  "credential": cred}))
+        for _ in range(100):
+            if self.notes:
+                break
+            await asyncio.sleep(0.01)
+        who, num, text = self.notes[0]
+        self.assertEqual((who, num), ("owner@example.com", 8))
+        self.assertIn("exit code 0", text)
+        self.assertIn("installed", text)
+        status, data = await self.post("passkey-result", {"id": ID})
+        self.assertEqual(data["exit_code"], 0)
+
+    async def test_refused_approval_is_passed_on(self):
+        await self.post("passkey-request", {"num": 8, "index": 0, "host": "msi"})
+        self.replies["approve"] = {"ok": False, "text": "wrong challenge"}
+        status, data = await self.post("passkey-approve", {"id": ID, "host": "msi", "hash": "h", "credential": {}})
+        self.assertEqual((status, data["text"]), (409, "wrong challenge"))
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.notes, [])
+
+    async def test_enroll_saves_public_key_only(self):
+        client = json.dumps({"type": "webauthn.create", "origin": passkey_sudo.DEFAULT_ORIGIN, "challenge": "x"})
+        body = {"id": b64u(b"cred"), "spki": b64u(b"spki-bytes"), "client_data_json": b64u(client.encode()),
+                "authenticator_data": b64u(b"a" * 40), "label": "Pixel"}
+        status, data = await self.post("passkey-enroll", body)
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["fingerprint"], passkey_sudo.fingerprint(b"spki-bytes"))
+        self.assertIn("install.sh --enroll " + data["fingerprint"], data["install"])
+        saved = json.loads((self.dir / "keys.json").read_text())
+        self.assertEqual([e["label"] for e in saved], ["Pixel"])
+        self.assertEqual(saved[0]["login"], "owner@example.com")
+        for bad in ({**body, "spki": "not base64!"}, {**body, "client_data_json": b64u(b'{"type": "webauthn.get"}')}):
+            status, _ = await self.post("passkey-enroll", bad)
+            self.assertEqual(status, 400)
+        self.replies["info"] = {"ok": False, "text": "not running"}
+        response = await self.client.get("/tok/passkey-info", headers=OWNER)
+        info = await response.json()
+        self.assertEqual([k["label"] for k in info["keys"]], ["Pixel"])
+        self.assertIn("install.sh", info["install"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,18 @@
+# Passkey sudo (#2649): the root helper. install.sh copies this file to /etc/systemd/system/.
+[Unit]
+Description=Passkey sudo: run a sudo command after a passkey approval from the dashboard
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /opt/passkey-sudo/passkey_sudo.py serve
+RuntimeDirectory=passkey-sudo
+RuntimeDirectoryMode=0750
+StateDirectory=passkey-sudo
+StateDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

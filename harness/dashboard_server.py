@@ -27,7 +27,8 @@ The access log does not write the token. `python -m harness.dashboard_server --l
 Tailnet only (#1574): every request needs the Tailscale-User-Login header (Tailscale Serve adds it),
 no Tailscale-Funnel-Request header, and a login in DASHBOARD_ALLOWED_LOGINS when that is set; else 403
 (tailnet_refusal). The server does not start on a DASHBOARD_HOST that is not loopback. The web terminal
-(<token>/terminal/, harness/web_terminal.py) also needs a login in DASHBOARD_TERMINAL_USERS.
+(<token>/terminal/, harness/web_terminal.py) and passkey approval (<token>/passkey-*, harness/passkey_web.py,
+#2649) also need a login in DASHBOARD_TERMINAL_USERS.
 
 Shared files (#2408): /f/<files token>/<channel>/<path> serves DATA_DIR/files/ read-only as real pages, so a
 host without PUBLIC_BASE_URL has a stable tailnet link for HTML reports (harness/files.py: link_base). The files
@@ -73,7 +74,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import config, dashboard_history, feed as feed_mod, files, idlemon, web_terminal
+from . import config, dashboard_history, feed as feed_mod, files, idlemon, passkey_web, web_terminal
 from .access_log import RedactingAccessLogger
 from .worklog import TEXT_MAX, Worklog
 from .worklog_dashboard import file_response, page, snapshot
@@ -867,6 +868,7 @@ def make_app(token: str, files_token: str | None = None) -> web.Application:
     for name, handler in (("reply", reply), ("focus", focus), ("drop", drop), ("topic", topic), ("area", topic), ("add", add)):
         app.router.add_post(f"/{token}/{name}", handler)
     web_terminal.add_routes(app, token)
+    passkey_web.add_routes(app, token)
     if files_token:
         app.router.add_get(f"/f/{files_token}", shared_files_root)
         app.router.add_get(f"/f/{files_token}/{{path:.*}}", shared_files)

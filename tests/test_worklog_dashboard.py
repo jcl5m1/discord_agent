@@ -648,12 +648,14 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("body: JSON.stringify({task: num, text: text})", html)
         self.assertIn("'Copy to terminal'", html)
         self.assertNotIn("'Run in terminal'", html)
-        # With the terminal on, a command row has one button (Copy to terminal), then the reply buttons.
+        # With the terminal on, a command row has Copy to terminal, for a sudo command "Approve with passkey"
+        # (#2649), then the reply buttons.
         start = html.index("function commandBlock(")
         body = html[start:html.index("function richText(", start)]
         self.assertIn("if (!termEnabled) {", body)
-        self.assertIn("row.append(node('code', '', text), select, runButton(num, index, () => select.value), ...replies);",
-                      body)
+        self.assertIn("row.append(node('code', '', text), select, runButton(num, index, () => select.value));\n"
+                      "    if (isSudoCommand(text)) row.append(passkeyButton(num, index, () => select.value));\n"
+                      "    row.append(...replies);", body)
         self.assertNotIn("copyBlock", body[body.index("const row = node('div', 'copy-block');"):])
         # The terminal backlog: the replies after the last command of an item.
         start = html.index("function renderTermBacklog(")

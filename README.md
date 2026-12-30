@@ -2119,6 +2119,68 @@ Re-run for one machine (for example arcade-rtx5070 when it is online again):
    Remove the `status` of the machine in the JSON if it was "offline, test later". Commit the JSON.
 5. Delete the script, the venv and `~/bench-scratch` on the node. Release the lease.
 
+## Passkey sudo: approve a sudo command with a passkey (#2649)
+
+You can approve a sudo command from the dashboard with a passkey (for example the Pixel's screen lock).
+You do not type a password, and you do not need the web terminal.
+A root service on the target machine checks the passkey and runs the exact command.
+
+**Install and enroll (once)**
+
+1. On 28palomas, run: `sudo bash ~/github/jcl5m1/discord_agent/scripts/passkey-sudo/install.sh`.
+   It installs the root helper (`passkey-sudo.service`) and starts it.
+2. Open the dashboard on the phone. Open **Terminal**, **More**, **Passkey**. Tap **Enroll a passkey**.
+   The page shows a fingerprint and an install command with `--enroll <fingerprint>`.
+3. Run that command in a terminal on 28palomas. It shows the fingerprint and asks y/N.
+4. Another Linux machine: on 28palomas, run `bash scripts/passkey-sudo/deploy.sh <ssh host> [fingerprint]`.
+   It copies the helper and the public key file over ssh, then runs `install.sh` there with sudo.
+   sudo asks for the password of that machine. install.sh shows the fingerprint and asks y/N.
+   The same passkey works on all machines.
+
+**Use**
+
+- A sudo command in a block message (the same commands that have **Copy to terminal**) gets the button
+  **Approve with passkey**. Pick the host first. The button is also in the terminal backlog.
+- The dialog shows the host, the full command, the full script text (for `sudo bash <script>`), warnings,
+  and the SHA-256. Tap **Approve with passkey** and unlock the passkey.
+- The helper runs the command as root (timeout 10 minutes). The dialog shows the exit code and the end of the
+  output. The dashboard writes a `wl note` with the same on the work item.
+- Root commands on a machine: `sudo passkey-sudo list`, `sudo passkey-sudo revoke <fingerprint>`,
+  `sudo passkey-sudo enroll [--keys FILE] [fingerprint]`. The log is `/var/lib/passkey-sudo/log.jsonl`.
+
+**Security model**
+
+- All agents run as the same Unix user as the dashboard. Nothing that this user can do alone runs a root command.
+  Only a fresh assertion of an enrolled passkey does.
+- The helper runs as root from `/opt/passkey-sudo` (root-owned copy) with the system Python in isolated mode
+  (`-I`) and the system package `python3-cryptography`. It imports no file that the agent user can write.
+- It listens on `/run/passkey-sudo/sock` (mode 0660, the agent user's group). It accepts only root and the agent
+  user (SO_PEERCRED). Its state (`/var/lib/passkey-sudo`, mode 0700) holds the enrolled public keys, the script
+  copies, the results and an append-only log.
+- A request gives a request id and a challenge: 16 random bytes followed by SHA-256(host, command, script).
+  So the passkey signs the hash of what runs. A request expires after 5 minutes. Each challenge has one attempt.
+- The helper checks the assertion itself: enrolled credential, signature over
+  authenticatorData || SHA-256(clientDataJSON), type `webauthn.get`, challenge, origin
+  `https://28palomas-rtx3090.tail3fa327.ts.net:8100`, rpIdHash of `28palomas-rtx3090.tail3fa327.ts.net`,
+  UP and UV flags, and the sign counter. It also checks the host name and the hash.
+- For `sudo bash <script>` (or `sudo <#! script>`), the helper reads the script with the agent user's rights at
+  request time and runs its root-owned copy. A later change to the file does not run.
+  Files that the script reads are not frozen. The dialog warns about other paths that the agent user can change.
+- Enrollment needs root: the page saves the public key in `~/.local/state/passkey-sudo/keys.json`, but only
+  `passkey-sudo enroll` (under sudo, with a y/N and the fingerprint) adds it to the helper.
+- Transport: 28palomas uses the socket. Another host gets
+  `ssh -o BatchMode=yes <host> /usr/local/bin/passkey-sudo-client` (JSON on stdin). No new port is open.
+  The transport needs no trust: each helper makes its own challenge and checks the assertion.
+- Limit: the dashboard page comes from the agent user. A changed dashboard can show one command and ask the
+  passkey to approve another. This is the same trust as a sudo password typed into a terminal of the agent user.
+  It is not worse: an assertion runs one command once; a password can be used again. The log keeps each
+  command and its hash.
+- Only logins in `DASHBOARD_TERMINAL_USERS` can use the passkey routes.
+
+**Platforms.** Linux with systemd only. macOS (launchd) and Windows (an elevated service over OpenSSH) are not
+done yet. The protocol and the WebAuthn checks are portable. A port replaces the socket peer check, the script
+reader, the runner and the service files.
+
 ## Worklog disaster recovery (`harness/wldr.py`)
 
 Work item 2608: the worklog data of 28palomas-rtx3090 stays safe if that machine is lost.
@@ -2402,6 +2464,8 @@ harness/
 ├── worklog_service.py  # its #worklog transport, local API for `wl`, check-ins, mail delivery
 ├── dashboard_server.py # standalone worklog dashboard (unit worklog-dashboard-preview.service)
 ├── web_terminal.py    # web terminal of the dashboard (proxy to ttyd, host picker, command backlog)
+├── passkey_web.py     # dashboard routes of passkey sudo: request, approve, result, enroll (#2649)
+├── passkey_sudo.py    # passkey sudo root helper: WebAuthn checks, runs the approved command (#2649)
 ├── workdirs.py         # folder-by-folder workdir suggestions for /new
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
 ├── nonraw.py           # kimi/muse as the OS user pfnonraw, through sudo and the launcher (#1431)
