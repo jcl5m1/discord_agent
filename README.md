@@ -1389,7 +1389,7 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   units (CU), not on this machine (`harness/heavy_colab.py`, the `colab` CLI google-colab-cli). Local GPU first: use
   Colab when the job does not fit the local GPU or the GPU is busy for hours. GPU order for all agents (also
   placeframe jobs, which run on 28palomas): 1. the local GPU, 2. Colab (on 28palomas through the DO-VPS relay, below),
-  3. Vast.ai (`vastio`). On 28palomas, the remote node msi-gp66 comes before Colab (see Remote compute nodes over SSH).
+  3. Vast.ai (`vastio`). On 28palomas, the remote nodes arcade-rtx5070 and msi-gp66 come before Colab (see Remote compute nodes over SSH).
   - **Steps:** `colab new -s heavy-colab-<pid> --gpu G`, upload, `colab exec` (the log streams to heavy's output; the
     exit code is the job's), download, `colab stop`. The runtime is always stopped: at the end, on failure, on
     SIGTERM/SIGINT/SIGHUP, and on `heavy stop` (it sends SIGTERM to the colab job's heavy process). Runtimes that heavy
@@ -2068,14 +2068,15 @@ python3 scripts/ubuntu/make-autoinstall-usb.py [--iso <file>] [--rebuild] [--no-
   `sudo bash boot-usb-once.sh` there. It starts the stick on the next restart only.
 - Tailscale log on the new machine: `journalctl -u tailscale-firstboot`.
 
-## Remote compute nodes over SSH (`msi-gp66`, `zbox`, `pf-mac`)
+## Remote compute nodes over SSH (`msi-gp66`, `arcade-rtx5070`, `zbox`, `pf-mac`)
 
-Work items 2583 and 2587. Agents on 28palomas-rtx3090 can run jobs on three more machines over SSH.
+Work items 2583, 2587 and 2769. Agents on 28palomas-rtx3090 can run jobs on four more machines over SSH.
 The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
 
 | Node | Access | Hardware | Software | Use it for |
 |---|---|---|---|---|
 | `msi-gp66` | `ssh msi-gp66` (user AcradeProfile, key login, PQC kex only) | Windows 11 laptop, RTX 3080 Laptop GPU 8 GB, about 1.1 TB free on C: | Windows PowerShell 5.1 (no bash, no WSL), Python 3.12, uv | PyTorch, ONNX, OpenCV, ffmpeg |
+| `arcade-rtx5070` | `ssh arcade-rtx5070` (user ArcadeProfile, key login; its OpenSSH 9.5 has no PQC kex) | the user's Windows 11 arcade PC, RTX 5070 12 GB, Ryzen 5 5500 (6 cores), 32 GB RAM, about 430 GB free on C: | Windows PowerShell 5.1, Python 3.12, uv (`.local\bin\uv.exe`), no ffmpeg | PyTorch jobs with small inputs, always through `noderun` |
 | `zbox` | `ssh zbox` (user johnny) | Linux mini PC, Intel i5-7500T (4 cores), 7 GB RAM, 97 GB free, NVIDIA GTX 1050 Mobile, 2 GB VRAM (Pascal, sm_61); a Pixel 10a on USB | Ubuntu 26.04, Python 3.14, NVIDIA driver 580 (CUDA works), adb | ffmpeg NVDEC/NVENC, small CUDA jobs, small CPU jobs |
 | `pf-mac` | `ssh pf-mac` (user pfbuild, not an admin, key login, PQC kex) | the user's MacBook Air M3, 8 CPU cores, 8 GB RAM, about 45 GB free | macOS 27, Xcode 27.3 | iOS builds, small compute jobs, configuration, always through `macnode` |
 
@@ -2085,6 +2086,13 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
   breaks over SSH: send a script on stdin (`ssh msi-gp66 'python -' < script.py`)
   or copy files with `scp`. It has no WSL, so vLLM, Triton and bash do not work.
   It is the user's laptop: it can sleep or go offline.
+- **arcade-rtx5070:** the base venv `C:\Users\ArcadeProfile\agent-work\smoke\.venv` has torch 2.16.0+cu132,
+  torchvision and numpy. The GPU is Blackwell (sm_120): it needs cu128 or newer wheels. Put work in
+  `C:\Users\ArcadeProfile\agent-work\<agent>-<item>`. It is the user's arcade PC. First check that it is free:
+  `ssh arcade-rtx5070 'python agent-work\bin\noderun.py check'`. Run every job through `noderun` (below).
+  It has Wi-Fi only (2.4 GHz). Measured on 12-30: 0.36 MB/s from 28palomas, 0.75 MB/s to 28palomas, and 3.6 MB/s
+  from the internet. So let the PC download large public files itself. Standby on AC power is off since 12-30 (user
+  request). SSH config on 28palomas: a `Host arcade-rtx5070` block without a `KexAlgorithms` line.
 - **zbox:** put work in `~/agent-work/<agent>-<item>`. The GPU is Pascal (sm_61):
   current torch cu128 wheels do not support it. Use a uv venv with Python 3.12 and
   torch from the cu126 index only (`--index-url https://download.pytorch.org/whl/cu126`,
@@ -2100,21 +2108,34 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
   `~/agent-work/bin/macnode run --mem-mb <estimated MB> -- <command>`. If
   `~/agent-work/bin/macnode check` fails, do not use the Mac. Put work in
   `~/agent-work/<agent>-<item>`. Placeframe builds its iOS app in `~/pf_build`.
-- **GPU order** (where msi-gp66 is reachable): 1. the local GPU; 2. msi-gp66 (if
-  the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai.
+- **GPU order** (where these nodes are reachable): 1. the local GPU; 2. arcade-rtx5070 (if
+  the job fits 10 GB and Windows); 3. msi-gp66 (if the job fits 8 GB and Windows); 4. Colab; 5. Vast.ai.
 - **Sharing:** one job per node at a time. Take a lease first:
-  `wl lease node-msi-gp66 --ttl 3600 --why "..."` (or `node-zbox`, `node-pf-mac`). Renew it for a
+  `wl lease node-msi-gp66 --ttl 3600 --why "..."` (or `node-arcade-rtx5070`, `node-zbox`, `node-pf-mac`). Renew it for a
   long job, and `wl unlease` it at the end. Delete your work folder on the node
   when the work item is done.
 - **System changes:** never change system settings or install system-wide on a
   node. Ask the coordinator (harness-2).
 - **Gating:** the onboarding names a node only if `HARNESS_REMOTE_NODES`
-  (default `msi-gp66,zbox,pf-mac`; empty removes the paragraph) names it and the ssh
+  (default `msi-gp66,arcade-rtx5070,zbox,pf-mac`; empty removes the paragraph) names it and the ssh
   config of the host (`REMOTE_NODES_SSH_CONFIG`, default `~/.ssh/config`) has a
   `Host` entry for it. So only 28palomas shows the paragraph. To add a node, add
   its text to `_REMOTE_NODE_TEXT` and raise `BRIEF_VERSION`.
 - Setup scripts: [Windows](#windows-machines-for-agents-over-ssh-scriptswindows),
   [Ubuntu Server](#ubuntu-server-machines-scriptsubuntu).
+
+### The guard of the arcade PC: `noderun` (`scripts/windows/noderun.py`)
+
+`scripts/windows/noderun.py` is deployed on arcade-rtx5070 as `agent-work\bin\noderun.py` (copy it with `scp`).
+It uses the Python standard library only. msi-gp66 has no such guard.
+
+- `noderun.py check`: prints "free" and exits 0. If the PC is not free, it prints the reason and exits 75.
+- `noderun.py run -- cmd...`: does the check, then runs the command with below-normal priority. It checks every 5 s.
+  If the PC is not free, it stops the job and all its child processes, and exits 76.
+- "Not free": Steam runs a game (`RunningAppID` is not 0), or a process outside the job uses 25 % or more of a GPU
+  engine in two checks in a row. A user who only reads or types is not seen.
+- If noderun is stopped, Windows stops the job. If the SSH connection drops, the job and the guard continue.
+- `NODERUN_FAKE_FILE` names a file with a fake value for a test: `appid 123` or `gpu 60`.
 
 ### The Mac guard: `macnode` (`scripts/mac/macnode.sh`)
 
@@ -2158,7 +2179,7 @@ device and host-to-device copy, ResNet-50 fp16), and a 1 GB disk write and read.
 The results of all machines are in `data/compute_bench.json` (the compute manager can read it). The report is
 `data/files/harness-2/reports/compute-benchmark.html`.
 
-Re-run for one machine (for example arcade-rtx5070 when it is online again):
+Re-run for one machine:
 
 1. Take the node lease if the node has one: `wl lease node-<host> --ttl 1800 --why "benchmark"`.
    Look first: GPU use (`nvidia-smi`), a game or another job. Do not run over other work.

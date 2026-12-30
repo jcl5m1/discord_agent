@@ -396,7 +396,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
                 39: "3537de313065227f",
                 40: "2a1cbceb8e358b1f", 41: "66e5979482d88374", 42: "8c4896a08313cd12", 43: "d6ffe9ee8863e8b3",
                 44: "bef637a7ab73ce23", 45: "eae68a862f8f6de5", 46: "7873d28b8f79447c",
-                47: "0a741eea17d0ef50"}
+                47: "0a741eea17d0ef50", 48: "e472fe639d7e26f9"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         if bot.BRIEF_VERSION >= 39:  # #2583: the remote-node paragraph is part of the onboarding text too
             text += "\0" + "".join(bot._REMOTE_NODE_TEXT.values()) + bot._REMOTE_NODES_RULES
@@ -419,7 +419,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(bot.BRIEF_VERSION, 39)
         self.assertIn("{remote_nodes}", bot._HARNESS_BRIEF)
         if "HARNESS_REMOTE_NODES" not in os.environ:  # #2587: the default names pf-mac too
-            self.assertEqual(config.REMOTE_NODES, ["msi-gp66", "zbox", "pf-mac"])
+            self.assertEqual(config.REMOTE_NODES, ["msi-gp66", "arcade-rtx5070", "zbox", "pf-mac"])
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config"
             with mock.patch.object(config, "REMOTE_NODES_SSH_CONFIG", cfg), \
@@ -435,13 +435,22 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
                 cfg.write_text("Host msi-gp66\n  User AcradeProfile\nhost=zbox\n")
                 text = " ".join(bot._remote_nodes().split())
                 self.assertIn("`ssh msi-gp66`", text)
-                self.assertIn("2. msi-gp66 (if the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai", text)
+                self.assertIn("2. arcade-rtx5070 (if the job fits 10 GB and Windows); 3. msi-gp66 (if the job fits 8 GB "
+                              "and Windows); 4. Colab; 5. Vast.ai", text)
+                self.assertNotIn("`ssh arcade-rtx5070`", text)
                 self.assertIn("`ssh zbox`", text)
                 self.assertIn("ask the coordinator (harness-2)", text)
                 with mock.patch.object(config, "REMOTE_NODES", []):  # HARNESS_REMOTE_NODES=""
                     self.assertEqual(bot._remote_nodes(), "")
                 with mock.patch.object(config, "REMOTE_NODES", ["zbox"]):
                     self.assertNotIn("msi-gp66", bot._remote_nodes())
+                # #2769: the user's arcade PC, with the noderun guard.
+                with mock.patch.object(config, "REMOTE_NODES", ["msi-gp66", "arcade-rtx5070"]):
+                    cfg.write_text("Host arcade-rtx5070\n  User ArcadeProfile\n")
+                    text = " ".join(bot._remote_nodes().split())
+                    self.assertIn("`ssh arcade-rtx5070 'python agent-work\\bin\\noderun.py check'` must print", text)
+                    self.assertIn("Lease `node-arcade-rtx5070`", text)
+                    cfg.write_text("Host msi-gp66\n  User AcradeProfile\nhost=zbox\n")
                 # #2587: pf-mac (the user's MacBook) shows only with its Host entry, with the macnode guard.
                 self.assertNotIn("pf-mac", bot._remote_nodes())
                 with mock.patch.object(config, "REMOTE_NODES", ["msi-gp66", "zbox", "pf-mac"]):

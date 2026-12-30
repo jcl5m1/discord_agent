@@ -330,7 +330,7 @@ HEAVY_MEM: str = os.environ.get("HEAVY_MEM", "8G")
 # Remote compute nodes (work items 2583, 2587): ssh host names that the onboarding tells agents about (bot._remote_nodes).
 # The onboarding names a node only if REMOTE_NODES_SSH_CONFIG on this host has a Host entry for it, so only the
 # host with those SSH entries (28palomas) shows them. HARNESS_REMOTE_NODES="" removes the paragraph.
-REMOTE_NODES: list[str] = [n.strip() for n in os.environ.get("HARNESS_REMOTE_NODES", "msi-gp66,zbox,pf-mac").split(",")
+REMOTE_NODES: list[str] = [n.strip() for n in os.environ.get("HARNESS_REMOTE_NODES", "msi-gp66,arcade-rtx5070,zbox,pf-mac").split(",")
                            if n.strip()]
 REMOTE_NODES_SSH_CONFIG: Path = Path(os.path.expanduser(
     os.environ.get("REMOTE_NODES_SSH_CONFIG", "") or "~/.ssh/config"))

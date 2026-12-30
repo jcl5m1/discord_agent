@@ -21,7 +21,7 @@ This file has no imports outside the Python standard library, so it runs as it i
                               group) while the node is over; resume it (SIGCONT) when the node is calm again
   Overrides for a test: PRESSURE_<KEY> (e.g. PRESSURE_IO_PSI_MAX=50), PRESSURE_PROFILE=off.
 - pf-mac (macOS) has no PSI: scripts/mac/macnode.sh pauses on the macOS memory pressure level and the swap rate.
-- msi-gp66 (Windows), Colab and Vast.ai: the rule is in the harness onboarding (fit the batch in RAM, no swap).
+- msi-gp66 and arcade-rtx5070 (Windows), Colab and Vast.ai: the rule is in the harness onboarding (fit the batch in RAM, no swap).
 """
 
 from __future__ import annotations

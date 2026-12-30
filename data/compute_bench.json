@@ -164,12 +164,97 @@
    "status": "skipped"
   },
   "arcade-rtx5070": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 48.7,
+    "fp64_gflops_mt": 185.2,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 28.6,
+    "python_loop_5M_s": 0.336
+   },
+   "disk": {
+    "dir": "C:\\Users\\ArcadeProfile\\bench-scratch",
+    "read_cache": "page cache possible",
+    "read_mbs": 3459.5,
+    "size_mb": 1024,
+    "write_mbs": 1202.1
+   },
+   "gpu": {
+    "bf16_tflops": 69.86,
+    "cc": "12.0",
+    "cuda": "13.2",
+    "dev_copy_gbs": 567.4,
+    "fp16_tflops": 68.57,
+    "fp32_tflops": 24.28,
+    "h2d_gbs": 13.4,
+    "matmul_n": 8192,
+    "name": "NVIDIA GeForce RTX 5070",
+    "peak_alloc_gib": 2.0,
+    "resnet50_fp16_b32_img_s": 2783.1,
+    "seconds": 34.4,
+    "sm_count": 48,
+    "torch": "2.16.0+cu132",
+    "vram_free_gib": 10.8,
+    "vram_total_gib": 11.9
+   },
    "machine": "arcade-rtx5070",
+   "net": {
+    "from": "28palomas-rtx3090",
+    "internet_down_mbs": 3.6,
+    "ping_ms_avg": 106.216,
+    "ping_ms_min": 90.339,
+    "scp_from_mbs": 0.75,
+    "scp_mbs": 0.36,
+    "scp_note": "0.36 MB/s from 28palomas to the PC and 0.75 MB/s back (209 MB each way: the 500 MB file did not finish in 580 s). Tailscale is direct, not a relay. The PC uses 2.4 GHz Wi-Fi only (Realtek 8851BU USB, 286 Mbps link); Ethernet is not connected. Internet download on the PC: 3.6 MB/s (1 GB, one stream, one test).",
+    "to": "arcade-rtx5070"
+   },
    "notes": [
-    "Offline (tailnet: last seen 16 days ago). Test later; see README section 'Compute benchmark'."
+    "Two runs on 2026-12-30. This is run 1. All scores differ by less than 10 % between the runs, except the disk read (3460 and 3024 MB/s). Windows reads can come from the page cache.",
+    "Other load: no game. The GPU was at 0 % with 791 MiB in use by the desktop. Before the runs, Windows Defender, the Windows search indexer and other Windows services used up to about 25 % of the CPU. The simulator tools used about 1 % each.",
+    "Sustained test (5 min fp16 matmul, 100 % GPU load): the clock fell from 2790 to 2692 MHz, the temperature rose from 65 \u00b0C (after 5 s) to 80 \u00b0C and stayed there, and the power was 250 W (the limit) all the time. The speed fell 4 % (67.3 to 64.9 TFLOPS). The driver reported no thermal slowdown.",
+    "Another agent worked on a chipset power register of the PC on the same day (sub-84). It uses no CPU or GPU."
    ],
-   "role": "Windows gaming PC, RTX 5070",
-   "status": "offline, test later"
+   "role": "the user's Windows arcade and simulator PC, remote site",
+   "sustained": {
+    "clock_mhz_end": 2692,
+    "clock_mhz_start": 2790,
+    "load": "fp16 matmul n=8192",
+    "power_w_end": 250,
+    "power_w_start": 250,
+    "seconds": 300,
+    "temp_c_end": 80,
+    "temp_c_start": 65,
+    "tflops_end": 64.9,
+    "tflops_start": 67.3
+   },
+   "sys": {
+    "arch": "AMD64",
+    "cpu_cores": 6,
+    "cpu_model": "AMD Ryzen 5 5500",
+    "cpu_threads": 12,
+    "cuda_available": true,
+    "disk_free_gib": 434.1,
+    "hostname": "arcade-rtx5070",
+    "numpy": "2.5.5",
+    "nvidia_smi": [
+     {
+      "driver": "621.14",
+      "mem_total_mib": 12227.0,
+      "mem_used_mib": 791.0,
+      "name": "NVIDIA GeForce RTX 5070",
+      "util_pct": 0.0
+     }
+    ],
+    "os": "Windows 11",
+    "os_version": "10.0.26300",
+    "power": null,
+    "python": "3.12.10",
+    "ram_avail_gib": 23.4,
+    "ram_total_gib": 31.9,
+    "torch": "2.16.0+cu132",
+    "torch_cuda": "13.2"
+   },
+   "time_utc": "2026-12-30T17:52:06Z"
   },
   "colab-l4": {
    "cu_per_h": 2.5,
@@ -689,7 +774,7 @@
   }
  },
  "test_date": "2026-12-29 (PST), 2026-12-30 (UTC)",
- "updated": "2026-12-30T03:50:00Z",
+ "updated": "2026-12-30T18:23:55Z",
  "version": 1,
  "work_item": 2584
 }

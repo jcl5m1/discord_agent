@@ -12,7 +12,7 @@ import sys
 
 RANK_TEXT = """
 <h2 id="use">Use in the compute manager</h2>
-<p>These are suggestions. The numbers are one short test on 2026-12-29, with other jobs on most machines.
+<p>These are suggestions. The numbers are short tests on 2026-12-29 (arcade-rtx5070: 2026-12-30), with other jobs on most machines.
 Use them as a relative scale, not as exact speeds.</p>
 <h3>GPU jobs</h3>
 <ol>
@@ -22,10 +22,14 @@ the best device memory bandwidth (822 GB/s) and no transfer. It is busy with pla
 <li><b>gx10-645d</b> (GB10): the fastest fp16/bf16 (85 TFLOPS) and the only node for jobs over 24 GB (unified
 memory, 121 GiB). Use it for compute-bound jobs with small inputs. The link from 28palomas is slow (0.5 MB/s scp),
 other users share the GPU and the CPU, and there is no GPU lock yet (work item 2431).</li>
+<li><b>arcade-rtx5070</b> (RTX 5070, 12 GB): 69 fp16 TFLOPS, about 9 % less than the RTX 3090. It is the best remote node for
+PyTorch jobs that fit 10 GB and have small inputs, or inputs that the PC can download itself (3.6 MB/s). It keeps 96 % of
+its speed in a 5 min run. But it is the user's Windows arcade PC, and the link from 28palomas is about 0.4 MB/s (Wi-Fi).
+Run each job through <code>noderun.py</code>: it stops the job when a game starts.</li>
 <li><b>Google Colab T4</b>: 24 fp16 TFLOPS, 15 GB, startup about 20 s, about 1.3 CU/h. Good for burst jobs when
 local GPUs are busy and the input is under 200 MB (heavy upload limit). Do not use bf16 on T4.
 <b>Colab L4</b> had no capacity (HTTP 503, two times): do not count on it; a failed try costs about 3.5 min.</li>
-<li><b>msi-gp66</b> (RTX 3080 Laptop, 8 GB): 41 fp16 TFLOPS, second to the RTX 3090 for jobs under 8 GB. But it is the
+<li><b>msi-gp66</b> (RTX 3080 Laptop, 8 GB): 41 fp16 TFLOPS. Use it when arcade-rtx5070 is not free and the job fits 8 GB. But it is the
 user's Windows gaming laptop (no WSL), it can sleep, a game can take the GPU, and the link from 28palomas is about
 0.1 MB/s. Use it for compute-bound jobs with very small inputs, and check <code>nvidia-smi</code> first.</li>
 <li><b>msi-gt72s</b> (GTX 980, 8 GB, Maxwell): 3.6 fp32 TFLOPS, fp16 is slower (no tensor cores). It is on the home LAN
@@ -34,7 +38,7 @@ The placeframe emulator runs there: do not use the GPU when an emulator runs.</l
 <li><b>acerhelios300</b> (GTX 1660 Ti, 6 GB): small fp32 jobs only (2.2 TFLOPS; fp16 is slow, no tensor cores).</li>
 <li><b>MacBook Air M3</b> (MPS, 2.4 TFLOPS): not for GPU jobs. It is the user's laptop and the iOS build host.</li>
 </ol>
-<p>Not ranked: arcade-rtx5070 (offline, test later). zbox (GTX 1050, 2 GB, 1.6 fp32 TFLOPS) is not for torch jobs:
+<p>Not ranked: zbox (GTX 1050, 2 GB, 1.6 fp32 TFLOPS) is not for torch jobs:
 see Video decode and encode.</p>
 <h3>Video decode and encode</h3>
 <ul>
@@ -49,6 +53,8 @@ faster than NVDEC, but NVDEC leaves the CPU free.</li>
 <li><b>28palomas-rtx3090</b> for jobs with local data (116 GFLOPS while busy; use <code>heavy</code> ml-cpu).</li>
 <li><b>msi-gt72s</b> (107 GFLOPS, 30 GB RAM, idle): the best CPU offload node. It is on the home LAN
 (1 ms, 70 MB/s scp), so data transfer is cheap.</li>
+<li><b>arcade-rtx5070</b> (185 GFLOPS, 6 cores, 32 GB RAM): the best multi-thread score, but only for jobs with small inputs.
+<code>noderun.py</code> gives each job a below-normal priority, so that the user's programs go first.</li>
 <li><b>zbox</b> (118 GFLOPS, 4 cores, 7 GB RAM): small CPU jobs with small inputs only (slow remote link).</li>
 <li><b>gx10-645d</b> (151 GFLOPS while other users load it): CPU jobs that go with a GPU job there.</li>
 <li><b>acerhelios300</b> (87 GFLOPS): harness machine, light jobs only.</li>
@@ -159,6 +165,21 @@ def main(src, dst):
         bars("scp throughput from 28palomas, MB/s", "MB/s", [(r[0], r[13]) for r in rows]),
     ])
 
+    ck = [k for k in ("arcade-rtx5070", "28palomas-rtx3090", "msi-gp66", "colab-t4", "colab-l4") if k in ms]
+    crows = (("GPU", gpu_name), ("VRAM GiB", vram), ("fp16 TFLOPS", lambda e: g(e, "gpu", "fp16_tflops")),
+             ("fp32 TFLOPS", lambda e: g(e, "gpu", "fp32_tflops")),
+             ("ResNet-50 img/s", lambda e: g(e, "gpu", "resnet50_fp16_b32_img_s")),
+             ("Device copy GB/s", lambda e: g(e, "gpu", "dev_copy_gbs")),
+             ("scp from 28palomas MB/s", lambda e: g(e, "net", "scp_mbs")))
+    compare = ("<h2>arcade-rtx5070 against the other GPUs</h2><table><thead><tr><th></th>"
+               + "".join(f"<th>{html.escape(k)}</th>" for k in ck) + "</tr></thead><tbody>"
+               + "".join(f"<tr><td><b>{h}</b></td>" + "".join(f"<td>{fmt(fn(ms[k]))}</td>" for k in ck) + "</tr>"
+                         for h, fn in crows) + "</tbody></table>"
+               "<p>The PC is the best choice for PyTorch jobs that fit 10 GB and have small inputs, when the local RTX 3090 is "
+               "busy. It is not the choice for large inputs from 28palomas: 1 GB takes about 45 min.</p>"
+               "<p class=\"meta\">Colab L4 was not tested (no capacity). The RTX 3090 ran other jobs during its test, "
+               "so its scores can be low. The laptop test used a smaller matmul (n=4096).</p>")
+
     fcols = (("H.264 NVDEC fps", "h264_nvdec_fps"), ("H.264 CPU dec fps", "h264_cpu_dec_fps"),
              ("HEVC NVDEC fps", "hevc_nvdec_fps"), ("HEVC CPU dec fps", "hevc_cpu_dec_fps"),
              ("NVENC H.264 p4 fps", "h264_nvenc_p4_fps"), ("NVENC H.264 p1 fps", "h264_nvenc_p1_fps"),
@@ -225,6 +246,7 @@ Script: <code>scripts/bench/compute_bench.py</code>. Go to <a href="#use">Use in
 {''.join(table)}
 <p class="meta">Startup: the time from the job request to the script start (Colab: runtime allocation and upload).
 Local and SSH runs start at once when the machine has room. Ping and scp: from 28palomas over the tailnet (200 MB file).</p>
+{compare}
 <h2>Charts</h2><div class="charts">{charts}</div>
 {fftable}
 <h2>Test conditions</h2>
@@ -241,7 +263,7 @@ cores get less than their peak. RAM: numpy copy of 256 MiB, counted as read + wr
 <h2>Notes per machine</h2><ul>{''.join(notes)}</ul>
 {RANK_TEXT}
 <h2>Re-run for one machine</h2>
-<p>See the README section "Compute benchmark" (for example for arcade-rtx5070 when it is online again). Then run
+<p>See the README section "Compute benchmark". Then run
 <code>python3 scripts/bench/make_report.py data/compute_bench.json data/files/harness-2/reports/compute-benchmark.html</code>.</p>
 </body></html>
 """

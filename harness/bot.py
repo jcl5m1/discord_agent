@@ -791,7 +791,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 47
+BRIEF_VERSION = 48
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -920,7 +920,20 @@ _REMOTE_NODE_TEXT: dict[str, str] = {
   C:\Users\AcradeProfile\agent-work\smoke\.venv. Work in C:\Users\AcradeProfile\agent-work\<agent>-<item>.
   Send scripts on stdin (`ssh msi-gp66 'python -' < job.py`) or copy them with scp: `python -c` quoting breaks.
   Use it for PyTorch, ONNX, OpenCV and ffmpeg (not vLLM or Triton). The laptop can sleep or go offline.
-  GPU order with this node: 1. the local GPU; 2. msi-gp66 (if the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai.
+  GPU order: 1. the local GPU; 2. arcade-rtx5070 (if the job fits 10 GB and Windows); 3. msi-gp66 (if the job fits 8 GB
+  and Windows); 4. Colab; 5. Vast.ai.
+""",
+    "arcade-rtx5070": r"""- `ssh arcade-rtx5070`: the user's Windows 11 arcade and simulator PC, RTX 5070 (12 GB, about 10 GB free), Ryzen 5 5500
+  (6 cores), 32 GB RAM. The shell is Windows PowerShell 5.1. It has Python 3.12, uv (.local\bin\uv.exe) and a venv with torch
+  (CUDA 13.2), torchvision and numpy: C:\Users\ArcadeProfile\agent-work\smoke\.venv. It has no ffmpeg.
+  Work in C:\Users\ArcadeProfile\agent-work\<agent>-<item>. Send scripts on stdin or copy them with scp.
+  Use it for PyTorch jobs with small inputs: it is almost as fast as the RTX 3090, but the link from 28palomas is only
+  about 0.4 MB/s. A new torch venv needs CUDA 12.8 or newer wheels (sm_120).
+  It is the user's arcade PC: check first that no game runs and that nobody uses the GPU:
+  `ssh arcade-rtx5070 'python agent-work\bin\noderun.py check'` must print "free". Run every job through
+  `python agent-work\bin\noderun.py run -- <command>`: it stops the job when a game starts (exit code 76). If you see a
+  game or the user on the PC, stop your job. Do not close or change the user's programs.
+  It can be offline. Lease `node-arcade-rtx5070`.
 """,
     "zbox": """- `ssh zbox`: a Linux mini PC (Ubuntu), 4 CPU cores, 7 GB RAM, Python 3.14. GPU: GTX 1050 Mobile, 2 GB VRAM,
   NVIDIA driver 580, CUDA works. Use it for ffmpeg NVDEC/NVENC video decode and encode, small CUDA jobs and small CPU jobs.
