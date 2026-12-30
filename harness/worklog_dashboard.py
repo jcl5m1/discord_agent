@@ -653,7 +653,7 @@ _PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>Worklog dashboard</title>
 <style>
 :root {
@@ -725,12 +725,21 @@ h1 { margin: 0; font-size: clamp(27px, 4vw, 38px); line-height: 1.15; letter-spa
 .terminal-box { margin: 14px 0 0; padding: 16px; border: 1px solid #3f6e91; border-radius: var(--radius); background: var(--panel); }
 .terminal-box .section-head { margin-top: 0; }
 .term-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
-.term-bar select { min-width: 12em; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
+.term-bar select { width: auto; min-width: 12em; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; color: var(--text); background: #0e1623; }
 .term-windows { display: flex; flex-wrap: wrap; gap: 6px; }
 .term-windows button { padding: 4px 10px; cursor: pointer; font-size: 12px; }
 .term-windows button[aria-pressed="true"] { border-color: var(--accent); background: rgba(47, 119, 98, .22); }
 .term-windows button.dead { color: var(--red); }
 .term-frame { display: block; width: 100%; height: 70vh; min-height: 320px; border: 1px solid var(--line); border-radius: 9px; background: #000; }
+.term-close { margin-left: auto; }
+/* The key bar (#2648): keys that a phone keyboard does not have. A press does not take the focus from the terminal. */
+.term-keys { display: flex; gap: 6px; margin-top: 6px; overflow-x: auto; scrollbar-width: none; }
+.term-keys button { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 0 10px; cursor: pointer; font-size: 15px;
+  touch-action: manipulation; user-select: none; -webkit-user-select: none; }
+.term-keys button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: #062019; }
+.term-more { margin-top: 8px; color: var(--muted); font-size: 12px; }
+.term-more summary { cursor: pointer; }
+.term-help { margin: 6px 0; }
 .auto { display: flex; align-items: center; gap: 8px; min-height: 41px; color: var(--muted); white-space: nowrap; cursor: pointer; font-size: 12px; }
 .auto input { width: 16px; height: 16px; accent-color: var(--accent); }
 .notice { margin: 14px 0 0; padding: 12px 15px; border: 1px solid #70454d; border-radius: 10px; background: rgba(93, 39, 47, .28); color: var(--red); }
@@ -977,6 +986,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   /* A command takes the full width; its buttons (host, Copy to terminal, Reply 'X done') go on a row below it (#1590). */
   .copy-block code { flex-basis: 100%; }
   .fields { grid-template-columns: 1fr; }
+  /* The terminal takes most of the screen height; the key bar stays on screen below it (#2648). */
+  .terminal-box { padding: 8px; }
+  .term-bar { margin-bottom: 6px; }
+  .term-bar select { min-width: 0; max-width: 40vw; }
+  .term-frame { height: calc(100dvh - 140px); min-height: 200px; }
   .field.wide { grid-column: auto; }
 }
 </style>
@@ -1022,18 +1036,36 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   </form>
 </section>
 <section id="terminal-box" class="terminal-box" aria-label="Terminal" hidden>
-  <div class="section-head"><h2>Terminal</h2><span class="section-count">A shell on this machine (tmux session "web"). A page reload keeps the sessions.</span></div>
   <div class="term-bar">
-    <label class="control-label">Host <select id="term-host"></select></label>
+    <select id="term-host" aria-label="Host" title="Host"></select>
     <button id="term-open" class="reply-submit" type="button">Open</button>
-    <button id="term-reply" class="new-cancel" type="button" title="Put the terminal text (the selection, or the screen and its scrollback) into the reply box of the work item. It does not send: check the reply, then send it.">Copy to reply</button>
-    <a href="terminal/" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
-    <button id="term-close" class="new-cancel" type="button">Close ✕</button>
+    <div id="term-windows" class="term-windows" role="group" aria-label="Open sessions"></div>
+    <button id="term-close" class="new-cancel term-close" type="button" title="Close the terminal" aria-label="Close the terminal">✕</button>
   </div>
-  <div id="term-windows" class="term-windows" role="group" aria-label="Open sessions"></div>
   <p id="term-status" class="reply-status" role="status"></p>
-  <div id="term-backlog" class="term-backlog" aria-label="Commands to run on this host"></div>
   <iframe id="term-frame" class="term-frame" title="Terminal"></iframe>
+  <div id="term-keys" class="term-keys" role="toolbar" aria-label="Keys for the terminal">
+    <button type="button" data-key="ctrl" aria-pressed="false" title="Ctrl: applies to the next key, then turns off">Ctrl</button>
+    <button type="button" data-key="esc">Esc</button>
+    <button type="button" data-key="tab">Tab</button>
+    <button type="button" data-key="up" aria-label="Up">↑</button>
+    <button type="button" data-key="down" aria-label="Down">↓</button>
+    <button type="button" data-key="left" aria-label="Left">←</button>
+    <button type="button" data-key="right" aria-label="Right">→</button>
+    <button type="button" data-key="ctrl-c" title="Ctrl+C">^C</button>
+    <button type="button" data-key="ctrl-x" title="Ctrl+X">^X</button>
+    <button type="button" data-key="ctrl-o" title="Ctrl+O">^O</button>
+  </div>
+  <details id="term-more" class="term-more">
+    <summary>More<span id="term-more-count"></span></summary>
+    <p class="term-help">A shell on this machine (tmux session "web"). A page reload keeps the sessions.
+      The key bar types into the terminal. Ctrl applies to the next key that you type, then turns off.</p>
+    <div class="term-bar">
+      <button id="term-reply" class="new-cancel" type="button" title="Put the terminal text (the selection, or the screen and its scrollback) into the reply box of the work item. It does not send: check the reply, then send it.">Copy to reply</button>
+      <a href="terminal/" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
+    </div>
+    <div id="term-backlog" class="term-backlog" aria-label="Commands to run on this host"></div>
+  </details>
 </section>
 <details id="todo" class="todo" aria-label="Work items for you" hidden>
   <summary class="section-head panel-summary"><span class="disclosure">▶</span><h2>Work items for you</h2><span id="todo-count" class="section-count"></span></summary>
@@ -3517,9 +3549,88 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const termHost = document.getElementById('term-host');
   const termStatus = document.getElementById('term-status');
 
+  // An error shows in full. Other news shows its first sentence; the full text is the tooltip (#2648).
   function setTermStatus(kind, text) {
     termStatus.className = 'reply-status' + (kind ? ' ' + kind : '');
-    termStatus.textContent = text;
+    const short = kind === 'error' ? text : text.replace(/^(.+?[.:…])\s.*$/s, '$1');
+    termStatus.textContent = short;
+    termStatus.title = short === text ? '' : text;
+  }
+
+  // The key bar (#2648): Gboard and other phone keyboards have no Ctrl, Esc, Tab or arrow keys. A button types its
+  // bytes with term.input() of xterm.js (ttyd's page sets window.term; the frame has the same origin): xterm.js
+  // sends them to ttyd as user input. A button acts on pointerdown with preventDefault, so the focus (and the
+  // phone keyboard) stays in the terminal. Ctrl is sticky: it changes the next key that the user types.
+  const TERM_KEYS = {esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D',
+    'ctrl-c': '\x03', 'ctrl-x': '\x18', 'ctrl-o': '\x0f'};
+  const TERM_CTRL_ARROWS = {up: '\x1b[1;5A', down: '\x1b[1;5B', right: '\x1b[1;5C', left: '\x1b[1;5D'};
+  const termCtrl = document.querySelector('#term-keys [data-key="ctrl"]');
+  let termCtrlOn = false;
+  let termKeyTyping = false;  // true while a key bar button types: Ctrl does not change those bytes
+
+  function setTermCtrl(on) {
+    termCtrlOn = on;
+    termCtrl.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+
+  // The control byte of a typed character with Ctrl (Ctrl+A = 0x01 … Ctrl+Z = 0x1a, Ctrl+[ = Esc, Ctrl+? = DEL), or null.
+  function ctrlByte(ch) {
+    if (ch === ' ' || ch === '@') return '\x00';
+    if (ch === '?') return '\x7f';
+    if (/^[a-zA-Z\[\\\]^_]$/.test(ch)) return String.fromCharCode(ch.charCodeAt(0) & 0x1f);
+    return null;
+  }
+
+  // The xterm.js terminal of the frame, or null (not loaded yet, or ttyd changed).
+  function termObject() {
+    try {
+      const term = termFrame.contentWindow.term;
+      return term && typeof term.input === 'function' ? term : null;
+    } catch (err) { return null; }
+  }
+
+  // Sticky Ctrl: every input of xterm.js (keydown, and on Android the input and composition events of Gboard)
+  // goes through coreService.triggerDataEvent. The wrapper changes the first typed character to its control byte.
+  function hookTermCtrl(term) {
+    const core = term._core && term._core.coreService;
+    if (!core || typeof core.triggerDataEvent !== 'function' || core.ctrlHooked) return !!(core && core.ctrlHooked);
+    const original = core.triggerDataEvent.bind(core);
+    core.triggerDataEvent = (data, wasUserInput) => {
+      if (termCtrlOn && !termKeyTyping && wasUserInput && typeof data === 'string' && data && data[0] !== '\x1b') {
+        const byte = ctrlByte(data[0]);
+        setTermCtrl(false);
+        if (byte !== null) data = byte + data.slice(1);
+      }
+      return original(data, wasUserInput);
+    };
+    core.ctrlHooked = true;
+    return true;
+  }
+
+  function termKey(key) {
+    const term = termObject();
+    if (!term) { setTermStatus('error', 'The terminal is not ready. Wait for it to load, then try again.'); return; }
+    if (key === 'ctrl') {
+      if (!termCtrlOn && !hookTermCtrl(term)) { setTermStatus('error', 'Ctrl does not work with this terminal version.'); return; }
+      setTermCtrl(!termCtrlOn);
+    } else {
+      const data = termCtrlOn && TERM_CTRL_ARROWS[key] ? TERM_CTRL_ARROWS[key] : TERM_KEYS[key];
+      setTermCtrl(false);
+      termKeyTyping = true;
+      try { term.input(data, true); } finally { termKeyTyping = false; }
+    }
+    term.focus();
+  }
+
+  function initTermKeys() {
+    document.querySelectorAll('#term-keys button').forEach(button => {
+      button.addEventListener('pointerdown', event => {
+        event.preventDefault();  // keep the focus in the terminal
+        termKey(button.dataset.key);
+      });
+      // A keyboard (Enter or Space on the button) gives a click with no pointerdown.
+      button.addEventListener('click', event => { if (event.detail === 0) termKey(button.dataset.key); });
+    });
   }
 
   function renderTermWindows(windows) {
@@ -3599,6 +3710,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (names.length) parts.push(node('div', 'term-backlog-other', 'Work items for other hosts: ' +
       names.map(n => n + ' ' + other[n].size).join(', ')));
     document.getElementById('term-backlog').replaceChildren(...parts);
+    document.getElementById('term-more-count').textContent = rows.length ? ' · ' + rows.length + (rows.length === 1 ? ' command waits' : ' commands wait') : '';
   }
 
   // Type a command of the backlog on a host (POST terminal-run): the server reads the command from the worklog.
@@ -3730,6 +3842,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     document.getElementById('term-close').addEventListener('click', () => { showTerminal(false); termToggle.focus(); });
     termHost.addEventListener('change', renderTermBacklog);
     termReply.addEventListener('click', () => void copyTermToReply());
+    initTermKeys();
     termReply.addEventListener('mouseenter', showTermReplyTarget);
     termReply.addEventListener('focus', showTermReplyTarget);
     document.getElementById('term-open').addEventListener('click', () => {

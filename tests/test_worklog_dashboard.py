@@ -240,7 +240,7 @@ class PageTests(unittest.TestCase):
         # Status chips, not a status select: the only selects are the new work item's priority
         # and the terminal's host (#1574).
         self.assertEqual(self.html.count("<select"), 2)
-        self.assertIn('<select id="term-host">', self.html)
+        self.assertIn('<select id="term-host" aria-label="Host"', self.html)
         self.assertIn('id="terminal-toggle" class="new-toggle term-toggle" type="button" aria-expanded="false" '
                       'aria-controls="terminal-box" hidden>', self.html)
         self.assertIn('<select id="new-prio">', self.html)
@@ -550,6 +550,32 @@ class BlockCommandTests(unittest.TestCase):
         body = html.split("async function copyTermToReply()", 1)[1].split("async function termPost(", 1)[0]
         self.assertNotIn("sendReply", body)
         self.assertNotIn("submit", body)
+
+    def test_terminal_key_bar(self):
+        # #2648: a phone keyboard has no Ctrl, Esc, Tab or arrows. The key bar types them with term.input().
+        html = page()
+        keys = html.split('<div id="term-keys"', 1)[1].split("</div>", 1)[0]
+        for key in ("ctrl", "esc", "tab", "up", "down", "left", "right", "ctrl-c", "ctrl-x", "ctrl-o"):
+            self.assertIn(f'data-key="{key}"', keys)
+        self.assertIn(r"esc: '\x1b', tab: '\t', up: '\x1b[A', down: '\x1b[B', right: '\x1b[C', left: '\x1b[D'", html)
+        self.assertIn(r"'ctrl-c': '\x03', 'ctrl-x': '\x18', 'ctrl-o': '\x0f'", html)
+        self.assertIn("term.input(data, true);", html)
+        # The button keeps the focus in the terminal, so the phone keyboard stays open.
+        self.assertIn("button.addEventListener('pointerdown', event => {\n        event.preventDefault();", html)
+        self.assertIn("term.focus();", html)
+        self.assertIn(".term-keys button { flex: 0 0 auto; min-width: 44px; min-height: 44px;", html)
+        self.assertIn("overflow-x: auto", html.split(".term-keys {", 1)[1].split("}", 1)[0])
+        # Sticky Ctrl changes the first typed character, then turns off.
+        hook = html.split("function hookTermCtrl(term) {", 1)[1].split("function termKey(", 1)[0]
+        self.assertIn("setTermCtrl(false);", hook)
+        self.assertIn("ch.charCodeAt(0) & 0x1f", html)
+        # Help, Copy to reply, Full page and the backlog are in the collapsed "More"; the terminal fills a phone.
+        more = html.split('<details id="term-more" class="term-more">', 1)[1].split("</details>", 1)[0]
+        for part in ('id="term-reply"', 'href="terminal/"', 'id="term-backlog"', 'class="term-help"'):
+            self.assertIn(part, more)
+        phone = html.split("@media (max-width: 560px) {", 1)[1].split("}\n}", 1)[0]
+        self.assertIn(".term-frame { height: calc(100dvh - 140px);", phone)
+        self.assertIn("interactive-widget=resizes-content", html)
 
     def test_command_layout_on_a_phone(self):
         # #1590: on a narrow screen a command takes the full width; Copy, host and Run go on a row below it.
