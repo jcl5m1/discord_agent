@@ -14,7 +14,9 @@
 #   5. journald: at most 1 GB on disk (drop-in SystemMaxUse=1G), and a vacuum to 1 GB now (about 3 GB freed).
 #      The 90-day maximum of placeframe #1697 (60-pf-log-retention.conf) stays.
 #   6. snap: the disabled (old) revisions removed (about 3.7 GB), and refresh.retain=2 (keep 2 revisions).
-# Not done here: the swap file size (#2672 swap-size 8): it needs swap use below 8 GB first; tune.sh refuses it now.
+#   7. Swap file 32 -> 8 GB (tune.sh swap-size 8, #2672), only when it is safe; else it says why and goes on.
+#   8. Tailscale exit node: IPv4 and IPv6 forwarding on after each boot, and tailscaled kept out of swap.
+#   9. Read-only disk health of sda and the NVMe (smartctl -H, #2660), if smartctl is installed.
 #
 # undo: steps 1-5 back to the values before (files removed, sysctl values reset, zswap off, journald drop-in
 # removed, refresh.retain back to its earlier value). The deleted journal entries and snap revisions do not come
@@ -27,6 +29,7 @@ JOURNALD=/etc/systemd/journald.conf.d/70-size-2690.conf
 STATE=/var/lib/apply-recommended-2690
 SYSCTL=/etc/sysctl.d/60-diskstall-2660.conf
 TMPFILES=/etc/tmpfiles.d/zswap-2660.conf
+TSFWD=/etc/sysctl.d/99-tailscale.conf
 DELEGATE=/etc/systemd/system/user@.service.d/delegate-io-2660.conf
 SWAPPINESS=/etc/sysctl.d/99-zz-swappiness-2672.conf
 
@@ -73,11 +76,21 @@ apply() {
     bash "$TUNE" delegate-io
     journald_size
     snaps
+    bash "$TUNE" swap-size 8 || say "swap-size 8 skipped now (see above); run apply again later"
+    printf 'net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n' > "$TSFWD"
+    sysctl -p "$TSFWD" >/dev/null
+    if systemctl cat tailscaled.service >/dev/null 2>&1 && [ "$(systemctl show -p MemorySwapMax --value tailscaled.service)" != "0" ]; then
+        systemctl set-property tailscaled.service MemorySwapMax=0
+        systemctl restart tailscaled
+    fi
+    if command -v smartctl >/dev/null; then
+        for d in /dev/sda /dev/nvme0n1; do [ -e "$d" ] && { smartctl -H "$d" | grep -iE "result|status" || true; }; done
+    else say "smartctl not installed; disk health check skipped"; fi
     say "done. Undo: sudo bash $0 undo"
 }
 
 undo() {
-    rm -f "$SYSCTL" "$TMPFILES" "$DELEGATE" "$SWAPPINESS"
+    rm -f "$SYSCTL" "$TMPFILES" "$DELEGATE" "$SWAPPINESS" "$TSFWD"
     systemctl daemon-reload
     sysctl -w vm.dirty_bytes=0 vm.dirty_background_bytes=0 vm.dirty_ratio=20 vm.dirty_background_ratio=10 >/dev/null
     sysctl -w vm.swappiness="$(sed -n 's/^vm.swappiness *= *//p' /etc/sysctl.d/99-swap.conf 2>/dev/null | tail -1 | grep . || echo 60)" >/dev/null
