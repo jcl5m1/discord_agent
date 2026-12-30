@@ -1163,5 +1163,124 @@ class SudoDetectionTest(unittest.TestCase):
         self.assertNotIn("'passkey-request'", html)  # the page uses the batch flow, also for one host
 
 
+ONE_TAP_HARNESS = r"""
+const scenario = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const events = [];
+const els = {};
+function fake(id) {
+  return {id: id, hidden: false, disabled: false, value: '', className: '', textContent: '', checked: false, open: false,
+    dataset: {}, children: [], classList: {toggle() {}, contains() { return false; }}, append(...c) { this.children.push(...c); },
+    replaceChildren(...c) { this.children = c; }, addEventListener() {}, focus() {},
+    showModal() { this.open = true; events.push('dialog'); }, close() { this.open = false; }};
+}
+const document = {
+  getElementById(id) { return els[id] || (els[id] = fake(id)); },
+  querySelectorAll() { return []; },
+  createTextNode(text) { return {textContent: text}; },
+};
+['passkey-approve', 'passkey-edit'].forEach(id => { document.getElementById(id).hidden = true; });
+function node(tag, className, text) { const el = fake(tag); el.className = className || ''; el.textContent = text || ''; return el; }
+async function readJson(response) { return response.json(); }
+const termHostList = [];
+async function loadTermHosts() {}
+const window = {PublicKeyCredential: function () {}, setTimeout: f => f()};
+const replies = {'passkey-multi-request': scenario.request,
+  'passkey-multi-approve': {ok: true, results: [{ok: true, id: 'r1', host: 'h1', helper_host: 'h1'}]},
+  'passkey-result': {ok: true, state: 'done', exit_code: 0, output_tail: 'fine'}};
+async function fetch(path, init) {
+  events.push('fetch:' + path);
+  if (path === 'passkey-multi-request') events.push('body:' + init.body);
+  const data = replies[path];
+  return {ok: !!data.ok, status: data.ok ? 200 : 409, json: async () => data};
+}
+const navigator = {credentials: {get: async opts => {
+  events.push('get:' + opts.publicKey.rpId);
+  if (scenario.get === 'cancel') { const e = new Error('The operation either timed out or was not allowed.'); e.name = 'NotAllowedError'; throw e; }
+  const b = new Uint8Array([1, 2]).buffer;
+  return {rawId: b, response: {clientDataJSON: b, authenticatorData: b, signature: b}};
+}}};
+"""
+
+ONE_TAP_RUN = r"""
+(async () => {
+  await passkeyOneTap({command: 'sudo systemctl restart foo', num: 7, host: 'h1'});
+  const g = id => document.getElementById(id);
+  const text = el => [el.textContent || '', ...(el.children || []).map(text)].join('|');
+  console.log(JSON.stringify({events: events, status: g('passkey-dialog-status').textContent,
+    approveHidden: g('passkey-approve').hidden, formHidden: g('passkey-form').hidden,
+    reviewHidden: g('passkey-review').hidden, open: g('passkey-dialog').open,
+    body: text(g('passkey-body'))}));
+})();
+"""
+
+GOOD_REQUEST = {"ok": True, "group": "g1", "challenge": "AAAA", "rp_id": "x.ts.net", "allow_credentials": ["AQI"],
+                "command": "sudo systemctl restart foo", "num": 7, "cwd_guess": None,
+                "requests": [{"ok": True, "host": "h1", "helper_host": "h1", "hash": "abc", "id": "r1",
+                              "expires_in": 300, "timeout": 600, "allow_credentials": ["AQI"], "warnings": []}]}
+
+
+class PasskeyOneTapTest(unittest.TestCase):
+    """#2694: the block's "Approve with passkey" button is one tap, then the OS passkey prompt. The test runs the
+    page's passkey code in node with a fake DOM, fetch and navigator.credentials."""
+
+    def run_tap(self, request, get="ok"):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node")
+        html = page()
+        code = html[html.index("  const passkeyDialog = "):html.index("  async function loadPasskeyInfo(")]
+        script = ONE_TAP_HARNESS + code + ONE_TAP_RUN
+        out = subprocess.run([node, "-e", script], input=json.dumps({"request": request, "get": get}),
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_one_tap_asks_the_block_host_then_the_passkey(self):
+        got = self.run_tap(GOOD_REQUEST)
+        ev = got["events"]
+        self.assertEqual([e for e in ev if not e.startswith("body:")][:4],
+                         ["dialog", "fetch:passkey-multi-request", "get:x.ts.net", "fetch:passkey-multi-approve"])
+        body = json.loads(next(e for e in ev if e.startswith("body:"))[5:])
+        self.assertEqual(body["hosts"], ["h1"])
+        self.assertEqual(body["num"], 7)
+        self.assertIn("sudo systemctl restart foo", got["body"])  # the review stays visible
+        self.assertIn("SHA-256 abc", got["body"])
+        self.assertIn("Done on 1 of 1 host(s).", got["status"])
+        self.assertTrue(got["open"])
+
+    def test_cancel_keeps_the_dialog_with_approve(self):
+        got = self.run_tap(GOOD_REQUEST, get="cancel")
+        self.assertNotIn("fetch:passkey-multi-approve", got["events"])
+        self.assertTrue(got["open"])
+        self.assertFalse(got["approveHidden"])
+        self.assertIn("Tap Approve with passkey to try again", got["status"])
+
+    def test_no_enrolled_passkey_stops_before_the_prompt(self):
+        got = self.run_tap({**GOOD_REQUEST, "allow_credentials": []})
+        self.assertFalse(any(e.startswith("get:") for e in got["events"]))
+        self.assertIn("No passkey is enrolled", got["status"])
+        self.assertFalse(got["approveHidden"])
+
+    def test_need_cwd_shows_the_form(self):
+        got = self.run_tap({"ok": False, "text": "no host gave a request", "requests": [
+            {"ok": False, "host": "h1", "need_cwd": "ops/x.sh", "choices": ["/a", "/b"]}]})
+        self.assertFalse(any(e.startswith("get:") for e in got["events"]))
+        self.assertFalse(got["formHidden"])
+        self.assertFalse(got["reviewHidden"])
+        self.assertTrue(got["approveHidden"])
+        self.assertIn("Pick the working folder", got["status"])
+
+    def test_fetch_failure_shows_the_form(self):
+        got = self.run_tap({"ok": False, "text": "helper down", "requests": []})
+        self.assertFalse(any(e.startswith("get:") for e in got["events"]))
+        self.assertFalse(got["formHidden"])
+        self.assertEqual(got["status"], "helper down")
+
+    def test_page_has_other_hosts(self):
+        self.assertIn(">Other hosts…</button>", page())
+
+
 if __name__ == "__main__":
     unittest.main()

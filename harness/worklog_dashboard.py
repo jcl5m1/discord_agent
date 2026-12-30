@@ -1118,7 +1118,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <details id="passkey-box" class="passkey-box">
       <summary>Passkey</summary>
       <p class="term-help">Run a sudo command as root with your passkey: the button "Approve with passkey" next to a
-        sudo command, or "Run as root" here. Pick one host or several: one passkey approval runs it on all of them.
+        sudo command (one tap, then your fingerprint: it runs on the host of the block; "Other hosts…" in the
+        dialog picks others), or "Run as root" here. Pick one host or several: one passkey approval runs it on all of them.
         A root service on each machine checks the passkey and runs the command. Enroll a passkey once here, then
         confirm it with one sudo command on each machine.</p>
       <div id="passkey-info"></div>
@@ -1148,7 +1149,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <div class="passkey-buttons">
     <button id="passkey-review" class="reply-submit" type="button">Review</button>
     <button id="passkey-approve" class="reply-submit" type="button" hidden>Approve with passkey</button>
-    <button id="passkey-edit" class="new-cancel" type="button" hidden>Change</button>
+    <button id="passkey-edit" class="new-cancel" type="button" hidden title="Pick other hosts, or change the command or the working folder">Other hosts…</button>
     <button id="passkey-cancel" class="new-cancel" type="button">Close</button>
   </div>
 </dialog>
@@ -1587,14 +1588,40 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function passkeyButton(command, num, hostOf) {
     const button = node('button', 'copy passkey', 'Approve with passkey');
     button.type = 'button';
-    button.title = 'Run this command as root on one or more hosts after you approve it with your passkey. You see the full command, script and hash first.';
+    button.title = 'Run this command as root on the host of the block after you approve it with your passkey. The dialog shows the full command, script and hash behind the passkey prompt. Other hosts: in the dialog.';
     button.addEventListener('click', event => {
       event.preventDefault();
-      passkeyOpen({command: command, num: num, host: hostOf ? hostOf() : ''});
+      void passkeyOneTap({command: command, num: num, host: hostOf ? hostOf() : ''});
     });
     return button;
   }
 
+  // One tap (#2694): the block's button opens the dialog, gets the request of the block's host at once and
+  // calls the passkey prompt in the same click chain (the user activation of the tap must still hold, so
+  // nothing slow runs before it). The review stays visible behind the prompt. The dialog stops with the reason
+  // and the old buttons when it needs the form (no host, a working folder to pick, a refused request), when no
+  // passkey is enrolled, or when the prompt fails or the user cancels it (then the Approve button tries again).
+  async function passkeyOneTap(opts) {
+    passkeyOpen(opts);
+    if (!opts.host || !opts.command) return;  // no default host: the form, as "Run as root"
+    passkeyStep('busy');
+    document.getElementById('passkey-body').replaceChildren(node('div', 'passkey-meta', 'Command (host ' + opts.host + '):'),
+      node('pre', '', opts.command));
+    const group = await passkeyReview([opts.host]);
+    if (!group) { passkeyStep('form'); return; }  // passkeyReview shows the reason
+    if (!(group.allow_credentials || []).length) {
+      setPasskeyStatus('passkey-dialog-status', 'error', 'No passkey is enrolled on this host. Enroll one: More, Passkey.');
+      return;
+    }
+    if (group.requests.some(r => !r.ok)) {
+      setPasskeyStatus('passkey-dialog-status', 'error', 'A host refused the request (see below). Approve runs it on the others.');
+      return;
+    }
+    await passkeyApprove();
+  }
+
+  // The dialog steps: 'form' (command, hosts, folder; Review), 'busy' (the request is on its way: no Review,
+  // no Approve) and 'review' (the requests; Approve with passkey).
   function passkeyStep(step) {
     document.getElementById('passkey-form').hidden = step !== 'form';
     document.getElementById('passkey-review').hidden = step !== 'form';
@@ -1670,17 +1697,19 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return row;
   }
 
-  async function passkeyReview() {
+  // Gets the requests and shows them (step 'review'). Returns the group, or null with the reason in the status.
+  // The hosts come from the form, or from the caller (the one-tap flow: the host list can still be loading).
+  async function passkeyReview(onlyHosts) {
     const command = document.getElementById('passkey-command').value.trim();
-    const hosts = passkeyHostBoxes().filter(b => b.checked).map(b => b.dataset.host);
+    const hosts = onlyHosts || passkeyHostBoxes().filter(b => b.checked).map(b => b.dataset.host);
     const numText = document.getElementById('passkey-num').value.trim().replace(/^#/, '');
     const cwd = document.getElementById('passkey-cwd').value.trim();
-    if (!command) { setPasskeyStatus('passkey-dialog-status', 'error', 'Type the command.'); return; }
-    if (!hosts.length) { setPasskeyStatus('passkey-dialog-status', 'error', 'Pick at least one host.'); return; }
-    if (numText && !/^\d+$/.test(numText)) { setPasskeyStatus('passkey-dialog-status', 'error', 'The work item is a number.'); return; }
+    if (!command) { setPasskeyStatus('passkey-dialog-status', 'error', 'Type the command.'); return null; }
+    if (!hosts.length) { setPasskeyStatus('passkey-dialog-status', 'error', 'Pick at least one host.'); return null; }
+    if (numText && !/^\d+$/.test(numText)) { setPasskeyStatus('passkey-dialog-status', 'error', 'The work item is a number.'); return null; }
     if (!window.PublicKeyCredential || !navigator.credentials) {
       setPasskeyStatus('passkey-dialog-status', 'error', 'This browser has no passkey support here (it needs the HTTPS tailnet link).');
-      return;
+      return null;
     }
     const review = document.getElementById('passkey-review');
     review.disabled = true;
@@ -1691,7 +1720,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         num: numText ? Number(numText) : null, cwd: cwd || null});
     } catch (error) {
       setPasskeyStatus('passkey-dialog-status', 'error', error.message);
-      return;
+      return null;
     } finally { review.disabled = false; }
     const data = reply.data;
     const need = (data.requests || []).find(r => r.need_cwd);
@@ -1701,9 +1730,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       if ((need.choices || []).length === 1) document.getElementById('passkey-cwd').value = need.choices[0];
       setPasskeyStatus('passkey-dialog-status', 'error', 'The script path ' + need.need_cwd + ' is relative. Pick the working folder' +
         ((need.choices || []).length ? ' (folders that have it: ' + need.choices.join(', ') + ')' : '') + ', then Review again.');
-      return;
+      return null;
     }
-    if (!reply.ok) { setPasskeyStatus('passkey-dialog-status', 'error', data.text || ('HTTP ' + reply.status)); return; }
+    if (!reply.ok) { setPasskeyStatus('passkey-dialog-status', 'error', data.text || ('HTTP ' + reply.status)); return null; }
     passkeyGroup = data;
     passkeyStep('review');
     const good = data.requests.filter(r => r.ok);
@@ -1716,6 +1745,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     document.getElementById('passkey-body').replaceChildren(...parts);
     setPasskeyStatus('passkey-dialog-status', '', '');
     document.getElementById('passkey-approve').focus();
+    return data;
   }
 
   async function passkeyApprove() {
@@ -1731,7 +1761,13 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         allowCredentials: (group.allow_credentials || []).map(id => ({type: 'public-key', id: b64uToBytes(id)}))}});
     } catch (error) {
       approve.disabled = false;
-      setPasskeyStatus('passkey-dialog-status', 'error', 'No approval: ' + (error && error.message ? error.message : error) + '.');
+      approve.hidden = false;
+      approve.focus();
+      // NotAllowedError: the user cancelled the prompt, it timed out, or the browser wants a new tap (no user
+      // activation after the request). The request stays valid: Approve tries again.
+      setPasskeyStatus('passkey-dialog-status', 'error', error && error.name === 'NotAllowedError'
+        ? 'No approval yet (cancelled, timed out, or the browser wants a new tap). Tap Approve with passkey to try again.'
+        : 'No approval: ' + (error && error.message ? error.message : error) + '.');
       return;
     }
     passkeyGroup = null;  // one attempt for each challenge
