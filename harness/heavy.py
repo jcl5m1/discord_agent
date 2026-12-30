@@ -2953,6 +2953,11 @@ def status() -> str:
         lines += heavy_gov.status_lines()
     except Exception as e:  # noqa: BLE001  status must not fail on this part
         lines.append(f"pressure profile: ? ({e})")
+    try:
+        from . import selfheal
+        lines += selfheal.status_lines()
+    except Exception as e:  # noqa: BLE001  status must not fail on this part
+        lines.append(f"self-heal loop: ? ({e})")
     lines.append(f"RAM admission (#2102, HEAVY_RAM_ADMIT): {ram_mode()}")
     if ram_mode() == "fit":
         lines.append(ram_fit_status())

@@ -42,7 +42,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import annotmon, config, diskcare, gpumon, gpuguard, logfile, memmon
+from . import annotmon, config, diskcare, gpumon, gpuguard, logfile, memmon, selfheal
 
 log = logging.getLogger("uptime")
 
@@ -220,6 +220,7 @@ async def run() -> None:
     reaper = asyncio.ensure_future(_heavy_sweeps(stop))
     guard = asyncio.ensure_future(gpuguard.run(stop, _append))
     annot = asyncio.ensure_future(annotmon.run(stop, _append))
+    heal = asyncio.ensure_future(selfheal.run(stop, _append))  # #2690: owner asks for non-heavy thrash
 
     while not stop.is_set():
         t = time.time()
@@ -249,7 +250,7 @@ async def run() -> None:
             pass
 
     try:
-        await asyncio.wait_for(asyncio.gather(gpu, mem, care, reaper, guard, annot), 10)
+        await asyncio.wait_for(asyncio.gather(gpu, mem, care, reaper, guard, annot, heal), 10)
     except (asyncio.TimeoutError, Exception):
         log.exception("gpumon didn't stop cleanly")
     now = time.time()
