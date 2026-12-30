@@ -2064,6 +2064,35 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
   `MACNODE_FAKE_FILE` (when the file exists, its first line is a fake failure
   such as `on battery power`, or `avail N` for a fake available RAM of N MB).
 
+## Compute benchmark (`scripts/bench`)
+
+`scripts/bench/compute_bench.py` is a short benchmark for one machine (work item 2584): system data, CPU
+(numpy fp64 matmul, 1 thread and all threads; RAM copy), GPU (torch CUDA or Apple MPS: fp32/fp16/bf16 matmul,
+device and host-to-device copy, ResNet-50 fp16), and a 1 GB disk write and read. It prints one JSON line.
+The results of all machines are in `data/compute_bench.json` (the compute manager can read it). The report is
+`data/files/harness-2/reports/compute-benchmark.html`.
+
+Re-run for one machine (for example arcade-rtx5070 when it is online again):
+
+1. Take the node lease if the node has one: `wl lease node-<host> --ttl 1800 --why "benchmark"`.
+   Look first: GPU use (`nvidia-smi`), a game or another job. Do not run over other work.
+2. Run the script on the node and keep the JSON line:
+   - Linux: `scp scripts/bench/compute_bench.py <host>:` then
+     `ssh <host> 'python3 compute_bench.py --note "..."' > out.json`. If torch or numpy is missing, make a temporary
+     venv (`uv venv ~/bench-venv && VIRTUAL_ENV=~/bench-venv uv pip install numpy torch torchvision`) and delete it after.
+     With `heavy` on the node, run it through heavy (`heavy --class gpu-short --mem 6G --gpu-mem 2 -- ...`).
+   - Windows: send the script on stdin to a venv with torch:
+     `ssh <host> 'C:\path\to\.venv\Scripts\python.exe - --note "..."' < scripts/bench/compute_bench.py > out.json`.
+   - Colab: `heavy --class colab --gpu T4 --colab-in compute_bench.py -- python compute_bench.py --t0 $(date +%s.%N) --machine colab-t4`
+     (`--t0` gives the startup time).
+   - Small machines: `--disk-mb 256 --mem-mb 128`. Only some parts: `--parts sys,cpu`.
+3. Network from 28palomas: `python3 scripts/bench/compute_bench.py net <ssh host> --machine <key> >> out.json`.
+4. Merge and make the report:
+   `python3 scripts/bench/compute_bench.py merge data/compute_bench.json < out.json` and
+   `python3 scripts/bench/make_report.py data/compute_bench.json data/files/harness-2/reports/compute-benchmark.html`.
+   Remove the `status` of the machine in the JSON if it was "offline, test later". Commit the JSON.
+5. Delete the script, the venv and `~/bench-scratch` on the node. Release the lease.
+
 ## External triggers (CI failures, GitHub Actions, webhooks)
 
 Other systems can start or continue an agent turn by calling a token-protected
@@ -2301,6 +2330,7 @@ run.sh                  # starts the harness and the watchdog on Linux
 run.ps1                 # starts the harness and the watchdog on Windows
 scripts/windows/        # enable-agent-ssh.ps1: Windows machine for agents over SSH
 scripts/ubuntu/         # make-autoinstall-usb.py: USB stick that installs Ubuntu Server with no questions
+scripts/bench/          # compute_bench.py (one-machine benchmark, JSON line) and make_report.py (HTML report)
 tools/nonraw/           # pfnonraw-launch and setup_nonraw_user.sh (non-raw provider user, #1431)
 ```
 

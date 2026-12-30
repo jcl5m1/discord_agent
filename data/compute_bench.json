@@ -1,0 +1,593 @@
+{
+ "machines": {
+  "28palomas-rtx3090": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 50.0,
+    "fp64_gflops_mt": 115.9,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 33.1,
+    "python_loop_5M_s": 0.408
+   },
+   "disk": {
+    "dir": "/home/jcl5m1/bench-scratch",
+    "read_cache": "file pages dropped (fadvise)",
+    "read_mbs": 1790.8,
+    "size_mb": 1024,
+    "write_mbs": 62.1
+   },
+   "gpu": {
+    "bf16_tflops": 76.42,
+    "cc": "8.6",
+    "cuda": "13.2",
+    "dev_copy_gbs": 821.8,
+    "fp16_tflops": 75.15,
+    "fp32_tflops": 26.84,
+    "h2d_gbs": 6.5,
+    "matmul_n": 8192,
+    "name": "NVIDIA GeForce RTX 3090",
+    "peak_alloc_gib": 2.0,
+    "resnet50_fp16_b32_img_s": 3078.8,
+    "seconds": 11.8,
+    "sm_count": 82,
+    "torch": "2.16.0+cu132",
+    "vram_free_gib": 19.6,
+    "vram_total_gib": 23.6
+   },
+   "machine": "28palomas-rtx3090",
+   "notes": [
+    "GPU shared with placeframe jobs: before the GPU test nvidia-smi gave util/used/total 100 %, 15868 MiB, 24576 MiB (vLLM EngineCore 11.3 GiB, other jobs 4.5 GiB). The test ran through heavy (gpu-short).",
+    "CPU test ran through heavy (ml-cpu) with load average about 20 on 16 threads: the CPU scores are low by an unknown amount.",
+    "Disk write is low (62 MB/s): heavy froze the job 15 % of each second (NVMe IO budget) and the disk was busy."
+   ],
+   "role": "harness and placeframe production host",
+   "sys": {
+    "arch": "x86_64",
+    "cpu_cores": 8,
+    "cpu_model": "11th Gen Intel(R) Core(TM) i7-11700K @ 3.60GHz",
+    "cpu_threads": 16,
+    "cuda_available": true,
+    "disk_free_gib": 57.6,
+    "hostname": "28palomas-rtx3090",
+    "loadavg": [
+     19.93,
+     22.43,
+     21.62
+    ],
+    "numpy": "2.6.0",
+    "nvidia_smi": [
+     {
+      "driver": "595.112.07",
+      "mem_total_mib": 24576.0,
+      "mem_used_mib": 17688.0,
+      "name": "NVIDIA GeForce RTX 3090",
+      "util_pct": 0.0
+     }
+    ],
+    "os": "Linux 7.0.0-44-generic",
+    "os_version": "#44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:38:04 UTC 2026",
+    "power": null,
+    "python": "3.12.15",
+    "ram_avail_gib": 13.7,
+    "ram_total_gib": 30.4,
+    "torch": "2.16.0+cu132",
+    "torch_cuda": "13.2"
+   },
+   "time_utc": "2026-12-30T02:19:39Z"
+  },
+  "acerhelios300": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 43.7,
+    "fp64_gflops_mt": 87.3,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 20.8,
+    "python_loop_5M_s": 0.441
+   },
+   "disk": {
+    "dir": "/home/jcl5m1/bench-scratch",
+    "read_cache": "file pages dropped (fadvise)",
+    "read_mbs": 1065.6,
+    "size_mb": 1024,
+    "write_mbs": 624.9
+   },
+   "gpu": {
+    "bf16_tflops": 1.94,
+    "cc": "7.5",
+    "cuda": "13.2",
+    "dev_copy_gbs": 258.1,
+    "fp16_tflops": 0.48,
+    "fp32_tflops": 2.19,
+    "h2d_gbs": 11.9,
+    "matmul_n": 4096,
+    "name": "NVIDIA GeForce GTX 1660 Ti",
+    "peak_alloc_gib": 0.5,
+    "resnet50_fp16_b32_img_s": 75.9,
+    "seconds": 24.1,
+    "sm_count": 24,
+    "torch": "2.16.0+cu132",
+    "vram_free_gib": 5.1,
+    "vram_total_gib": 5.6
+   },
+   "machine": "acerhelios300",
+   "net": {
+    "from": "28palomas-rtx3090",
+    "ping_ms_avg": 157.82,
+    "ping_ms_min": 100.381,
+    "scp_mbs": 1.7,
+    "to": "acerhelios300-linux"
+   },
+   "notes": [
+    "GPU shared: AutoProbe process 476 MiB, util 24 % before the test",
+    "GTX 1660 Ti has no tensor cores: fp16 matmul is slower than fp32 in this test."
+   ],
+   "role": "harness machine (scara)",
+   "sys": {
+    "arch": "x86_64",
+    "cpu_cores": 6,
+    "cpu_model": "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz",
+    "cpu_threads": 12,
+    "cuda_available": true,
+    "disk_free_gib": 26.5,
+    "hostname": "acerhelios300",
+    "loadavg": [
+     4.65,
+     4.4,
+     4.23
+    ],
+    "numpy": "2.6.0",
+    "nvidia_smi": [
+     {
+      "driver": "595.112.07",
+      "mem_total_mib": 6144.0,
+      "mem_used_mib": 485.0,
+      "name": "NVIDIA GeForce GTX 1660 Ti",
+      "util_pct": 24.0
+     }
+    ],
+    "os": "Linux 7.0.0-44-generic",
+    "os_version": "#44-Ubuntu SMP PREEMPT_DYNAMIC Fri Nov  6 02:38:04 UTC 2026",
+    "power": "ac",
+    "python": "3.12.16",
+    "ram_avail_gib": 9.4,
+    "ram_total_gib": 15.0,
+    "torch": "2.16.0+cu132",
+    "torch_cuda": "13.2"
+   },
+   "time_utc": "2026-12-30T02:16:25Z"
+  },
+  "acerhelios300 (Windows)": {
+   "machine": "acerhelios300 (Windows)",
+   "notes": [
+    "Skipped: the Windows side is offline (50 days); the Linux side is tested."
+   ],
+   "status": "skipped"
+  },
+  "arcade-rtx5070": {
+   "machine": "arcade-rtx5070",
+   "notes": [
+    "Offline (tailnet: last seen 16 days ago). Test later; see README section 'Compute benchmark'."
+   ],
+   "role": "Windows gaming PC, RTX 5070",
+   "status": "offline, test later"
+  },
+  "colab-l4": {
+   "cu_per_h": 2.5,
+   "machine": "colab-l4",
+   "notes": [
+    "Not tested: Colab returned HTTP 503 (no L4 capacity) two times (18:22 and 18:43 PST). Each failed try took about 206 s before heavy stopped."
+   ],
+   "role": "Google Colab (paid compute units)",
+   "startup_s": null,
+   "status": "no capacity, test later"
+  },
+  "colab-t4": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 57.8,
+    "fp64_gflops_mt": 53.8,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 10.5,
+    "python_loop_5M_s": 0.816
+   },
+   "cu_per_h": 1.32,
+   "disk": {
+    "dir": "/root/bench-scratch",
+    "read_cache": "file pages dropped (fadvise)",
+    "read_mbs": 1711.5,
+    "size_mb": 1024,
+    "write_mbs": 98.3
+   },
+   "gpu": {
+    "bf16_tflops": 2.35,
+    "cc": "7.5",
+    "cuda": "13.0",
+    "dev_copy_gbs": 231.8,
+    "fp16_tflops": 23.59,
+    "fp32_tflops": 3.92,
+    "h2d_gbs": 12.3,
+    "matmul_n": 8192,
+    "name": "Tesla T4",
+    "peak_alloc_gib": 2.01,
+    "resnet50_fp16_b32_img_s": 1012.7,
+    "seconds": 20.8,
+    "sm_count": 40,
+    "torch": "2.14.1+cu130",
+    "vram_free_gib": 14.5,
+    "vram_total_gib": 14.6
+   },
+   "machine": "colab-t4",
+   "notes": [
+    "Google Colab T4 runtime via heavy --class colab (DO-VPS relay)",
+    "Startup = from the heavy call to the script start: runtime allocation, upload, start. Wall time of the whole job with stop: 86 s. Cost about 0.03 CU (1.32 CU/h).",
+    "bf16 is not native on T4 (Turing): use fp16."
+   ],
+   "role": "Google Colab (paid compute units)",
+   "startup_s": 20.3,
+   "sys": {
+    "arch": "x86_64",
+    "cpu_cores": 1,
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_threads": 2,
+    "cuda_available": true,
+    "disk_free_gib": 235.6,
+    "hostname": "9a5850d32e39",
+    "loadavg": [
+     0.24,
+     0.21,
+     0.19
+    ],
+    "numpy": "2.4.6",
+    "nvidia_smi": [
+     {
+      "driver": "580.82.07",
+      "mem_total_mib": 15360.0,
+      "mem_used_mib": 0.0,
+      "name": "Tesla T4",
+      "util_pct": 0.0
+     }
+    ],
+    "os": "Linux 6.6.159+",
+    "os_version": "#1 SMP Thu Oct 22 03:07:54 UTC 2026",
+    "power": null,
+    "python": "3.13.18",
+    "ram_avail_gib": 11.7,
+    "ram_total_gib": 12.7,
+    "torch": "2.14.1+cu130",
+    "torch_cuda": "13.0"
+   },
+   "time_utc": "2026-12-30T02:21:00Z"
+  },
+  "glkvm, arnab-incus-debian": {
+   "machine": "glkvm, arnab-incus-debian",
+   "notes": [
+    "Skipped: owned by another user (arnab), no key SSH."
+   ],
+   "status": "skipped"
+  },
+  "gx10-645d": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 64.5,
+    "fp64_gflops_mt": 151.4,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 47.9,
+    "python_loop_5M_s": 0.217
+   },
+   "disk": {
+    "dir": "/home/jcl5m1/bench-scratch",
+    "read_cache": "file pages dropped (fadvise)",
+    "read_mbs": 1775.9,
+    "size_mb": 1024,
+    "write_mbs": 2689.8
+   },
+   "gpu": {
+    "bf16_tflops": 84.79,
+    "cc": "12.1",
+    "cuda": "13.2",
+    "dev_copy_gbs": 220.4,
+    "fp16_tflops": 84.78,
+    "fp32_tflops": 15.81,
+    "h2d_gbs": 59.0,
+    "matmul_n": 8192,
+    "name": "NVIDIA GB10",
+    "peak_alloc_gib": 2.0,
+    "resnet50_fp16_b32_img_s": 1443.1,
+    "seconds": 6.3,
+    "sm_count": 48,
+    "torch": "2.16.0+cu132",
+    "vram_free_gib": 27.9,
+    "vram_total_gib": 121.6
+   },
+   "machine": "gx10-645d",
+   "net": {
+    "from": "28palomas-rtx3090",
+    "ping_ms_avg": 116.998,
+    "ping_ms_min": 77.299,
+    "scp_mbs": 0.5,
+    "scp_note": "slow tailnet path (relay or remote site); 0.5 MB/s",
+    "to": "gx10-645d"
+   },
+   "notes": [
+    "GPU 0 % before the test; CPU busy with other users (ffmpeg, load 11 on 20 cores)",
+    "Unified memory: 'VRAM' is the 121.6 GiB system RAM; free at test time 27.9 GiB. No heavy and no GPU lock on this host yet (work item 2431)."
+   ],
+   "role": "shared GPU (users jcl5m1, arnab, others)",
+   "sys": {
+    "arch": "aarch64",
+    "cpu_cores": 10,
+    "cpu_model": "Cortex-X925",
+    "cpu_threads": 20,
+    "cuda_available": true,
+    "disk_free_gib": 436.1,
+    "hostname": "gx10-645d",
+    "loadavg": [
+     10.6,
+     11.13,
+     10.81
+    ],
+    "numpy": "2.6.0",
+    "nvidia_smi": [
+     {
+      "driver": "580.142",
+      "mem_total_mib": null,
+      "mem_used_mib": null,
+      "name": "NVIDIA GB10",
+      "util_pct": 0.0
+     }
+    ],
+    "os": "Linux 6.17.0-1014-nvidia",
+    "os_version": "#14-Ubuntu SMP PREEMPT_DYNAMIC Tue Mar 17 19:01:40 UTC 2026",
+    "power": null,
+    "python": "3.12.3",
+    "ram_avail_gib": 108.7,
+    "ram_total_gib": 121.6,
+    "torch": "2.16.0+cu132",
+    "torch_cuda": "13.2"
+   },
+   "time_utc": "2026-12-30T02:16:23Z"
+  },
+  "johnnys-macbook-air-m3": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 331.6,
+    "fp64_gflops_mt": 309.9,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 78.0,
+    "python_loop_5M_s": 0.183
+   },
+   "disk": {
+    "dir": "/Users/pfbuild/agent-work/bench/scratch",
+    "read_cache": "page cache possible",
+    "read_mbs": 14628.1,
+    "size_mb": 256,
+    "write_mbs": 849.9
+   },
+   "gpu": {
+    "backend": "mps",
+    "bf16_tflops": 2.4,
+    "dev_copy_gbs": 76.6,
+    "fp16_tflops": 2.41,
+    "fp32_tflops": 2.19,
+    "h2d_gbs": 25.7,
+    "matmul_n": 2048,
+    "name": "Apple GPU (MPS)",
+    "seconds": 1.4,
+    "torch": "2.16.0"
+   },
+   "machine": "johnnys-macbook-air-m3",
+   "net": {
+    "from": "28palomas-rtx3090",
+    "ping_ms_avg": 178.19,
+    "ping_ms_min": 161.674,
+    "scp_mbs": 1.7,
+    "to": "pf-mac"
+   },
+   "notes": [
+    "Run only on AC power, home network, no xcodebuild. Small sizes (8 GB RAM): disk 256 MB, RAM copy 128 MB, MPS matmul n=2048. Disk read is from the page cache (macOS).",
+    "Apple M3 fp64 matmul uses the Accelerate framework (AMX unit): this is not comparable with x86 cores for general code."
+   ],
+   "role": "user laptop, placeframe iOS builds (pf-mac)",
+   "sys": {
+    "arch": "arm64",
+    "cpu_cores": 8,
+    "cpu_model": "Apple M3",
+    "cpu_threads": 8,
+    "cuda_available": false,
+    "disk_free_gib": 44.1,
+    "hostname": "johnnys-macbook-air-m3",
+    "loadavg": [
+     9.55,
+     6.98,
+     5.88
+    ],
+    "numpy": "2.6.0",
+    "nvidia_smi": [],
+    "os": "Darwin 27.2.0",
+    "os_version": "Darwin Kernel Version 27.2.0: Wed Oct 14 23:43:44 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T8122",
+    "power": "ac",
+    "python": "3.12.16",
+    "ram_avail_gib": 1.8,
+    "ram_total_gib": 8.0,
+    "torch": "2.16.0",
+    "torch_cuda": null
+   },
+   "time_utc": "2026-12-30T02:18:33Z"
+  },
+  "msi-gp66": {
+   "bench_version": 1,
+   "machine": "msi-gp66",
+   "net": {
+    "from": "28palomas-rtx3090",
+    "ping_ms_avg": 153.307,
+    "ping_ms_min": 147.229,
+    "to": "msi-gp66"
+   },
+   "notes": [
+    "NOT TESTED: a game (Assetto Corsa Competizione) ran with GPU 100 %, 7.7 of 8 GB VRAM; test later",
+    "Status: not tested. At 18:42 PST a game (Assetto Corsa Competizione) used the GPU (100 %, 7.7 of 8 GB). Benchmark later. Link from 28palomas: about 0.1 MB/s (placeframe #2585)."
+   ],
+   "role": "Windows gaming laptop, remote site",
+   "status": "busy, test later",
+   "sys": {
+    "arch": "AMD64",
+    "cpu_cores": null,
+    "cpu_model": "11th Gen Intel(R) Core(TM) i7-11800H @ 2.30GHz",
+    "cpu_threads": 16,
+    "cuda_available": true,
+    "disk_free_gib": 1117.5,
+    "hostname": "msi-gp66",
+    "numpy": "2.6.0",
+    "nvidia_smi": [
+     {
+      "driver": "596.49",
+      "mem_total_mib": 8192.0,
+      "mem_used_mib": 7681.0,
+      "name": "NVIDIA GeForce RTX 3080 Laptop GPU",
+      "util_pct": 100.0
+     }
+    ],
+    "os": "Windows 11",
+    "os_version": "10.0.26300",
+    "power": "ac (92 % battery)",
+    "python": "3.12.16",
+    "ram_avail_gib": 5.9,
+    "ram_total_gib": 15.7,
+    "torch": "2.11.0+cu128",
+    "torch_cuda": "12.8"
+   },
+   "time_utc": "2026-12-30T02:42:42Z"
+  },
+  "msi-gt72s": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 49.4,
+    "fp64_gflops_mt": 107.3,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 29.0,
+    "python_loop_5M_s": 0.453
+   },
+   "disk": {
+    "dir": "/home/jcl5m1/bench-scratch",
+    "read_cache": "file pages dropped (fadvise)",
+    "read_mbs": 1940.6,
+    "size_mb": 1024,
+    "write_mbs": 389.2
+   },
+   "gpu": {
+    "skipped": "torch missing"
+   },
+   "machine": "msi-gt72s",
+   "net": {
+    "from": "28palomas-rtx3090",
+    "ping_ms_avg": 4.556,
+    "ping_ms_min": 1.147,
+    "scp_mbs": 70.5,
+    "to": "msi-gt72s"
+   },
+   "notes": [
+    "GPU not usable: NVML driver/library version mismatch (needs a reboot)",
+    "System numpy (Ubuntu package) gave only 4.1 GFLOPS (reference BLAS). The score here uses numpy from PyPI (OpenBLAS) in a temporary venv."
+   ],
+   "role": "Linux laptop",
+   "sys": {
+    "arch": "x86_64",
+    "cpu_cores": 4,
+    "cpu_model": "Intel(R) Core(TM) i7-6820HK CPU @ 2.70GHz",
+    "cpu_threads": 8,
+    "disk_free_gib": 17.1,
+    "hostname": "msi-gt72s",
+    "loadavg": [
+     0.53,
+     0.24,
+     0.14
+    ],
+    "numpy": "2.6.0",
+    "nvidia_smi": {
+     "error": "Failed to initialize NVML: Driver/library version mismatch"
+    },
+    "os": "Linux 7.0.0-38-generic",
+    "os_version": "#38-Ubuntu SMP PREEMPT_DYNAMIC Fri Sep  4 09:10:14 UTC 2026",
+    "power": "ac",
+    "python": "3.13.16",
+    "ram_avail_gib": 28.5,
+    "ram_total_gib": 30.0,
+    "torch": null
+   },
+   "time_utc": "2026-12-30T02:19:20Z"
+  },
+  "pf-core-1 (DO-VPS)": {
+   "machine": "pf-core-1 (DO-VPS)",
+   "notes": [
+    "Skipped: no key SSH access for this user, and placeframe production uses it."
+   ],
+   "status": "skipped"
+  },
+  "zbox-en51050": {
+   "bench_version": 1,
+   "cpu": {
+    "fp64_gflops_1t": 45.7,
+    "fp64_gflops_mt": 118.1,
+    "matmul_n": 2048,
+    "mem_copy_gbs": 14.4,
+    "python_loop_5M_s": 0.441
+   },
+   "disk": {
+    "dir": "/home/johnny/bench-scratch",
+    "read_cache": "file pages dropped (fadvise)",
+    "read_mbs": 466.9,
+    "size_mb": 1024,
+    "write_mbs": 413.3
+   },
+   "machine": "zbox-en51050",
+   "net": {
+    "from": "28palomas-rtx3090",
+    "ping_ms_avg": 185.781,
+    "ping_ms_min": 147.743,
+    "scp_mbs": 0.5,
+    "scp_note": "3.1 MB/s in the first try, 0.5 MB/s in the second: the link speed changes much",
+    "to": "zbox"
+   },
+   "notes": [
+    "nvidia-smi shows a GeForce GTX 1050 (2 GB). Not tested: Pascal (sm_61) is not in current torch builds, and 2 GB is too small for most jobs.",
+    "A placeframe network test ran on zbox at about the same time as the first run; the CPU, disk and network tests were done again after it."
+   ],
+   "role": "mini PC, remote site",
+   "sys": {
+    "arch": "x86_64",
+    "cpu_cores": 4,
+    "cpu_model": "Intel(R) Core(TM) i5-7500T CPU @ 2.70GHz",
+    "cpu_threads": 4,
+    "disk_free_gib": 94.9,
+    "hostname": "zbox-en51050",
+    "loadavg": [
+     0.48,
+     0.19,
+     0.12
+    ],
+    "numpy": "2.6.0",
+    "nvidia_smi": [
+     {
+      "driver": "580.196.11",
+      "mem_total_mib": 2048.0,
+      "mem_used_mib": 0.0,
+      "name": "NVIDIA GeForce GTX 1050",
+      "util_pct": 0.0
+     }
+    ],
+    "os": "Linux 7.0.0-30-generic",
+    "os_version": "#30-Ubuntu SMP PREEMPT_DYNAMIC Fri Jul 31 18:22:54 UTC 2026",
+    "power": null,
+    "python": "3.14.4",
+    "ram_avail_gib": 6.5,
+    "ram_total_gib": 7.2,
+    "torch": null
+   },
+   "time_utc": "2026-12-30T02:41:53Z"
+  }
+ },
+ "test_date": "2026-12-29 (PST), 2026-12-30 (UTC)",
+ "updated": "2026-12-30T02:46:55Z",
+ "version": 1,
+ "work_item": 2584
+}
