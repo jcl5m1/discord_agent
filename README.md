@@ -1204,7 +1204,7 @@ of a 30 GB machine that was short of memory (#1024).
   installs it) runs `python -m harness.tmpcare clean`. It removes this user's
   top-level entries in `/tmp` that nothing uses and that belong to a done or
   dropped work item (a 3- or 4-digit number in the name, e.g. `wt-1013`,
-  `sub982`; unchanged for 1 h) or are unchanged for 24 h. It keeps an entry that
+  `sub982`; unchanged for 1 h) or are unchanged for 24 h (folders of Python tempfile: 6 h). It keeps an entry that
   a process uses (working folder, open or mapped file; the bind mounts of running
   containers), a git checkout or registered worktree with uncommitted or
   untracked files or commits on no remote branch, system and tool folders

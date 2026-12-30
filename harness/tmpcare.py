@@ -8,6 +8,8 @@ a scratch folder under the home folder), never /tmp.
 `clean` removes this user's top-level files and folders in /tmp when nothing uses them and either
   - their name has the number of a work item that is done or dropped (wt-1013, sub982, pf-1013-261209.apk), and
     nothing in them changed for DONE_QUIET_H, or
+  - it is a folder of Python's tempfile module (tmpXXXXXXXX, pf_..._XXXXXXXX) and nothing in it changed for
+    TEMPFILE_IDLE_H (stopped test runs leave them: 145,000 on 12-30, #2783), or
   - nothing in them changed for IDLE_H.
 It keeps:
   - what a process uses: its working folder, an open file or a mapped file in it (/proc of this user's processes),
@@ -43,6 +45,7 @@ STATE_PATH: Path = config.DATA_DIR / "tmp.json"
 ACTIONS_PATH: Path = config.DATA_DIR / "tmpcare.jsonl"
 WARN_BYTES = int(float(os.environ.get("TMP_WARN_GB", "4")) * 2**30)  # /tmp over this: health "warn" (#1024)
 IDLE_H = 24.0
+TEMPFILE_IDLE_H = 6.0
 DONE_QUIET_H = 1.0
 MIN_FILE_BYTES = 1 << 20
 GIT_DEPTH = 2
@@ -51,6 +54,7 @@ WALK_S = 20.0  # time limit of one tree walk (size and newest change)
 KEEP_PREFIXES = (".", "systemd-private-", "snap-private-tmp", "tmux-", "ssh-", "claude-", "pulse-", "dbus-",
                  "gnome-", "tracker-", "xdg-", "vscode-", "pyright-", "lsp-", "sddm-", "user-")
 KEEP_SUFFIXES = (".lock", ".pid", ".sock", ".socket")
+TEMPFILE_RE = re.compile(r"(?:tmp|pf_\w+_)[a-z0-9_]{8}")
 ITEM_RE = re.compile(r"(?<![0-9])([0-9]{3,4})(?![0-9])")
 
 
@@ -141,6 +145,8 @@ def decide(e: dict, used: set[str], status: dict[int, str], now: float) -> tuple
     done = [n for n in (int(m) for m in ITEM_RE.findall(name)) if status.get(n) in ("done", "dropped")]
     if done and e["idle_h"] >= DONE_QUIET_H:
         return "remove", f"work item #{done[0]} is {status[done[0]]}, unchanged {e['idle_h']} h"
+    if e["dir"] and TEMPFILE_RE.fullmatch(name) and e["idle_h"] >= TEMPFILE_IDLE_H:
+        return "remove", f"Python temp folder, unchanged {e['idle_h']} h"
     if e["idle_h"] >= IDLE_H:
         return "remove", f"unchanged {e['idle_h']} h"
     return "keep", f"changed {e['idle_h']} h ago"
@@ -344,7 +350,9 @@ def format_state(state: dict) -> str:
     lines = [f"{state['path']} ({state.get('fs') or '?'}): {state['used'] / gb:.1f} GB used, level {state['level']} "
              f"(warn over {state['warn_bytes'] / gb:.0f} GB)"]
     verb = "would remove" if state.get("dry_run") else "removed"
-    lines += [f"  {verb} {e['bytes'] / gb:.2f} GB {e['path']}: {e['why']}" for e in state.get("removed", [])]
+    lines += [f"  {verb} {e['bytes'] / gb:.2f} GB {e['path']}: {e['why']}"
+              + (f" ({e['result']})" if e.get("result", "removed") != "removed" else "")
+              for e in state.get("removed", [])]
     lines += [f"  {e['bytes'] / gb:.2f} GB {e['path']}" + (f" (kept: {e['why']})" if e.get("why") else "")
               for e in state.get("top", [])]
     return "\n".join(lines)
