@@ -1219,6 +1219,27 @@ class WorklogService:
         user = self._dashboard_user(request)
         if task.status in ("done", "dropped"):
             return await self._dashboard_reopen(task, text, user)
+        if task.status == "blocked":
+            # A reply to a block takes the work item off the To-do queue (#2701), as dashboard_server.reply.
+            ok, outcome = await self.run(["note", str(num), f"{worklog_dashboard.USER_REPLY} {text}"], user)
+            if not ok:
+                return web.json_response({"ok": False, "text": outcome}, status=409,
+                                         headers={"Cache-Control": "no-store"})
+            if body.get("focus") is True and (agent := self.focus_agent(task)):
+                await self.run(["focus", agent, str(num)], user)
+            steps = worklog_dashboard.hand_back_steps(
+                self.state, num, user, f"{user} replied to your block on #{num} '{task.title}': {text}",
+                "the user replied to the block")
+            target, _, claim, rest = steps
+            claimed = bool(claim) and (await self.run(claim[0][1], claim[0][0]))[0]
+            if not claimed:
+                await self.run(rest[0][1], rest[0][0])
+            for who, argv in rest[1:]:
+                await self.run(argv[:2] + [argv[2] + worklog_dashboard.hand_back_text(num, target, claimed)]
+                               + argv[3:], who)
+            did = f"claimed by {target}" if claimed else "open"
+            return web.json_response({"ok": True, "text": f"#{num}: reply noted; {did}", "unblocked": did,
+                                      "thread": None}, headers={"Cache-Control": "no-store"})
         if not task.owner:
             # No agent to notify: the comment goes on the work item as a note, where the
             # dashboard timeline and whoever later claims the item see it.

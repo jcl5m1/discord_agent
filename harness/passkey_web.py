@@ -190,7 +190,6 @@ def write_note(who: str, num: int, text: str) -> None:
 
 NOTE_WRITER = write_note  # tests replace them
 WL_RUNNER = run_wl
-OWNER_GONE = 24 * 3600  # an owner not seen for this long is gone: the work item goes back to open
 
 
 # ---- a run of a work item's command (#2696) ------------------------------------------------------
@@ -215,7 +214,7 @@ def run_note(run: dict, when: str) -> tuple[bool, str]:
     rows = [(run["hosts"][rid], run["results"][rid]) for rid in run["ids"]]
     ok = not run["refused"] and all(_ok(r) for _, r in rows)
     shown = next(((h, r) for h, r in rows if not _ok(r)), rows[0] if rows else None)
-    tail = str((shown[1] if shown else {}).get("output_tail") or "")[-NOTE_OUTPUT:].replace("```", "'''").rstrip()
+    tail = worklog_dashboard.safe_tail((shown[1] if shown else {}).get("output_tail") or "")
     end = f"\nOutput end ({shown[0]}):\n```\n{tail}\n```" if shown else ""
     hosts = ", ".join(h for h, _ in rows)
     if ok:
@@ -239,17 +238,22 @@ def after_ok_run(num: int, command: str, login: str, hosts: str, when: str) -> s
         return "not a command of the block"
     if left:
         return f"{len(left)} command(s) left"
-    owner = task.owner
-    worker = state.workers.get(owner) or state.workers.get(owner.split("/")[0]) if owner else None
-    if worker is not None and time.time() - worker.seen < OWNER_GONE \
-            and WL_RUNNER(owner, ["claim", str(num), "passkey ran the blocked command"]):
-        WL_RUNNER(login, ["send", owner, f"The command of your block on #{num} ran with passkey on {hosts} at "
-                          f"{when}: exit 0 (`{command}`). #{num} is claimed by you again: continue it.",
-                          "--task", str(num)])
-        return "claimed by " + owner
-    WL_RUNNER(login, ["release", str(num), f"The blocked command ran with passkey on {hosts}: exit 0. "
-                      "The owner is gone: the work item is open again.", "--force"])
-    return "open"
+    return worklog_dashboard.hand_back(
+        WL_RUNNER, state, num, login,
+        f"The command of your block on #{num} ran with passkey on {hosts} at {when}: exit 0 (`{command}`).",
+        "passkey ran the blocked command")
+
+
+def after_failed_run(num: int, login: str, note: str) -> str:
+    """After a failed run: the block stays; the owner agent (the parent of an ended subagent) gets the note
+    (#2701). Returns the agent told, or ""."""
+    from .dashboard_server import load_state
+    state = load_state()
+    if num not in state.tasks:
+        return ""
+    return worklog_dashboard.tell_owner(WL_RUNNER, state, num, login,
+                                        f"A command of your block on #{num} failed when the user ran it with "
+                                        f"passkey. #{num} stays blocked. {note}")
 
 
 async def finish_run(run: dict) -> None:
@@ -260,6 +264,10 @@ async def finish_run(run: dict) -> None:
         hosts = ", ".join(run["hosts"][rid] for rid in run["ids"])
         did = await asyncio.to_thread(after_ok_run, run["num"], run["command"], run["login"], hosts, when)
         log.info("passkey: #%s ran OK on %s: %s", run["num"], hosts, did)
+        run["did"] = did
+    else:
+        did = await asyncio.to_thread(after_failed_run, run["num"], run["login"], text)
+        log.info("passkey: #%s failed: told %s", run["num"], did or "nobody")
         run["did"] = did
 
 

@@ -36,6 +36,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import subprocess
 import time
 from pathlib import Path
@@ -268,6 +269,98 @@ def capture_text(lines: int = CAPTURE_LINES) -> str:
     return "\n".join(line.rstrip() for line in out.splitlines()).strip("\n")
 
 
+# ---- the result of a typed command (#2701) ---------------------------------------------------------
+# terminal-run types the command with a mark after it: `<command>; echo "[wlrun #N k] exit $?"` (k: a random
+# word for this run). The user still presses Enter. A watcher reads the host's window (capture-pane) every
+# WATCH_EVERY seconds for up to WATCH_FOR seconds. When the output line "[wlrun #N k] exit <code>" comes:
+# exit 0 counts as "Done" (dashboard_server.command_done); another code writes a "[terminal failed]" note
+# with the end of the output and tells the agent. Nothing runs on the host but the user's shell (no install
+# there); a command with a "#" comment, or that ends with "&" or "\", gets no mark. The output end leaves out
+# password and passphrase questions (QUESTION_RE) and hides secrets (worklog_dashboard.safe_tail).
+# The terminal bar (#2701) answers the same way from the page: terminal-answer {"num", "index", "host",
+# "kind": "error" | "done" | "button", "label"} with the end of the window's text.
+
+WATCH_EVERY = 2.0
+WATCH_FOR = 3600.0
+OUTPUT_LINES = 40  # lines of output in the note
+CAPTURE_FOR_ANSWER = 60  # scrollback lines that the terminal bar reads
+WATCHERS: set = set()
+MARK_RE = re.compile(r"\[wlrun #\d+ \w+\] exit ")
+
+
+def mark_of(num: int, key: str) -> str:
+    return f"[wlrun #{num} {key}]"
+
+
+def wrap(command: str, num: int, key: str) -> str:
+    """The command as typed, with the mark that gives its exit code (or the command as it is)."""
+    c = command.rstrip().rstrip(";").rstrip()
+    if not c or re.search(r"(^|\s)#", c) or c.endswith(("&", "\\")):
+        return command
+    return f'{c}; echo "{mark_of(num, key)} exit $?"'
+
+
+def window_text(host: str, lines: int) -> str:
+    found = [w for w in windows() if w["name"] == host]
+    if not found:
+        raise TmuxError(f"no window for {host}")
+    out = tmux("capture-pane", "-p", "-J", "-S", f"-{lines}", "-t", f"={SESSION}:{found[0]['index']}")
+    return "\n".join(line.rstrip() for line in out.splitlines()).strip("\n")
+
+
+def output_of(text: str, command: str, mark: str = "") -> tuple[str, str | None]:
+    """(output, exit code) of the latest run of `command` in a window's text: the lines after the last line
+    that holds the command (or the mark's echo), up to the mark's line "<mark> exit <code>" (code: None when
+    it is not there yet; then up to the end, less the prompt line). Password questions are left out."""
+    lines = text.split("\n")
+    code = None
+    end = len(lines)
+    if mark:
+        found = [i for i, line in enumerate(lines) if line.strip().startswith(mark + " exit ")]
+        if found:
+            end = found[-1]
+            code = lines[end].strip()[len(mark) + 6:].strip()
+    key = mark + " exit $?" if mark else command.strip()[:60]
+    start = max((i + 1 for i, line in enumerate(lines[:end]) if key and key in line), default=0)
+    body = lines[start:end]
+    if code is None and body and PROMPT_RE.search(body[-1].rstrip()):
+        body = body[:-1]  # the prompt after the output
+    body = [line for line in body if not QUESTION_RE.search(line) and not MARK_RE.match(line.strip())]
+    return worklog_dashboard.safe_tail("\n".join(body), OUTPUT_LINES), code
+
+
+def exit_ok(code: str) -> bool:
+    return code in ("0", "True")
+
+
+async def watch_run(host: str, num: int, command: str, key: str, who: str) -> str:
+    """Wait for the mark of a typed command; then note the result on the work item. Returns what it did."""
+    from .dashboard_server import command_done
+    mark = mark_of(num, key)
+    deadline = time.monotonic() + WATCH_FOR
+    while time.monotonic() < deadline:
+        await asyncio.sleep(WATCH_EVERY)
+        try:
+            text = await asyncio.to_thread(window_text, host, 400)
+        except TmuxError:
+            continue
+        tail, code = output_of(text, command, mark)
+        if code is None:
+            continue
+        ok = exit_ok(code)
+        out = await asyncio.to_thread(command_done, num, who, command,
+                                      f"Ran in the dashboard terminal on {host}: exit {code}", "", ok, tail)
+        log.info("terminal-run: #%s on %s: exit %s: %s", num, host, code, out.get("text"))
+        return out.get("did") or out.get("text", "")
+    return "no result"
+
+
+def start_watch(host: str, num: int, command: str, key: str, who: str) -> None:
+    task = asyncio.get_running_loop().create_task(watch_run(host, num, command, key, who))
+    WATCHERS.add(task)
+    task.add_done_callback(WATCHERS.discard)
+
+
 # ---- routes --------------------------------------------------------------------------------------
 
 def _json(data: dict, status: int = 200) -> web.Response:
@@ -324,12 +417,57 @@ async def run_route(request):
     host = valid_host(body.get("host"), hosts)
     if host is None:
         return _json({"ok": False, "text": "pick a host of the list"}, 400)
+    key = secrets.token_hex(3)
+    typed = wrap(command, body["num"], key)
     try:
-        await asyncio.to_thread(type_command, host, command)
+        await asyncio.to_thread(type_command, host, typed)
     except TmuxError as e:
         return _json({"ok": False, "text": str(e)}, 409)
     log.info("terminal-run: %s typed #%s command %s on %s", login(request), body.get("num"), body.get("index"), host)
-    return _json({"ok": True, "host": host, "windows": await asyncio.to_thread(windows)})
+    if typed != command:
+        start_watch(host, body["num"], command, key, login(request))
+    return _json({"ok": True, "host": host, "watched": typed != command, "windows": await asyncio.to_thread(windows)})
+
+
+async def answer_route(request):
+    """POST <token>/terminal-answer {"num", "index", "host", "kind", "label"} (#2701): the terminal bar.
+    kind "error": the end of the command's output goes to the work item as a reply; "done": the command is
+    done, with the end of its output; "button": the label of an answer button and the end of the output, as
+    a reply. Each takes the request off the queue (dashboard_server.user_reply / command_done)."""
+    if not allowed(request):
+        return _forbidden()
+    from .dashboard_server import MACHINE, command_done, read_state, user_reply
+    body = await _body(request)
+    num, kind = body.get("num"), body.get("kind")
+    found = await asyncio.to_thread(read_state, lambda state: (
+        find_command(state, num, body.get("index")),
+        worklog_dashboard.block_buttons(worklog_dashboard.block_reason(state.tasks[num]))
+        if type(num) is int and num in state.tasks else []))
+    command, buttons = found
+    if command is None:
+        return _json({"ok": False, "text": "no such command: the work item is not blocked, or it changed"}, 404)
+    label = body.get("label") if isinstance(body.get("label"), str) else ""
+    if kind not in ("error", "done", "button") or (kind == "button" and label not in buttons):
+        return _json({"ok": False, "text": "kind must be error, done or a button of the work item"}, 400)
+    hosts = await asyncio.to_thread(current_hosts, MACHINE)
+    host = valid_host(body.get("host"), hosts)
+    if host is None:
+        return _json({"ok": False, "text": "pick a host of the list"}, 400)
+    try:
+        text = await asyncio.to_thread(window_text, host, CAPTURE_FOR_ANSWER)
+    except TmuxError:
+        text = ""
+    tail, _ = output_of(text, command)
+    who = login(request)
+    block = f"\n```\n{tail}\n```" if tail else " (no output)"
+    if kind == "done":
+        out = await asyncio.to_thread(command_done, num, who, command,
+                                      f"Done in the dashboard terminal on {host}", "", True, tail)
+    elif kind == "error":
+        out = await asyncio.to_thread(user_reply, num, who, f"Error output of `{command}` on {host}:{block}")
+    else:
+        out = await asyncio.to_thread(user_reply, num, who, f"{label}\nOutput end of `{command}` on {host}:{block}")
+    return _json(out, 200 if out["ok"] else 409)
 
 
 async def capture_route(request):
@@ -462,5 +600,6 @@ def add_routes(app: web.Application, token: str) -> None:
     app.router.add_post(f"/{token}/terminal-open", open_route)
     app.router.add_post(f"/{token}/terminal-run", run_route)
     app.router.add_post(f"/{token}/terminal-capture", capture_route)
+    app.router.add_post(f"/{token}/terminal-answer", answer_route)
     app.router.add_get(f"/{token}/terminal", redirect_route)
     app.router.add_get(f"/{token}/terminal/{{tail:.*}}", proxy_route)

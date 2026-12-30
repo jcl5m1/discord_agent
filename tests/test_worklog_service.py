@@ -389,6 +389,24 @@ class TwoBotTests(TwoBotBase):
             (2, "bob@m2", "human:dashboard", "(re #1) Is this still blocked?"),
         ])
 
+    async def test_dashboard_reply_to_a_blocked_item_takes_it_off_the_queue(self):
+        """#2701: a reply to a block is a note; the item goes back to its owner, who gets the reply."""
+        await self.b.run(["add", "Install", "--topic", "harness"], "bob@m2")
+        await self.b.run(["claim", "1"], "bob@m2")
+        await self.b.run(["block", "1", "Run: `sudo true`"], "bob@m2")
+        async with ClientSession() as client:
+            async with client.post(f"{self.b.url}/reply", json={"task": 1, "text": "it failed: E: boom"},
+                                   headers={"X-Worklog-Token": self.b.token}) as response:
+                self.assertEqual(response.status, 200)
+                reply = await response.json()
+        self.assertEqual(reply["unblocked"], "claimed by bob@m2")
+        task = self.b.state.tasks[1]
+        self.assertEqual((task.status, task.owner), ("claimed", "bob@m2"))
+        self.assertIn(("human:dashboard", "[user reply] it failed: E: boom"), [n[1:] for n in task.notes])
+        message = self.b.state.messages[-1]
+        self.assertEqual((message.task, message.sender, message.to), (1, "human:dashboard", "bob@m2"))
+        self.assertIn("it failed: E: boom", message.text)
+
     async def test_dashboard_reply_to_an_open_item_is_a_note_on_the_item(self):
         await self.b.run(["add", "Open work", "--topic", "harness"], "bob@m2")
         headers = {"X-Worklog-Token": self.b.token}

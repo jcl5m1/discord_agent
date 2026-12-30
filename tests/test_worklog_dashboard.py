@@ -563,6 +563,81 @@ class PasskeyRanTests(unittest.TestCase):
         self.assertEqual(worklog_dashboard.passkey_form("`sudo x -- it sets y`"), "sudo x")
 
 
+class UserAnswerTests(unittest.TestCase):
+    """#2701: "Done", replies and the terminal bar of a block command."""
+
+    def test_user_done_counts_as_ran(self):
+        st = PasskeyRanTests().state([(150.0, "me", "[user done] Done on the dashboard: the user ran it. "
+                                                     "Command: `sudo reboot`.\nReply: fine")])
+        self.assertEqual(todo(st)[0]["items"][0]["ran"], [1])
+        self.assertEqual(worklog_dashboard.passkey_left(st.tasks[5])[1], ["sudo apt-get update"])
+        self.assertEqual(worklog_dashboard.block_command(st.tasks[5], "`sudo reboot -- it restarts the box`"),
+                         "sudo reboot")
+        self.assertIsNone(worklog_dashboard.block_command(st.tasks[5], "sudo rm -rf /"))
+
+    def test_hand_back_target(self):
+        st = Worklog()
+        now = 1e9
+        st.workers["a@m"] = Worker("a@m", seen=now - 60)
+        st.workers["a@m/sub-1"] = Worker("a@m/sub-1", seen=now - 20 * 60)
+        st.workers["a@m/sub-2"] = Worker("a@m/sub-2", seen=now - 60)
+        st.workers["b@m"] = Worker("b@m", seen=now - 2 * 86400)
+        target = worklog_dashboard.hand_back_target
+        self.assertEqual(target(st, "a@m", now), ("a@m", True, ""))
+        self.assertEqual(target(st, "a@m/sub-2", now), ("a@m/sub-2", True, ""))
+        self.assertEqual(target(st, "a@m/sub-1", now), ("a@m", True, "a@m/sub-1"))  # ended: the parent
+        self.assertEqual(target(st, "b@m/sub-9", now), ("b@m", False, "b@m/sub-9"))
+        self.assertEqual(target(st, "b@m", now), ("b@m", False, ""))
+        self.assertEqual(target(st, "", now), ("", False, ""))
+
+    def test_hand_back_falls_back_to_open(self):
+        st = Worklog()
+        st.workers["a@m"] = Worker("a@m", seen=__import__("time").time())
+        st.tasks[3] = Task(3, "T", status="blocked", owner="a@m")
+        calls = []
+        did = worklog_dashboard.hand_back(lambda who, argv: calls.append((who, argv)) and False, st, 3, "me",
+                                          "msg.", "why.")
+        self.assertEqual(did, "open")  # the claim failed
+        self.assertEqual([argv[0] for _, argv in calls], ["claim", "release", "send"])
+        self.assertTrue(calls[2][1][2].startswith("msg. #3 is open again"))
+
+    def test_block_buttons(self):
+        buttons = worklog_dashboard.block_buttons
+        self.assertEqual(buttons("Run: `x`.\n- buttons: Worked | Still slow | `Skip` | Worked"),
+                         ["Worked", "Still slow", "Skip"])
+        self.assertEqual(buttons("buttons: " + " | ".join(str(i) for i in range(9))), [str(i) for i in range(6)])
+        self.assertEqual(buttons("Then reply 'installed'."), ["installed"])  # the replies it asks for
+        self.assertEqual(buttons("Run: `x`."), [])
+        self.assertEqual(todo(PasskeyRanTests().state([]))[0]["items"][0]["buttons"], [])
+
+    def test_page_has_the_answers_and_parses(self):
+        import re
+        import shutil
+        import subprocess
+        html = page()
+        for text in ('id="term-answer"', "'command-done'", "'terminal-answer'", "'Copy error'", "function commandAnswer("):
+            self.assertIn(text, html)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "page.js"
+            path.write_text("\n;\n".join(re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)))
+            out = subprocess.run([node, "--check", str(path)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_safe_tail(self):
+        text = "\n".join(f"line {i}" for i in range(30)) + "\nGITHUB_TOKEN=abc\npassword: x\nAuthorization: Bearer " \
+               + "a" * 20 + "\npassed: 3\n```"
+        tail = worklog_dashboard.safe_tail(text)
+        self.assertEqual(len(tail.split("\n")), 20)
+        self.assertIn("GITHUB_TOKEN=***", tail)
+        self.assertIn("password: ***", tail)
+        self.assertIn("Bearer ***", tail)
+        self.assertIn("passed: 3", tail)
+        self.assertNotIn("```", tail)
+
+
 class BlockCommandTests(unittest.TestCase):
     """block_commands(): the one parser of user-run commands (To-do, item view, terminal backlog, #1576)."""
 

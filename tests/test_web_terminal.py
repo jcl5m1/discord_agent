@@ -276,7 +276,8 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(web_terminal, "current_hosts", return_value=hosts), \
                 mock.patch.object(dashboard_server, "load_state", side_effect=backlog_state), \
                 mock.patch.object(web_terminal, "windows", return_value=[]), \
-                mock.patch.object(web_terminal, "type_command") as type_command:
+                mock.patch.object(web_terminal, "type_command") as type_command, \
+                mock.patch.object(web_terminal, "start_watch") as start_watch:
             for headers in ({}, OTHER, {"Tailscale-User-Login": "owner@example.com.evil"}):
                 response = await self.client.post("/tok/terminal-run", json={"num": 8, "index": 0, "host": "msi"},
                                                   headers=headers)
@@ -293,7 +294,11 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.post("/tok/terminal-run", headers=OWNER,
                                               json={"num": 8, "index": 0, "host": "msi", "command": "rm -rf ~"})
             self.assertEqual(response.status, 200)
-            type_command.assert_called_once_with("msi", "sudo apt install ttyd")
+            # #2701: the command gets a mark that gives its exit code; a watcher waits for it.
+            typed = type_command.call_args[0][1]
+            self.assertRegex(typed, r'^sudo apt install ttyd; echo "\[wlrun #8 [0-9a-f]{6}\] exit \$\?"$')
+            key = typed.split(" ")[-3].rstrip("]")
+            start_watch.assert_called_once_with("msi", 8, "sudo apt install ttyd", key, "owner@example.com")
             # terminal-hosts reads the dashboard's state store (#2697: not a replay of all events).
             with mock.patch.object(dashboard_server, "read_state", side_effect=lambda fn: fn(backlog_state())):
                 response = await self.client.get("/tok/terminal-hosts", headers=OWNER)
@@ -311,6 +316,78 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.post("/tok/terminal-capture", json={}, headers=OWNER)
             self.assertEqual(response.status, 409)
 
+
+    async def answer(self, body, headers=OWNER):
+        calls = []
+        hosts = web_terminal.host_list("box", ["msi"], [])
+        s = backlog_state()
+        s.tasks[8].result += "\nbuttons: Worked | Still slow"
+        with mock.patch.object(web_terminal, "current_hosts", return_value=hosts), \
+                mock.patch.object(dashboard_server, "read_state", side_effect=lambda fn: fn(s)), \
+                mock.patch.object(web_terminal, "window_text", return_value=ResultTests.SCREEN), \
+                mock.patch.object(dashboard_server, "command_done",
+                                  side_effect=lambda *a: calls.append(("done",) + a) or {"ok": True}), \
+                mock.patch.object(dashboard_server, "user_reply",
+                                  side_effect=lambda *a: calls.append(("reply",) + a) or {"ok": True}):
+            response = await self.client.post("/tok/terminal-answer", json=body, headers=headers)
+        return response.status, calls
+
+    async def test_answer(self):
+        base = {"num": 8, "index": 0, "host": "msi"}
+        status, calls = await self.answer({**base, "kind": "done"}, OTHER)
+        self.assertEqual((status, calls), (403, []))
+        for bad in ({**base, "kind": "x"}, {**base, "kind": "button", "label": "Other"}):
+            self.assertEqual(await self.answer(bad), (400, []))
+        self.assertEqual((await self.answer({**base, "index": 3, "kind": "done"}))[0], 404)
+        status, ((kind, num, who, command, how, reply, ok, tail),) = await self.answer({**base, "kind": "done"})
+        self.assertEqual((status, kind, num, who, command, ok), (200, "done", 8, "owner@example.com",
+                                                                 "sudo apt install ttyd", True))
+        self.assertIn("Unable to locate", tail)
+        _, ((kind, num, who, text),) = await self.answer({**base, "kind": "error"})
+        self.assertTrue(text.startswith("Error output of `sudo apt install ttyd` on msi:\n```\nE: Unable"), text)
+        _, ((kind, num, who, text),) = await self.answer({**base, "kind": "button", "label": "Still slow"})
+        self.assertTrue(text.startswith("Still slow\nOutput end of `sudo apt install ttyd` on msi:"), text)
+
+class ResultTests(unittest.IsolatedAsyncioTestCase):
+    """#2701: the result of a typed command, and the terminal bar."""
+
+    SCREEN = ('u@h:~$ sudo apt install ttyd; echo "[wlrun #8 ab12cd] exit $?"\n'
+              '[sudo] password for u:\nE: Unable to locate package ttyd\nAPI_TOKEN=s3cret\n'
+              '[wlrun #8 ab12cd] exit 100\nu@h:~$')
+
+    def test_wrap(self):
+        self.assertEqual(web_terminal.wrap("make;", 3, "k"), 'make; echo "[wlrun #3 k] exit $?"')
+        for command in ("ls # list", "sleep 9 &", "a \\"):
+            self.assertEqual(web_terminal.wrap(command, 3, "k"), command)
+
+    def test_output_of(self):
+        tail, code = web_terminal.output_of(self.SCREEN, "sudo apt install ttyd", "[wlrun #8 ab12cd]")
+        self.assertEqual(code, "100")
+        self.assertEqual(tail, "E: Unable to locate package ttyd\nAPI_TOKEN=***")  # no password question
+        tail, code = web_terminal.output_of(self.SCREEN, "sudo apt install ttyd")  # the bar: no mark
+        self.assertIsNone(code)
+        self.assertEqual(tail, "E: Unable to locate package ttyd\nAPI_TOKEN=***")
+        self.assertEqual(web_terminal.output_of("$ x; echo \"[wlrun #8 k] exit $?\"\nrunning", "x", "[wlrun #8 k]"),
+                         ("running", None))
+
+    async def watch(self, screen):
+        calls = []
+        with mock.patch.object(web_terminal, "WATCH_EVERY", 0), \
+                mock.patch.object(web_terminal, "window_text", return_value=screen), \
+                mock.patch.object(dashboard_server, "command_done",
+                                  side_effect=lambda *a: calls.append(a) or {"ok": True, "did": "x"}):
+            await web_terminal.watch_run("msi", 8, "sudo apt install ttyd", "ab12cd", "o@x")
+        return calls
+
+    async def test_watch_failed_run(self):
+        (call,) = await self.watch(self.SCREEN)
+        self.assertEqual(call[:4], (8, "o@x", "sudo apt install ttyd", "Ran in the dashboard terminal on msi: exit 100"))
+        self.assertFalse(call[5])
+        self.assertIn("Unable to locate", call[6])
+
+    async def test_watch_ok_run(self):
+        (call,) = await self.watch(self.SCREEN.replace("exit 100", "exit 0"))
+        self.assertTrue(call[5])
 
 if __name__ == "__main__":
     unittest.main()

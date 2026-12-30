@@ -203,7 +203,8 @@ def command_backlog(state: Worklog, names, default: str) -> list[dict]:
                 continue  # it ran with passkey (#2696)
             entries.append({"num": task.num, "title": task.title, "index": index, **item,
                             "machine": item["machine"] or own or default, "owner": task.owner,
-                            "replies": expected_replies(block_reason(task))})
+                            "replies": expected_replies(block_reason(task)),
+                            "buttons": block_buttons(block_reason(task))})
     return entries
 
 
@@ -241,6 +242,7 @@ def todo(state: Worklog) -> list[dict]:
             "reason": reason,
             "answer": _answer(key, reason),
             "replies": expected_replies(reason),  # the exact replies it asks for ("S10 done", "installed"), #1772
+            "buttons": block_buttons(reason),  # the answer buttons of the terminal bar (#2701)
             "asks": user_ask(reason),  # "ask", "unsure" or "": the idle monitor's rule too (#885)
             "answered": answered,
             "ack": ack,
@@ -364,11 +366,143 @@ def passkey_note_command(text: str) -> str | None:
     return line[at + len("Command: `"):-2] if at >= 0 and line.endswith("`.") else None
 
 
+# The user did a block command (#2701): "Done" on the dashboard (the user ran it in their own terminal), or
+# "Copy to terminal" with the wlrun wrapper that saw exit 0. Same first line as a passkey note
+# ("... Command: `<the command>`."), so passkey_ran counts it. "[user reply]": a reply on a blocked work item.
+# "[terminal failed]": wlrun saw an exit code other than 0 (the block stays, the owner is told).
+USER_DONE = "[user done]"
+USER_REPLY = "[user reply]"
+TERMINAL_FAILED = "[terminal failed]"
+DONE_NOTES = (PASSKEY_OK, USER_DONE)
+
+
 def passkey_ran(task) -> set[str]:
-    """The commands (passkey_form) that ran OK with passkey (exit 0 on each host) since the latest block."""
+    """The commands (passkey_form) of the latest block that are done: they ran OK with passkey (exit 0 on each
+    host), or the user marked them done (USER_DONE), since the latest block."""
     since = getattr(task, "blocked_at", 0) or 0
-    return {cmd for at, _, text in task.notes if at >= since and text.startswith(PASSKEY_OK)
+    return {cmd for at, _, text in task.notes if at >= since and text.startswith(DONE_NOTES)
             for cmd in [passkey_note_command(text)] if cmd}
+
+
+# Who gets a work item back when the user answers its block (#2701). The owner, if it was seen in OWNER_GONE.
+# A subagent (x/sub-N) that was not seen in SUB_LIVE has ended (a subagent usually ends right after its block;
+# the worklog's GONE_AFTER_SUB, 2 h, is too long here): its parent x gets the item (claimed as the parent, if
+# the parent was seen in OWNER_GONE). Else nobody is live: the item goes back to open, and the message still
+# goes to the owner (or the parent of an ended subagent), for when it comes back.
+OWNER_GONE = 24 * 3600
+SUB_LIVE = 15 * 60
+
+
+def hand_back_target(state: Worklog, owner: str, now: float | None = None) -> tuple[str, bool, str]:
+    """(target, live, ended sub) for a work item of `owner`: the agent to tell; live: claim it as the target
+    (else release it to open); ended sub: the owner, when it is a subagent that has ended (else "")."""
+    now = time.time() if now is None else now
+    if not owner:
+        return "", False, ""
+    seen = lambda name, limit: name in state.workers and now - state.workers[name].seen < limit
+    if "/" not in owner or PERSON_RE.match(owner):
+        return owner, seen(owner, OWNER_GONE), ""
+    if seen(owner, SUB_LIVE):
+        return owner, True, ""
+    parent = owner.split("/")[0]
+    return parent, seen(parent, OWNER_GONE), owner
+
+
+def hand_back_steps(state: Worklog, num: int, actor: str, message: str, why: str,
+                    now: float | None = None) -> tuple[str, bool, list[tuple[str, list[str]]], list[tuple[str, list[str]]]]:
+    """The wl calls that take blocked work item `num` off the To-do queue (#2696, #2701) and tell its agent.
+    Returns (target, live, claim, rest): run `claim` (a list of (who, argv); empty when nobody is live); when
+    it is empty or fails, run the release in `rest[0]`; then the message in `rest[1:]`. `actor` (the user)
+    releases and sends. `message` is the text for the agent; this adds who gets the item."""
+    task = state.tasks[num]
+    target, live, ended = hand_back_target(state, task.owner, now)
+    lead = (f"Your subagent {ended} blocked #{num} '{task.title}' and has ended, so this comes to you. "
+            if ended else "")
+    claim = [(target, ["claim", str(num), why[:200]])] if live else []
+    release = (actor, ["release", str(num), f"{why} No live owner: the work item is open again.", "--force"])
+    return target, live, claim, [release] + ([(actor, ["send", target, lead + message, "--task", str(num)])]
+                                              if target else [])
+
+
+def hand_back_text(num: int, target: str, claimed: bool) -> str:
+    """The end of the message to the agent: where the work item is now."""
+    return (f" #{num} is claimed by you again: read this and continue it." if claimed else
+            f" #{num} is open again (no live owner): claim it (`wl claim {num}`) if you continue it.")
+
+
+def hand_back(run, state: Worklog, num: int, actor: str, message: str, why: str) -> str:
+    """Take blocked work item `num` off the queue with `run(who, argv) -> bool` (a wl call). Returns
+    "claimed by <agent>" or "open"."""
+    return run_hand_back(run, num, *hand_back_steps(state, num, actor, message, why))
+
+
+def run_hand_back(run, num: int, target: str, live: bool, claim: list, rest: list) -> str:
+    """Run the steps of hand_back_steps with `run(who, argv) -> bool`: "claimed by <agent>" or "open"."""
+    claimed = bool(claim) and run(*claim[0])
+    if not claimed:
+        run(*rest[0])
+    for who, argv in rest[1:]:
+        run(who, argv[:2] + [argv[2] + hand_back_text(num, target, claimed)] + argv[3:])
+    return f"claimed by {target}" if claimed else "open"
+
+
+def tell_owner(run, state: Worklog, num: int, actor: str, message: str) -> str:
+    """Send `message` about work item `num` to its agent (the parent of an ended subagent), as `actor`, with
+    `run(who, argv)`. The item keeps its state. Returns the agent, or "" (no owner)."""
+    task = state.tasks[num]
+    target, _, ended = hand_back_target(state, task.owner)
+    if not target:
+        return ""
+    lead = f"Your subagent {ended} owns #{num} '{task.title}' and has ended, so this comes to you. " if ended else ""
+    run(actor, ["send", target, lead + message, "--task", str(num)])
+    return target
+
+
+# The output in a note about a failed command: the last TAIL_LINES lines (at most TAIL_CHARS characters),
+# with the value of each NAME=value whose name looks like a secret (token, password, key, ...) hidden.
+TAIL_LINES = 20
+TAIL_CHARS = 2000
+_OUTPUT_SECRET_RE = re.compile(r"\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|_KEY|AUTH|CREDENTIALS?|COOKIE)[A-Z0-9_]*"
+                        r"|(?i:password|passwd|token|secret|api[_-]?key|access[_-]?key|secret[_-]?key|auth))"
+                        r"(\s*[=:]\s*)(\S+)")
+_BEARER_RE = re.compile(r"\b(Bearer|token)\s+[A-Za-z0-9._~+/=-]{12,}", re.I)
+
+
+def safe_tail(text: str, lines: int = TAIL_LINES) -> str:
+    """The end of command output for a note: its last `lines` lines, secrets hidden, no ``` fence."""
+    rows = str(text or "").replace("\r\n", "\n").replace("\r", "\n").rstrip().split("\n")[-lines:]
+    out = "\n".join(rows)[-TAIL_CHARS:]
+    out = _OUTPUT_SECRET_RE.sub(lambda m: m.group(1) + m.group(2) + "***", out)
+    out = _BEARER_RE.sub(lambda m: m.group(1) + " ***", out)
+    return out.replace("```", "'" * 3)
+
+
+# Custom answer buttons of a block (#2701): a line "buttons: Worked | Still slow | Skip" in the `wl block` text.
+# The terminal bar of the dashboard shows them next to "Copy error" and "Done"; a tap sends the label and the
+# end of the command's output as the reply. With no such line: the replies that the block asks for
+# (expected_replies, "Reply 'done'"), else none.
+BUTTONS_MAX = 6
+BUTTON_CHARS = 40
+_BUTTONS_RE = re.compile(r"^[ \t>*-]*buttons:[ \t]*(\S.*)$", re.I | re.M)
+
+
+def block_buttons(reason: str) -> list[str]:
+    """The answer buttons of a block: the labels of its "buttons:" line (at most BUTTONS_MAX, each at most
+    BUTTON_CHARS characters), else expected_replies."""
+    m = _BUTTONS_RE.search(reason or "")
+    labels = [b.strip().strip("`'\"") for b in m.group(1).split("|")] if m else expected_replies(reason or "")
+    out = []
+    for label in labels:
+        label = CONTROL_RE.sub("", label)[:BUTTON_CHARS].strip()
+        if label and label not in out:
+            out.append(label)
+    return out[:BUTTONS_MAX]
+
+
+def block_command(task, command: str) -> str | None:
+    """The command of the latest block that is `command` (as passkey_form), or None."""
+    want = passkey_form(command)
+    return next((c for c in (passkey_form(x) for x in block_commands(block_reason(task))) if c == want), None)
 
 
 def passkey_left(task, also_ran: str = "") -> tuple[list[str], list[str]]:
@@ -874,6 +1008,20 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .copy-block .run-host { flex: none; max-width: 11em; padding: 3px 5px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: #0e1623; font-size: 11px; }
 .copy.run { border-color: #3f6e91; }
 .copy.done-reply { border-color: #3f8a5e; }
+/* Done and Reply of a block command (#2701) */
+.copy.cmd-done { border-color: #3f8a5e; }
+.copy.cmd-reply { border-color: #3d7f73; }
+.cmd-reply-form { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.cmd-reply-form textarea { flex: 1 1 16em; min-height: 54px; padding: 6px 8px; resize: vertical; }
+.cmd-status { flex-basis: 100%; }
+/* The terminal bar (#2701): the answers to the command typed last, below the terminal. */
+.term-answer { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; padding: 6px 8px;
+  border: 1px solid #3f6e91; border-radius: 7px; background: #0e1623; }
+.term-answer-what { flex: 1 1 100%; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+.term-answer-what code { padding: 1px 5px; border-radius: 5px; background: #0a111b; }
+.term-answer button { flex: 0 0 auto; min-height: 36px; padding: 0 10px; cursor: pointer; font-size: 13px; }
+.term-answer .term-answer-close { margin-left: auto; color: var(--muted); }
+.term-full .term-answer { flex: 0 0 auto; }
 /* Passkey approval (#2649) */
 .copy.passkey { border-color: #8a6d3f; }
 .passkey-box { margin-top: 8px; }
@@ -1130,6 +1278,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   </div>
   <p id="term-status" class="reply-status" role="status"></p>
   <iframe id="term-frame" class="term-frame" title="Terminal"></iframe>
+  <div id="term-answer" class="term-answer" role="group" aria-label="Answer the command" hidden></div>
   <div id="term-svh" class="term-svh" aria-hidden="true"></div>
   <div id="term-font" class="term-font" role="group" aria-label="Font size" hidden>
     <button id="term-font-down" class="new-cancel" type="button" title="Smaller text" aria-label="Smaller text">A−</button>
@@ -2117,14 +2266,80 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // A command of a blocked work item (commands: block_commands() on the server). Terminal on: the host
   // (chosen by the server; the user can change it) and "Copy to terminal" (one button, no separate Copy);
   // else a Copy button. After the last command of an item that asks for replies: their buttons (#1665, #1772).
+  // "Done" and "Reply" of a command of a blocked work item (#2701). Done: the user ran it (in their own
+  // terminal); when each command of the block is done, the work item goes back to its agent. Reply: the text
+  // goes to the work item log ("[user reply]"), the item leaves the To-do and its agent gets the text.
+  function commandAnswer(text, num) {
+    const item = todoItem(num);
+    if (!item) return null;
+    const form = node('div', 'cmd-reply-form');
+    form.hidden = true;
+    const box = node('textarea');
+    box.placeholder = 'Reply about this command (output, "it failed: …")';
+    box.setAttribute('aria-label', 'Reply about the command of #' + num);
+    const send = node('button', 'copy cmd-reply', 'Send reply');
+    send.type = 'button';
+    const status = node('p', 'reply-status cmd-status');
+    form.append(box, send, status);
+    const post = async (path, body, button, ok) => {
+      button.disabled = true;
+      status.className = 'reply-status cmd-status';
+      status.textContent = 'Sending…';
+      form.hidden = false;
+      try {
+        const response = await fetch(path + window.location.search, {method: 'POST',
+          headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+        const data = await readJson(response);
+        if (!response.ok || !data.ok) throw new Error(data.text || ('HTTP ' + response.status));
+        status.className = 'reply-status cmd-status success';
+        status.textContent = ok + ' ' + (data.text || '');
+        replyFeedback.set(num, {kind: 'success', text: ok + ' ' + (data.text || '')});
+        await refresh();
+      } catch (error) {
+        status.className = 'reply-status cmd-status error';
+        status.textContent = 'Failed: ' + (error instanceof Error ? error.message : String(error));
+        button.disabled = false;
+      }
+    };
+    const done = node('button', 'copy cmd-done', 'Done');
+    done.type = 'button';
+    done.title = 'You ran this command yourself. A note goes on #' + num + '; when each command of the block is done, ' +
+      '#' + num + ' goes back to ' + (item.owner || 'its agent') + ', who gets a message.';
+    done.addEventListener('click', event => {
+      event.preventDefault();
+      void post('command-done', {task: num, command: text, text: box.value.trim()}, done, 'Done noted.');
+    });
+    const reply = node('button', 'copy cmd-reply', 'Reply');
+    reply.type = 'button';
+    reply.title = 'Write a reply about this command. It goes to the log of #' + num + ', #' + num +
+      ' leaves the To-do, and ' + (item.owner || 'its agent') + ' gets it.';
+    reply.addEventListener('click', event => { event.preventDefault(); form.hidden = !form.hidden; if (!form.hidden) box.focus(); });
+    send.addEventListener('click', event => {
+      event.preventDefault();
+      const value = box.value.trim();
+      if (!value) { status.className = 'reply-status cmd-status error'; status.textContent = 'Write a reply first.'; return; }
+      if (overLimit(value)) { status.className = 'reply-status cmd-status error'; status.textContent = limitText(value); return; }
+      void post('reply', {task: num, text: value, command: text}, send, 'Reply sent.');
+    });
+    return {buttons: [done, reply], form: form};
+  }
+
   function commandBlock(text, num, index) {
     const item = todoItem(num);
     const last = !!item && index === (item.commands || []).length - 1;
     const replies = last ? replyButtons(num, null) : [];
+    const answer = commandAnswer(text, num);
+    const withAnswer = row => {
+      if (!answer) return row;
+      row.append(...answer.buttons);
+      const both = node('div', 'cmd-wrap');
+      both.append(row, answer.form);
+      return both;
+    };
     if (!termEnabled) {
       const row = copyBlock(text);
       row.append(...replies);
-      return row;
+      return withAnswer(row);
     }
     const row = node('div', 'copy-block');
     const entry = backlogEntry(num, index);
@@ -2139,7 +2354,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const sudo = sudoCommandOf(text);
     if (sudo) row.append(passkeyButton(sudo, num, () => select.value));
     row.append(...replies);
-    return row;
+    return withAnswer(row);
   }
 
   // Text from agents, as DOM nodes (never HTML). Copy blocks for: ``` fences,
@@ -4408,11 +4623,68 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         body: JSON.stringify({num: num, index: index, host: host})});
       const data = await response.json();
       if (!data.ok) { setTermStatus('error', data.text || 'failed'); return; }
-      setTermStatus('success', 'Typed the command of #' + num + ' on ' + host + '. Check it, then press Enter in the terminal.');
+      setTermStatus('success', 'Typed the command of #' + num + ' on ' + host + '. Check it, then press Enter in the terminal.' +
+        (data.watched ? ' Its result goes to #' + num + ' by itself.' : ''));
+      showTermAnswer(num, index, host);
       termFrame.focus();
     } catch (err) {
       setTermStatus('error', 'The request failed: ' + err);
     }
+  }
+
+  // The terminal bar (#2701): below the terminal, the answers to the command typed last: "Copy error" (the end
+  // of the command's output goes to the work item as a reply), "Done" (with the end of the output) and the
+  // work item's own buttons (a "buttons: A | B" line in its block, else the replies it asks for). Each takes
+  // the request off the To-do queue, tells the agent and hides the bar.
+  const termAnswer = document.getElementById('term-answer');
+
+  function showTermAnswer(num, index, host) {
+    termAnswer.replaceChildren();
+    const item = todoItem(num);
+    const entry = backlogEntry(num, index);
+    const command = item && item.commands ? item.commands[index] : (entry ? entry.command : '');
+    if (!command) { termAnswer.hidden = true; return; }
+    const what = node('span', 'term-answer-what');
+    what.append('#' + num + ' on ' + host + ': ', node('code', '', command));
+    termAnswer.append(what);
+    const buttons = ((item && item.buttons) || (entry && entry.buttons) || []).slice(0, 6);
+    const send = async (button, kind, label) => {
+      termAnswer.querySelectorAll('button').forEach(b => { b.disabled = true; });
+      setTermStatus('', 'Sending the answer to #' + num + '…');
+      try {
+        const response = await fetch('terminal-answer', {method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({num: num, index: index, host: host, kind: kind, label: label || ''})});
+        const data = await readJson(response);
+        if (!response.ok || !data.ok) throw new Error(data.text || ('HTTP ' + response.status));
+        setTermStatus('success', (data.text || 'Sent.') );
+        termAnswer.hidden = true;
+        termAnswer.replaceChildren();
+        await refresh();
+      } catch (error) {
+        setTermStatus('error', 'The answer to #' + num + ' failed: ' + (error instanceof Error ? error.message : String(error)));
+        termAnswer.querySelectorAll('button').forEach(b => { b.disabled = false; });
+      }
+    };
+    const add = (label, kind, title, extra) => {
+      const button = node('button', 'new-cancel' + (extra ? ' ' + extra : ''), label);
+      button.type = 'button';
+      button.title = title;
+      button.addEventListener('click', event => { event.preventDefault(); void send(button, kind, kind === 'button' ? label : ''); });
+      termAnswer.append(button);
+    };
+    add('Copy error', 'error', 'Send the end of the output of this command to #' + num + ' as a reply. #' + num +
+      ' leaves the To-do; its agent gets it.');
+    add('Done', 'done', 'The command is done. A note with the end of its output goes on #' + num +
+      '; when each command of the block is done, #' + num + ' goes back to its agent.');
+    buttons.forEach(label => add(label, 'button', 'Send "' + label + '" and the end of the output to #' + num +
+      ' as a reply. #' + num + ' leaves the To-do; its agent gets it.'));
+    const close = node('button', 'new-cancel term-answer-close', '✕');
+    close.type = 'button';
+    close.title = 'Hide this bar (nothing is sent)';
+    close.setAttribute('aria-label', 'Hide the answer bar');
+    close.addEventListener('click', () => { termAnswer.hidden = true; });
+    termAnswer.append(close);
+    termAnswer.hidden = false;
   }
 
   // "Copy to reply" (#1590): the terminal text goes into the reply box of a work item: the item of the last

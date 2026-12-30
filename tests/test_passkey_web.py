@@ -328,9 +328,13 @@ class MultiRouteTests(RouteBase):
 
     async def test_ok_run_with_the_owner_gone_opens_the_item(self):
         await self.run_block_command({"ok": True, "state": "done", "exit_code": 0, "output_tail": ""})
-        self.assertEqual(len(self.wl), 1)
+        self.assertEqual(len(self.wl), 2)
         who, argv = self.wl[0]
         self.assertEqual((argv[0], argv[1], argv[-1]), ("release", "8", "--force"))
+        # The owner still gets one message (#2701), for when it comes back.
+        who, argv = self.wl[1]
+        self.assertEqual(argv[:2], ["send", "w@msi"])
+        self.assertIn("#8 is open again", argv[2])
 
     async def test_failed_run_keeps_the_block_with_a_note(self):
         self.state = self.live_owner_state
@@ -339,14 +343,19 @@ class MultiRouteTests(RouteBase):
         self.assertTrue(text.startswith("[passkey failed] Passkey sudo at "), text)
         self.assertIn("msi: exit code 2", text)
         self.assertIn("E: boom", text)
-        self.assertEqual(self.wl, [])
+        # The block stays; the owner gets the note in one message (#2701).
+        self.assertEqual(len(self.wl), 1)
+        who, argv = self.wl[0]
+        self.assertEqual((who, argv[:2], argv[3:]), ("owner@example.com", ["send", "w@msi"], ["--task", "8"]))
+        self.assertIn("E: boom", argv[2])
+        self.assertIn("#8 stays blocked", argv[2])
 
     async def test_refused_approval_keeps_the_block_with_a_note(self):
         self.state = self.live_owner_state
         await self.run_block_command({}, approve={"ok": False, "text": "bad signature"})
         self.assertEqual(len(self.notes), 1)
         self.assertIn("msi: refused (bad signature)", self.notes[0][2])
-        self.assertEqual(self.wl, [])
+        self.assertEqual([argv[:2] for _, argv in self.wl], [["send", "w@msi"]])
 
     def test_after_ok_run_waits_for_each_command_of_the_block(self):
         s = self.live_owner_state()

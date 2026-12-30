@@ -832,3 +832,103 @@ class FilesTokenTests(unittest.TestCase):
             self.assertGreaterEqual(len(token), 20)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(files.load_files_token(path), token)
+
+
+class AnswerBlockTests(unittest.IsolatedAsyncioTestCase):
+    """#2701: a reply or "Done" on a blocked work item takes it off the To-do queue and tells its agent."""
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "worklog.db"
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("create table events(id integer primary key, json text not null)")
+        patcher = mock.patch.object(dashboard_server, "WORKLOG_DB", self.db)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(TestServer(dashboard_server.make_app("tok")), headers=TAILNET)
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    def blocked(self, owner, reason, owner_age=0.0, parent_age=None):
+        steps = [(["add", "--topic=harness", "Install"], owner), (["claim", "1"], owner), (["block", "1", reason], owner)]
+        rows = worklog_events(steps, start=time.time() - owner_age - 10)
+        if parent_age is not None:
+            rows += worklog_events([(["note", "1", "parent here"], owner.split("/")[0])],
+                                   start=time.time() - parent_age)
+        with sqlite3.connect(self.db) as conn:
+            conn.executemany("insert into events values (?, ?)", rows)
+
+    async def post(self, path, body):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append((cmd[cmd.index("--as") + 1], cmd[cmd.index("--as") + 2:]))
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with mock.patch.object(dashboard_server.subprocess, "run", side_effect=run):
+            response = await self.client.post(f"/tok/{path}", json=body)
+            return response.status, json.loads(await response.text()), calls
+
+    async def test_reply_unblocks_to_the_live_owner(self):
+        self.blocked("a@m", "Run: `sudo true` and run: `sudo false`")
+        status, data, calls = await self.post("reply", {"task": 1, "text": "it failed: E: boom"})
+        self.assertEqual((status, data["unblocked"]), (200, "claimed by a@m"))
+        self.assertEqual(calls[0], ("me@example.com", ["note", "1", "[user reply] it failed: E: boom"]))
+        self.assertEqual(calls[1], ("a@m", ["claim", "1", "the user replied to the block"]))
+        who, argv = calls[2]
+        self.assertEqual((who, argv[:2], argv[3:]), ("me@example.com", ["send", "a@m"], ["--task", "1"]))
+        self.assertIn("it failed: E: boom", argv[2])
+        self.assertIn("#1 is claimed by you again", argv[2])
+        self.assertEqual(len(calls), 3)
+
+    async def test_reply_for_an_ended_subagent_goes_to_its_parent(self):
+        self.blocked("a@m/sub-2", "Run: `sudo true`", owner_age=3 * 3600, parent_age=60)
+        status, data, calls = await self.post("reply", {"task": 1, "text": "done it", "command": "`sudo true`"})
+        self.assertEqual(data["unblocked"], "claimed by a@m")
+        self.assertEqual(calls[0][1], ["note", "1", "[user reply] About `sudo true`: done it"])
+        self.assertEqual(calls[1], ("a@m", ["claim", "1", "the user replied to the block"]))
+        self.assertIn("Your subagent a@m/sub-2 blocked #1 'Install' and has ended", calls[2][1][2])
+
+    async def test_reply_with_nobody_live_opens_the_item(self):
+        self.blocked("a@m/sub-2", "Run: `sudo true`", owner_age=3 * 3600, parent_age=3 * 86400)
+        _, data, calls = await self.post("reply", {"task": 1, "text": "ok"})
+        self.assertEqual(data["unblocked"], "open")
+        self.assertEqual(calls[1][1][0::3], ["release", "--force"])
+        self.assertEqual(calls[2][1][:2], ["send", "a@m"])
+        self.assertIn("#1 is open again", calls[2][1][2])
+
+    async def test_done_waits_for_each_command(self):
+        self.blocked("a@m", "Run: `sudo true` and run: `sudo false`")
+        status, data, calls = await self.post("command-done", {"task": 1, "command": "sudo true"})
+        self.assertEqual((status, data["did"]), (200, "left"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1][:2], ["note", "1"])
+        self.assertTrue(calls[0][1][2].startswith("[user done] Done on the dashboard: the user ran it. "
+                                                  "Command: `sudo true`."), calls[0][1][2])
+        status, data, calls = await self.post("command-done", {"task": 1, "command": "rm -rf /"})
+        self.assertEqual((status, calls), (409, []))
+        status, data, calls = await self.post("command-done", {"task": "1", "command": "sudo true"})
+        self.assertEqual((status, calls), (400, []))
+
+    async def test_done_of_the_last_command_unblocks(self):
+        self.blocked("a@m", "Run: `sudo true`")
+        status, data, calls = await self.post("command-done", {"task": 1, "command": "sudo true", "text": "fine"})
+        self.assertEqual((status, data["did"]), (200, "claimed by a@m"))
+        self.assertTrue(calls[0][1][2].endswith("\nReply: fine"))
+        self.assertEqual(calls[1], ("a@m", ["claim", "1", "the user did the blocked command"]))
+        self.assertIn("Reply: fine", calls[2][1][2])
+
+    async def test_terminal_failure_keeps_the_block(self):
+        self.blocked("a@m", "Run: `sudo true`")
+        with mock.patch.object(dashboard_server.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout="ok", stderr="")) as run:
+            out = await asyncio.to_thread(dashboard_server.command_done, 1, "me@x", "sudo true",
+                                          "Ran in the dashboard terminal on msi: exit 1", "", False, "E: boom")
+        argvs = [c.args[0][c.args[0].index("--as") + 2:] for c in run.call_args_list]
+        self.assertEqual(out["did"], "failed")
+        self.assertEqual([a[0] for a in argvs], ["note", "send"])
+        self.assertTrue(argvs[0][2].startswith("[terminal failed] Ran in the dashboard terminal on msi: exit 1."))
+        self.assertIn("E: boom", argvs[1][2])
+        self.assertIn("#1 stays blocked", argvs[1][2])
+
