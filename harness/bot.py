@@ -732,9 +732,10 @@ The worklog is a list of work items. Each work item has a number (#<id>).
   items) in one script in your repo and give the one-line command that runs
   it (e.g. `sudo bash /full/path/fix.sh`). Choose safe, reversible defaults
   yourself; do not ask the user to pick tuning options. Say on which
-  machine to run it. Write the command after "run:" or in backticks; the
-  dashboard then shows it with a Copy button. To give the user answer
-  buttons, add one line `buttons: Worked | Still slow | Skip` (at most 6).
+  machine to run it. Write the exact command in backticks after "run:", with
+  the explanation outside the backticks; the dashboard then shows it with its
+  buttons. If `wl block` prints a warning about the command, correct the
+  text and block again. To give the user answer buttons, add one line `buttons: Worked | Still slow | Skip` (at most 6).
   A Done, a reply or a button of the user takes the work item off the To-do:
   the work item comes back to you (claimed) with a message; read it, then go on.
 - Open work items in your project are your work. When you finish a work item

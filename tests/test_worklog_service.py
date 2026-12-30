@@ -1146,6 +1146,17 @@ class TwoBotTests(TwoBotBase):
         self.assertEqual(self.b.live_name_warning("bob@m2/sub-2", 1), "")
         self.assertEqual(self.b.live_name_warning("bob@m2", 1), "")
 
+    async def test_block_warns_about_a_sudo_command_without_a_clear_end(self):
+        # #2714: the dashboard gives no button for it, so the agent must correct the text at once.
+        await self.b.run(["add", "Build"], "bob@m2")
+        await self.b.run(["claim", "1"], "bob@m2")
+        ok, text = await self.b.run(["block", "1", "run: sudo sh /x/y.sh on the VPS"], "bob@m2")
+        self.assertTrue(ok, text)
+        self.assertIn("warning: the end of this sudo command is not clear", text)
+        ok, text = await self.b.run(["block", "1", "On the VPS run: `sudo sh /x/y.sh`. It installs y."], "bob@m2")
+        self.assertTrue(ok, text)
+        self.assertNotIn("warning", text)
+
     async def test_late_event_triggers_replay(self):
         now = time.time()
         sid = lambda t, s: (int(t * 1000) - EPOCH_MS) << 22 | s  # noqa: E731

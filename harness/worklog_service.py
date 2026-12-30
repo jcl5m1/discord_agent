@@ -1636,6 +1636,9 @@ class WorklogService:
             outcome += note
         if ok and ev["op"] == "claim":
             outcome += live + self._overlaps(ev["task"])
+        if ok and ev["op"] == "block":
+            warning = worklog_dashboard.block_warning(ev.get("text") or "")
+            outcome += f"\n  warning: {warning}" if warning else ""
         if ok and ev["op"] == "update":
             reqs = [r for r, u in self.state.updates.items()
                     if u["by"] == ev["by"] and u["machine"] == self.machine]

@@ -774,6 +774,12 @@ TERM_TARGET_RUN = r"""
   showTermAnswer(1747, 0, 'h'); item.ran = [0]; syncTermTarget(); see();  // the command of the bar is done
   item.ran = []; showTermAnswer(1747, 0, 'h'); fetchOk = false;
   await termAnswer.children[1].click({preventDefault() {}}); await new Promise(r => setTimeout(r, 5)); see();  // it failed: the bar is back
+  hideTermAnswer(); see();                         // the user closed the bar: the command still waits
+  items[1713] = {num: 1713, commands: ['sudo a', 'sudo b'], ran: [0], failures: {}};
+  commandActed(1713); see();                       // one of two commands is left
+  items[1713].ran = [0, 1]; syncTermTarget(); see();  // each command ran (#2714)
+  items[1713] = {num: 1713, commands: [], ran: []}; commandActed(1713); syncTermTarget(); see();  // no command in the block
+  termItem = null; previewNum = 1747; showTermReplyTarget(); see();  // an open work item is no target
   console.log(JSON.stringify(out));
 })();
 """
@@ -796,10 +802,10 @@ class TermTargetTest(unittest.TestCase):
         out = subprocess.run([node, "-e", TERM_TARGET_HARNESS + code + TERM_TARGET_RUN], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         first, second = [False, "Copy to #1713 reply", None], [False, "Copy to #1747 reply", None]
-        none = [False, "Copy to reply", None]
+        none, hidden = [True, "", None], lambda bar: [True, "", bar]  # no command waits, or the bar shows
         self.assertEqual(json.loads(out.stdout), [
-            none, first, [True, "Copy to #1713 reply", "#1713 on h: "], [True, "Copy to #1747 reply", "#1747 on h: "],
-            first, none, none, second, none, second, second, [True, "Copy to #1747 reply", "#1747 on h: "]])
+            none, first, hidden("#1713 on h: "), hidden("#1747 on h: "),
+            first, none, none, second, none, second, none, hidden("#1747 on h: "), second, first, none, none, none])
 
     def test_each_path_sets_the_target(self):
         html = page()
@@ -842,6 +848,65 @@ class BlockCommandTests(unittest.TestCase):
         }
         for reason, expected in cases.items():
             self.assertEqual(block_commands(reason), expected, reason)
+
+    LOG_1713 = "sudo sh /home/jcl5m1/github/placeframe-nav/ops/log_retention_root_install.sh"
+    BLOCK_1713 = ("ACTION for you: approve with passkey: " + LOG_1713 +
+                  " -- installs the fixed log trim (skips vanished container logs)")
+    DEPLOY_2674 = "bash /home/jcl5m1/github/jcl5m1/discord_agent/scripts/passkey-sudo/deploy-all.sh"
+    BLOCK_2674 = ("Needs user OK: after the live tree has commit c95ed5d, on 28palomas, run: " + DEPLOY_2674 +
+                  " -- it probes the hosts and installs the helper on 28palomas (update), zbox, msi-gt72s and gx10-645d "
+                  "(gx10 is shared with Arnab's team: skip it with an explicit host list if you do not want it there: "
+                  "deploy-all.sh zbox msi-gt72s). It asks the sudo password once for each of these 4 machines.")
+
+    def test_exact_commands(self):
+        """#2714: the explanation is not part of a command; a sudo command without a clear end gets no button."""
+        from harness.worklog_dashboard import block_commands
+        cases = {
+            self.BLOCK_1713: [self.LOG_1713],
+            self.BLOCK_2674: [self.DEPLOY_2674],
+            "Approve as root: `sudo sh /x/y.sh` (it installs a timer)": ["sudo sh /x/y.sh"],
+            "Approve with passkey: the timer install": [],
+            "command: sudo sh /x/y.sh -- updates the timer": ["sudo sh /x/y.sh"],
+            # " -- " before arguments stays; a plain word after it can be both.
+            "run: sudo foo -- --flag": ["sudo foo -- --flag"],
+            "run: sudo foo -- /usr/bin/x -v -- it starts the job": ["sudo foo -- /usr/bin/x -v"],
+            "run: sudo foo -- systemctl restart nginx": [],
+            "run: `sudo foo -- systemctl restart nginx` now": ["sudo foo -- systemctl restart nginx"],
+            "run: `sudo foo -- updates logs`": ["sudo foo -- updates logs"],
+            "run: `sudo sh y.sh -- installs the timer`": ["sudo sh y.sh"],
+            "run: sudo sh -c 'echo a -- it is b' -- it writes a file": ["sudo sh -c 'echo a -- it is b'"],
+            # No clear end.
+            "run: sudo sh /x/y.sh on the VPS": [],
+            "run: sudo sh /x/y.sh, which installs it": [],
+            "run: sudo sh /x/y.sh (about 1 min)": [],
+            "run: sudo cp /x . It copies x": [],
+            "run: sudo tar xf - -C /x": [],
+            "run: sudo sh /x/<name>.sh": [],
+            "run: sudo sh /x/y.sh and paste the output": ["sudo sh /x/y.sh"],
+            "(or run: sudo sh /x/y.sh)": ["sudo sh /x/y.sh"],
+        }
+        for reason, expected in cases.items():
+            self.assertEqual(block_commands(reason), expected, reason)
+        self.assertEqual(worklog_dashboard.passkey_form("sudo foo -- systemctl restart nginx"),
+                         "sudo foo -- systemctl restart nginx")
+
+    def test_the_server_types_the_exact_command(self):
+        from harness import web_terminal
+        state = Worklog()
+        state.tasks[1713] = Task(1713, "Log", status="blocked", owner="w@m", result=self.BLOCK_1713)
+        self.assertEqual(web_terminal.find_command(state, 1713, 0), self.LOG_1713)
+        self.assertEqual(worklog_dashboard.block_command(state.tasks[1713], self.LOG_1713), self.LOG_1713)
+        item = todo(state)[0]["items"][0]
+        self.assertEqual((item["commands"], item["sudo_more"]), ([self.LOG_1713], []))
+
+    def test_block_warning(self):
+        warning = worklog_dashboard.block_warning
+        for text in (self.BLOCK_1713, self.BLOCK_2674, "Reply 'ok'", "", "run: `sudo ufw allow from 10.0.0.1 to any`",
+                     "Run it:\n```\nsudo x the\n```", "Steps:\n$ x it y"):
+            self.assertEqual(warning(text), "", text)
+        self.assertIn("no command was found", warning("The user must do the sudo step of /x/y.sh"))
+        self.assertIn("is not clear", warning("run: sudo sh /x/y.sh on the VPS"))
+        self.assertIn("seems to hold words", warning("run: bash /x/y.sh (about 1 min)"))
 
     def test_machine_and_why(self):
         from harness.worklog_dashboard import command_details, machine_named
@@ -1414,7 +1479,7 @@ class UserAskTests(unittest.TestCase):
 
 class SudoDetectionTest(unittest.TestCase):
     """The page finds sudo commands that a passkey can approve (#2674): sudoCommandOf() for a command text,
-    sudoCommandsIn() for sudo commands inside sentences. Runs the page's functions in node."""
+    in node. sudo_mentions() of the server finds the sudo commands inside sentences."""
 
     def detect(self, texts):
         import shutil
@@ -1423,9 +1488,9 @@ class SudoDetectionTest(unittest.TestCase):
         if not node:
             self.skipTest("no node")
         html = page()
-        code = html[html.index("  function commandForm("):html.index("  const passkeyRuns = ")]
+        code = html[html.index("  const COMMENT_RE = "):html.index("  const passkeyRuns = ")]
         script = code + "\nconst texts = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" \
-                        "console.log(JSON.stringify(texts.map(t => [sudoCommandOf(t), sudoCommandsIn(t)])));\n"
+                        "console.log(JSON.stringify(texts.map(t => [sudoCommandOf(t), commandForm(t)])));\n"
         out = subprocess.run([node, "-e", script], input=json.dumps(texts), capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)
@@ -1438,12 +1503,15 @@ class SudoDetectionTest(unittest.TestCase):
                 "echo PasswordAuthentication no | sudo tee /etc/x.conf && sudo systemctl reload ssh",
             "sudo ~/x/tune.sh swap-size 8 -- makes /swap.img 8 GiB": "sudo ~/x/tune.sh swap-size 8",
             "`sudo smartctl -a /dev/nvme0`": "sudo smartctl -a /dev/nvme0",
+            "sudo ip netns exec x -- systemctl restart y": "sudo ip netns exec x -- systemctl restart y",
+            "sudo env 'a -- it is' x": "sudo env 'a -- it is' x",
             "ssh -t h 'cd ~/x && sudo sh ops/a.sh'": None,
             "echo sudo is here": None,
             "pseudo sudoers": None,
         }
         got = self.detect(list(cases))
         self.assertEqual([g[0] for g in got], list(cases.values()))
+        self.assertEqual([g[1] for g in got], [worklog_dashboard.passkey_form(t) for t in cases])  # one rule
 
     def test_commands_in_sentences(self):
         texts = [
@@ -1453,11 +1521,14 @@ class SudoDetectionTest(unittest.TestCase):
             "Run `sudo gpasswd -d arnab sudo` on 28palomas.",
             "Reply 'done' after: sudo systemctl restart foo. Then wait.",
             "Uses pseudo sudoers file.",
+            "Use ssh host sudo reboot, or ssh host 'sudo reboot'.",
+            "Later: sudo sh /x/y.sh with the new option.",
+            "Later: `sudo reboot`. Now run: `sudo sh /x/y.sh`.",
         ]
-        got = [g[1] for g in self.detect(texts)]
+        got = [worklog_dashboard.sudo_mentions(t) for t in texts]
         self.assertEqual(got, [["sudo ~/x/tune.sh swappiness 10", "sudo ~/x/tune.sh swap-size 8"],
-                               ["sudo smartctl -a /dev/nvme0"], ["sudo gpasswd -d arnab sudo"],
-                               ["sudo systemctl restart foo"], []])
+                               ["sudo smartctl -a /dev/nvme0"], [],  # the gpasswd command is in block_commands()
+                               ["sudo systemctl restart foo"], [], [], [], ["sudo reboot"]])
 
     def test_page_has_the_run_as_root_form(self):
         html = page()

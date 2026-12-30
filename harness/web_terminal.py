@@ -19,7 +19,7 @@ host's window and does not press Enter. The browser names a command only by work
 server reads the command from the worklog, so a page cannot make it type other text. tmux gets it as
 one literal argument (`send-keys -l -- <command>`), never through a shell.
 
-Copy to reply (#1590): <token>/terminal-capture gives the text of the active window (the screen and up to
+Copy to #N reply (#1590): <token>/terminal-capture gives the text of the active window (the screen and up to
 CAPTURE_LINES lines of its scrollback). The page puts it into the reply box of a work item; the user
 checks it and sends it. Nothing is sent from here.
 

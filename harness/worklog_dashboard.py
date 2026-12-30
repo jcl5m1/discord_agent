@@ -245,6 +245,7 @@ def todo(state: Worklog) -> list[dict]:
             "commands": commands,  # block_commands(): "Copy to terminal" names one by its index (#1576)
             "ran": [i for i, c in enumerate(commands) if passkey_form(c) in ran],  # ran OK with passkey (#2696)
             "ran_commands": sorted(ran),
+            "sudo_more": sudo_mentions(reason),  # sudo commands in its sentences, not in "commands" (#2674)
             "failures": failures,  # the last failed run of a command: command -> block_failures() (#2709)
             "agent": hand_back_target(state, task.owner, None, task)[0],  # who gets an answer or an error now
             "reason": reason,
@@ -270,19 +271,45 @@ def todo(state: Worklog) -> list[dict]:
 # or "command:". block_commands() (#1576) is the one parser: the To-do, the item view and the terminal's
 # command backlog use it; "Copy to terminal" finds a command by its index in its list.
 # "run once:", "run the root install again (why ...):" (#1772): up to 40 characters, then one "(...)".
-_COMMAND_RE = re.compile(r"\b(?:(?<!-)run(?: [^.:;\n`()'\"]{1,40})?(?: \([^()\n]{1,200}\))?|command):[ \t]*", re.I)
+# "approve with passkey: sudo ..." (#2714): these leads count only directly before a sudo command.
+_COMMAND_RE = re.compile(r"\b(?:(?:(?<!-)run(?: [^.:;\n`()'\"]{1,40})?(?: \([^()\n]{1,200}\))?|command):[ \t]*"
+                         r"|(?:passkey|root|terminal|execute|paste|type|enter|approve|for you|user):[ \t]*(?=`?sudo\s))", re.I)
 # "run 'sudo x && y'" or "run once: 'x y'": a quoted command with a space in it, after the word "run" (#1772).
 _QUOTED_COMMAND_RE = re.compile(r"\brun(?: once| this| again| (?:on|in) [\w.-]+)*:?[ \t]+'([^'\n]*\s[^'\n]*)'(?!\w)", re.I)
 _FENCE_RE = re.compile(r"```[\w-]*\n?(.*?)```", re.S)
 _DOLLAR_RE = re.compile(r"^[ \t]*\$ (\S.*)$", re.M)
 _INLINE_RE = re.compile(r"`([^`\n]*\s[^`\n]*)`")  # inline code with a space in it: a command, not a file name
 _RUN_WORD_RE = re.compile(r"\b(run|execute|paste)\b", re.I)
-# Where the command after "run:" ends: two spaces, a dash, "; then", or a sentence that starts after it.
-_COMMAND_END_RE = re.compile(r"\s{2,}|\s[—–]\s|\s-\s|\s*;\s*then\b|,\s*then\b|\.\s+(?=[A-Z(])|\.$"
+# Where the command after "run:" ends: two spaces, a dash, "; then", " and paste", or a sentence (or the next number
+# of a list) that starts after it.
+_COMMAND_END_RE = re.compile(r"\s{2,}|\s[—–]\s|\s-\s|\s*;\s*then\b|,\s*then\b|\.\s+(?=[A-Z(]|\d+[.)]\s)|\.$"
+                             r"|,?\s(?:and|then|and then)\s+(?=(?:paste|reply|tell|send|post|wait|type|enter)\s)"
                              r"|\s\((?=[a-z]{3,} [a-z]{2,} [a-z]{2,}\b)")  # " (installs the timer ...)": text, not command
 # "run" as a noun ("the practice run: A or B") does not give a command.
 _NOUN_RUN_RE = re.compile(r"(?:^|\s)(?:a|an|the|this|that|each|every|one|first|last|next|practice|test|dry|trial|smoke|"
                           r"full|ci|e2e|benchmark|training|eval|nightly|daily|weekly|previous)\s+$", re.I)
+# The explanation after a command (#2714): "sudo x -- installs the timer". " -- " is also an argument separator
+# ("sudo x -- systemctl restart y"), so the text after it is an explanation only when it starts as a sentence does:
+# with a word that starts no arguments, or with a verb that can also be a file name ("updates") plus an article or a
+# preposition. page() gives the page the same pattern (__COMMENT_RE__), so it must be valid in JavaScript too.
+_PROSE_START = (r"(?:(?:it|its|this|that|these|the|a|an|then|to|so|and|or|no|not|if|when|after|before|because|which|"
+                r"you|your|i|we|please|reply|see|needs?|installs|sets|makes|enables|disables|adds|removes|deletes|"
+                r"restarts|writes|turns|creates|gives|grants|shows|asks|probes|frees|reloads|applies|keeps|lets|puts|"
+                r"trims|cleans|raises|lowers|allows)\s+\S"
+                r"|(?:runs|starts|stops|updates|upgrades|fixes|prints|reads|checks|changes|copies|moves|limits)\s"
+                r"(?:[^\n]*\s)?(?:the|a|an|and|your|to|of|for|it|on|in|with|from)\s)")
+COMMENT_PATTERN = r"\s--\s+(?=" + _PROSE_START + ")"
+_COMMENT_RE = re.compile(COMMENT_PATTERN, re.I)
+_PROSE_START_RE = re.compile(_PROSE_START, re.I)
+_QUOTES_RE = re.compile(r"""'[^'\n]*'|"(?:[^"\\\n]|\\.)*\"""")
+_SUDO_RE = re.compile(r"\bsudo\s")
+# Words that show that the text of a command goes on as a sentence. The second group is a plain argument at the end.
+_PROSE_WORD_RE = re.compile(r"(?:^|\s)(?:(?:the|it|its|is|are|and|or|then|you|your|this|that|which|when|after|before|"
+                            r"because|if|so|please|reply|once|again|first|now)(?=\s|$)"
+                            r"|(?:a|an|on|in|at|for|with|from|as|by|to|of)(?=\s+\S))", re.I)
+# Not exact in a root command: "(" after a space, a word that ends with "," or ":", "...", "<a placeholder>",
+# "Settings > General > Sharing".
+_INEXACT_RE = re.compile(r"(?:^|\s)\((?!\()|[,:](?=\s|$)|\.\.\.|…|<[A-Za-z][^<>]*>|\s>\s+\w+\s+>\s")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 COMMAND_MAX = 2000
 WHY_WORDS = 25
@@ -297,13 +324,58 @@ def _sentence(text: str, start: int, end: int) -> tuple[int, int]:
     return s, e
 
 
-def _command_spans(reason: str) -> list[tuple[int, int, int, str]]:
-    """(lead start, command start, command end, command) for each command, in text order."""
+def _mask(text: str) -> str:
+    """text with each quoted part replaced by "x" (same length): a mark in quotes does not end a command."""
+    return _QUOTES_RE.sub(lambda m: "x" * len(m.group(0)), text)
+
+
+def strip_comment(command: str) -> str:
+    """The command without the explanation after " -- " (_COMMENT_RE), if it has one."""
+    m = _COMMENT_RE.search(_mask(command))
+    return (command[:m.start()] if m else command).strip()
+
+
+def _holds_prose(command: str) -> bool:
+    """True when a command without marks around it seems to hold words of a sentence (its end is not clear)."""
+    bare = _mask(command)
+    after = re.search(r"\s--\s+([A-Za-z]+)(?=\s|$)", bare)  # "-- systemctl restart x": arguments or a sentence?
+    return bool(after or _PROSE_WORD_RE.search(bare) or _INEXACT_RE.search(bare) or re.search("['\"]", bare))
+
+
+def _open_command(line: str) -> tuple[str, bool]:
+    """(command, clear) at the start of `line`, for a command without backticks or quotes around it. clear: its end
+    is sure. A command with sudo runs as root, so the caller drops it when the end is not clear (#2714)."""
+    line = strip_comment(line)
+    bare = _mask(line)
+    clear = True
+    depth = 0
+    for i, ch in enumerate(bare):  # "(or run: sudo x)": the command ends before the ")"
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            line, bare = line[:i], bare[:i]
+            break
+    cut = _COMMAND_END_RE.search(bare)
+    if cut:
+        mark, rest = cut.group(0), bare[cut.end():]
+        if mark.startswith("."):
+            clear = not bare[:cut.start()][-1:].isspace()  # "cp x ." or "x . It ...": the dot can be an argument
+        elif not mark.strip(" \t-"):  # spaces, or " - " ("tar xf - -C /x")
+            clear = not rest or rest[0] in "(—–" or bool(_PROSE_START_RE.match(rest)) or \
+                (mark.strip() == "" and rest[0].isupper())
+        line = line[: cut.start()]
+    command = line.strip()
+    return command, clear and not _holds_prose(command)
+
+
+def _parse_commands(reason: str) -> tuple[list[tuple[int, int, int, str]], list[tuple[int, int, str]]]:
+    """(spans, dropped). spans: (lead start, command start, command end, command) for each command, in text order.
+    dropped: (start, end, text) of the sudo commands whose end is not clear: they get no button."""
     spans = []
+    dropped = []
     fences = []
     for m in _FENCE_RE.finditer(reason):
         fences.append((m.start(), m.end()))
-        spans.append((m.start(), m.start(1), m.end(1), m.group(1).strip()))
+        spans.append((m.start(), m.start(1), m.end(1), strip_comment(m.group(1))))
     outside = lambda pos: not any(a <= pos < b for a, b in fences)
     for m in _COMMAND_RE.finditer(reason):
         if not outside(m.start()) or _NOUN_RUN_RE.search(reason[max(0, m.start() - 12):m.start()]):
@@ -311,25 +383,28 @@ def _command_spans(reason: str) -> list[tuple[int, int, int, str]]:
         start = m.end()
         tick = re.match(r"`([^`\n]+)`", reason[start:])
         if tick:
-            spans.append((m.start(), start + 1, start + 1 + len(tick.group(1)), tick.group(1).strip()))
+            spans.append((m.start(), start + 1, start + 1 + len(tick.group(1)), strip_comment(tick.group(1))))
             continue
         if re.match(r"'[^'\n]*\s[^'\n]*'(?!\w)", reason[start:]):
             continue  # a quoted command: _QUOTED_COMMAND_RE takes it without its quotes
         line_end = reason.find("\n", start)
         line = reason[start:] if line_end < 0 else reason[start:line_end]
-        cut = _COMMAND_END_RE.search(line)
-        command = (line[: cut.start()] if cut else line).strip()
+        command, clear = _open_command(line)
+        if not clear and _SUDO_RE.search(command):
+            dropped.append((start, start + len(command), command))
+            continue
         spans.append((m.start(), start, start + len(command), command))
     for m in _QUOTED_COMMAND_RE.finditer(reason):
         if outside(m.start()) and not _NOUN_RUN_RE.search(reason[max(0, m.start() - 12):m.start()]):
-            spans.append((m.start(), m.start(1), m.end(), m.group(1).strip()))  # the end after the quote: why text
+            # the end after the quote: why text
+            spans.append((m.start(), m.start(1), m.end(), strip_comment(m.group(1))))
     for m in _DOLLAR_RE.finditer(reason):
         if outside(m.start()):
-            spans.append((m.start(), m.start(1), m.end(1), m.group(1).strip()))
+            spans.append((m.start(), m.start(1), m.end(1), strip_comment(m.group(1))))
     for m in _INLINE_RE.finditer(reason):
         s, e = _sentence(reason, m.start(), m.end())
         if outside(m.start()) and _RUN_WORD_RE.search(reason[s:e]):
-            spans.append((m.start(), m.start(1), m.end(1), m.group(1).strip()))
+            spans.append((m.start(), m.start(1), m.end(1), strip_comment(m.group(1))))
     result, taken = [], []
     for span in sorted(spans, key=lambda x: x[1]):
         lead, start, end, command = span
@@ -339,7 +414,61 @@ def _command_spans(reason: str) -> list[tuple[int, int, int, str]]:
         if command and len(command) <= COMMAND_MAX and not CONTROL_RE.search(command) \
                 and command not in [r[3] for r in result]:
             result.append(span)
-    return result
+    return result, dropped
+
+
+def _command_spans(reason: str) -> list[tuple[int, int, int, str]]:
+    """(lead start, command start, command end, command) for each command, in text order."""
+    return _parse_commands(reason)[0]
+
+
+# A sudo command in a sentence without a lead (#2674): "(1) sudo ~/x/tune.sh swappiness 10 -- sets ...". It starts the
+# text, or follows a mark or one of these words ("ssh host sudo x" and "cd x && sudo y" do not give "sudo ..").
+_MENTION_RE = re.compile(r"(?:^|[.:,!?()]|\b(?:run|execute|type|paste|do|use|passkey|approve|then|and|or|please))"
+                         r"[ \t]*(?=sudo[ \t]+\S)", re.I | re.M)
+
+
+def sudo_mentions(reason: str) -> list[str]:
+    """The sudo commands in the sentences of a block reason that block_commands() does not have: the To-do shows
+    "Approve with passkey" for them, but the block does not wait for them. Same rule: no clear end, no command."""
+    reason = reason or ""
+    spans, dropped = _parse_commands(reason)
+    skip = [(a, b) for _, a, b, _ in spans] + [(a, b) for a, b, _ in dropped]
+    found = []
+    for m in re.finditer(r"`([^`\n]+)`", reason):
+        if re.match(r"sudo\s+\S", m.group(1)):
+            found.append((m.start(1), strip_comment(m.group(1))))
+        skip.append(m.span())
+    for m in _MENTION_RE.finditer(reason):
+        if not any(a <= m.end() < b for a, b in skip):
+            command, clear = _open_command(reason[m.end():].split("\n", 1)[0])
+            skip.append((m.end(), m.end() + len(command)))
+            if clear:
+                found.append((m.end(), command))
+    known, out = [span[3] for span in spans], []
+    for _, command in sorted(found):
+        if not any(command in k for k in known) and "..." not in command and command not in out \
+                and len(command) <= COMMAND_MAX and not CONTROL_RE.search(command):
+            out.append(command)
+    return out
+
+
+def block_warning(reason: str) -> str:
+    """What `wl block` tells the agent when the dashboard cannot take a command from the text as it is, or ""."""
+    reason = reason or ""
+    spans, dropped = _parse_commands(reason)
+    how = "Write each command exact and in backticks after \"run:\" (run: `sudo sh /x/y.sh`), with the explanation " \
+          "outside the backticks, then block again."
+    if dropped:
+        return f"the end of this sudo command is not clear, so the user gets no button for it: {dropped[0][2][:200]}\n  {how}"
+    if not spans and _SUDO_RE.search(reason):
+        return f"the text contains sudo, but no command was found in it, so the user gets no command buttons.\n  {how}"
+    for _, start, _, command in spans:
+        marked = reason[start - 1:start] in ("`", "'") or "\n" in reason[max(0, start - 1):start] \
+            or reason[max(0, start - 2):start] == "$ "
+        if not marked and _holds_prose(command):
+            return f"this command seems to hold words of the explanation or a placeholder: {command[:200]}\n  {how}"
+    return ""
 
 
 def block_commands(reason: str) -> list[str]:
@@ -347,7 +476,8 @@ def block_commands(reason: str) -> list[str]:
 
     Each is the text after "run:" (or "run this one line:", "run on <host>:", "command:") to its end
     (_COMMAND_END_RE), a one-line ``` fence, a "$ " line, or `inline code` with a space in a sentence that
-    says run. A command of more than one line is not in the list: typed in a terminal, its newline runs it."""
+    says run. The explanation after " -- " is not part of it (strip_comment). A command of more than one line is
+    not in the list: typed in a terminal, its newline runs it. A sudo command without a clear end is not either."""
     return [span[3] for span in _command_spans(reason or "")]
 
 
@@ -356,15 +486,12 @@ def block_commands(reason: str) -> list[str]:
 # "Command: `<the command>`.".
 PASSKEY_OK = "[passkey ok]"
 PASSKEY_FAILED = "[passkey failed]"
-_PASSKEY_COMMENT_RE = re.compile(r"\s--\s+(?=[A-Za-z][a-z]+\s)")
 
 
 def passkey_form(command: str) -> str:
     """The text that "Approve with passkey" runs for a command (sudoCommandOf of the page, less its sudo
-    check): no backticks around it, no comment after " -- "."""
-    t = str(command or "").strip().strip("`").strip()
-    m = _PASSKEY_COMMENT_RE.search(t)
-    return t[:m.start()].strip() if m else t
+    check): no backticks around it, no explanation after " -- " (strip_comment)."""
+    return strip_comment(str(command or "").strip().strip("`").strip())
 
 
 def passkey_note_command(text: str) -> str | None:
@@ -962,7 +1089,7 @@ def snapshot(state: Worklog, machine: str, now: float | None = None) -> dict:
 
 
 def page() -> str:
-    return _PAGE.replace("__TEXT_MAX__", str(TEXT_MAX))
+    return _PAGE.replace("__TEXT_MAX__", str(TEXT_MAX)).replace("__COMMENT_RE__", COMMENT_PATTERN)
 
 
 _PAGE = r"""<!doctype html>
@@ -1450,7 +1577,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <p class="term-help">A shell on this machine (tmux session "web"). A page reload keeps the sessions.
       The key bar types into the terminal. Ctrl applies to the next key that you type, then turns off.</p>
     <div class="term-bar">
-      <button id="term-reply" class="new-cancel" type="button" title="Put the terminal text (the selection, or the screen and its scrollback) into the reply box of the work item. It does not send: check the reply, then send it.">Copy to reply</button>
+      <button id="term-reply" class="new-cancel" type="button" hidden title="Put the terminal text (the selection, or the screen and its scrollback) into the reply box of the work item of your last command. It does not send: check the reply, then send it."></button>
       <a href="terminal/?disableResizeOverlay=true" target="_blank" rel="noopener" title="The terminal on a full page">Full page ↗</a>
     </div>
     <div id="term-backlog" class="term-backlog" aria-label="Commands to run on this host"></div>
@@ -1842,7 +1969,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   let termBacklog = [];
   let termHostsAt = 0;  // when terminal-hosts was last asked
   // The work item of the last command the user acted on, by any path (#2709): Copy to terminal, Copy, Approve with
-  // passkey (To-do, item view or terminal panel). "Copy to reply" puts the text in its reply box. It ends when the
+  // passkey (To-do, item view or terminal panel). "Copy to #N reply" puts the text in its reply box. It ends when the
   // item is answered, done or no longer blocked (syncTermTarget).
   let termItem = null;
   let termActs = 0;  // counts these actions: a late answer of an older one changes nothing
@@ -1921,46 +2048,24 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   // The command of a command text that a passkey can approve, or null (#2674): "sudo" at the start of a
-  // command of the line (not in quotes: "ssh host 'sudo x'" is not one). A comment after " -- " (" -- it
-  // sets ...") and backticks around it are not part of the command.
+  // command of the line (not in quotes: "ssh host 'sudo x'" is not one). An explanation after " -- " (" -- it
+  // sets ...", the server's COMMENT_PATTERN) and backticks around it are not part of the command.
+  const COMMENT_RE = /__COMMENT_RE__/i;
+
+  function maskQuotes(text) { return text.replace(/'[^'\n]*'|"(?:[^"\\\n]|\\.)*"/g, quoted => 'x'.repeat(quoted.length)); }
+
   function commandForm(text) {  // passkey_form of the server
     const t = String(text || '').trim().replace(/^`+|`+$/g, '').trim();
-    const comment = /\s--\s+(?=[A-Za-z][a-z]+\s)/.exec(t);
+    const comment = COMMENT_RE.exec(maskQuotes(t));
     return comment ? t.slice(0, comment.index).trim() : t;
   }
 
   function sudoCommandOf(text) {
     const t = commandForm(text);
-    const bare = t.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, quoted => ' '.repeat(quoted.length));
-    return /(^|&&|\|\||[;|(])\s*sudo\s+\S/.test(bare) ? t : null;
+    return /(^|&&|\|\||[;|(])\s*sudo\s+\S/.test(maskQuotes(t)) ? t : null;
   }
 
   function isSudoCommand(text) { return sudoCommandOf(text) !== null; }
-
-  // The sudo commands inside the sentences of a text (#2674): "(1) sudo ~/x/tune.sh swappiness 10 -- sets ...",
-  // "run `sudo smartctl -a /dev/nvme0` and paste". A command in backticks or quotes ends at the closing mark;
-  // else at " -- ", a new sentence, "; then", " and ", " then ", two spaces or the line end.
-  function sudoCommandsIn(text) {
-    const out = [];
-    const source = String(text || '');
-    const re = /(^|[\s(:'"`])sudo\s+\S/g;
-    let match;
-    while ((match = re.exec(source)) !== null) {
-      const open = match[1];
-      const from = match.index + open.length;
-      let rest = source.slice(from, from + 400);
-      const close = open === '`' || open === '"' || open === "'" ? rest.indexOf(open, 5) : -1;
-      if (close > 0) rest = rest.slice(0, close);
-      else {
-        const stop = /\s--\s|[.!?](?:\s|$)|;\s*then\b|\s(?:and|then|or)\s|\s{2}|\n|\)\s/.exec(rest);
-        if (stop) rest = rest.slice(0, stop.index);
-      }
-      const command = sudoCommandOf(rest.replace(/[.,;:'"`]+$/, ''));
-      if (command && !command.includes('...') && !out.includes(command)) out.push(command);  // "sudo .../x.sh": a shortened path
-      re.lastIndex = from + Math.max(rest.length, 5);
-    }
-    return out;
-  }
 
   // Inline passkey approval (#2704): "Approve with passkey" next to a block command runs in its row. It opens no
   // dialog: the command in the row is the review, and the row adds the host, the hash, the warnings and the script.
@@ -2807,7 +2912,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // answerHidden: num + '\n' + command (one command), or num + '\n' (the whole item) -> until (ms).
   const answerHidden = new Map();
   let answerEpoch = 0;
-  let answerTarget = null;  // the item that the last answer took from "Copy to reply"
+  let answerTarget = null;  // the item that the last answer took from "Copy to #N reply"
   const ANSWER_HIDE_MS = 60000;  // the state shows the answer by then
 
   function answerHide(num, command, on) {
@@ -2947,6 +3052,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       // "run: <command>  (more text)": the server ends the command at two spaces, a dash, "; then", a new
       // sentence (_COMMAND_END_RE). Show the command with its buttons, then the rest as text (#1665).
       if (index < 0) index = (commands || []).findIndex(c => t.startsWith(c) && /^\s/.test(t.slice(c.length)));
+      // A sudo command of a blocked item that the server did not take: its end is not clear, so no button (#2714).
+      if (index < 0 && commands && !t.includes('\n') && /\bsudo\s/.test(t)) return inlineCode(text, task);
       if (index < 0) return copyBlock(text, task);
       used.add(index);
       const row = commandBlock(commands[index], task, index, 'item');
@@ -3740,9 +3847,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         const ran = item.ran || [];
         if (item.commands && item.commands.length) item.commands.forEach((text, i) => { if ((!ran.includes(i) || passkeyKeep(item.num, text)) && !answerIsHidden(item.num, text)) li.append(commandBlock(text, item.num, i)); });
         else if (item.command) li.append(copyBlock(item.command, item.num));
-        // Sudo commands in the sentences of the reason, that no command block has (#2674).
-        if (termEnabled) sudoCommandsIn(item.reason).filter(c => !(item.commands || []).some(x => x.includes(c)) &&
-          (!(item.ran_commands || []).includes(c) || passkeyKeep(item.num, c))).forEach(c => {
+        // Sudo commands in the sentences of the reason, that no command block has (#2674, sudo_mentions() on the server).
+        if (termEnabled) (item.sudo_more || []).filter(c => !(item.ran_commands || []).includes(c) || passkeyKeep(item.num, c)).forEach(c => {
           const row = node('div', 'copy-block');
           const entry = termBacklog.find(e => e.num === item.num && e.host);
           row.append(node('code', '', c), ...passkeyControls(c, item.num, () => entry ? entry.host : '', 'todo'));
@@ -3971,7 +4077,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const old = previewNum;
     if (old !== null && old !== num) releasePreview(old);
     previewNum = num;
-    showTermReplyTarget();
     previewTask = task;
     try { localStorage.setItem(PREVIEW_KEY, String(num)); } catch (err) { /* in memory only */ }
     setHash(num);
@@ -4001,7 +4106,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function closePreview() {
     const num = previewNum;
     previewNum = null;
-    showTermReplyTarget();
     previewTask = null;
     try { localStorage.removeItem(PREVIEW_KEY); } catch (err) { /* nothing stored */ }
     setHash(null);
@@ -5224,7 +5328,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   const termAnswer = document.getElementById('term-answer');
   let termAnswerOf = null;  // {num, index, command} of the bar
 
-  // "Copy to reply" is hidden while the bar shows: "Copy error" sends the same text to the same item (#2709).
+  // "Copy to #N reply" is hidden while the bar shows: "Copy error" sends the same text to the same item (#2709).
   function setTermAnswer(show) {
     termAnswer.hidden = !show;
     showTermReplyTarget();
@@ -5294,19 +5398,20 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     setTermAnswer(true);
   }
 
-  // "Copy to reply" (#1590): the terminal text goes into the reply box of a work item: the item of the last
-  // command that the user acted on, while it waits for the user (termItem), else the open work item. It adds to the text in the box and never sends it.
+  // "Copy to #N reply" (#1590): the terminal text goes into the reply box of the item of the last command that the
+  // user acted on (termItem). It adds to the text in the box and never sends it. The button shows only while a
+  // command of that item waits (not in item.ran) and the answer bar is hidden (#2714).
   const termReply = document.getElementById('term-reply');
 
   function termReplyTarget() {
-    if (termItem !== null && todoItem(termItem)) return termItem;
-    return previewNum !== null && findTask(previewNum) ? previewNum : null;
+    const item = termItem !== null && termAnswer.hidden ? todoItem(termItem) : null;
+    return item && (item.commands || []).some((_, i) => !(item.ran || []).includes(i)) ? termItem : null;
   }
 
   function showTermReplyTarget() {
     const num = termReplyTarget();
-    termReply.textContent = num === null ? 'Copy to reply' : 'Copy to #' + num + ' reply';
-    termReply.hidden = !termAnswer.hidden;
+    termReply.textContent = num === null ? '' : 'Copy to #' + num + ' reply';
+    termReply.hidden = num === null;
   }
 
   // After each new state: an item that does not wait for the user any more is no target, and the bar of a command
@@ -5349,10 +5454,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
 
   async function copyTermToReply() {
     const num = termReplyTarget();
-    if (num === null) {
-      setTermStatus('error', 'Open a work item (or use Copy to terminal of one), then press Copy to reply again.');
-      return;
-    }
+    if (num === null) { showTermReplyTarget(); return; }  // the command ran or the item was answered just now
     let output = termSelection();
     let what = 'the selection';
     if (!output) {
@@ -5630,8 +5732,6 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     initTermKeys();
     initTermLayout();
     initPasskey();
-    termReply.addEventListener('mouseenter', showTermReplyTarget);
-    termReply.addEventListener('focus', showTermReplyTarget);
     if (isOpen('terminal')) showTerminal(true, false, true);
     else prefetchTerm();
   }

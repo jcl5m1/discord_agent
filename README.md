@@ -627,7 +627,11 @@ opens a shell as this user on this machine, for example to sign in to a CLI from
   "command:", in single quotes after "run" (`run 'sudo x && y'`), in a one-line ``` fence, on a
   `$ ` line, or in backticks in a sentence that says "run"). One parser finds these commands
   (`block_commands` in `harness/worklog_dashboard.py`). A command of more than one line is not
-  in the list, because its newline would run it.
+  in the list, because its newline would run it. A `sudo ...` command also counts after "passkey:",
+  "terminal:", "as root:" and similar words (#2714). An explanation after ` -- ` is not part of the
+  command (`sudo sh /x/y.sh -- installs the timer`); ` -- ` before arguments stays (`x -- --flag`).
+  A sudo command must be exact: when its end is not clear, it gets no button, and `wl block` prints a
+  warning to the agent. Best form: run: `` `sudo sh /x/y.sh` ``, with the explanation outside the backticks.
 - **Copy to terminal** (was "Run in terminal"; #1665): in **Work items for you** and in the item
   view, each such command has a host picker and this button. The button opens the terminal on that
   host's window and types the command at the prompt. It does not press Enter: check the command,
