@@ -581,9 +581,11 @@ async def reply(request):
             return _result(result)
         if body.get("focus") is True and task.get("focus_agent"):
             await _wl_more(request, ["focus", task["focus_agent"], str(num)])
+        later = []
         did = await asyncio.to_thread(
             hand_back, num, who, f"{who} replied to your block on #{num} '{task['title']}': {about}{text}",
-            "the user replied to the block")
+            "the user replied to the block", later)
+        in_background(later)
         return web.json_response({"ok": True, "text": f"#{num}: reply noted; {did}", "unblocked": did,
                                   "thread": None}, headers=NO_STORE)
     if not task["owner"]:
@@ -595,15 +597,51 @@ async def reply(request):
     return _result(result)
 
 
-def hand_back(num: int, who: str, message: str, why: str) -> str:
+# The answers of the user (Reply, Done, the terminal bar) answer as soon as their note is written (#2704): a wl
+# write takes about 3 s (the harness posts it to Discord), and the hand back (claim or release, then a message)
+# is two more. With `later` (a list), the slow steps go into it as calls without arguments; the route runs them
+# in a background task after its answer (in_background). The answer then tells what the steps will do.
+BACKGROUND: set = set()
+
+
+def in_background(calls: list) -> None:
+    """Run the blocking calls of `calls` one after the other in a thread, after the answer of the route."""
+    if not calls:
+        return
+
+    def run_all():
+        for call in calls:
+            try:
+                call()
+            except Exception:  # noqa: BLE001 - a background step must not stop the others
+                log.exception("dashboard: a background step failed")
+
+    task = asyncio.get_running_loop().create_task(asyncio.to_thread(run_all))
+    BACKGROUND.add(task)
+    task.add_done_callback(BACKGROUND.discard)
+
+
+async def settle() -> None:
+    """Wait for the background steps (the tests)."""
+    while BACKGROUND:
+        await asyncio.gather(*list(BACKGROUND), return_exceptions=True)
+
+
+def hand_back(num: int, who: str, message: str, why: str, later: list | None = None) -> str:
     """Take blocked work item `num` off the To-do queue and tell its agent (worklog_dashboard.hand_back_steps):
-    "claimed by <agent>", "open", or "not blocked". Blocking: call it in a thread."""
+    "claimed by <agent>", "open", or "not blocked". Blocking: call it in a thread. With `later`, the wl calls go
+    into it and the result is the plan (claimed by the live agent, else open)."""
     steps = read_state(lambda state: wd.hand_back_steps(state, num, who, message, why)
                        if num in state.tasks and state.tasks[num].status == "blocked" else None)
-    return "not blocked" if steps is None else wd.run_hand_back(passkey_web.WL_RUNNER, num, *steps)
+    if steps is None:
+        return "not blocked"
+    if later is not None:
+        later.append(lambda: wd.run_hand_back(passkey_web.WL_RUNNER, num, *steps))
+        return f"claimed by {steps[0]}" if steps[1] else "open"
+    return wd.run_hand_back(passkey_web.WL_RUNNER, num, *steps)
 
 
-def user_reply(num: int, who: str, text: str) -> dict:
+def user_reply(num: int, who: str, text: str, later: list | None = None) -> dict:
     """A reply on blocked work item `num` from the terminal bar (#2701): a "[user reply]" note, then the item
     goes back to its agent with the text (as reply). Blocking. Returns {"ok", "text", "did"}."""
     title = read_state(lambda state: state.tasks[num].title
@@ -613,12 +651,12 @@ def user_reply(num: int, who: str, text: str) -> dict:
     if not passkey_web.WL_RUNNER(who, ["note", str(num), f"{wd.USER_REPLY} {text}"]):
         return {"ok": False, "text": f"wl note on #{num} failed", "did": ""}
     did = hand_back(num, who, f"{who} replied to your block on #{num} '{title}': {text}",
-                    "the user replied to the block")
+                    "the user replied to the block", later)
     return {"ok": True, "text": f"#{num}: reply noted; {did}", "did": did}
 
 
 def command_done(num: int, who: str, command: str, how: str, reply: str = "", ok: bool = True,
-                 tail: str = "") -> dict:
+                 tail: str = "", later: list | None = None) -> dict:
     """The user did a command of the block of work item `num` (#2701): "Done" on the dashboard, or a run in
     the dashboard terminal (how: where it ran). ok: a "[user done]" note; when no command of the block is
     left, the item goes back to its agent (hand_back). Not ok (a terminal run with an exit code other than 0):
@@ -637,7 +675,7 @@ def command_done(num: int, who: str, command: str, how: str, reply: str = "", ok
         note = f"{wd.TERMINAL_FAILED} {how}. Command: `{cmd}`.{out}{end}"
         passkey_web.WL_RUNNER(who, ["note", str(num), note])
         told = _tell(num, who, f"A command of your block on #{num} '{title}' failed in the dashboard terminal. "
-                               f"#{num} stays blocked. {note}")
+                               f"#{num} stays blocked. {note}", later)
         return {"ok": True, "text": f"#{num}: failure noted; " + (f"{told} was told" if told else "no agent"),
                 "did": "failed"}
     note = f"{wd.USER_DONE} {how}. Command: `{cmd}`.{out}{end}"
@@ -645,19 +683,22 @@ def command_done(num: int, who: str, command: str, how: str, reply: str = "", ok
         return {"ok": False, "text": f"wl note on #{num} failed", "did": ""}
     if left:
         if reply:
-            _tell(num, who, f"{who} did `{cmd}` of your block on #{num} ({len(left)} command(s) left): {reply}")
+            _tell(num, who, f"{who} did `{cmd}` of your block on #{num} ({len(left)} command(s) left): {reply}", later)
         return {"ok": True, "text": f"#{num}: done noted; {len(left)} command(s) left", "did": "left"}
     did = hand_back(num, who, f"{who} did the command(s) of your block on #{num} '{title}': `{cmd}` "
-                              f"({how}).{' Reply: ' + reply if reply else ''}", "the user did the blocked command")
+                              f"({how}).{' Reply: ' + reply if reply else ''}", "the user did the blocked command", later)
     return {"ok": True, "text": f"#{num}: done noted; {did}", "did": did}
 
 
-def _tell(num: int, who: str, message: str) -> str:
+def _tell(num: int, who: str, message: str, later: list | None = None) -> str:
     calls = []
     target = read_state(lambda state: wd.tell_owner(lambda *call: calls.append(call), state, num, who, message)
                         if num in state.tasks else "")
     for call in calls:
-        passkey_web.WL_RUNNER(*call)
+        if later is not None:
+            later.append(lambda call=call: passkey_web.WL_RUNNER(*call))
+        else:
+            passkey_web.WL_RUNNER(*call)
     return target
 
 
@@ -673,8 +714,10 @@ async def done(request):
             or len(command) > wd.COMMAND_MAX:
         return web.json_response({"ok": False, "text": f"task, command and 0-{TEXT_MAX} characters of text required"},
                                  status=400)
+    later = []
     out = await asyncio.to_thread(command_done, num, sender(request), command,
-                                  "Done on the dashboard: the user ran it", text)
+                                  "Done on the dashboard: the user ran it", text, True, "", later)
+    in_background(later)
     return web.json_response(out, status=200 if out["ok"] else 409, headers=NO_STORE)
 
 

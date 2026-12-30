@@ -326,9 +326,9 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(dashboard_server, "read_state", side_effect=lambda fn: fn(s)), \
                 mock.patch.object(web_terminal, "window_text", return_value=ResultTests.SCREEN), \
                 mock.patch.object(dashboard_server, "command_done",
-                                  side_effect=lambda *a: calls.append(("done",) + a) or {"ok": True}), \
+                                  side_effect=lambda *a: calls.append(("done",) + a[:-1]) or {"ok": True}), \
                 mock.patch.object(dashboard_server, "user_reply",
-                                  side_effect=lambda *a: calls.append(("reply",) + a) or {"ok": True}):
+                                  side_effect=lambda *a: calls.append(("reply",) + a[:-1]) or {"ok": True}):
             response = await self.client.post("/tok/terminal-answer", json=body, headers=headers)
         return response.status, calls
 

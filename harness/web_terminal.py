@@ -436,7 +436,7 @@ async def answer_route(request):
     a reply. Each takes the request off the queue (dashboard_server.user_reply / command_done)."""
     if not allowed(request):
         return _forbidden()
-    from .dashboard_server import MACHINE, command_done, read_state, user_reply
+    from .dashboard_server import MACHINE, command_done, in_background, read_state, user_reply
     body = await _body(request)
     num, kind = body.get("num"), body.get("kind")
     found = await asyncio.to_thread(read_state, lambda state: (
@@ -460,13 +460,16 @@ async def answer_route(request):
     tail, _ = output_of(text, command)
     who = login(request)
     block = f"\n```\n{tail}\n```" if tail else " (no output)"
+    later = []  # the hand back runs after the answer (#2704)
     if kind == "done":
         out = await asyncio.to_thread(command_done, num, who, command,
-                                      f"Done in the dashboard terminal on {host}", "", True, tail)
+                                      f"Done in the dashboard terminal on {host}", "", True, tail, later)
     elif kind == "error":
-        out = await asyncio.to_thread(user_reply, num, who, f"Error output of `{command}` on {host}:{block}")
+        out = await asyncio.to_thread(user_reply, num, who, f"Error output of `{command}` on {host}:{block}", later)
     else:
-        out = await asyncio.to_thread(user_reply, num, who, f"{label}\nOutput end of `{command}` on {host}:{block}")
+        out = await asyncio.to_thread(user_reply, num, who, f"{label}\nOutput end of `{command}` on {host}:{block}",
+                                      later)
+    in_background(later)
     return _json(out, 200 if out["ok"] else 409)
 
 

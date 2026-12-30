@@ -2335,6 +2335,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       text = where + 'ran OK, exit 0' + (hosts.length > 1 ? ' on each' : '') + '.';
     }
     const toast = document.getElementById('passkey-toast');
+    document.getElementById('passkey-toast-show').hidden = false;
     toast.className = 'passkey-toast' + (failed.length ? ' error' : '');
     document.getElementById('passkey-toast-text').textContent = text;
     toast.hidden = false;
@@ -2543,6 +2544,36 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // "Done" and "Reply" of a command of a blocked work item (#2701). Done: the user ran it (in their own
   // terminal); when each command of the block is done, the work item goes back to its agent. Reply: the text
   // goes to the work item log ("[user reply]"), the item leaves the To-do and its agent gets the text.
+  // Optimistic answers (#2704): a tap on Done, Reply, "Copy error" or a button of the terminal bar hides the
+  // To-do row (and the bar) at once; the POST runs after it. The server answers when its note is written and
+  // hands the item back in the background. A failed POST shows the row again, with the error in a toast.
+  // answerHidden: num + '\n' + command (one command), or num + '\n' (the whole item) -> until (ms).
+  const answerHidden = new Map();
+  let answerEpoch = 0;
+  const ANSWER_HIDE_MS = 60000;  // the state shows the answer by then
+
+  function answerHide(num, command, on) {
+    const key = num + '\n' + (command || '');
+    if (on) answerHidden.set(key, Date.now() + ANSWER_HIDE_MS);
+    else answerHidden.delete(key);
+    answerEpoch++;
+    if (currentState) render(currentState);
+    if (termEnabled) renderTermBacklog();
+  }
+
+  function answerIsHidden(num, command) {
+    const now = Date.now();
+    return [num + '\n', ...(command ? [num + '\n' + command] : [])].some(key => (answerHidden.get(key) || 0) > now);
+  }
+
+  function showToast(kind, text) {
+    const toast = document.getElementById('passkey-toast');
+    toast.className = 'passkey-toast' + (kind ? ' ' + kind : '');
+    document.getElementById('passkey-toast-text').textContent = text;
+    document.getElementById('passkey-toast-show').hidden = true;
+    toast.hidden = false;
+  }
+
   function commandAnswer(text, num) {
     const item = todoItem(num);
     if (!item) return null;
@@ -2560,6 +2591,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       status.className = 'reply-status cmd-status';
       status.textContent = 'Sending…';
       form.hidden = false;
+      const hidden = path === 'command-done' ? text : null;  // Done: this command; a reply: the whole item
+      answerHide(num, hidden, true);
       try {
         const response = await fetch(path + window.location.search, {method: 'POST',
           headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
@@ -2570,9 +2603,13 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         replyFeedback.set(num, {kind: 'success', text: ok + ' ' + (data.text || '')});
         await refresh();
       } catch (error) {
+        const why = 'Failed: ' + (error instanceof Error ? error.message : String(error));
         status.className = 'reply-status cmd-status error';
-        status.textContent = 'Failed: ' + (error instanceof Error ? error.message : String(error));
+        status.textContent = why;
         button.disabled = false;
+        replyFeedback.set(num, {kind: 'error', text: why});
+        answerHide(num, hidden, false);
+        showToast('error', '#' + num + ': ' + why);
       }
     };
     const done = node('button', 'copy cmd-done', 'Done');
@@ -3404,7 +3441,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function renderTodo(groups) {
     const nums = groups.flatMap(group => (group.items || []).map(item => item.num));
     if (!changed('todo', [groups, nums.map(num => replyFeedback.get(num) || null),
-      nums.map(num => replyPending.has(num)), termEnabled, termBacklog, termHostList, passkeyEpoch])) return;
+      nums.map(num => replyPending.has(num)), termEnabled, termBacklog, termHostList, passkeyEpoch, answerEpoch])) return;
     const section = document.getElementById('todo');
     const container = document.getElementById('todo-groups');
     const panels = [];
@@ -3423,6 +3460,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         node('span', 'topic-total', String(group.items.length)));
       const list = node('ul', 'todo-items');
       group.items.forEach(item => {
+        if (answerIsHidden(item.num, null)) return;  // answered just now (#2704)
         const li = node('li', 'todo-item');
         const line = node('div', 'todo-action');
         const link = node('a', '', '#' + item.num);
@@ -3436,7 +3474,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
         // A command that ran OK with passkey (#2696) has no block: only the others wait for the user.
         const ran = item.ran || [];
-        if (item.commands && item.commands.length) item.commands.forEach((text, i) => { if (!ran.includes(i) || passkeyKeep(item.num, text)) li.append(commandBlock(text, item.num, i)); });
+        if (item.commands && item.commands.length) item.commands.forEach((text, i) => { if ((!ran.includes(i) || passkeyKeep(item.num, text)) && !answerIsHidden(item.num, text)) li.append(commandBlock(text, item.num, i)); });
         else if (item.command) li.append(copyBlock(item.command));
         // Sudo commands in the sentences of the reason, that no command block has (#2674).
         if (termEnabled) sudoCommandsIn(item.reason).filter(c => !(item.commands || []).some(x => x.includes(c)) &&
@@ -4836,7 +4874,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function renderTermBacklog() {
     const host = termHost.value;
     const label = (termHostList.find(h => h.name === host) || {}).label || host;
-    const rows = termBacklog.filter(entry => entry.host === host);
+    const rows = termBacklog.filter(entry => entry.host === host && !answerIsHidden(entry.num, entry.command));
     const list = node('ul', 'term-backlog-list');
     rows.forEach((entry, i) => {
       const li = node('li', 'term-backlog-item');
@@ -4923,7 +4961,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     termAnswer.append(what);
     const buttons = ((item && item.buttons) || (entry && entry.buttons) || []).slice(0, 6);
     const send = async (button, kind, label) => {
+      // At once (#2704): the bar and the To-do row go; a failure brings them back.
       termAnswer.querySelectorAll('button').forEach(b => { b.disabled = true; });
+      termAnswer.hidden = true;
+      const hidden = kind === 'done' ? command : null;
+      answerHide(num, hidden, true);
       setTermStatus('', 'Sending the answer to #' + num + '…');
       try {
         const response = await fetch('terminal-answer', {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -4931,12 +4973,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         const data = await readJson(response);
         if (!response.ok || !data.ok) throw new Error(data.text || ('HTTP ' + response.status));
         setTermStatus('success', (data.text || 'Sent.') );
-        termAnswer.hidden = true;
         termAnswer.replaceChildren();
         await refresh();
       } catch (error) {
-        setTermStatus('error', 'The answer to #' + num + ' failed: ' + (error instanceof Error ? error.message : String(error)));
+        const why = 'The answer to #' + num + ' failed: ' + (error instanceof Error ? error.message : String(error));
+        setTermStatus('error', why);
+        showToast('error', why);
+        answerHide(num, hidden, false);
         termAnswer.querySelectorAll('button').forEach(b => { b.disabled = false; });
+        termAnswer.hidden = false;
       }
     };
     const add = (label, kind, title, extra) => {

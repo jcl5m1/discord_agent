@@ -9,6 +9,7 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -868,7 +869,9 @@ class AnswerBlockTests(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(dashboard_server.subprocess, "run", side_effect=run):
             response = await self.client.post(f"/tok/{path}", json=body)
-            return response.status, json.loads(await response.text()), calls
+            data = json.loads(await response.text())
+            await dashboard_server.settle()  # the hand back runs after the answer (#2704)
+            return response.status, data, calls
 
     async def test_reply_unblocks_to_the_live_owner(self):
         self.blocked("a@m", "Run: `sudo true` and run: `sudo false`")
@@ -881,6 +884,28 @@ class AnswerBlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("it failed: E: boom", argv[2])
         self.assertIn("#1 is claimed by you again", argv[2])
         self.assertEqual(len(calls), 3)
+
+    async def test_reply_answers_before_the_hand_back(self):
+        """#2704: the route answers after the note; the claim and the message run in the background."""
+        self.blocked("a@m", "Run: `sudo true`")
+        calls = []
+        gate = threading.Event()
+
+        def run(cmd, **kwargs):
+            calls.append(cmd[cmd.index("--as") + 2])
+            if cmd[cmd.index("--as") + 2] != "note":
+                gate.wait(5)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+        with mock.patch.object(dashboard_server.subprocess, "run", side_effect=run):
+            response = await self.client.post("/tok/reply", json={"task": 1, "text": "ok"})
+            data = json.loads(await response.text())
+            self.assertEqual((response.status, data["unblocked"]), (200, "claimed by a@m"))
+            self.assertEqual(calls[0], "note")
+            self.assertNotIn("send", calls)  # the claim waits for the gate: the answer came first
+            gate.set()
+            await dashboard_server.settle()
+        self.assertEqual(calls, ["note", "claim", "send"])
 
     async def test_reply_for_an_ended_subagent_goes_to_its_parent(self):
         self.blocked("a@m/sub-2", "Run: `sudo true`", owner_age=3 * 3600, parent_age=60)

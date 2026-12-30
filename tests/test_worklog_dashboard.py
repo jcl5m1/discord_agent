@@ -532,6 +532,23 @@ class TodoTests(unittest.TestCase):
 
 
 
+class OptimisticAnswerTests(unittest.TestCase):
+    """#2704: Done, Reply, "Copy error" and the bar buttons hide the row (and the bar) before the POST; a
+    failure shows them again."""
+
+    def test_hide_comes_before_the_post_and_a_failure_restores(self):
+        html = page()
+        for start, post in (("const send = async (button, kind, label) => {", "await fetch('terminal-answer'"),
+                            ("const post = async (path, body, button, ok) => {", "await fetch(path + window.location.search")):
+            body = html[html.index(start):]
+            body = body[:body.index("};")]
+            self.assertLess(body.index("answerHide(num, hidden, true);"), body.index(post))
+            self.assertIn("answerHide(num, hidden, false);", body[body.index("catch (error)"):])
+            self.assertIn("showToast('error'", body)
+        self.assertIn("if (answerIsHidden(item.num, null)) return;", html)
+        self.assertIn("!answerIsHidden(entry.num, entry.command)", html)
+
+
 class PasskeyRanTests(unittest.TestCase):
     """#2696: a block command that ran OK with passkey leaves the To-do and the terminal backlog."""
 
@@ -707,7 +724,7 @@ class BlockCommandTests(unittest.TestCase):
 
     def test_page_has_run_buttons(self):
         html = page()
-        self.assertIn("item.commands.forEach((text, i) => { if (!ran.includes(i) || passkeyKeep(item.num, text)) li.append(commandBlock(text, item.num, i)); })", html)
+        self.assertIn("item.commands.forEach((text, i) => { if ((!ran.includes(i) || passkeyKeep(item.num, text)) && !answerIsHidden(item.num, text)) li.append(commandBlock(text, item.num, i)); })", html)
         self.assertIn("fetch('terminal-run'", html)
         self.assertIn("body: JSON.stringify({num: num, index: index, host: host})", html)
         self.assertIn('id="term-backlog"', html)
