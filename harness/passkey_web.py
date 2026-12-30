@@ -49,7 +49,7 @@ from pathlib import Path
 
 from aiohttp import web
 
-from . import config, passkey_sudo, web_terminal
+from . import config, passkey_sudo, web_terminal, worklog_dashboard
 
 log = logging.getLogger("discord_agent.passkey_web")
 LOCAL = web_terminal.LOCAL
@@ -171,16 +171,104 @@ def note_text(issued: dict, result: dict) -> str:
             f"Command: `{issued['command']}`. Output end:\n```\n{tail.rstrip()}\n```")
 
 
-def write_note(who: str, num: int, text: str) -> None:
+def run_wl(who: str, argv: list[str]) -> bool:
     from .dashboard_server import WL
     try:
-        subprocess.run([sys.executable, WL, "--as", who, "note", str(num), text], capture_output=True, text=True,
-                       timeout=60, cwd=config.BASE_DIR)
+        out = subprocess.run([sys.executable, WL, "--as", who, *argv], capture_output=True, text=True,
+                             timeout=60, cwd=config.BASE_DIR)
     except (OSError, subprocess.SubprocessError) as e:
-        log.warning("passkey: wl note on #%s failed: %s", num, e)
+        log.warning("passkey: wl %s failed: %s", argv[:2], e)
+        return False
+    if out.returncode != 0:
+        log.warning("passkey: wl %s failed: %s", argv[:2], (out.stdout + out.stderr).strip()[:300])
+    return out.returncode == 0
 
 
-NOTE_WRITER = write_note  # tests replace it
+def write_note(who: str, num: int, text: str) -> None:
+    run_wl(who, ["note", str(num), text])
+
+
+NOTE_WRITER = write_note  # tests replace them
+WL_RUNNER = run_wl
+OWNER_GONE = 24 * 3600  # an owner not seen for this long is gone: the work item goes back to open
+
+
+# ---- a run of a work item's command (#2696) ------------------------------------------------------
+# multi-approve makes one run for the approved requests of a group with a work item. When the last host has
+# its result, one note goes on the work item: "[passkey ok]" (exit 0 on each host, no refused host) or
+# "[passkey failed]". After an OK run, the work item stops waiting for the user when each command of its
+# block ran OK with passkey (worklog_dashboard.passkey_left): it goes back to its owner (claimed, with one
+# wl message), or to open when the owner is gone. A failed run keeps the block.
+
+def _status(result: dict) -> str:
+    if result.get("lost"):
+        return "no result"
+    return "timed out" if result.get("timed_out") else f"exit code {result.get('exit_code')}"
+
+
+def _ok(result: dict) -> bool:
+    return result.get("exit_code") == 0 and not result.get("timed_out") and not result.get("lost")
+
+
+def run_note(run: dict, when: str) -> tuple[bool, str]:
+    """(ok, the note text) of a finished run."""
+    rows = [(run["hosts"][rid], run["results"][rid]) for rid in run["ids"]]
+    ok = not run["refused"] and all(_ok(r) for _, r in rows)
+    shown = next(((h, r) for h, r in rows if not _ok(r)), rows[0] if rows else None)
+    tail = str((shown[1] if shown else {}).get("output_tail") or "")[-NOTE_OUTPUT:].replace("```", "'''").rstrip()
+    end = f"\nOutput end ({shown[0]}):\n```\n{tail}\n```" if shown else ""
+    hosts = ", ".join(h for h, _ in rows)
+    if ok:
+        return True, (f"{worklog_dashboard.PASSKEY_OK} Ran with passkey on {hosts} at {when}: exit 0. "
+                      f"Approved by {run['login']}. Command: `{run['command']}`.{end}")
+    parts = [f"{h}: {_status(r)}" for h, r in rows] + [f"{h}: refused ({text})" for h, text in run["refused"]]
+    return False, (f"{worklog_dashboard.PASSKEY_FAILED} Passkey sudo at {when}: {'; '.join(parts)}. The block stays. "
+                   f"Approved by {run['login']}. Command: `{run['command']}`.{end}")
+
+
+def after_ok_run(num: int, command: str, login: str, hosts: str, when: str) -> str:
+    """After an OK run of a command of work item `num`: unblock it when no command of its block is left.
+    Returns what it did (for the log and the tests)."""
+    from .dashboard_server import load_state
+    state = load_state()
+    task = state.tasks.get(num)
+    if task is None or task.status != "blocked":
+        return "not blocked"
+    commands, left = worklog_dashboard.passkey_left(task, command)
+    if command not in commands:
+        return "not a command of the block"
+    if left:
+        return f"{len(left)} command(s) left"
+    owner = task.owner
+    worker = state.workers.get(owner) or state.workers.get(owner.split("/")[0]) if owner else None
+    if worker is not None and time.time() - worker.seen < OWNER_GONE \
+            and WL_RUNNER(owner, ["claim", str(num), "passkey ran the blocked command"]):
+        WL_RUNNER(login, ["send", owner, f"The command of your block on #{num} ran with passkey on {hosts} at "
+                          f"{when}: exit 0 (`{command}`). #{num} is claimed by you again: continue it.",
+                          "--task", str(num)])
+        return "claimed by " + owner
+    WL_RUNNER(login, ["release", str(num), f"The blocked command ran with passkey on {hosts}: exit 0. "
+                      "The owner is gone: the work item is open again.", "--force"])
+    return "open"
+
+
+async def finish_run(run: dict) -> None:
+    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    ok, text = run_note(run, when)
+    await asyncio.to_thread(NOTE_WRITER, run["login"], run["num"], text)
+    if ok:
+        hosts = ", ".join(run["hosts"][rid] for rid in run["ids"])
+        did = await asyncio.to_thread(after_ok_run, run["num"], run["command"], run["login"], hosts, when)
+        log.info("passkey: #%s ran OK on %s: %s", run["num"], hosts, did)
+        run["did"] = did
+
+
+async def _run_result(issued: dict, rid: str, result: dict) -> None:
+    run = issued["run"]
+    run["results"][rid] = result
+    if len(run["results"]) == len(run["ids"]) and not run.get("finished"):
+        run["finished"] = True
+        await finish_run(run)
 
 
 async def watch(rid: str) -> None:
@@ -193,10 +281,15 @@ async def watch(rid: str) -> None:
         if result.get("state") == "done" and not issued.get("noted"):
             issued["noted"] = True
             issued["result"] = result
-            if issued.get("num") is not None:
+            if issued.get("run") is not None:
+                await _run_result(issued, rid, result)
+            elif issued.get("num") is not None:
                 await asyncio.to_thread(NOTE_WRITER, issued["login"], issued["num"], note_text(issued, result))
             return
     log.warning("passkey: no result for request %s", rid)
+    if issued and issued.get("run") is not None and not issued.get("noted"):
+        issued["noted"] = True
+        await _run_result(issued, rid, {"lost": True})
 
 
 def prune(now: float | None = None) -> None:
@@ -466,18 +559,34 @@ async def multi_approve_route(request):
         return call(issued["host"], msg)
 
     replies = await asyncio.gather(*(asyncio.to_thread(approve, rid) for rid in group["ids"]))
+    first = ISSUED.get(group["ids"][0]) or {}
+    run = None
+    if first.get("num") is not None:
+        run = {"num": first["num"], "command": first["command"], "login": web_terminal.login(request),
+               "ids": [rid for rid, reply in zip(group["ids"], replies) if reply.get("ok")],
+               "hosts": {rid: (ISSUED.get(rid) or {}).get("helper_host") or (ISSUED.get(rid) or {}).get("host", "")
+                         for rid in group["ids"]},
+               "refused": [((ISSUED.get(rid) or {}).get("host", "?"), reply.get("text", "?"))
+                           for rid, reply in zip(group["ids"], replies) if not reply.get("ok")],
+               "results": {}}
     results = []
     for rid, reply in zip(group["ids"], replies):
         issued = ISSUED.get(rid) or {}
         results.append({**reply, "id": rid, "host": issued.get("host", ""), "helper_host": issued.get("helper_host", "")})
         if reply.get("ok"):
             issued["approved"] = True
+            if run is not None:
+                issued["run"] = run
             task = asyncio.get_running_loop().create_task(watch(rid))
             WATCHERS.add(task)
             task.add_done_callback(WATCHERS.discard)
     log.info("passkey: %s approved group %s: %s", web_terminal.login(request), gid,
              ", ".join(f"{r['host']}={'ok' if r.get('ok') else 'refused'}" for r in results))
     ok = any(r.get("ok") for r in results)
+    if run is not None and not run["ids"]:  # each host refused: one note, the block stays
+        task = asyncio.get_running_loop().create_task(finish_run(run))
+        WATCHERS.add(task)
+        task.add_done_callback(WATCHERS.discard)
     return _json({"ok": ok, "results": results, **({} if ok else {"text": "; ".join(
         f"{r['host']}: {r.get('text', '?')}" for r in results)})}, 200 if ok else 409)
 

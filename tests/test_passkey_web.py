@@ -10,6 +10,7 @@ import json
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -89,7 +90,9 @@ class RouteBase(unittest.IsolatedAsyncioTestCase):
             conn.execute("create table events(id integer primary key, json text not null)")
         self.calls = []
         self.notes = []
+        self.wl = []
         self.replies = {}
+        self.state = state
         hosts = web_terminal.host_list("box", ["msi", "pf-linux"], [])
 
         def fake_transport(host, msg):
@@ -98,11 +101,12 @@ class RouteBase(unittest.IsolatedAsyncioTestCase):
             return dict(reply(host, msg) if callable(reply) else reply or {"ok": False, "text": "no reply"})
 
         for patcher in (mock.patch.object(dashboard_server, "WORKLOG_DB", db),
-                        mock.patch.object(dashboard_server, "load_state", side_effect=state),
+                        mock.patch.object(dashboard_server, "load_state", side_effect=lambda: self.state()),
                         mock.patch.object(config, "DASHBOARD_TERMINAL_USERS", frozenset({"owner@example.com"})),
                         mock.patch.object(web_terminal, "current_hosts", return_value=hosts),
                         mock.patch.object(passkey_web, "TRANSPORT", fake_transport),
                         mock.patch.object(passkey_web, "NOTE_WRITER", lambda *a: self.notes.append(a)),
+                        mock.patch.object(passkey_web, "WL_RUNNER", lambda who, argv: self.wl.append((who, argv)) or True),
                         mock.patch.object(passkey_web, "WATCH_EVERY", 0.01),
                         mock.patch.object(passkey_web, "KEYS_FILE", self.dir / "keys.json"),
                         mock.patch.dict(passkey_web.ISSUED, clear=True),
@@ -280,10 +284,81 @@ class MultiRouteTests(RouteBase):
         status, again = await self.post("passkey-multi-approve", {"group": data["group"], "credential": cred})
         self.assertEqual(status, 404)  # one attempt for each group
         for _ in range(200):
-            if len(self.notes) == 2:
+            if self.notes:
                 break
             await asyncio.sleep(0.01)
-        self.assertEqual(sorted(n[2].split(":")[0] for n in self.notes), ["Passkey sudo on msi", "Passkey sudo on pf"])
+        await asyncio.sleep(0.05)
+        # #2696: one note for the run on both hosts.
+        self.assertEqual(len(self.notes), 1)
+        self.assertTrue(self.notes[0][2].startswith("[passkey ok] Ran with passkey on msi, pf at "), self.notes[0][2])
+        self.assertIn("Command: `sudo apt-get update`.", self.notes[0][2].split("\n")[0])
+        self.assertEqual(self.wl, [])  # not a command of the block of #8: the block stays
+
+    async def run_block_command(self, results, approve=None):
+        """Approve the block command of #8 on msi with the passkey; wait for the run to finish."""
+        _, data = await self.post("passkey-multi-request", {"command": "sudo bash /home/u/install.sh --yes", "num": 8,
+                                                            "hosts": ["msi"]})
+        self.replies["result"] = results
+        if approve is not None:
+            self.replies["approve"] = approve
+        await self.post("passkey-multi-approve", {"group": data["group"], "credential": {}})
+        for _ in range(200):
+            if self.notes and (self.wl or not self.notes[0][2].startswith("[passkey ok]")):
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.03)
+
+    def live_owner_state(self):
+        s = state()
+        s.workers["w@msi"].seen = time.time()
+        return s
+
+    async def test_ok_run_of_the_block_command_unblocks_to_the_owner(self):
+        self.state = self.live_owner_state
+        await self.run_block_command({"ok": True, "state": "done", "exit_code": 0, "output_tail": "installed\n"})
+        who, num, text = self.notes[0]
+        self.assertEqual((who, num), ("owner@example.com", 8))
+        self.assertTrue(text.startswith("[passkey ok] Ran with passkey on msi at "), text)
+        self.assertIn("installed", text)
+        self.assertEqual(self.wl[0], ("w@msi", ["claim", "8", "passkey ran the blocked command"]))
+        who, argv = self.wl[1]
+        self.assertEqual((who, argv[:2], argv[3:]), ("owner@example.com", ["send", "w@msi"], ["--task", "8"]))
+        self.assertIn("exit 0", argv[2])
+        self.assertEqual(len(self.wl), 2)
+
+    async def test_ok_run_with_the_owner_gone_opens_the_item(self):
+        await self.run_block_command({"ok": True, "state": "done", "exit_code": 0, "output_tail": ""})
+        self.assertEqual(len(self.wl), 1)
+        who, argv = self.wl[0]
+        self.assertEqual((argv[0], argv[1], argv[-1]), ("release", "8", "--force"))
+
+    async def test_failed_run_keeps_the_block_with_a_note(self):
+        self.state = self.live_owner_state
+        await self.run_block_command({"ok": True, "state": "done", "exit_code": 2, "output_tail": "E: boom"})
+        text = self.notes[0][2]
+        self.assertTrue(text.startswith("[passkey failed] Passkey sudo at "), text)
+        self.assertIn("msi: exit code 2", text)
+        self.assertIn("E: boom", text)
+        self.assertEqual(self.wl, [])
+
+    async def test_refused_approval_keeps_the_block_with_a_note(self):
+        self.state = self.live_owner_state
+        await self.run_block_command({}, approve={"ok": False, "text": "bad signature"})
+        self.assertEqual(len(self.notes), 1)
+        self.assertIn("msi: refused (bad signature)", self.notes[0][2])
+        self.assertEqual(self.wl, [])
+
+    def test_after_ok_run_waits_for_each_command_of_the_block(self):
+        s = self.live_owner_state()
+        s.tasks[8].result = "Run: `sudo apt-get update` and run: `sudo reboot`"
+        s.tasks[8].blocked_at = s.tasks[8].result_at = 100.0
+        self.state = lambda: s
+        self.assertEqual(passkey_web.after_ok_run(8, "sudo apt-get update", "o", "msi", "now"), "1 command(s) left")
+        self.assertEqual(self.wl, [])
+        s.tasks[8].notes.append((200.0, "o", "[passkey ok] Ran with passkey on msi at now: exit 0. Approved by o. "
+                                             "Command: `sudo apt-get update`.\nOutput end (msi):\n```\n\n```"))
+        self.assertEqual(passkey_web.after_ok_run(8, "sudo reboot", "o", "msi", "now"), "claimed by w@msi")
+        self.assertEqual(passkey_web.after_ok_run(9, "sudo reboot", "o", "msi", "now"), "not a command of the block")
 
     async def test_no_note_without_work_item(self):
         _, data = await self.post("passkey-multi-request", {"command": "sudo true", "hosts": ["msi"]})

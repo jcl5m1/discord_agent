@@ -197,7 +197,10 @@ def command_backlog(state: Worklog, names, default: str) -> list[dict]:
     for task in sorted(waits_for_user(state), key=lambda t: (t.prio, t.num)):
         agent = blocked_by(task).split("/")[0]
         own = agent.split("@", 1)[1] if "@" in agent else ""
+        ran = passkey_ran(task)
         for index, item in enumerate(command_details(block_reason(task), task.title, names)):
+            if passkey_form(item["command"]) in ran:
+                continue  # it ran with passkey (#2696)
             entries.append({"num": task.num, "title": task.title, "index": index, **item,
                             "machine": item["machine"] or own or default, "owner": task.owner,
                             "replies": expected_replies(block_reason(task))})
@@ -222,6 +225,7 @@ def todo(state: Worklog) -> list[dict]:
         else:
             action = _summary(reason) or "No block reason given"
         answered, ack = _exchange(state, task)
+        ran = passkey_ran(task)
         items[ANSWERED_GROUP[0] if answered else key].append({
             "num": task.num,
             "title": task.title,
@@ -232,6 +236,8 @@ def todo(state: Worklog) -> list[dict]:
             "action": action,
             "command": commands[0] if key == "run" and commands else "",
             "commands": commands,  # block_commands(): "Copy to terminal" names one by its index (#1576)
+            "ran": [i for i, c in enumerate(commands) if passkey_form(c) in ran],  # ran OK with passkey (#2696)
+            "ran_commands": sorted(ran),
             "reason": reason,
             "answer": _answer(key, reason),
             "replies": expected_replies(reason),  # the exact replies it asks for ("S10 done", "installed"), #1772
@@ -333,6 +339,48 @@ def block_commands(reason: str) -> list[str]:
     (_COMMAND_END_RE), a one-line ``` fence, a "$ " line, or `inline code` with a space in a sentence that
     says run. A command of more than one line is not in the list: typed in a terminal, its newline runs it."""
     return [span[3] for span in _command_spans(reason or "")]
+
+
+# A block command that ran with passkey (#2696): passkey_web writes one note for each approval of a work
+# item's command. "[passkey ok]" (exit 0 on each host) or "[passkey failed]"; the first line ends with
+# "Command: `<the command>`.".
+PASSKEY_OK = "[passkey ok]"
+PASSKEY_FAILED = "[passkey failed]"
+_PASSKEY_COMMENT_RE = re.compile(r"\s--\s+(?=[A-Za-z][a-z]+\s)")
+
+
+def passkey_form(command: str) -> str:
+    """The text that "Approve with passkey" runs for a command (sudoCommandOf of the page, less its sudo
+    check): no backticks around it, no comment after " -- "."""
+    t = str(command or "").strip().strip("`").strip()
+    m = _PASSKEY_COMMENT_RE.search(t)
+    return t[:m.start()].strip() if m else t
+
+
+def passkey_note_command(text: str) -> str | None:
+    """The command of a passkey note (the first line ends with "Command: `<command>`."), or None."""
+    line = str(text or "").split("\n", 1)[0]
+    at = line.find("Command: `")
+    return line[at + len("Command: `"):-2] if at >= 0 and line.endswith("`.") else None
+
+
+def passkey_ran(task) -> set[str]:
+    """The commands (passkey_form) that ran OK with passkey (exit 0 on each host) since the latest block."""
+    since = getattr(task, "blocked_at", 0) or 0
+    return {cmd for at, _, text in task.notes if at >= since and text.startswith(PASSKEY_OK)
+            for cmd in [passkey_note_command(text)] if cmd}
+
+
+def passkey_left(task, also_ran: str = "") -> tuple[list[str], list[str]]:
+    """(commands, left) of a blocked task, as passkey_form: the commands of its block (block_commands; with none,
+    the sudo command `also_ran` if the reason holds it) and those that did not run OK with passkey yet.
+    The rule (#2696): the work item waits for the user until each command of its block ran OK."""
+    reason = block_reason(task)
+    commands = [passkey_form(c) for c in block_commands(reason)]
+    if not commands and also_ran and also_ran in reason:
+        commands = [also_ran]
+    ran = passkey_ran(task) | ({also_ran} if also_ran else set())
+    return commands, [c for c in commands if c not in ran]
 
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]")
@@ -2899,10 +2947,13 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         linkify(line, ' ' + item.action, item.num);
         li.title = item.reason;
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
-        if (item.commands && item.commands.length) item.commands.forEach((text, i) => li.append(commandBlock(text, item.num, i)));
+        // A command that ran OK with passkey (#2696) has no block: only the others wait for the user.
+        const ran = item.ran || [];
+        if (item.commands && item.commands.length) item.commands.forEach((text, i) => { if (!ran.includes(i)) li.append(commandBlock(text, item.num, i)); });
         else if (item.command) li.append(copyBlock(item.command));
         // Sudo commands in the sentences of the reason, that no command block has (#2674).
-        if (termEnabled) sudoCommandsIn(item.reason).filter(c => !(item.commands || []).some(x => x.includes(c))).forEach(c => {
+        if (termEnabled) sudoCommandsIn(item.reason).filter(c => !(item.commands || []).some(x => x.includes(c)) &&
+          !(item.ran_commands || []).includes(c)).forEach(c => {
           const row = node('div', 'copy-block');
           const entry = termBacklog.find(e => e.num === item.num && e.host);
           row.append(node('code', '', c), passkeyButton(c, item.num, () => entry ? entry.host : ''));

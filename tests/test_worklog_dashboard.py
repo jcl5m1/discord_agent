@@ -506,6 +506,37 @@ class TodoTests(unittest.TestCase):
 
 
 
+class PasskeyRanTests(unittest.TestCase):
+    """#2696: a block command that ran OK with passkey leaves the To-do and the terminal backlog."""
+
+    def state(self, notes):
+        st = Worklog()
+        st.tasks[5] = Task(5, "Two", status="blocked", owner="w@h", blocked_at=100.0, result_at=100.0,
+                           result="Run: `sudo apt-get update` and run: `sudo reboot -- it restarts the box`",
+                           notes=notes)
+        return st
+
+    @staticmethod
+    def ok(at, command):
+        return (at, "o", f"[passkey ok] Ran with passkey on h at now: exit 0. Approved by o. Command: `{command}`.\nOutput end (h):\n```\nx\n```")
+
+    def test_ran_commands_leave_the_todo_and_backlog(self):
+        st = self.state([self.ok(50.0, "sudo reboot"), self.ok(150.0, "sudo apt-get update"),
+                         (160.0, "o", "[passkey failed] Passkey sudo at now: h: exit code 1. Command: `sudo reboot`.")])
+        item = todo(st)[0]["items"][0]
+        self.assertEqual(item["ran"], [0])  # the run of sudo reboot was before the block
+        self.assertEqual(item["ran_commands"], ["sudo apt-get update"])
+        rows = worklog_dashboard.command_backlog(st, [], "h")
+        self.assertEqual([r["index"] for r in rows], [1])
+        self.assertEqual(worklog_dashboard.passkey_left(st.tasks[5]), (["sudo apt-get update", "sudo reboot"], ["sudo reboot"]))
+        self.assertEqual(worklog_dashboard.passkey_left(st.tasks[5], "sudo reboot")[1], [])
+
+    def test_passkey_note_command(self):
+        self.assertEqual(worklog_dashboard.passkey_note_command(self.ok(1.0, "sudo a `b` c")[2]), "sudo a `b` c")
+        self.assertIsNone(worklog_dashboard.passkey_note_command("[passkey ok] no command"))
+        self.assertEqual(worklog_dashboard.passkey_form("`sudo x -- it sets y`"), "sudo x")
+
+
 class BlockCommandTests(unittest.TestCase):
     """block_commands(): the one parser of user-run commands (To-do, item view, terminal backlog, #1576)."""
 
@@ -575,7 +606,7 @@ class BlockCommandTests(unittest.TestCase):
 
     def test_page_has_run_buttons(self):
         html = page()
-        self.assertIn("item.commands.forEach((text, i) => li.append(commandBlock(text, item.num, i)))", html)
+        self.assertIn("item.commands.forEach((text, i) => { if (!ran.includes(i)) li.append(commandBlock(text, item.num, i)); })", html)
         self.assertIn("fetch('terminal-run'", html)
         self.assertIn("body: JSON.stringify({num: num, index: index, host: host})", html)
         self.assertIn('id="term-backlog"', html)
