@@ -60,6 +60,22 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             heavy_io.job_disk("default", "floppy")
 
+    def test_io_class_is_one_slot_on_nvme_by_default(self):
+        # #2661: big copies run one at a time inside the NVMe budget; HEAVY_SLOTS and --disk still decide.
+        with mock.patch.object(config, "HEAVY_DISK_CLASSES", "hdd-io=hdd,video-decode=nvme,io=nvme"):
+            self.assertEqual(heavy_io.job_disk(heavy.IO_CLASS, None), "nvme")
+            self.assertEqual(heavy_io.job_disk(heavy.IO_CLASS, "hdd"), "hdd")
+            self.assertIsNone(heavy_io.job_disk(heavy.IO_CLASS, "none"))
+        with mock.patch.object(config, "HEAVY_SLOTS", "default=3"):
+            self.assertEqual(heavy.slots()["io"], 1)
+            self.assertEqual(heavy.slots()["hdd-io"], 1)
+        with mock.patch.object(config, "HEAVY_SLOTS", "io=2,default=3"):
+            self.assertEqual(heavy.slots()["io"], 2)
+
+    def test_config_default_disk_classes_name_io(self):
+        src = (ROOT / "harness" / "config.py").read_text()
+        self.assertIn('HEAVY_DISK_CLASSES: str = "hdd-io=hdd,video-decode=nvme,io=nvme"', src)
+
     def test_share_default_and_flag(self):
         self.assertEqual(heavy_io.share("hdd"), 30)
         self.assertEqual(heavy_io.share("hdd", 45), 45)

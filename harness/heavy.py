@@ -6,6 +6,7 @@ Every agent on the machine shares it, so jobs stop colliding:
     heavy --class ml-cpu --mem 6G --cpus 4 -- python person_masks.py detect /data
     heavy --class colab --gpu L4 [--colab-in PATH]... [--colab-out DIR] -- python train.py ...
     heavy --class hdd-io --disk hdd [--io-mb 30] -- rsync -a /mnt/hdd12t/x/ ~/y/
+    heavy --class io --mem 1G -- rsync -a ~/big/ ~/copy/      (one big copy at a time, disk nvme by default)
     heavy status
     heavy stop <job>... | --class C | --all-nonprod  [--why TEXT] [--dry-run]
     heavy colab-login        (the user's one-time Colab sign-in on this machine)
@@ -20,13 +21,16 @@ Every agent on the machine shares it, so jobs stop colliding:
   machine: GPU policy (T4/L4; A100/H100/G4 only with --colab-allow-big and HEAVY_COLAB_BIG_OK=1), a daily CU budget
   (HEAVY_COLAB_DAILY_CU), upload, log, download and an always-stopped runtime. See harness/heavy_colab.py.
 - Slots: each class has HEAVY_SLOTS slots on the machine (default video-decode=1, gpu=1, ml-cpu=2, android-emulator=1,
-  colab=1, default=3). A job waits for a free slot of its class and says who holds them.
+  colab=1, io=1, hdd-io=1, default=3). A job waits for a free slot of its class and says who holds them.
+- Big copies (#2661): class io (one slot, default disk nvme) for big copies and moves on the NVMe disk; class hdd-io
+  (one slot, default disk hdd) for the HDD. So big copies run one at a time, with the disk IO budget below.
 - Disk IO budget (work item 2535, harness/heavy_io.py; its docstring has the design): a job with --disk nvme|hdd (or
-  a class with a default disk, HEAVY_DISK_CLASSES "hdd-io=hdd,video-decode=nvme") waits until its share (--io-mb,
+  a class with a default disk, HEAVY_DISK_CLASSES "hdd-io=hdd,video-decode=nvme,io=nvme") waits until its share (--io-mb,
   else HEAVY_DISK_JOB_MB "nvme=100,hdd=30" MB/s) fits in the disk's budget (HEAVY_DISK_BUDGET "nvme=200,hdd=60") next
   to the shares of the running disk jobs, and while the disk is busy (IO pressure, busy %). While it runs, heavy
   measures its IO rate; over its allowance on a busy disk, its scope is frozen (cgroup.freeze) for part of each
-  second. Containers: `docker run $HEAVY_DOCKER_IO` (--device-read-bps/--device-write-bps of the share).
+  second. Containers: `docker run $HEAVY_DOCKER_IO --memory 1g --memory-swap 1g` (--device-read-bps/
+  --device-write-bps of the share; --memory-swap equal to --memory: no swap, #2661).
 - Health gate: a job waits while system health (memory) is warn or critical, or the disk is full
   (data/health.json, data/disk.json). --force skips the gate, not the slot.
 - Room next to holds: a hold is a slot taken by a program that is not a heavy job (its name starts with
@@ -212,12 +216,14 @@ LOG: Path = DIR / "jobs.jsonl"
 # placeframe #1035: a lane for short GPU jobs (person masks: run p50 21 s, p95 202 s) next to the long ones of the gpu
 # class (builds, floor plan, research: 20 to 80 min). Its own slots (1 by default), the same GPU memory rules as gpu.
 SHORT_GPU_CLASS = "gpu-short"
+IO_CLASS = "io"  # #2661: big copies and moves (cp, rsync, tar, docker cp): one at a time, disk nvme by default
 POLL = 5.0
 GATE_FRESH = 300  # health/disk state older than this is ignored (the monitor isn't running)
 
 
 def slots() -> dict[str, int]:
-    out = {"default": 3, SHORT_GPU_CLASS: 1, "colab": 1}  # these have 1 slot unless HEAVY_SLOTS names them
+    # these have their slots unless HEAVY_SLOTS names them. #2661: io and hdd-io (big copies and moves) have 1 slot
+    out = {"default": 3, SHORT_GPU_CLASS: 1, "colab": 1, IO_CLASS: 1, "hdd-io": 1}
     for pair in config.HEAVY_SLOTS.split(","):
         name, _, n = pair.partition("=")
         if name.strip() and n.strip().isdigit():

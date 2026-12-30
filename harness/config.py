@@ -318,7 +318,7 @@ REMOTE_NODES_SSH_CONFIG: Path = Path(os.path.expanduser(
 HEAVY_DISK_MODE: str = "on"  # on (admission and throttle) | admit (admission only) | off
 HEAVY_DISK_BUDGET: str = "nvme=200,hdd=60"  # per disk: what all heavy disk jobs together may use
 HEAVY_DISK_JOB_MB: str = "nvme=100,hdd=30"  # per disk: the share of a job without --io-mb
-HEAVY_DISK_CLASSES: str = "hdd-io=hdd,video-decode=nvme"  # the default disk of a class (--disk none removes it)
+HEAVY_DISK_CLASSES: str = "hdd-io=hdd,video-decode=nvme,io=nvme"  # the default disk of a class (--disk none removes it)
 HEAVY_DISK_DEVICES: str = "nvme=nvme0n1,hdd=sda"  # the physical disk (/sys/block name) of each disk name
 # Memory kept for one class that build holds cannot take (placeframe #728: the ingest part of an upload runs while a
 # big reconstruction holds the machine). "class=GiB,..."; "" for none.

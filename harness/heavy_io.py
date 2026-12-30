@@ -2,7 +2,7 @@
 
 Design:
 - A job declares its disk: `heavy --disk nvme|hdd|none [--io-mb N] -- <command>`. Some classes have a default disk
-  (HEAVY_DISK_CLASSES, default "hdd-io=hdd,video-decode=nvme"). --disk none removes the default. A job without a disk
+  (HEAVY_DISK_CLASSES, default "hdd-io=hdd,video-decode=nvme,io=nvme"; #2661: io is the one-slot class of big copies). --disk none removes the default. A job without a disk
   has no disk rules (as before).
 - Budget: each disk has a machine-wide budget in MB/s (HEAVY_DISK_BUDGET, default "nvme=200,hdd=60"). Each disk job
   has a share (--io-mb, else HEAVY_DISK_JOB_MB, default "nvme=100,hdd=30"). The share is in the job's slot file.
@@ -24,7 +24,9 @@ Design:
   end of the job.
 - Docker: containers run outside the scope, so heavy can not freeze them. heavy sets HEAVY_DOCKER_IO for a disk job:
   `--device-read-bps /dev/<disk>:<share>mb --device-write-bps /dev/<disk>:<share>mb`. Use it at `docker run`
-  together with a small --memory (the write limit holds only then).
+  together with a small --memory (the write limit holds only then) and --memory-swap equal to --memory (#2661: a
+  container without --memory-swap may swap as much as its --memory; swap writes go to the NVMe disk outside every
+  limit, and on 12-30 most NVMe writes were swap).
 - HEAVY_DISK_MODE: on (default; admission and throttle) | admit (admission only) | off (no disk rules).
 - `heavy status` shows each disk: budget, the shares in use, the busy %, and per job the measured MB/s and the frozen
   fraction.

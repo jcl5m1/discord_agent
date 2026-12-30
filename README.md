@@ -1224,8 +1224,13 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   exports.
   - A job declares its disk: `--disk nvme` (the main disk, `nvme0n1`) or `--disk hdd` (the 12 TB HDD, `sda`), and
     optionally `--io-mb N`, its share in MB/s (1 MB = 1e6 bytes). Default share: `HEAVY_DISK_JOB_MB`
-    (`nvme=100,hdd=30`). Some classes have a default disk: `HEAVY_DISK_CLASSES` (`hdd-io=hdd,video-decode=nvme`);
+    (`nvme=100,hdd=30`). Some classes have a default disk: `HEAVY_DISK_CLASSES` (`hdd-io=hdd,video-decode=nvme,io=nvme`);
     `--disk none` removes it. A job without a disk has no disk rules.
+  - Big copies (#2661): use `--class io` for a big copy or move on the NVMe disk (cp, rsync, tar, a download to disk)
+    and `--class hdd-io` for the HDD. Each class has one slot (unless `HEAVY_SLOTS` names it) and a default disk, so
+    big copies run one at a time inside the disk budget. A container: `docker run $HEAVY_DOCKER_IO --memory 1g
+    --memory-swap 1g ...`. `--memory-swap` equal to `--memory` stops the container's swap: swap writes go to the
+    NVMe disk outside every IO limit (12-30: most NVMe writes were swap, #2660).
   - Budget: `HEAVY_DISK_BUDGET` (`nvme=200,hdd=60` MB/s) per disk for all disk jobs together. The holders of a class
     with a default disk count with the default share, also in-process `heavy.Lease` holders (`hdd-io`).
     `heavy.Lease(..., disk="hdd", io_mb=N)` also waits for the budget.

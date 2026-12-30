@@ -605,8 +605,10 @@ memory, and stops the job if you stop. Give Docker containers `--memory` and
 `--label heavy.unit=$HEAVY_UNIT`. `heavy status` shows who holds the slots.
 For a disk-heavy job (large copies, rsync, scans, model loads, backfills, exports), add
 `--disk nvme|hdd` (and `--io-mb N` for its share in MB/s): heavy then waits for room in that disk's
-IO budget and slows the job while the disk is busy. In such a job, start containers with
-`docker run $HEAVY_DOCKER_IO --memory 1g ...`, because heavy can not slow a container.
+IO budget and slows the job while the disk is busy. For a big copy or move, use `--class io`
+(NVMe disk) or `--class hdd-io` (HDD): one slot each, so big copies run one at a time. In such a
+job, start containers with `docker run $HEAVY_DOCKER_IO --memory 1g --memory-swap 1g ...`, because
+heavy can not slow a container (and a container that swaps writes to the NVMe disk).
 To pause big jobs (e.g. for a demo), use `heavy stop <job>|--class C|--all-nonprod`; never freeze or
 stop a systemd unit found by a pid lookup.
 GPU order: 1. the local GPU; 2. Google Colab; 3. Vast.ai. Use the local GPU first. If a GPU job does
@@ -773,7 +775,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 41
+BRIEF_VERSION = 42
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
