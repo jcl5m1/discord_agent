@@ -882,7 +882,7 @@ class AnswerBlockTests(unittest.IsolatedAsyncioTestCase):
         who, argv = calls[2]
         self.assertEqual((who, argv[:2], argv[3:]), ("me@example.com", ["send", "a@m"], ["--task", "1"]))
         self.assertIn("it failed: E: boom", argv[2])
-        self.assertIn("#1 is claimed by you again", argv[2])
+        self.assertIn("#1 is claimed by you now", argv[2])
         self.assertEqual(len(calls), 3)
 
     async def test_reply_answers_before_the_hand_back(self):
@@ -922,6 +922,38 @@ class AnswerBlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1][1][0::3], ["release", "--force"])
         self.assertEqual(calls[2][1][:2], ["send", "a@m"])
         self.assertIn("#1 is open again", calls[2][1][2])
+
+    async def test_answers_for_a_dead_owner_go_to_the_creator(self):
+        """#2709: the owner and its parent ended days ago: the creator's live main agent gets the item."""
+        def seed():
+            old, now = time.time() - 9 * 86400, time.time()
+            rows = worklog_events([(["note", "1", "x"], "b@m/sub-9")], start=old - 60) + worklog_events(
+                [(["add", "--topic=harness", "Install"], "c@m/monitor"), (["claim", "1"], "b@m/sub-9"),
+                 (["block", "1", "Run: `sudo true` and run: `sudo false`"], "b@m/sub-9")], start=old)
+            last = max(i for i, _ in rows)
+            register = json.dumps({"op": "register", "by": "c@m", "bot": 5, "machine": "m"})
+            rows.append((max(last + 1, int((now - 1420070400) * 1000) << 22), register))
+            with sqlite3.connect(self.db) as conn:
+                conn.execute("delete from events")
+                conn.executemany("insert into events values (?, ?)", rows)
+
+        seed()
+        _, data, calls = await self.post("reply", {"task": 1, "text": "ok"})
+        self.assertEqual(data["unblocked"], "claimed by c@m")
+        self.assertEqual(calls[1][0], "c@m")
+        self.assertIn("its main agent does not run", calls[2][1][2])
+        with mock.patch.object(dashboard_server.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, stdout="ok", stderr="")) as run:
+            out = await asyncio.to_thread(dashboard_server.command_done, 1, "me@x", "sudo true",
+                                          "Ran in the dashboard terminal on msi: exit 1", "", False, "E: boom")
+        argvs = [c.args[0][c.args[0].index("--as") + 1:] for c in run.call_args_list]
+        self.assertIn("c@m was told", out["text"])
+        self.assertEqual([a[:2] for a in argvs], [["me@x", "note"], ["me@x", "note"], ["c@m", "claim"], ["c@m", "block"],
+                                                  ["me@x", "send"]])
+        # Done with a command left and a comment: the same rule, after the answer.
+        _, data, calls = await self.post("command-done", {"task": 1, "command": "sudo true", "text": "fine"})
+        self.assertEqual(data["did"], "left")
+        self.assertEqual([argv[0] for _, argv in calls], ["note", "note", "claim", "block", "send"])
 
     async def test_done_waits_for_each_command(self):
         self.blocked("a@m", "Run: `sudo true` and run: `sudo false`")

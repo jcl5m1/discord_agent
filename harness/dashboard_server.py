@@ -691,14 +691,15 @@ def command_done(num: int, who: str, command: str, how: str, reply: str = "", ok
 
 
 def _tell(num: int, who: str, message: str, later: list | None = None) -> str:
-    calls = []
-    target = read_state(lambda state: wd.tell_owner(lambda *call: calls.append(call), state, num, who, message)
+    """Tell the agent of work item `num` (worklog_dashboard.tell_owner); the item stays blocked. Returns the agent.
+    With `later`, the wl calls go into it and the result is the agent that will get the message."""
+    if later is None:
+        state = load_state()
+        return wd.tell_owner(passkey_web.WL_RUNNER, state, num, who, message) if num in state.tasks else ""
+    target = read_state(lambda state: wd.hand_back_target(state, state.tasks[num].owner, None, state.tasks[num])[0]
                         if num in state.tasks else "")
-    for call in calls:
-        if later is not None:
-            later.append(lambda call=call: passkey_web.WL_RUNNER(*call))
-        else:
-            passkey_web.WL_RUNNER(*call)
+    if target:
+        later.append(lambda: _tell(num, who, message))
     return target
 
 

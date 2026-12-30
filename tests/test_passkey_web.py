@@ -350,6 +350,19 @@ class MultiRouteTests(RouteBase):
         self.assertIn("E: boom", argv[2])
         self.assertIn("#8 stays blocked", argv[2])
 
+    async def test_failed_run_of_a_dead_owner_goes_to_a_live_agent(self):
+        """#2709: the owner is gone: the creator's main agent gets the error and the block."""
+        from harness.worklog import Worker
+        s = state()
+        s.workers["w@msi"].seen = 0
+        s.workers["boss@msi"] = Worker("boss@msi", seen=time.time(), bot=1)
+        s.tasks[8].created_by = "boss@msi/monitor"
+        self.state = lambda: s
+        await self.run_block_command({"ok": True, "state": "done", "exit_code": 2, "output_tail": "E: boom"})
+        self.assertEqual([(who, argv[0]) for who, argv in self.wl][-1], ("owner@example.com", "send"))
+        self.assertEqual(self.wl[-1][1][1], "boss@msi")
+        self.assertIn(("boss@msi", "claim"), [(who, argv[0]) for who, argv in self.wl])
+
     async def test_refused_approval_keeps_the_block_with_a_note(self):
         self.state = self.live_owner_state
         await self.run_block_command({}, approve={"ok": False, "text": "bad signature"})

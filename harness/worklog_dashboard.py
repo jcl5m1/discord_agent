@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from . import config, focus as focus_mod, update_queue
-from .worklog import PERSON_RE, TEXT_MAX, Worklog, fmt_utc
+from .worklog import PERSON_RE, TEXT_MAX, Worklog, fmt_utc, norm_topic, same_agent, topic_keys, topic_leaf, topic_matches
 
 HISTORY_LIMIT = 100
 # The worklog coordinator's metrics, one line per tick (harness/wlcoord/run.py; docs/worklog_coordinator.md 2.9).
@@ -140,7 +140,10 @@ def _summary(text: str) -> str:
 
 
 def _blocked_at(task) -> float:
-    """When the task was last blocked: its last [blocked] note, else its last change."""
+    """When the task was last blocked: its last [blocked] note, else its last change. A block that was handed
+    over to another agent (#2709) keeps its first time."""
+    if any(text.startswith(HANDED_OVER) for _, _, text in task.notes) and (start := block_start(task)):
+        return start
     return next((at for at, _, text in reversed(task.notes) if text.startswith("[blocked]")), task.updated)
 
 
@@ -159,6 +162,8 @@ def _exchange(state: Worklog, task) -> tuple[dict | None, dict | None]:
     for m in state.messages:
         if m.task != task.num or m.at < since:
             continue
+        if any(tag in m.text for tag in (PASSKEY_FAILED, TERMINAL_FAILED)):
+            continue  # the failure of a command, sent in the user's name (tell_owner): not an answer (#2709)
         if is_person(m.sender):
             answered, ack = {"at": m.at, "by": m.sender, "text": m.text}, None
         elif answered and m.sender in agents:
@@ -227,6 +232,7 @@ def todo(state: Worklog) -> list[dict]:
             action = _summary(reason) or "No block reason given"
         answered, ack = _exchange(state, task)
         ran = passkey_ran(task)
+        failures = block_failures(state, task)
         items[ANSWERED_GROUP[0] if answered else key].append({
             "num": task.num,
             "title": task.title,
@@ -239,6 +245,8 @@ def todo(state: Worklog) -> list[dict]:
             "commands": commands,  # block_commands(): "Copy to terminal" names one by its index (#1576)
             "ran": [i for i, c in enumerate(commands) if passkey_form(c) in ran],  # ran OK with passkey (#2696)
             "ran_commands": sorted(ran),
+            "failures": failures,  # the last failed run of a command: command -> block_failures() (#2709)
+            "agent": hand_back_target(state, task.owner, None, task)[0],  # who gets an answer or an error now
             "reason": reason,
             "answer": _answer(key, reason),
             "replies": expected_replies(reason),  # the exact replies it asks for ("S10 done", "installed"), #1772
@@ -376,10 +384,68 @@ TERMINAL_FAILED = "[terminal failed]"
 DONE_NOTES = (PASSKEY_OK, USER_DONE)
 
 
+# A block that went from an ended agent to a live one (tell_owner, #2709): this note, then a claim and the same
+# block text again by the new owner. The block is the same one: what ran or failed since its start still counts.
+HANDED_OVER = "[handed over]"
+
+
+def block_start(task) -> float:
+    """When the latest block started: blocked_at, or that of the first owner when the block was handed over."""
+    since = getattr(task, "blocked_at", 0) or 0
+    start = last_at = 0.0
+    last, handed = None, False
+    for at, _, text in task.notes:
+        if text.startswith(HANDED_OVER):
+            handed = True
+        elif text.startswith("[blocked]"):
+            if not (handed and text == last):
+                start = at
+            last, last_at, handed = text, at, False
+        elif text.startswith(("[check-in]", "[released]", "[done]", "[reopened]")):
+            last, handed = None, False  # the block ended there
+    return start if last_at and last_at == since else since
+
+
+_FAILED_WHAT_RE = re.compile(r"^(?:Passkey sudo at [^:]*:\d\d UTC: )?(.*?)"
+                             r"(?:\. Nothing ran)?(?:\. The block stays)?(?:\. (?:Approved|Asked) by [^ ]+)?\.? Command: `")
+_OUTPUT_END_RE = re.compile(r"\nOutput end[^\n]*:\n```\n(.*?)\n?```", re.S)
+
+
+def block_failures(state: Worklog, task) -> dict[str, dict]:
+    """The commands (passkey_form) of the latest block whose last run failed (#2709): {command: {"at", "kind"
+    ("passkey" or "terminal"), "what" (host and exit code), "tail" (the output end), "to" (the agent that got
+    the error, "" when none did), "live" (that agent was seen in OWNER_GONE)}}."""
+    since, out = block_start(task), {}
+    for at, _, text in task.notes:
+        cmd = passkey_note_command(text) if at >= since else None
+        if not cmd:
+            continue
+        if text.startswith(DONE_NOTES):
+            out.pop(cmd, None)
+        elif text.startswith((PASSKEY_FAILED, TERMINAL_FAILED)):
+            kind = "passkey" if text.startswith(PASSKEY_FAILED) else "terminal"
+            line = text.split("\n", 1)[0]
+            what = _FAILED_WHAT_RE.match(line[line.index("]") + 1:].strip())
+            tail = _OUTPUT_END_RE.search(text)
+            out[cmd] = {"at": at, "kind": kind, "what": what.group(1) if what else "failed",
+                        "tail": tail.group(1) if tail else "", "to": "", "live": False, "line": line}
+    if out:
+        for m in state.messages:
+            if m.task == task.num and m.at >= since:
+                for f in out.values():
+                    if m.at >= f["at"] and f["line"] in m.text:
+                        f["to"] = m.to
+                        w = state.workers.get(m.to)
+                        f["live"] = bool(w) and m.at - w.seen < OWNER_GONE
+        for f in out.values():
+            del f["line"]
+    return out
+
+
 def passkey_ran(task) -> set[str]:
     """The commands (passkey_form) of the latest block that are done: they ran OK with passkey (exit 0 on each
     host), or the user marked them done (USER_DONE), since the latest block."""
-    since = getattr(task, "blocked_at", 0) or 0
+    since = block_start(task)
     return {cmd for at, _, text in task.notes if at >= since and text.startswith(DONE_NOTES)
             for cmd in [passkey_note_command(text)] if cmd}
 
@@ -387,25 +453,67 @@ def passkey_ran(task) -> set[str]:
 # Who gets a work item back when the user answers its block (#2701). The owner, if it was seen in OWNER_GONE.
 # A subagent (x/sub-N) that was not seen in SUB_LIVE has ended (a subagent usually ends right after its block;
 # the worklog's GONE_AFTER_SUB, 2 h, is too long here): its parent x gets the item (claimed as the parent, if
-# the parent was seen in OWNER_GONE). Else nobody is live: the item goes back to open, and the message still
-# goes to the owner (or the parent of an ended subagent), for when it comes back.
+# the parent was seen in OWNER_GONE). When neither is live (#2709: placeframe-compute/sub-1747 ended weeks before,
+# and nobody read its messages), another live main agent that a harness bot runs gets it (live_stand_in): the
+# creator's main agent, else an agent of the item's topic, else of a parent topic. Else nobody is live: the item
+# goes back to open, and the message still goes to the owner (or the parent of an ended subagent), for when it
+# comes back.
 OWNER_GONE = 24 * 3600
 SUB_LIVE = 15 * 60
 
 
-def hand_back_target(state: Worklog, owner: str, now: float | None = None) -> tuple[str, bool, str]:
-    """(target, live, ended sub) for a work item of `owner`: the agent to tell; live: claim it as the target
-    (else release it to open); ended sub: the owner, when it is a subagent that has ended (else "")."""
+def hand_back_target(state: Worklog, owner: str, now: float | None = None, task=None) -> tuple[str, bool, str]:
+    """(target, live, ended) for a work item of `owner`: the agent to tell; live: claim it as the target
+    (else release it to open); ended: the owner, when it is a subagent that has ended or when another agent
+    stands in for it (else ""). task: the work item, to find a stand-in (live_stand_in)."""
     now = time.time() if now is None else now
     if not owner:
         return "", False, ""
     seen = lambda name, limit: name in state.workers and now - state.workers[name].seen < limit
     if "/" not in owner or PERSON_RE.match(owner):
-        return owner, seen(owner, OWNER_GONE), ""
-    if seen(owner, SUB_LIVE):
-        return owner, True, ""
-    parent = owner.split("/")[0]
-    return parent, seen(parent, OWNER_GONE), owner
+        found = owner, seen(owner, OWNER_GONE), ""
+    elif seen(owner, SUB_LIVE):
+        found = owner, True, ""
+    else:
+        parent = owner.split("/")[0]
+        found = parent, seen(parent, OWNER_GONE), owner
+    if not found[1] and task is not None and not PERSON_RE.match(owner):
+        other = live_stand_in(state, task, now)
+        if other:
+            return other, True, owner
+    return found
+
+
+def live_stand_in(state: Worklog, task, now: float) -> str:
+    """The live main agent that gets the messages of a work item whose owner and its parent are gone (#2709):
+    the creator's main agent, else the last seen agent of the item's topic, else of its nearest parent topic
+    (on the owner's machine first). Only agents that a harness bot runs: a message starts a turn there. "" when none."""
+    gone = task.owner.split("/")[0]
+    live = {w.name: w for w in state.workers.values()
+            if w.bot and "/" not in w.name and w.name != gone and now - w.seen < OWNER_GONE
+            and not PERSON_RE.match(w.name)}
+    creator = (task.created_by or "").split("/")[0]
+    if creator in live:
+        return creator
+    machine = state.machine_of(task.owner)
+    key, passed = norm_topic(topic_leaf(task.topic)), set()
+    while key and key not in passed:
+        passed.add(key)
+        found = [w for w in live.values() if topic_matches(key, topic_keys(w, config.WORKLOG_TOPIC_ALIASES))]
+        if found:
+            return max(found, key=lambda w: (state.machine_of(w.name) == machine, w.seen)).name
+        key = state.topic_parents.get(key, "")
+    return ""
+
+
+def _lead(num: int, title: str, target: str, ended: str, verb: str) -> str:
+    """The start of a message to an agent that is not the owner: why it gets the message."""
+    if not ended:
+        return ""
+    if same_agent(target, ended):
+        return f"Your subagent {ended} {verb} #{num} '{title}' and has ended, so this comes to you. "
+    return (f"{ended} {verb} #{num} '{title}' and has ended, and its main agent does not run. You are the live agent "
+            "nearest to this work item (its creator or its topic), so this comes to you. ")
 
 
 def hand_back_steps(state: Worklog, num: int, actor: str, message: str, why: str,
@@ -415,9 +523,8 @@ def hand_back_steps(state: Worklog, num: int, actor: str, message: str, why: str
     it is empty or fails, run the release in `rest[0]`; then the message in `rest[1:]`. `actor` (the user)
     releases and sends. `message` is the text for the agent; this adds who gets the item."""
     task = state.tasks[num]
-    target, live, ended = hand_back_target(state, task.owner, now)
-    lead = (f"Your subagent {ended} blocked #{num} '{task.title}' and has ended, so this comes to you. "
-            if ended else "")
+    target, live, ended = hand_back_target(state, task.owner, now, task)
+    lead = _lead(num, task.title, target, ended, "blocked")
     claim = [(target, ["claim", str(num), why[:200]])] if live else []
     release = (actor, ["release", str(num), f"{why} No live owner: the work item is open again.", "--force"])
     return target, live, claim, [release] + ([(actor, ["send", target, lead + message, "--task", str(num)])]
@@ -426,7 +533,7 @@ def hand_back_steps(state: Worklog, num: int, actor: str, message: str, why: str
 
 def hand_back_text(num: int, target: str, claimed: bool) -> str:
     """The end of the message to the agent: where the work item is now."""
-    return (f" #{num} is claimed by you again: read this and continue it." if claimed else
+    return (f" #{num} is claimed by you now: read this and continue it." if claimed else
             f" #{num} is open again (no live owner): claim it (`wl claim {num}`) if you continue it.")
 
 
@@ -447,15 +554,38 @@ def run_hand_back(run, num: int, target: str, live: bool, claim: list, rest: lis
 
 
 def tell_owner(run, state: Worklog, num: int, actor: str, message: str) -> str:
-    """Send `message` about work item `num` to its agent (the parent of an ended subagent), as `actor`, with
-    `run(who, argv)`. The item keeps its state. Returns the agent, or "" (no owner)."""
+    """Send `message` about work item `num` to its agent (hand_back_target), as `actor`, with `run(who, argv)`.
+    The item keeps its state. When another agent stands in for an ended one, a blocked item goes to it first
+    (hand_over_steps), so it can correct the block. Returns the agent, or "" (no owner, or the send failed)."""
     task = state.tasks[num]
-    target, _, ended = hand_back_target(state, task.owner)
+    target, live, ended = hand_back_target(state, task.owner, None, task)
     if not target:
         return ""
-    lead = f"Your subagent {ended} owns #{num} '{task.title}' and has ended, so this comes to you. " if ended else ""
-    run(actor, ["send", target, lead + message, "--task", str(num)])
-    return target
+    handed = ""
+    if live and ended and not same_agent(target, ended) and task.status == "blocked":
+        steps = hand_over_steps(task, target, actor)
+        for who, argv in steps:
+            if run(who, argv) is False and argv[0] == "claim":
+                break  # another agent holds it now: no block in its place
+        else:
+            if steps:
+                handed = (f" #{num} is yours now and still blocked (`wl show {num}`). If the command is wrong, correct "
+                          f"the block: `wl block {num} \"<the new text>\"`.")
+    sent = run(actor, ["send", target, _lead(num, task.title, target, ended, "owns") + message + handed,
+                       "--task", str(num)])
+    return "" if sent is False else target
+
+
+def hand_over_steps(task, target: str, actor: str) -> list[tuple[str, list[str]]]:
+    """The wl calls that give the block of `task` to `target` with its text unchanged: a "[handed over]" note
+    (block_start), a claim and the same block again. [] for a block with no text."""
+    reason = task.result.strip() if task.result_at >= task.blocked_at else ""
+    if not reason:
+        return []
+    num = str(task.num)
+    return [(actor, ["note", num, f"{HANDED_OVER} {task.owner} has ended: this block goes to {target}, unchanged."]),
+            (target, ["claim", num, "Takes over the block of an ended agent"]),
+            (target, ["block", num, "--", reason])]
 
 
 # The output in a note about a failed command: the last TAIL_LINES lines (at most TAIL_CHARS characters),
@@ -1048,6 +1178,7 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .passkey-inline.error .passkey-inline-status { color: var(--red); }
 .passkey-inline .passkey-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .passkey-inline .passkey-warn { color: var(--amber); }
+.passkey-root-warn { flex: 1 1 100%; min-width: 0; color: var(--amber); font-size: 12px; }
 .passkey-inline pre { max-height: 30vh; margin: 4px 0; padding: 6px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; background: #0a111b; white-space: pre-wrap; overflow-wrap: anywhere; }
 .passkey-out.error pre { border-color: var(--red); color: var(--red); }
 .passkey-inline summary { cursor: pointer; color: var(--muted); }
@@ -1694,11 +1825,11 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   }
 
   // A command or text to paste, with a Copy button.
-  function copyBlock(text) {
+  function copyBlock(text, num) {
     const row = node('div', 'copy-block');
     const copy = node('button', 'copy', 'Copy');
     copy.type = 'button';
-    copy.addEventListener('click', event => { event.preventDefault(); void copyText(text, copy); });
+    copy.addEventListener('click', event => { event.preventDefault(); void copyText(text, copy); if (num) commandCopied(num, text); });
     row.append(node('code', '', text), copy);
     return row;
   }
@@ -1710,7 +1841,26 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   let termHostList = [];
   let termBacklog = [];
   let termHostsAt = 0;  // when terminal-hosts was last asked
-  let termItem = null;  // the work item of the last "Copy to terminal": "Copy to reply" puts the text in its reply box
+  // The work item of the last command the user acted on, by any path (#2709): Copy to terminal, Copy, Approve with
+  // passkey (To-do, item view or terminal panel). "Copy to reply" puts the text in its reply box. It ends when the
+  // item is answered, done or no longer blocked (syncTermTarget).
+  let termItem = null;
+  let termActs = 0;  // counts these actions: a late answer of an older one changes nothing
+
+  function commandActed(num) {
+    termActs++;
+    termItem = num;
+    hideTermAnswer();  // the bar was about the command before this one
+  }
+
+  // Copy of a command: the user pastes it in a terminal. With the panel open, the answer bar goes to it.
+  function commandCopied(num, text) {
+    const item = todoItem(num);
+    if (!item) return;
+    commandActed(num);
+    const index = (item.commands || []).indexOf(String(text).trim());
+    if (index >= 0 && termEnabled && !termBox.hidden && termHost.value) showTermAnswer(num, index, termHost.value);
+  }
 
   function backlogEntry(num, index) {
     return termBacklog.find(entry => entry.num === num && entry.index === index) || null;
@@ -1773,10 +1923,14 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // The command of a command text that a passkey can approve, or null (#2674): "sudo" at the start of a
   // command of the line (not in quotes: "ssh host 'sudo x'" is not one). A comment after " -- " (" -- it
   // sets ...") and backticks around it are not part of the command.
-  function sudoCommandOf(text) {
-    let t = String(text || '').trim().replace(/^`+|`+$/g, '').trim();
+  function commandForm(text) {  // passkey_form of the server
+    const t = String(text || '').trim().replace(/^`+|`+$/g, '').trim();
     const comment = /\s--\s+(?=[A-Za-z][a-z]+\s)/.exec(t);
-    if (comment) t = t.slice(0, comment.index).trim();
+    return comment ? t.slice(0, comment.index).trim() : t;
+  }
+
+  function sudoCommandOf(text) {
+    const t = commandForm(text);
     const bare = t.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, quoted => ' '.repeat(quoted.length));
     return /(^|&&|\|\||[;|(])\s*sudo\s+\S/.test(bare) ? t : null;
   }
@@ -1817,7 +1971,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // The fallbacks stay in the row: "Tap to approve" when the browser wants one more tap (NotAllowedError), and a
   // small host and folder picker (no host, a working folder to pick, "Other hosts…"). A command of the terminal
   // bar shows its state and output under the terminal (#term-passkey).
-  // origin: 'todo' (a To-do row), 'term' (the terminal bar) or 'enroll' (the enroll command of a new passkey).
+  // origin: 'todo' (a To-do row), 'item' (the same command in the work item's own view: each has its own status
+  // line, #2709: the status of a To-do row showed in the open item), 'term' (the terminal bar) or 'enroll' (the enroll command of a new passkey).
   const passkeyRuns = new Map();
   let passkeyEpoch = 0;  // changes when a done row must go away: the To-do draws again
   const PASSKEY_KEEP_MS = 2500;  // the "Done ✓" flash
@@ -1850,10 +2005,16 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     button.type = 'button';
     button.title = 'Run this command as root on the host of the row after you approve it with your passkey. ' +
       'The row shows the host, the hash and then the output.';
-    button.addEventListener('click', event => { event.preventDefault(); void passkeyInlineRun(run); });
+    button.addEventListener('click', event => { event.preventDefault();
+      run.button = button;
+      if (run.origin !== 'term' && button.parentElement) button.parentElement.append(run.el);  // the status goes to the tapped row
+      void passkeyInlineRun(run);
+    });
     run.button = button;
     passkeyPaint(run);
-    return run.origin === 'term' ? [button] : [button, run.el];
+    const warning = run.origin === 'enroll' ? '' : rootLoginWarning(command);
+    const warn = warning ? [node('div', 'passkey-root-warn', '⚠ ' + warning)] : [];
+    return run.origin === 'term' ? [button, ...warn] : [button, ...warn, run.el];
   }
 
   function passkeyPaint(run) {
@@ -1967,12 +2128,78 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!run.num || run.reported) return '';
     run.reported = true;
     void passkeyFetch('passkey-report', {num: run.num, command: run.command, hosts: hosts, reason: reason}).catch(() => {});
-    return ' Sent to #' + run.num + ' and its agent.';
+    return passkeySending(run);
+  }
+
+  // The agent that gets an answer or an error of a work item now ("placeframe"), or "the agent".
+  function shortAgent(name) {
+    return String(name || '').replace(/@[^/]*/, '') || 'the agent';
+  }
+
+  // The last failed run of a command of a blocked work item (block_failures on the server), or null.
+  function failureOf(num, command) {
+    const item = num ? todoItem(num) : null;
+    return (item && item.failures && item.failures[command]) || null;
+  }
+
+  function failureSentText(failure) {
+    if (!failure.to) return Date.now() / 1000 - failure.at < 60 ? 'Sending the error…' : 'No agent got the error.';
+    return 'Error sent to ' + shortAgent(failure.to) + (failure.live ? '.' : ' (it does not run now).');
+  }
+
+  // " Sending the error to placeframe…" at the end of a failure. passkeyConfirm changes it to "Error sent to
+  // placeframe." when the state shows the message (#2709).
+  function passkeySending(run) {
+    const item = todoItem(run.num);
+    run.sending = 'Sending the error to ' + shortAgent(item && item.agent) + '…';
+    return ' ' + run.sending;
+  }
+
+  function passkeyConfirm() {
+    passkeyRuns.forEach(run => {
+      if (!run.sending) return;
+      const failure = failureOf(run.num, run.command);
+      if (!failure || !failure.to || failure.at === run.failedBefore) return;
+      const status = run.el.querySelector('.passkey-inline-status');
+      if (status) status.textContent = status.textContent.replace(run.sending, failureSentText(failure));
+      run.sending = null;
+    });
+  }
+
+  // The last failure of a command in its row, also after a reload (#2709): when, what, who got the error and the
+  // end of the output. Not while the row shows a passkey run of this page (it has the same text). Or null.
+  function failureLine(num, text, origin) {
+    const command = commandForm(text);
+    const failure = failureOf(num, command);
+    if (!failure) return null;
+    const run = passkeyRuns.get(origin + '\n' + num + '\n' + command);
+    if (run && !run.el.hidden && failure.kind === 'passkey') return null;
+    const box = node('div', 'passkey-inline error cmd-failed');
+    box.append(node('div', 'passkey-inline-status', 'Failed ' + formatTime(failure.at) + ': ' + failure.what + '. ' + failureSentText(failure)));
+    if (failure.tail) {
+      const out = node('details', 'passkey-out error');
+      out.append(node('summary', '', 'Output end'), node('pre', '', failure.tail));
+      box.append(out);
+    }
+    return box;
+  }
+
+  // A passkey run is root on the host: root has no GitHub login and none of the user's SSH keys (#2709). The text of
+  // a warning for a command with git pull, fetch or push, or ssh, that runs as root ("sudo -u <user> git pull" does
+  // not), or ''.
+  function rootLoginWarning(command) {
+    const found = String(command || '').split(/&&|\|\||[;|\n]/).map(part =>
+      /^[\s(]*(?:sudo\s+(?:-[A-Za-z]+\s+)*)?(git\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:pull|fetch|push)|ssh)(?=\s|$)/.exec(part)).find(Boolean);
+    if (!found) return '';
+    const what = found[1] === 'ssh' ? 'ssh' : 'git ' + /\S+$/.exec(found[1])[0];
+    return 'With passkey, all of this runs as root. Root has no GitHub login and no SSH key of yours, so "' + what +
+      '" will probably fail. Use Copy to terminal, or ask the agent for a command without it.';
   }
 
   // A tap on the row's button (or "Approve" of the picker: pick = {hosts, cwd}).
   async function passkeyInlineRun(run, pick) {
     if (run.phase === 'busy' || run.phase === 'running') return;
+    if (run.num) commandActed(run.num);
     if (run.origin === 'term') {
       const box = document.getElementById('term-passkey');
       box.replaceChildren(run.el);
@@ -1983,7 +2210,12 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const cwd = pick ? pick.cwd : '';
     run.meta = null;
     run.group = null;
-    if (!(pick && pick.again)) run.reported = false;  // a new attempt
+    if (!(pick && pick.again)) {  // a new attempt
+      run.reported = false;
+      run.sending = null;
+      const before = failureOf(run.num, run.command);
+      run.failedBefore = before ? before.at : 0;
+    }
     if (!window.PublicKeyCredential || !navigator.credentials) {
       const why = 'This browser has no passkey support here (it needs the HTTPS tailnet link).';
       passkeySet(run, 'error', 'error', why + passkeyReport(run, hosts, why));
@@ -2014,7 +2246,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!reply.ok) {
       const why = data.text || ('HTTP ' + reply.status);
       if (data.noted && run.num) run.reported = true;
-      passkeySet(run, 'error', 'error', why + (data.noted && run.num ? ' Sent to #' + run.num + ' and its agent.' : passkeyReport(run, hosts, why)));
+      passkeySet(run, 'error', 'error', why + (data.noted && run.num ? passkeySending(run) : passkeyReport(run, hosts, why)));
       return;
     }
     run.meta = passkeyMeta(data);
@@ -2073,7 +2305,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const why = reply.data.text || results.map(r => (r.helper_host || r.host) + ': ' + (r.text || '?')).join('; ') || 'no result';
       if (reply.data.noted && run.num) run.reported = true;  // the server noted the refusals
       passkeySet(run, 'error', 'error', 'Refused: ' + why + (reply.data.noted && run.num
-        ? ' Sent to #' + run.num + ' and its agent.' : passkeyReport(run, asked, 'Refused: ' + why)));
+        ? passkeySending(run) : passkeyReport(run, asked, 'Refused: ' + why)));
       return;
     }
     const rows = results.map(r => ({host: r.helper_host || r.host, id: r.id, done: !r.ok, ok: !!r.ok,
@@ -2120,8 +2352,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     copy.type = 'button';
     copy.addEventListener('click', event => { event.preventDefault(); void copyText(output, copy); });
     out.append(node('summary', '', 'Output end'), node('pre', '', output), copy);
-    passkeySet(run, 'failed', 'error', (run.num ? 'Error sent to the agent (#' + run.num + '). ' : 'Failed. ') +
-      failed.map(r => r.host + ': ' + r.text).join('; ') + '.', [out]);
+    passkeySet(run, 'failed', 'error', failed.map(r => r.host + ': ' + r.text).join('; ') + '.' +
+      (run.num ? passkeySending(run) : ''), [out]);
+    passkeyConfirm();  // the state can have it already
   }
 
   // The dialog steps: 'form' (command, hosts, folder; Review), 'busy' (the request is on its way: no Review,
@@ -2574,10 +2807,13 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // answerHidden: num + '\n' + command (one command), or num + '\n' (the whole item) -> until (ms).
   const answerHidden = new Map();
   let answerEpoch = 0;
+  let answerTarget = null;  // the item that the last answer took from "Copy to reply"
   const ANSWER_HIDE_MS = 60000;  // the state shows the answer by then
 
   function answerHide(num, command, on) {
     const key = num + '\n' + (command || '');
+    if (on && termItem === num) { termItem = null; answerTarget = num; }  // answered (#2709)
+    else if (!on && termItem === null && answerTarget === num) termItem = num;  // the answer failed
     if (on) answerHidden.set(key, Date.now() + ANSWER_HIDE_MS);
     else answerHidden.delete(key);
     answerEpoch++;
@@ -2659,7 +2895,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return {buttons: [done, reply], form: form};
   }
 
-  function commandBlock(text, num, index) {
+  function commandBlock(text, num, index, origin = 'todo') {
     const item = todoItem(num);
     const last = !!item && index === (item.commands || []).length - 1;
     const replies = last ? replyButtons(num, null) : [];
@@ -2672,8 +2908,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       return both;
     };
     if (!termEnabled) {
-      const row = copyBlock(text);
+      const row = copyBlock(text, num);
       row.append(...replies);
+      const failed = failureLine(num, text, origin);
+      if (failed) row.append(failed);
       return withAnswer(row);
     }
     const row = node('div', 'copy-block');
@@ -2687,8 +2925,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     select.value = entry && entry.host ? entry.host : '';
     row.append(node('code', '', text), select, runButton(num, index, () => select.value));
     const sudo = sudoCommandOf(text);
-    if (sudo) row.append(...passkeyControls(sudo, num, () => select.value, 'todo'));
+    if (sudo) row.append(...passkeyControls(sudo, num, () => select.value, origin));
     row.append(...replies);
+    const failed = failureLine(num, text, origin);
+    if (failed) row.append(failed);
     return withAnswer(row);
   }
 
@@ -2707,9 +2947,9 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       // "run: <command>  (more text)": the server ends the command at two spaces, a dash, "; then", a new
       // sentence (_COMMAND_END_RE). Show the command with its buttons, then the rest as text (#1665).
       if (index < 0) index = (commands || []).findIndex(c => t.startsWith(c) && /^\s/.test(t.slice(c.length)));
-      if (index < 0) return copyBlock(text);
+      if (index < 0) return copyBlock(text, task);
       used.add(index);
-      const row = commandBlock(commands[index], task, index);
+      const row = commandBlock(commands[index], task, index, 'item');
       const rest = t.slice(commands[index].length).trim();
       if (!rest) return row;
       const both = document.createDocumentFragment();
@@ -2725,7 +2965,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       last = fence.lastIndex;
     }
     plainText(box, source.slice(last), task, block);
-    if (termEnabled) (commands || []).forEach((command, index) => { if (!used.has(index)) box.append(commandBlock(command, task, index)); });
+    if (termEnabled) (commands || []).forEach((command, index) => { if (!used.has(index)) box.append(commandBlock(command, task, index, 'item')); });
     return box;
   }
 
@@ -3499,13 +3739,15 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         // A command that ran OK with passkey (#2696) has no block: only the others wait for the user.
         const ran = item.ran || [];
         if (item.commands && item.commands.length) item.commands.forEach((text, i) => { if ((!ran.includes(i) || passkeyKeep(item.num, text)) && !answerIsHidden(item.num, text)) li.append(commandBlock(text, item.num, i)); });
-        else if (item.command) li.append(copyBlock(item.command));
+        else if (item.command) li.append(copyBlock(item.command, item.num));
         // Sudo commands in the sentences of the reason, that no command block has (#2674).
         if (termEnabled) sudoCommandsIn(item.reason).filter(c => !(item.commands || []).some(x => x.includes(c)) &&
           (!(item.ran_commands || []).includes(c) || passkeyKeep(item.num, c))).forEach(c => {
           const row = node('div', 'copy-block');
           const entry = termBacklog.find(e => e.num === item.num && e.host);
           row.append(node('code', '', c), ...passkeyControls(c, item.num, () => entry ? entry.host : '', 'todo'));
+          const failed = failureLine(item.num, c, 'todo');
+          if (failed) row.append(failed);
           li.append(row);
         });
         if (item.answered) {
@@ -3729,6 +3971,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const old = previewNum;
     if (old !== null && old !== num) releasePreview(old);
     previewNum = num;
+    showTermReplyTarget();
     previewTask = task;
     try { localStorage.setItem(PREVIEW_KEY, String(num)); } catch (err) { /* in memory only */ }
     setHash(num);
@@ -3758,6 +4001,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function closePreview() {
     const num = previewNum;
     previewNum = null;
+    showTermReplyTarget();
     previewTask = null;
     try { localStorage.removeItem(PREVIEW_KEY); } catch (err) { /* nothing stored */ }
     setHash(null);
@@ -4615,6 +4859,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       renderHistory(Array.isArray(data.history) ? data.history : []);
       renderTopicList(data);
     });
+    passkeyConfirm();
+    syncTermTarget();
     refreshTermBacklog();
     if (!hashHandled) {
       hashHandled = true;
@@ -4918,6 +5164,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         if (result) setTermStatus(result.kind, result.text);
         renderTermBacklog();
       }));
+      const failed = failureLine(entry.num, entry.command, 'term');
+      if (failed) code.append(failed);
       li.append(line, code);
       list.append(li);
     });
@@ -4943,8 +5191,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (!host) { setTermStatus('error', 'Pick the host for the command of #' + num + ', then press Copy to terminal again.'); return; }
     termHost.value = host;
     saveTermHost(host);
-    termItem = num;
-    showTermReplyTarget();
+    commandActed(num);
+    const act = termActs;
     renderTermBacklog();
     termBox.scrollIntoView({block: 'start', behavior: 'smooth'});
     setTermStatus('', 'Typing the command of #' + num + ' on ' + host + '…');
@@ -4958,6 +5206,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const response = await fetch('terminal-run', {method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({num: num, index: index, host: host})});
       const data = await response.json();
+      if (act !== termActs) return;  // the user acted on another command meanwhile
       if (!data.ok) { setTermStatus('error', data.text || 'failed'); return; }
       setTermStatus('success', 'Typed the command of #' + num + ' on ' + host + '. Check it, then press Enter in the terminal.' +
         (data.watched ? ' Its result goes to #' + num + ' by itself.' : ''));
@@ -4973,13 +5222,26 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   // work item's own buttons (a "buttons: A | B" line in its block, else the replies it asks for). Each takes
   // the request off the To-do queue, tells the agent and hides the bar.
   const termAnswer = document.getElementById('term-answer');
+  let termAnswerOf = null;  // {num, index, command} of the bar
+
+  // "Copy to reply" is hidden while the bar shows: "Copy error" sends the same text to the same item (#2709).
+  function setTermAnswer(show) {
+    termAnswer.hidden = !show;
+    showTermReplyTarget();
+  }
+
+  function hideTermAnswer() {
+    termAnswerOf = null;
+    setTermAnswer(false);
+  }
 
   function showTermAnswer(num, index, host) {
     termAnswer.replaceChildren();
     const item = todoItem(num);
     const entry = backlogEntry(num, index);
     const command = item && item.commands ? item.commands[index] : (entry ? entry.command : '');
-    if (!command) { termAnswer.hidden = true; return; }
+    if (!command) { hideTermAnswer(); return; }
+    const mine = termAnswerOf = {num: num, index: index, command: command};
     const what = node('span', 'term-answer-what');
     what.append('#' + num + ' on ' + host + ': ', node('code', '', command));
     termAnswer.append(what);
@@ -4987,7 +5249,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     const send = async (button, kind, label) => {
       // At once (#2704): the bar and the To-do row go; a failure brings them back.
       termAnswer.querySelectorAll('button').forEach(b => { b.disabled = true; });
-      termAnswer.hidden = true;
+      setTermAnswer(false);
       const hidden = kind === 'done' ? command : null;
       answerHide(num, hidden, true);
       setTermStatus('', 'Sending the answer to #' + num + '…');
@@ -4997,15 +5259,17 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         const data = await readJson(response);
         if (!response.ok || !data.ok) throw new Error(data.text || ('HTTP ' + response.status));
         setTermStatus('success', (data.text || 'Sent.') );
-        termAnswer.replaceChildren();
+        if (termAnswerOf === mine) hideTermAnswer();
         await refresh();
       } catch (error) {
         const why = 'The answer to #' + num + ' failed: ' + (error instanceof Error ? error.message : String(error));
         setTermStatus('error', why);
         showToast('error', why);
         answerHide(num, hidden, false);
-        termAnswer.querySelectorAll('button').forEach(b => { b.disabled = false; });
-        termAnswer.hidden = false;
+        if (termAnswerOf === mine) {  // else the bar is about another command now
+          termAnswer.querySelectorAll('button').forEach(b => { b.disabled = false; });
+          setTermAnswer(true);
+        }
       }
     };
     const add = (label, kind, title, extra) => {
@@ -5025,23 +5289,42 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     close.type = 'button';
     close.title = 'Hide this bar (nothing is sent)';
     close.setAttribute('aria-label', 'Hide the answer bar');
-    close.addEventListener('click', () => { termAnswer.hidden = true; });
+    close.addEventListener('click', hideTermAnswer);
     termAnswer.append(close);
-    termAnswer.hidden = false;
+    setTermAnswer(true);
   }
 
   // "Copy to reply" (#1590): the terminal text goes into the reply box of a work item: the item of the last
-  // "Copy to terminal", else the open work item. It adds to the text in the box and never sends it.
+  // command that the user acted on, while it waits for the user (termItem), else the open work item. It adds to the text in the box and never sends it.
   const termReply = document.getElementById('term-reply');
 
   function termReplyTarget() {
-    if (termItem !== null && findTask(termItem)) return termItem;
+    if (termItem !== null && todoItem(termItem)) return termItem;
     return previewNum !== null && findTask(previewNum) ? previewNum : null;
   }
 
   function showTermReplyTarget() {
     const num = termReplyTarget();
     termReply.textContent = num === null ? 'Copy to reply' : 'Copy to #' + num + ' reply';
+    termReply.hidden = !termAnswer.hidden;
+  }
+
+  // After each new state: an item that does not wait for the user any more is no target, and the bar of a command
+  // that is done or changed goes away. While an error is on its way, its item can leave the To-do for some
+  // seconds (it goes to a live agent, hand_over_steps): keep the target.
+  let termFailures = '';
+
+  function syncTermTarget() {
+    const failures = JSON.stringify(termBacklog.map(entry => failureOf(entry.num, commandForm(entry.command))));
+    if (termEnabled && failures !== termFailures) { termFailures = failures; renderTermBacklog(); }
+    if (termItem !== null && !todoItem(termItem) &&
+        ![...passkeyRuns.values()].some(run => run.num === termItem && run.sending)) termItem = null;
+    if (termAnswerOf && !termAnswer.hidden) {
+      const item = todoItem(termAnswerOf.num);
+      if (!item || (item.commands || [])[termAnswerOf.index] !== termAnswerOf.command ||
+          (item.ran || []).includes(termAnswerOf.index)) hideTermAnswer();
+    }
+    showTermReplyTarget();
   }
 
   // The text the user selected in the terminal (ttyd's page sets window.term, the xterm.js terminal), or ''.

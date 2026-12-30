@@ -516,7 +516,7 @@ class TodoTests(unittest.TestCase):
         self.assertIn("Work items for you", html)
         self.assertIn("link.href = '#task-' + item.num", html)
         self.assertIn("details.id = 'task-' + task.num", html)
-        self.assertIn("if (item.command) li.append(copyBlock(item.command));", html)
+        self.assertIn("if (item.command) li.append(copyBlock(item.command, item.num));", html)
         self.assertIn("if (item.topic) line.append(document.createTextNode(' '), node('span', 'todo-topic', item.topic_path || item.topic));", html)
         self.assertIn("function packTodo()", html)
         self.assertIn("todoPanels.slice().sort((a, b) => heights.get(b) - heights.get(a))", html)
@@ -607,6 +607,85 @@ class UserAnswerTests(unittest.TestCase):
         self.assertEqual(target(st, "b@m", now), ("b@m", False, ""))
         self.assertEqual(target(st, "", now), ("", False, ""))
 
+    def dead_owner(self, creator="p@m/waste-monitor"):
+        """#1747: blocked by x-compute@m/sub-9; neither it nor x-compute@m runs."""
+        now = __import__("time").time()
+        st = Worklog()
+        for name, seen, bot in (("x-compute@m", now - 9 * 86400, 1), ("x-compute@m/sub-9", now - 9 * 86400, 0),
+                                ("p@m", now - 60, 1), ("compute@z", now - 30, 1), ("daemon@m", now - 5, 0)):
+            st.workers[name] = Worker(name, seen=seen, bot=bot)
+        st.topic_parents["compute"] = "p"
+        text = "Run: `sudo a` and run: `sudo b`"
+        st.tasks[1] = Task(1, "T", topic="p/compute", status="blocked", owner="x-compute@m/sub-9", created_by=creator,
+                           blocked_at=now - 100, result_at=now - 100, result=text,
+                           notes=[(now - 100, "x-compute@m/sub-9", f"[blocked] {text}")])
+        return st, st.tasks[1], now
+
+    def test_a_live_agent_stands_in_for_a_dead_owner(self):
+        st, task, now = self.dead_owner()
+        target = lambda: worklog_dashboard.hand_back_target(st, task.owner, now, task)
+        self.assertEqual(target(), ("p@m", True, "x-compute@m/sub-9"))  # the creator's main agent
+        task.created_by = "gone@m"
+        self.assertEqual(target()[0], "compute@z")  # an agent of the topic
+        del st.workers["compute@z"]
+        self.assertEqual(target()[0], "p@m")  # an agent of the parent topic
+        st.workers["p@m"].bot = 0  # no harness runs it: a message would wake nobody
+        self.assertEqual(target(), ("x-compute@m", False, "x-compute@m/sub-9"))
+        st.workers["x-compute@m"].seen = now  # a live parent keeps the item
+        st.workers["p@m"].bot = 1
+        self.assertEqual(target(), ("x-compute@m", True, "x-compute@m/sub-9"))
+
+    def test_tell_owner_hands_the_block_to_the_stand_in(self):
+        st, task, now = self.dead_owner()
+        calls = []
+        told = worklog_dashboard.tell_owner(lambda who, argv: calls.append((who, argv)) or True, st, 1, "me@x.y", "It failed.")
+        self.assertEqual(told, "p@m")
+        self.assertEqual([(who, argv[0]) for who, argv in calls],
+                         [("me@x.y", "note"), ("p@m", "claim"), ("p@m", "block"), ("me@x.y", "send")])
+        self.assertEqual(calls[2][1], ["block", "1", "--", task.result])
+        self.assertIn("#1 is yours now and still blocked", calls[3][1][2])
+        # A live owner keeps its claim: only the message.
+        st.workers[task.owner].seen = now
+        calls.clear()
+        worklog_dashboard.tell_owner(lambda who, argv: calls.append((who, argv)) or True, st, 1, "me@x.y", "It failed.")
+        self.assertEqual([argv[:2] for _, argv in calls], [["send", task.owner]])
+        # Another agent took the item meanwhile: no block in its place.
+        st.workers[task.owner].seen = 0
+        calls.clear()
+        worklog_dashboard.tell_owner(lambda who, argv: calls.append((who, argv)) or argv[0] != "claim", st, 1, "me@x.y", "F.")
+        self.assertEqual([argv[0] for _, argv in calls], ["note", "claim", "send"])
+        self.assertNotIn("is yours now", calls[-1][1][2])
+
+    def test_a_handed_over_block_through_the_worklog(self):
+        """The real wl commands: the new owner holds the same block; what ran and failed since its start counts."""
+        from harness.worklog import run_command
+        st, task, now = self.dead_owner()
+        clock = [now - 50]
+
+        def run(who, argv):
+            clock[0] += 1
+            _, ev, _ = run_command(st, argv, who, set())
+            return st.apply(int((clock[0] - 1420070400) * 1000) << 22, ev)[0]
+
+        run("me@x.y", ["note", "1", "[passkey ok] Ran with passkey on h at now: exit 0. Approved by me@x.y. Command: `sudo a`."])
+        note = ("[passkey failed] Passkey sudo at 2026-12-30 11:14 UTC: h: exit code 1. The block stays. "
+                "Approved by me@x.y. Command: `sudo b`.\nOutput end (h):\n```\nfatal: no login\n```")
+        run("me@x.y", ["note", "1", note])
+        self.assertEqual(todo(st)[0]["items"][0]["failures"]["sudo b"]["to"], "")
+        self.assertEqual(worklog_dashboard.tell_owner(run, st, 1, "me@x.y", "It failed. " + note), "p@m")
+        self.assertEqual((task.status, task.owner), ("blocked", "p@m"))
+        (group,) = todo(st)
+        (item,) = group["items"]
+        self.assertNotEqual(group["key"], "answered")  # the error is no answer of the user
+        self.assertEqual((item["ran"], item["agent"]), ([0], "p@m"))
+        failure = item["failures"]["sudo b"]
+        self.assertEqual((failure["what"], failure["tail"], failure["to"], failure["live"], failure["kind"]),
+                         ("h: exit code 1", "fatal: no login", "p@m", True, "passkey"))
+        # The new owner corrects the block: a new block, no old results.
+        self.assertTrue(run("p@m", ["block", "1", "Run: `sudo a` and run: `sudo b2`"]))
+        item = todo(st)[0]["items"][0]
+        self.assertEqual((item["ran"], item["failures"]), ([], {}))
+
     def test_hand_back_falls_back_to_open(self):
         st = Worklog()
         st.workers["a@m"] = Worker("a@m", seen=__import__("time").time())
@@ -653,6 +732,82 @@ class UserAnswerTests(unittest.TestCase):
         self.assertIn("Bearer ***", tail)
         self.assertIn("passed: 3", tail)
         self.assertNotIn("```", tail)
+
+
+TERM_TARGET_HARNESS = r"""
+const passkeyRuns = new Map();
+const fake = () => ({hidden: true, textContent: '', children: [], append(...c) { this.children.push(...c); },
+  replaceChildren(...c) { this.children = c; }, addEventListener(n, f) { this.click = f; }, setAttribute() {},
+  querySelectorAll() { return []; }});
+const els = {};
+const document = {getElementById: id => els[id] || (els[id] = fake())};
+const node = (tag, cls, text) => Object.assign(fake(), {textContent: text || ''});
+let items = {1713: {num: 1713, commands: ['sudo a', 'sudo b'], ran: [], failures: {}}, 1747: {num: 1747, commands: ['sudo c'], ran: [], failures: {}}};
+const todoItem = num => items[num] || null;
+const findTask = num => ({num: num});
+let previewNum = null, currentState = null, termEnabled = true, termBacklog = [];
+const termBox = {hidden: false}, termHost = {value: 'h'};
+const backlogEntry = () => null, renderTermBacklog = () => {}, setTermStatus = () => {}, showToast = () => {};
+const failureOf = () => null, commandForm = t => t;
+let fetchOk = true;
+const fetch = async () => ({ok: fetchOk});
+const readJson = async () => ({ok: fetchOk, text: 'x'});
+const refresh = async () => {};
+const out = [];
+const bar = () => termAnswer.hidden ? null : termAnswer.children[0].children[0];
+const see = () => out.push([termReply.hidden, termReply.textContent, bar()]);
+"""
+
+TERM_TARGET_RUN = r"""
+(async () => {
+  showTermReplyTarget(); see();
+  commandActed(1713); see();                       // Approve with passkey, or the start of Copy to terminal
+  showTermAnswer(1713, 0, 'h'); see();             // typed: the bar shows, the button is hidden
+  commandCopied(1747, 'sudo c'); see();            // Copy of another item's command: the bar goes to it
+  commandActed(1713); see();                       // passkey of the first item: the bar goes away
+  delete items[1713]; syncTermTarget(); see();     // it is done: no old number
+  commandActed(1747); answerHide(1747, null, true); showTermReplyTarget(); see();   // answered
+  answerHide(1747, null, false); showTermReplyTarget(); see();                      // the answer failed
+  passkeyRuns.set('x', {num: 1747, sending: 'Sending'});
+  const item = items[1747]; delete items[1747]; syncTermTarget(); see();  // the block goes to another agent
+  items[1747] = item; syncTermTarget(); see();
+  showTermAnswer(1747, 0, 'h'); item.ran = [0]; syncTermTarget(); see();  // the command of the bar is done
+  item.ran = []; showTermAnswer(1747, 0, 'h'); fetchOk = false;
+  await termAnswer.children[1].click({preventDefault() {}}); await new Promise(r => setTimeout(r, 5)); see();  // it failed: the bar is back
+  console.log(JSON.stringify(out));
+})();
+"""
+
+
+class TermTargetTest(unittest.TestCase):
+    """#2709: "Copy to reply" and the answer bar follow the last command that the user acted on, by any path."""
+
+    def test_target_follows_the_last_command(self):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node")
+        html = page()
+        cut = lambda a, b: html[html.index(a):html.index(b, html.index(a))]
+        code = (cut("  let termItem = null;", "  function backlogEntry(") + cut("  const answerHidden = new Map();", "  function showToast(")
+                + cut("  const termAnswer = document", "  // The text the user selected in the terminal"))
+        code = code.replace("if (currentState) render(currentState);", "")
+        out = subprocess.run([node, "-e", TERM_TARGET_HARNESS + code + TERM_TARGET_RUN], capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        first, second = [False, "Copy to #1713 reply", None], [False, "Copy to #1747 reply", None]
+        none = [False, "Copy to reply", None]
+        self.assertEqual(json.loads(out.stdout), [
+            none, first, [True, "Copy to #1713 reply", "#1713 on h: "], [True, "Copy to #1747 reply", "#1747 on h: "],
+            first, none, none, second, none, second, second, [True, "Copy to #1747 reply", "#1747 on h: "]])
+
+    def test_each_path_sets_the_target(self):
+        html = page()
+        for text in ("if (num) commandCopied(num, text); });", "if (run.num) commandActed(run.num);",
+                     "    commandActed(num);\n    const act = termActs;", "    passkeyConfirm();\n    syncTermTarget();"):
+            self.assertIn(text, html)
+        # The item view has its own status line: it does not take the one of the To-do row.
+        self.assertEqual(html.count("commandBlock(commands[index], task, index, 'item')"), 1)
 
 
 class BlockCommandTests(unittest.TestCase):
@@ -903,7 +1058,7 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("if (!termEnabled) {", body)
         self.assertIn("row.append(node('code', '', text), select, runButton(num, index, () => select.value));\n"
                       "    const sudo = sudoCommandOf(text);\n"
-                      "    if (sudo) row.append(...passkeyControls(sudo, num, () => select.value, 'todo'));\n"
+                      "    if (sudo) row.append(...passkeyControls(sudo, num, () => select.value, origin));\n"
                       "    row.append(...replies);", body)
         self.assertNotIn("copyBlock", body[body.index("const row = node('div', 'copy-block');"):])
         # The terminal backlog: the replies after the last command of an item.
@@ -1268,7 +1423,7 @@ class SudoDetectionTest(unittest.TestCase):
         if not node:
             self.skipTest("no node")
         html = page()
-        code = html[html.index("  function sudoCommandOf("):html.index("  const passkeyRuns = ")]
+        code = html[html.index("  function commandForm("):html.index("  const passkeyRuns = ")]
         script = code + "\nconst texts = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" \
                         "console.log(JSON.stringify(texts.map(t => [sudoCommandOf(t), sudoCommandsIn(t)])));\n"
         out = subprocess.run([node, "-e", script], input=json.dumps(texts), capture_output=True, text=True, timeout=30)
@@ -1333,6 +1488,10 @@ async function readJson(response) { return response.json(); }
 let termHostList = scenario.hosts || [];
 async function loadTermHosts() { events.push('hosts'); }
 let termEnabled = true;
+function commandActed(num) { events.push('acted:' + num); }
+let item = scenario.item === undefined ? {num: 7, agent: 'a@m', failures: {}} : scenario.item;
+function todoItem(num) { return item && item.num === num ? item : null; }
+function formatTime(at) { return 'T' + at; }
 async function refresh() { events.push('refresh'); }
 async function copyText() {}
 const window = {PublicKeyCredential: function () {}, setTimeout: f => f()};
@@ -1366,6 +1525,11 @@ ONE_TAP_RUN = r"""
   const first = {phase: run.phase, button: run.button.textContent};
   if (scenario.retap) { scenario.get = scenario.retapGet || 'ok'; await passkeyInlineRun(run); }
   if (scenario.again) await passkeyInlineRun(run);
+  if (scenario.failure) {  // the new state has the failure and who got it
+    item.failures[run.command] = scenario.failure;
+    run.el.querySelector = () => run.el.children[0];
+    passkeyConfirm();
+  }
   const g = id => document.getElementById(id);
   console.log(JSON.stringify({events: events, phase: run.phase, first: first, button: run.button.textContent,
     disabled: run.button.disabled, row: text(run.el), rowClass: run.el.className, controls: controls.length,
@@ -1403,7 +1567,7 @@ class PasskeyOneTapTest(unittest.TestCase):
     def test_one_tap_asks_the_row_host_then_the_passkey_without_a_dialog(self):
         got = self.run_tap(GOOD_REQUEST)
         ev = got["events"]
-        self.assertEqual([e for e in ev if not e.startswith("body:")][:3],
+        self.assertEqual([e for e in ev if not e.startswith(("body:", "acted:"))][:3],
                          ["fetch:passkey-multi-request", "get:x.ts.net", "fetch:passkey-multi-approve"])
         self.assertNotIn("dialog", ev)
         self.assertFalse(got["dialog"])
@@ -1429,7 +1593,7 @@ class PasskeyOneTapTest(unittest.TestCase):
     def test_failure_shows_the_error_tail_expanded(self):
         got = self.run_tap(GOOD_REQUEST, result={"ok": True, "state": "done", "exit_code": 2, "output_tail": "boom"})
         self.assertEqual(got["phase"], "failed")
-        self.assertIn("Error sent to the agent (#7). h1: exit code 2.", got["row"])
+        self.assertIn("h1: exit code 2. Sending the error to a…", got["row"])
         self.assertIn("boom", got["row"])
         self.assertIn("Copy error", got["row"])
         self.assertTrue(got["open"])
@@ -1489,7 +1653,7 @@ class PasskeyOneTapTest(unittest.TestCase):
         self.assertEqual(got["controls"], 1)  # only the button in the bar row
         self.assertFalse(got["termHidden"])
         self.assertIn("nope", got["term"])
-        self.assertIn("Error sent to the agent (#7)", got["term"])
+        self.assertIn("Sending the error to a…", got["term"])
 
     @staticmethod
     def reports(got):
@@ -1501,7 +1665,7 @@ class PasskeyOneTapTest(unittest.TestCase):
         (report,) = self.reports(got)
         self.assertEqual((report["num"], report["command"], report["hosts"]), (7, "sudo systemctl restart foo", ["h1"]))
         self.assertIn("No passkey is enrolled on h1", report["reason"])
-        self.assertIn("Sent to #7 and its agent.", got["row"])
+        self.assertIn("Sending the error to a…", got["row"])
         # The first cancel gives "Tap to approve" and no note; a second cancel is a failure; a third tap adds none.
         self.assertEqual(self.reports(self.run_tap(GOOD_REQUEST, get="cancel")), [])
         got = self.run_tap(GOOD_REQUEST, get="cancel", retap=True, retapGet="cancel", again=True)
@@ -1513,11 +1677,57 @@ class PasskeyOneTapTest(unittest.TestCase):
         got = self.run_tap(GOOD_REQUEST, approve={"ok": False, "noted": True, "text": "h1: bad", "results": [
             {"ok": False, "id": "r1", "host": "h1", "helper_host": "h1", "text": "bad"}]})
         self.assertEqual(self.reports(got), [])
-        self.assertIn("Sent to #7 and its agent.", got["row"])
+        self.assertIn("Sending the error to a…", got["row"])
         got = self.run_tap({"ok": False, "noted": True, "text": "no host gave a request: h1: down", "requests": []})
         self.assertEqual(self.reports(got), [])
         got = self.run_tap({"ok": False, "text": "no host gave a request: h1: down", "requests": []})
         self.assertEqual(len(self.reports(got)), 1)
+
+    def test_the_row_names_the_agent_that_got_the_error(self):
+        """#2709: "Error sent to placeframe" when the state shows the message; again after a reload."""
+        failure = {"at": 5, "kind": "passkey", "what": "h1: exit code 1", "tail": "fatal: x", "to": "placeframe@h1", "live": True}
+        failed = {"ok": True, "state": "done", "exit_code": 1, "output_tail": "fatal: x"}
+        got = self.run_tap(GOOD_REQUEST, result=failed, failure=failure)
+        self.assertIn("acted:7", got["events"])
+        self.assertIn("h1: exit code 1. Error sent to placeframe.", got["row"])
+        got = self.run_tap(GOOD_REQUEST, result=failed, failure={**failure, "to": ""})
+        self.assertIn("Sending the error to a…", got["row"])  # not yet
+        # The failure of an earlier run is not the answer of this one.
+        got = self.run_tap(GOOD_REQUEST, result=failed, failure=failure,
+                           item={"num": 7, "agent": "a@m", "failures": {"sudo systemctl restart foo": failure}})
+        self.assertIn("Sending the error to a…", got["row"])
+
+    def page_functions(self, expr, **scenario):
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("no node")
+        html = page()
+        code = html[html.index("  const passkeyDialog = "):html.index("  async function loadPasskeyInfo(")]
+        script = ONE_TAP_HARNESS + code + "\nconst text = el => [el.textContent || '', ...(el.children || []).map(text)].join('|');" \
+            f"\nconsole.log(JSON.stringify({expr}));"
+        out = subprocess.run([node, "-e", script], input=json.dumps(scenario), capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_failure_line_after_a_reload(self):
+        failure = {"at": 5, "kind": "terminal", "what": "exit 1", "tail": "boom", "to": "a@m/sub-2", "live": False}
+        item = {"num": 7, "agent": "a@m", "failures": {"sudo x": failure}}
+        got = self.page_functions("[text(failureLine(7, '`sudo x -- it sets y`', 'todo')), failureLine(7, 'sudo z', 'todo'), "
+                                  "failureLine(8, 'sudo x', 'todo')]", item=item)
+        self.assertIn("Failed T5: exit 1. Error sent to a/sub-2 (it does not run now).", got[0])
+        self.assertIn("boom", got[0])
+        self.assertEqual(got[1:], [None, None])
+
+    def test_root_login_warning(self):
+        cases = {"cd ~/g/x && git pull --ff-only && sudo sh ops/x.sh": "git pull", "sudo git -C /srv/x fetch origin": "git fetch",
+                 "cd /x; git push": "git push", "sudo ssh pf-linux true": "ssh", "ssh h 'sudo reboot'": "ssh",
+                 "sudo -u jcl5m1 git pull": "", "sudo systemctl restart ssh": "", "sudo apt-get install ssh": "",
+                 "sudo git status": "", "sudo sh ops/git_pull.sh": "", "echo a | sudo tee /etc/ssh/x": ""}
+        got = self.page_functions("scenario.texts.map(rootLoginWarning)", texts=list(cases))
+        for (command, what), warning in zip(cases.items(), got):
+            self.assertEqual(f'"{what}"' in warning if what else warning == "", True, (command, warning))
 
     def test_page_has_the_inline_flow(self):
         html = page()
