@@ -370,6 +370,7 @@ class ClaudeProvider(AgentProvider):
                                      proc.pid, len(background))
                         holding_since = holding_since or time.monotonic()
                         yield StreamEvent(kind="background", text=str(len(background)))
+                        yield StreamEvent(kind="idle")  # the main agent's turn ended: only background runs
                     elif not unread and not prompt_unread:
                         holding_since = None
                         close_stdin()

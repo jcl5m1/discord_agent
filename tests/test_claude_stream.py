@@ -195,6 +195,15 @@ class ClaudeBackgroundTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("task finished", done.text)
         self.assertNotIn("task killed", done.text)
 
+    async def test_idle_comes_after_the_reply_and_ends_when_the_agent_works_again(self):
+        # #2705: a queued harness update may cut a turn only while its main agent is idle.
+        events = [ev async for ev in ClaudeProvider().run_turn(self.tmp.name, "go", None, "haiku")]
+        kinds = [ev.kind for ev in events]
+        self.assertEqual(kinds.count("idle"), 1)
+        idle = kinds.index("idle")
+        self.assertEqual(kinds[idle - 1], "background")  # right after the result's background event
+        self.assertIn("text", kinds[idle + 1:])  # the agent works again on the finished task
+
 
 # After the reply, one background task runs; a message sent then is read and answered in the same process,
 # and the task still finishes.

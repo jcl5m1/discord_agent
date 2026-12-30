@@ -1154,6 +1154,8 @@ async def _run_turn(
         "slot_freed": False,
         # Set after the reply while only background tasks run: no "still working" notes, idle for restarts.
         "waiting_background": False,
+        # When the main agent ended its reply while background tasks run (the "idle" event), else None (#2705).
+        "idle_since": None,
     }
     previous_fallback_handoff = inst.fallback_handoff if use_fallback else None
 
@@ -1425,6 +1427,8 @@ async def _run_turn(
                     break
                 turn["last_event_at"] = time.time()
                 turn["in_tool"] = event.kind == "status"  # a tool call runs until the next event
+                # Main agent idle, only background tasks run: a queued update may restart now (#2705).
+                turn["idle_since"] = time.time() if event.kind == "idle" else None
                 if event.kind == "text":
                     if reply_done:  # e.g. a background task's result: a new reply
                         await new_segment(None)
@@ -4740,11 +4744,15 @@ async def _update_steps_locked(force: bool) -> tuple[str, list[str], str, str]:
     return "restart", lines, old, new
 
 
-def _busy_turns() -> list[str]:
+def _busy_turns(cut_idle: bool = False, now: float | None = None) -> list[str]:
     """What a restart would stop now: running turns, turns that only wait for their background
-    subagents, and turns queued in a channel. Empty: it is safe to restart."""
+    subagents, and turns queued in a channel. Empty: it is safe to restart.
+    cut_idle: leave out the turns whose main agent is idle and only background subagents run
+    (update_queue.cuttable): a late drain may stop them, and their sessions resume (#2705)."""
     out = []
     for turn in _active_turns.values():
+        if cut_idle and update_queue.cuttable(turn, now):
+            continue
         out.append(turn["instance"] + (" (subagents)" if turn.get("waiting_background") else ""))
     for channel_id, lock in _channel_locks.items():
         if lock.locked() and channel_id not in _active_turns:
@@ -4858,7 +4866,10 @@ def _update_queue_startup() -> None:
     rec = update_queue.load()
     if rec is None:
         return
-    if rec.get("phase") == "restarting":
+    if rec.get("phase") == "deferred":
+        log.info("harness update deferred (%s)", update_queue.status_line(rec))
+        _start_drain()
+    elif rec.get("phase") == "restarting":
         held = update_queue.take_held()
         log.info("queued update done; %d held worklog message(s) to deliver", len(held))
         if held:
@@ -4909,11 +4920,17 @@ async def _wake_drained(names: list[str], text: str, delay: float = 0) -> None:
 
 
 async def _drain_loop() -> None:
-    """While an update is pending: prompt the agents once, and update when no turn runs."""
-    while update_queue.draining() is not None:
+    """While an update is pending: prompt the agents once, and update when no turn runs. While it
+    is deferred: wait for its retry time, then drain again (#2705)."""
+    while True:
         try:
-            if await _drain_tick():
+            if update_queue.retry_due() is not None:
+                log.warning("deferred harness update: draining again (%s)", update_queue.status_line(update_queue.load()))
+            if update_queue.draining() is None and update_queue.deferred() is None:
                 return
+            if update_queue.draining() is not None and await _drain_tick():
+                if update_queue.deferred() is None:
+                    return
         except Exception:
             log.exception("update drain check failed")
         await asyncio.sleep(update_queue.DRAIN_CHECK_S)
@@ -4949,12 +4966,16 @@ async def _drain_tick(now: float | None = None) -> bool:
     rec["notified"] = sorted(set(rec.get("notified", [])) | set(sent))
     rec["waiting"] = waiting
     update_queue.save(rec)
-    if waiting and update_queue.overdue(rec, now):
-        await _drain_give_up(rec, waiting)
+    # After the soft limit, idle turns that only wait for background subagents do not block (#2705).
+    blocking = _busy_turns(cut_idle=True, now=now) if waiting and update_queue.soft(rec, now) else waiting
+    if blocking and update_queue.overdue(rec, now):
+        await _drain_defer(rec, blocking, now)
         return True
-    if waiting:
+    if blocking:
         return False
-    log.warning("queued update: no agent turn runs now; updating")
+    cut = [w for w in waiting if w not in blocking]
+    log.warning("queued update: no agent turn runs in the foreground now; updating"
+                + (f" (stops the background subagents of: {', '.join(cut)}; their sessions resume)" if cut else ""))
     try:
         outcome, lines, old, new = await _update_steps(False)
     except Exception as e:
@@ -5007,30 +5028,35 @@ def _drain_channel(rec: dict):
     return channel
 
 
-async def _drain_give_up(rec: dict, waiting: list[str]) -> None:
-    """After UPDATE_DRAIN_MAX_MIN: drop the update. A drain without a limit stops all work on the
-    machine (no dispatch, all agent mail held) while a coordinator always has background subagents.
-    The asker and the health agent hear of it; the drained agents get WAKE_DROPPED."""
-    since = time.strftime("%H:%M", time.localtime(rec.get("since") or 0))
-    text = (f"⏹️ The harness update on **{_machine()}** queued by {rec.get('by') or '?'} at {since} is "
-            f"dropped: after {config.UPDATE_DRAIN_MAX_MIN:.0f} min these still run: {', '.join(waiting)}. "
-            "While an update waits, no work is dispatched and agent mail is held, so it may not wait longer. "
-            "Queue it again at a quiet time, or decide on this machine: `/update force:True` restarts now "
-            "and stops the running turns and subagents.")
-    log.warning("queued update: %s", text)
-    channel = _drain_channel(rec)
-    if channel is not None:
+DEFER_NOTICE_AT = 3  # defers in a row before the asker's channel hears of it (before that, the log only)
+
+
+async def _drain_defer(rec: dict, waiting: list[str], now: float | None = None) -> None:
+    """After UPDATE_DRAIN_MAX_MIN with a turn still in its foreground part: defer the update (#2705).
+    A drain without a limit stops all work on the machine (no dispatch, all agent mail held), so the
+    held mail goes out and dispatch starts again; the drain starts again by itself after
+    UPDATE_RETRY_MIN. The drained agents get WAKE_DEFERRED. The channel hears of it only after
+    DEFER_NOTICE_AT defers in a row (then a person may want `/update force:True`)."""
+    held = update_queue.take_held()
+    notified = list(rec.get("notified") or [])
+    rec = update_queue.defer(rec, now)
+    at = time.strftime("%H:%M", time.localtime(rec["retry_at"]))
+    why = f"still in the foreground: {', '.join(waiting)}"
+    log.warning("queued update deferred (%d): after %.0f min %s; drains again at %s",
+                rec["defers"], config.UPDATE_DRAIN_MAX_MIN, why, at)
+    if rec["defers"] == DEFER_NOTICE_AT and (channel := _drain_channel(rec)) is not None:
+        text = (f"⏸️ The harness update on **{_machine()}** queued by {rec.get('by') or '?'} is deferred "
+                f"{rec['defers']} times: each time after {config.UPDATE_DRAIN_MAX_MIN:.0f} min a turn still ran in "
+                f"the foreground ({', '.join(waiting)}). It tries again at {at} by itself. "
+                "`/update force:True` restarts now and stops the running turns; `/update cancel:True` drops it.")
         try:
             await channel.send(text[:DISCORD_MSG_LIMIT])
         except discord.HTTPException:
-            log.exception("could not post the drain time-limit notice")
-    await _cancel_queued_update(f"the drain time limit ({config.UPDATE_DRAIN_MAX_MIN:.0f} min)")
-    if worklog is not None and rec.get("by") and not str(rec["by"]).startswith("human:"):
-        try:
-            await worklog.post({"op": "send", "by": f"harness@{_machine()}", "to": rec["by"], "text": text[:1900]},
-                               settle=0)
-        except Exception:
-            log.exception("could not tell %s that the update was dropped", rec["by"])
+            log.exception("could not post the drain defer notice")
+    await _deliver_held(held)
+    if notified:
+        await _wake_drained(notified, update_queue.WAKE_DEFERRED.format(
+            limit=f"{config.UPDATE_DRAIN_MAX_MIN:.0f}", why=why, at=at))
 
 
 async def _report_forced(rec: dict | None, old: str, new: str) -> None:
@@ -5045,7 +5071,7 @@ async def _cancel_queued_update(who: str, answer: Callable[[str], Awaitable[obje
     """`/update cancel:True` and `wl update --cancel`: drop this machine's queued update, answer
     its `/update all` requests, and deliver the worklog messages it held. Returns the answer
     (also given to answer() before the held messages go out)."""
-    rec = update_queue.active()
+    rec = update_queue.load()  # also a deferred one
     if rec is None:
         text = f"No harness update is pending on {_machine()}."
         if answer is not None:
@@ -5119,8 +5145,11 @@ async def cmd_update(interaction: discord.Interaction, force: bool = False, all:
             f"⏸️ Update queued ({'the running code is older than the checkout' if ahead == 0 else f'{ahead} new commit(s)' if ahead is not None else 'unknown number of new commits'}). "
             f"Still running: {', '.join(working)}. Each agent gets a prompt to reach a safe point and end "
             "its turn; no new work items start. The update runs when no turn runs (checked every "
-            f"{update_queue.DRAIN_CHECK_S} s). If turns still run after {config.UPDATE_DRAIN_MAX_MIN:.0f} min, "
-            "I drop the update and post here. `/update force:True` restarts now; `/update cancel:True` drops it.")
+            f"{update_queue.DRAIN_CHECK_S} s). After {config.UPDATE_DRAIN_SOFT_MIN:.0f} min, an agent that only waits "
+            "for background subagents does not block it: the restart stops them and its session resumes. If a turn "
+            f"still runs in the foreground after {config.UPDATE_DRAIN_MAX_MIN:.0f} min, the update is deferred and "
+            f"tries again after {config.UPDATE_RETRY_MIN:.0f} min. `/update force:True` restarts now; "
+            "`/update cancel:True` drops it.")
         return
     await interaction.response.defer()
     log.info("/update by %s (force=%s)", interaction.user, force)

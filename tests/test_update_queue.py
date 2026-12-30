@@ -132,7 +132,7 @@ class CoordinatorTests(unittest.IsolatedAsyncioTestCase):
         svc = NS(coordinated=lambda: False,  # no worklog coordinator covers this machine (#1811)
                  _check_claims=mock.AsyncMock(), _dispatch_work=mock.AsyncMock(),
                  _offer_work=mock.AsyncMock(), hold_work=lambda: True, sync_lease_flags=mock.Mock(),
-                 _tell_lease_waiters=mock.AsyncMock())
+                 _tell_lease_waiters=mock.AsyncMock(), deliver_wake_held=mock.AsyncMock())
         with mock.patch.object(config, "WORKLOG_DISPATCH", True), \
                 mock.patch.object(config, "WORKLOG_OFFERS", True):
             await WorklogService._duty_once(svc)
@@ -191,53 +191,128 @@ class DrainTests(Base):
         self.assertIsNone(update_queue.load())
         self.assertEqual(self.delivered, [("alpha@h", "beta@h", "mail")])
 
-    async def test_max_wait_drops_the_update_delivers_held_mail_and_wakes_the_drained(self):
-        # A drain without a limit stopped all work on the machine for 5.4 h (agent-stall fix, 12-07).
-        update_queue.queue("human:me", channel_id=9, now=time.time() - 61 * 60)
+    def wl_mock(self):
+        wl = mock.MagicMock()
+        wl.ready.is_set.return_value = True
+        wl.worker_name = lambda name: f"{name}@h"
+        wl.report_update = mock.AsyncMock()
+        wl.post = mock.AsyncMock(return_value=(True, ""))
+        return wl
+
+    async def test_max_wait_defers_the_update_delivers_held_mail_and_wakes_the_drained(self):
+        # A drain without a limit stopped all work on the machine for 5.4 h (agent-stall fix, 12-07);
+        # a drop needed a person to queue it again (#2705): now it is deferred and drains again by itself.
+        update_queue.queue("human:me", channel_id=9, now=time.time() - 31 * 60)
         update_queue.hold("beta@h", "gamma@h", "mail")
         rec = update_queue.load()
-        rec["notified"] = ["beta"]
+        rec["notified"] = ["alpha"]
         update_queue.save(rec)
-        bot._active_turns[1] = fake_turn("alpha", background=True)
-        wl = mock.MagicMock()
-        wl.ready.is_set.return_value = True
-        wl.worker_name = lambda name: f"{name}@h"
-        wl.report_update = mock.AsyncMock()
-        wl.post = mock.AsyncMock(return_value=(True, ""))
-        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 60), mock.patch.object(bot, "worklog", wl):
+        bot._active_turns[1] = fake_turn("alpha")  # in its foreground part: never cut
+        wl = self.wl_mock()
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 30), mock.patch.object(config, "UPDATE_RETRY_MIN", 30), \
+                mock.patch.object(bot, "worklog", wl):
             self.assertTrue(await bot._drain_tick())
-        self.assertIsNone(update_queue.load())
+        rec = update_queue.load()
+        self.assertEqual((rec["phase"], rec["defers"], rec["held"]), ("deferred", 1, []))
+        self.assertGreater(rec["retry_at"], time.time() + 29 * 60)
+        self.assertIsNone(update_queue.active())  # holds nothing now
+        self.assertFalse(update_queue.holds("beta@h"))
         self.steps.assert_not_awaited()
         self.assertEqual(self.restarts, [])
-        text = self.channel.send.await_args_list[0].args[0]
-        self.assertIn("dropped", text)
-        self.assertIn("alpha (subagents)", text)
+        self.channel.send.assert_not_awaited()  # no person needs to act yet
+        wl.report_update.assert_not_awaited()
         self.assertEqual(self.delivered[0], ("beta@h", "gamma@h", "mail"))
         wake = [d for d in self.delivered if d[1] == "harness"]
-        self.assertEqual(sorted(d[0] for d in wake), ["alpha@h", "beta@h"])
-        self.assertIn("[Harness update dropped]", wake[0][2])
-        wl.post.assert_not_awaited()  # a person asked: the channel notice is enough
+        self.assertEqual([d[0] for d in wake], ["alpha@h"])
+        self.assertIn("[Harness update deferred]", wake[0][2])
+        self.assertIn("alpha", wake[0][2])
 
-    async def test_max_wait_notice_without_a_channel_goes_to_the_health_agent_and_the_asker(self):
-        # `wl update` passes channel 0: the old notice went nowhere.
-        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 61 * 60)
+    async def test_a_deferred_update_drains_again_at_its_retry_time(self):
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 31 * 60)
         bot._active_turns[1] = fake_turn("alpha")
-        wl = mock.MagicMock()
-        wl.ready.is_set.return_value = True
-        wl.worker_name = lambda name: f"{name}@h"
-        wl.report_update = mock.AsyncMock()
-        wl.post = mock.AsyncMock(return_value=(True, ""))
-        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 60), mock.patch.object(bot, "worklog", wl), \
-                mock.patch.object(bot, "_health_agent", lambda: NS(name="health", channel_id=7)):
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 30):
             self.assertTrue(await bot._drain_tick())
-        self.assertIn("dropped", self.channel.send.await_args_list[0].args[0])
-        sent = wl.post.await_args.args[0]
-        self.assertEqual((sent["op"], sent["to"]), ("send", "harness-2@h"))
+        self.assertIsNone(update_queue.retry_due())  # not yet
+        rec = update_queue.load()
+        again = update_queue.retry_due(now=rec["retry_at"] + 1)
+        self.assertEqual(again["phase"], "drain")
+        self.assertEqual(again["since"], rec["retry_at"] + 1)
+        self.assertEqual(again["defers"], 1)
+        self.assertIsNotNone(update_queue.active())
+
+    async def test_a_new_request_drains_a_deferred_update_again_at_once(self):
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 31 * 60)
+        bot._active_turns[1] = fake_turn("alpha")
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 30):
+            await bot._drain_tick()
+        rec, new = update_queue.queue("human:me", channel_id=9)
+        self.assertFalse(new)
+        self.assertEqual(rec["phase"], "drain")
+        self.assertLess(time.time() - rec["since"], 5)
+
+    async def test_the_third_defer_in_a_row_posts_one_notice(self):
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 31 * 60)
+        bot._active_turns[1] = fake_turn("alpha")
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 30), \
+                mock.patch.object(bot, "_health_agent", lambda: NS(name="health", channel_id=7)):
+            for n in range(1, 4):
+                self.assertTrue(await bot._drain_tick())
+                self.assertEqual(self.channel.send.await_count, 1 if n == 3 else 0)
+                rec = update_queue.retry_due(now=update_queue.load()["retry_at"] + 1)
+                rec["since"] = time.time() - 31 * 60
+                update_queue.save(rec)
+        self.assertIn("deferred 3 times", self.channel.send.await_args.args[0])
+
+    async def test_cancel_drops_a_deferred_update(self):
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 31 * 60)
+        bot._active_turns[1] = fake_turn("alpha")
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 30):
+            await bot._drain_tick()
+        await bot._cancel_queued_update("me")
+        self.assertIsNone(update_queue.load())
+
+    async def test_after_the_soft_limit_an_idle_turn_with_subagents_does_not_block(self):
+        # #2705: a coordinator always has background subagents; its idle turn is cut and resumes.
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 11 * 60)
+        idle = fake_turn("beta", background=True)
+        idle["idle_since"] = time.time() - 120
+        bot._active_turns[2] = idle
+        with mock.patch.object(config, "UPDATE_DRAIN_SOFT_MIN", 10), mock.patch.object(config, "UPDATE_QUIET_S", 60):
+            self.assertTrue(await bot._drain_tick())
+        self.steps.assert_awaited_once_with(False)
+        self.assertEqual(self.restarts, [1])
+        self.assertEqual(update_queue.load()["phase"], "restarting")
+
+    async def test_before_the_soft_limit_an_idle_turn_with_subagents_blocks(self):
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 5 * 60)
+        idle = fake_turn("beta", background=True)
+        idle["idle_since"] = time.time() - 120
+        bot._active_turns[2] = idle
+        with mock.patch.object(config, "UPDATE_DRAIN_SOFT_MIN", 10):
+            self.assertFalse(await bot._drain_tick())
+        self.steps.assert_not_awaited()
+
+    async def test_after_the_soft_limit_a_working_main_agent_still_blocks(self):
+        update_queue.queue("harness-2@h", channel_id=0, now=time.time() - 11 * 60)
+        recent = fake_turn("beta", background=True)
+        recent["idle_since"] = time.time() - 10  # idle, but not for UPDATE_QUIET_S yet
+        working = fake_turn("gamma", background=True)  # subagents run, main agent works (idle_since None)
+        self.insts[3] = NS(name="gamma", channel_id=3, stopped=False)
+        bot._active_turns[2] = recent
+        bot._active_turns[3] = working
+        bot._active_turns[1] = fake_turn("alpha")
+        with mock.patch.object(config, "UPDATE_DRAIN_SOFT_MIN", 10), mock.patch.object(config, "UPDATE_QUIET_S", 60):
+            self.assertFalse(await bot._drain_tick())
+            del bot._active_turns[1]
+            self.assertFalse(await bot._drain_tick())
+            recent["idle_since"] = working["idle_since"] = time.time() - 61
+            self.assertTrue(await bot._drain_tick())
+        self.steps.assert_awaited_once_with(False)
 
     async def test_before_the_limit_the_drain_waits(self):
         update_queue.queue("human:me", channel_id=9, now=time.time() - 30 * 60)
         bot._active_turns[1] = fake_turn("alpha")
-        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 60):
+        with mock.patch.object(config, "UPDATE_DRAIN_MAX_MIN", 60), mock.patch.object(config, "UPDATE_DRAIN_SOFT_MIN", 10):
             self.assertFalse(await bot._drain_tick())
         self.assertIsNotNone(update_queue.draining())
         self.assertEqual(self.channel.send.await_count, 0)

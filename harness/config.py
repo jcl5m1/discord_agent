@@ -427,10 +427,16 @@ if PUBLIC_BASE_URL:
     # Agent subprocesses can read this to know where their servers are exposed.
     os.environ["AGENT_PUBLIC_BASE"] = PUBLIC_BASE_URL
 
-# A queued harness update (/update, /update all on a busy machine) waits this many minutes for
-# the agents to reach a safe point. Then it posts one notice and waits for a person's decision
-# (`/update force:True` or `/update cancel:True`); it never forces on its own.
-UPDATE_DRAIN_MAX_MIN: float = float(os.environ.get("UPDATE_DRAIN_MAX_MIN", "60"))
+# A queued harness update (/update, /update all on a busy machine) waits for the agents to reach a
+# safe point (harness/update_queue.py). After UPDATE_DRAIN_SOFT_MIN, a turn whose main agent is idle
+# for UPDATE_QUIET_S seconds and only waits for background subagents no longer blocks it: the restart
+# stops those subagents and the session resumes (#2705). After UPDATE_DRAIN_MAX_MIN with a turn still
+# in its foreground part, the update is deferred: held mail and dispatch start again, and the drain
+# starts again after UPDATE_RETRY_MIN, with no person needed. It never forces a foreground turn.
+UPDATE_DRAIN_SOFT_MIN: float = float(os.environ.get("UPDATE_DRAIN_SOFT_MIN", "10"))
+UPDATE_QUIET_S: float = float(os.environ.get("UPDATE_QUIET_S", "60"))
+UPDATE_DRAIN_MAX_MIN: float = float(os.environ.get("UPDATE_DRAIN_MAX_MIN", "30"))
+UPDATE_RETRY_MIN: float = float(os.environ.get("UPDATE_RETRY_MIN", "30"))
 
 # Idle monitor (harness/idlemon.py; `wl agents`, the dashboard). It measures the idle seconds of each agent
 # and subagent (since its last real activity), the unclaimed time of each open work item, and the time

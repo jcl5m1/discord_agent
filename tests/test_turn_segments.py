@@ -119,6 +119,31 @@ class TurnSegmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("reference", kwargs)
         self.assertEqual(texts(self.channel.statuses[0])[-1], "The subagent finished: all tests pass.")
 
+    async def test_idle_marks_the_main_agent_idle_until_its_next_event(self):
+        # #2705: a queued harness update may cut a turn only while its main agent is idle.
+        seen = []
+
+        class Probe(SteeringProvider):
+            async def run_turn(self, workdir, prompt, session_id=None, model=None, **extra):
+                async for event in super().run_turn(workdir, prompt, session_id, model, **extra):
+                    yield event
+                    seen.append((event.kind, bot._active_turns[17].get("idle_since") is not None))
+
+        provider = Probe(self.inst.channel_id, [
+            StreamEvent("text", text="Started a subagent."),
+            StreamEvent("background", text="1"),
+            StreamEvent("idle"),
+            StreamEvent("background", text="0"),
+            StreamEvent("text", text="\n\nDone."),
+            StreamEvent("done", text="everything", session_id="s"),
+        ])
+        await self.bot_semaphore_acquire()
+        with mock.patch.object(bot, "get_provider", return_value=provider):
+            await asyncio.wait_for(bot._run_turn(self.inst, "do the work", self.first), 3)
+        bot._global_semaphore.release()
+        self.assertEqual(seen[:5], [("text", False), ("background", False), ("idle", True),
+                                    ("background", False), ("text", False)])
+
     async def test_messages_read_together_share_one_reply(self):
         a = RecoveryMessage(self.channel, 601, "one")
         b = RecoveryMessage(self.channel, 602, "two")

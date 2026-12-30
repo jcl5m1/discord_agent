@@ -464,12 +464,22 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
 
   Every 15 s the harness checks for running turns. When none runs, it pulls, syncs the units,
   restarts and posts the result in the channel that asked. The new process clears the queue
-  record and delivers the held messages. After `UPDATE_DRAIN_MAX_MIN` (default 60) with turns
-  still running, the harness drops the update: it posts a notice with the turns that still run (in the
-  channel that asked, else the health agent's channel), tells the asking agent through the worklog, and
-  delivers the held messages. It never forces the restart by itself. (A coordinator agent with background
+  record and delivers the held messages.
+
+  A restart stops each running agent session and its background subagents: the CLI talks to the
+  harness through pipes, and the unit stops all `agent-*.scope` units (`ExecStopPost`). No session
+  survives or is re-attached. The session itself is kept, and the agent gets a `[harness restart]`
+  resume turn (harness/resume.py). So (#2705): after `UPDATE_DRAIN_SOFT_MIN` (default 10), a turn
+  whose main agent ended its reply at least `UPDATE_QUIET_S` (60) s ago and only waits for background
+  subagents does not block the update. The restart stops those subagents; the drain prompt tells the
+  agent to have them save their work first. A turn in its foreground part, or a queued turn, always
+  blocks it. After `UPDATE_DRAIN_MAX_MIN` (default 30) with a turn still in the foreground, the harness
+  defers the update: the held messages go out, dispatch starts again, the drained agents get a
+  `[Harness update deferred]` message, and the drain starts again by itself after `UPDATE_RETRY_MIN`
+  (30). No person is needed. After 3 defers in a row, the channel that asked (else the health agent's
+  channel) gets one notice. It never forces a foreground turn. (A coordinator agent with background
   subagents can keep a turn open for hours; a drain without a limit stopped all work on the machine for
-  5.4 h on 12-07.) Each agent that got the drain prompt gets a message when the update is done or dropped,
+  5.4 h on 12-07.) Each agent that got the drain prompt gets a message when the update is done or deferred,
   so it does not wait for an update that does not come.
   `/update force:True` restarts at once and stops the running turns (as before).
   `/update cancel:True` drops the pending update; dispatch starts again and the held messages go
@@ -1605,7 +1615,7 @@ Limits and actions (environment values; 0 turns one off):
 | `IDLEMON_SUBAGENT_CAP` | 20 | Subagents working per agent; below the cap, the agent has free slots. |
 | `IDLEMON_ESCALATE_MIN` | 60 | Still unclaimed after that message: the health agent gets it. It gets it at once when no agent can take it (dispatch retries used up, every agent passed, its agents are dormant, the machine limit). For a capacity cause (its agents are busy or have their dispatches in flight) see the next row. |
 | `IDLEMON_CAPACITY_REMIND_X` / `IDLEMON_CAPACITY_ESCALATE_X` | 4 / 8 | A capacity wait is back-pressure, not a failure (#834). While the agents of its topic show progress (an agent or subagent works, or a claim was made or finished in `IDLEMON_ESCALATE_MIN`), nothing more is sent until the item is unclaimed 4x its limit. Then (or at once when they show no progress) the owning agent gets one reminder. Only at 8x its limit does the health agent get it, with a review item. 0 turns that step off. |
-| `IDLEMON_UPDATE_MAX_MIN` | 75 | A pending harness update, or a message held for it, is older: an alert, and the update is dropped (as `/update cancel`), so the held mail goes out. The drain's own limit is `UPDATE_DRAIN_MAX_MIN` (60); this is the backstop. |
+| `IDLEMON_UPDATE_MAX_MIN` | 75 | A pending harness update, or a message held for it, is older: an alert, and the update is dropped (as `/update cancel`), so the held mail goes out. The drain's own limit is `UPDATE_DRAIN_MAX_MIN` (30; then it defers); this is the backstop. |
 | `IDLEMON_LINK_STALL_UNIT_MIN` / `JOB` / `WATCH` | 30 / 60 / 30 | A linked job (`wl link`) of a claim runs with no change: one flag with its evidence (see above). |
 | `IDLEMON_REVIEW_TOPIC` / `IDLEMON_REVIEW_NOTE_MIN` | harness / 60 | See below. |
 

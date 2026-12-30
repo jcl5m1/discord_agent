@@ -98,12 +98,15 @@ class StreamEvent:
     """Incremental event while a turn is running.
 
     kind is one of: "text", "status", "session", "delivered", "interrupted",
-    "done", "error", "background", "limit", "context", "compacted".
+    "done", "error", "background", "idle", "limit", "context", "compacted".
     "limit": the account's usage limit stopped the turn; reset_at is when it
     resets (None if unknown), text the CLI's message.
     "background" (text = a count): after the agent's reply, how many
     background tasks (subagents, background commands) still run; the turn
     stays open for them. 0 means none are left.
+    "idle": the main agent ended its reply and only background tasks run
+    (right after the "background" event of a result). Any later event means
+    it may work again (#2705: a harness update may restart then).
     "session" carries the provider session id as soon as it's known, so a turn
     that's interrupted before "done" can still be resumed.
     "delivered" (text = the id TurnControl.send returned): the agent has read a
