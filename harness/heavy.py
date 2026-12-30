@@ -173,6 +173,15 @@ Every agent on the machine shares it, so jobs stop colliding:
   never) whose GPU use frees enough (of those, the smallest). Its heavy process puts it back into the queue at once
   (no back-off; "preempts" in the job log). A job without --resumable is never stopped for this. Each preemption goes
   to data/heavy/stops.jsonl and heavy status. 12-27: a prod person-mask job waited 32 min behind a low signage VLM job.
+- Paused job gives its GPU memory back (#2757, scenario 18; HEAVY_GPU_SCHED=on): a job that the pressure governor paused
+  keeps its GPU memory at 0 % GPU use. When another GPU job has waited HEAVY_GPU_PAUSED_PREEMPT_MIN (3; 0: off) in total
+  for GPU memory (not for RAM, the governor or a priority), and the job is paused at least that long, the monitor stops
+  the paused job in the same way (thaw, SIGTERM, requeue with no back-off, "preempts"; "preempt_why" gives the reason).
+  The paused job must be --resumable, not prod, not --preempt never, and must not outrank the waiter. It is stopped only
+  if the waiter then starts: its place in the queue, the memory and a slot are checked. No turns between equal jobs: the
+  stopped job waits again behind the waiter, and it can later stop only jobs of a lower rank by this rule. It does not
+  start while the node is over its pressure profile, also for a disk that it does not declare and with no time limit.
+  12-30: a low signage VLM job, paused for IO, held 11.2 GiB while a gpu-short job waited.
 - Measured RAM admission (#2102, user 12-24; HEAVY_RAM_ADMIT = off | shadow (default: log only) | on, read at each
   check from data/heavy/overrides.json, the environment, then harness/config.py). on: a big job starts when its expected
   peak (learned RAM peak x HEAVY_RAM_PEAK_FACTOR 1.2, at most --mem; no history: --mem, capped by
@@ -2324,6 +2333,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
     waits (#1181): {"waits": {reason: s}, "waits_gpu_idle": {reason: s}} is added to while the job waits.
     steady_s (#1842, a rerun after a yield): a job of a GPU class waits until its GPU memory fits this long."""
     started_wait, said, slot_since, last, fits_since = time.time(), "", None, None, None
+    gpu_wait_s, gpu_seen = 0.0, None  # #2757: the time that this job waited for GPU memory, and its last check then
     sched_on = _gpu_mode() == "on" and cls in GPU_CLASSES
     utils: list[tuple[float, float]] = []
     seen_since: float | None = None
@@ -2461,7 +2471,11 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
             print(f"heavy: waiting: {why}", file=sys.stderr, flush=True)
         said = why
         slot_since = (slot_since or time.time()) if blocked == "slot" else None  # yield_to counts only slot waits
-        _say_wait({**info, "blocked": blocked, "waits_since": slot_since, "reason": wait_reason(why, blocked)}, cls, why)
+        if gpu_seen is not None:
+            gpu_wait_s += time.time() - gpu_seen
+        gpu_seen = time.time() if blocked == "gpu-mem" else None
+        _say_wait({**info, "blocked": blocked, "waits_since": slot_since, "reason": wait_reason(why, blocked),
+                   **({"gpu_wait_s": round(gpu_wait_s, 1)} if gpu_wait_s else {})}, cls, why)
         if time.time() - started_wait > max_wait:
             _say_wait(info, cls, None)
             _count_wait(waits, last)
@@ -2670,6 +2684,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                   f"--gpu-mem (#1906)", file=sys.stderr, flush=True)
             return NOFIT_RC
         waited += time.time() - w0
+        for k in ("queue_since", "gov_requeued"):  # #2757: only for the wait after such a stop
+            info.pop(k, None)
         if slot is None:
             print(f"heavy: gave up after waiting {max_wait / 60:.0f} min", file=sys.stderr)
             write_giveup(cls, name, cmd, max_wait, time.time() - t_start, waits)
@@ -2740,9 +2756,13 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         preempted = False
         if mark and not yielded and rc not in (0, None) and not _stop_mark(info["pid"]).exists():  # #1906: the GPU scheduler requeued it
             yielded = f"requeued by the GPU scheduler (scenario {mark.get('scenario')}): {mark.get('why')}"
-            preempted = mark.get("scenario") == heavy_gpu.PROD_PREEMPT
+            preempted = mark.get("scenario") in heavy_gpu.PREEMPTS
             if preempted:  # #2357: a resumable job stopped for a prod GPU job goes back into the queue at once
                 info["preempts"] = int(info.get("preempts") or 0) + 1
+                info["preempt_why"] = mark.get("why")
+                if mark.get("scenario") == heavy_gpu.PAUSED_PREEMPT:  # #2757: behind the waiter, and only on a calm node
+                    info.update(queue_since=time.time(), gov_requeued=True,
+                                paused_stops=int(info.get("paused_stops") or 0) + 1)
                 print(f"heavy: {yielded}; this job resumes when there is room (no back-off)", file=sys.stderr,
                       flush=True)
             else:
@@ -3169,7 +3189,9 @@ def main(argv: list[str] | None = None) -> int:
                     "(90m, 6h, 2d); default HEAVY_HOLD_DEFAULT_H (12 h) when HEAVY_GPU_SCHED=on")
     ap.add_argument("--resumable", action="store_true", help="GPU job (#2357): the job resumes its work when it runs "
                     "again (e.g. it skips the outputs it has): a prod GPU job that waited HEAVY_GPU_PROD_PREEMPT_MIN for "
-                    "GPU memory may stop it, and it goes back into the queue at once (default: $HEAVY_RESUMABLE=1)")
+                    "GPU memory may stop it, and it goes back into the queue at once; so may any GPU job that does not "
+                    "rank below it while the pressure governor has it paused (HEAVY_GPU_PAUSED_PREEMPT_MIN, #2757). It "
+                    "gets SIGTERM and must not exit 0 then, else it counts as done (default: $HEAVY_RESUMABLE=1)")
     ap.add_argument("--pausable", action="store_true", help="GPU job (#1906): the job tolerates a pause (CUDA "
                     "checkpoint + SIGSTOP) when the GPU memory runs low: no live network streams, no cross-job "
                     "locks, no docker (default: $HEAVY_PAUSABLE=1)")

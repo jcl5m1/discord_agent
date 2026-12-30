@@ -547,6 +547,19 @@ class AdmitTests(unittest.TestCase):
             self.assertIsNotNone(heavy_gov.admit(info, now=1000 + P["max_pause_s"] - 1))
             self.assertIsNone(heavy_gov.admit(info, now=1000 + P["max_pause_s"]))
 
+    def test_a_job_stopped_while_paused_waits_for_every_disk_and_with_no_limit(self):  # #2757
+        info = {"prio": "low", "unit": "heavy-gpu-1", "gov_requeued": True}
+        st = over_state()
+        self.assertIsNone(self.check(st, {**info, "gov_requeued": False}))
+        self.assertIn("stopped while it was paused", self.check(st, info))
+        with mock.patch.object(heavy_gov, "refresh", return_value=st):
+            self.assertIsNotNone(heavy_gov.admit(info, now=1000))
+            self.assertIsNotNone(heavy_gov.admit(info, now=1000 + 10 * P["max_pause_s"]))
+        self.assertIsNotNone(self.check(over_state(N(mem=30)), info))
+        st = over_state(N())
+        st["watch"]["hot"] = {}
+        self.assertIsNone(self.check(st, info))  # calm
+
     def test_memory_pressure_blocks_every_nonprod_job(self):
         st = over_state(N(mem=30, swap=40))
         self.assertIsNotNone(self.check(st, {"prio": "low", "disk": "nvme"}))

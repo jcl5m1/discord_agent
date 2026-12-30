@@ -38,6 +38,8 @@ Design:
   over ("hot": swap between its two levels does not count while only a disk was over).
 - Admission: a job that is not prod or a hold does not start while memory or swap is over or not calm again. While only
   a disk is busy, only the jobs that declare that disk (--disk) wait, at most max_pause_s.
+- GPU memory (#2757): a paused GPU job keeps its GPU memory. The GPU scheduler stops and requeues a paused --resumable
+  job when another job waits for that memory (heavy_gpu.paused_preempt). It starts again only when the node is calm.
 - Log: data/heavy/governor.jsonl (over, calm, pause, resume, with the numbers; gpu_idle, gpu_busy: the GPU is idle while
   a GPU job is paused). `heavy status` shows the profile, the numbers, the reasons, the paused jobs and why each one is
   still paused, and the idle GPU.
@@ -596,7 +598,8 @@ _io_blocked: dict[str, float] = {}  # unit -> the first wait of this process for
 
 def admit(info: dict, force: bool = False, now: float | None = None) -> str | None:
     """Why the job must wait for the profile (None: it may start). Memory and swap: every job waits. A busy disk: only
-    a job that declares it (--disk), for max_pause_s at most."""
+    a job that declares it (--disk), for max_pause_s at most. A job that the GPU scheduler stopped while it was paused
+    ("gov_requeued", #2757) waits for all of them: it caused the load, and a start loads its model again."""
     m = mode()
     if m != "compute-bound" or force or exempt(info):
         return None
@@ -606,7 +609,11 @@ def admit(info: dict, force: bool = False, now: float | None = None) -> str | No
     r = {**_by_key(pressure.not_calm(st.get("numbers") or {}, p)),
          **_by_key(pressure.over_reasons(st.get("numbers") or {}, p))}
     unit = str(info.get("unit") or info.get("pid"))
-    if "mem" in left or "swap" in left:
+    if info.get("gov_requeued"):  # #2757: stopped while it was paused: it waits for the whole profile, with no limit
+        if not left:
+            return None
+        keys, who = list(left), "a job that was stopped while it was paused starts"
+    elif "mem" in left or "swap" in left:
         keys, who = [k for k in ("mem", "swap") if k in left], "non-prod jobs start"
     else:
         dev, devs = device_of(info.get("disk")), busy_disks(st, p)

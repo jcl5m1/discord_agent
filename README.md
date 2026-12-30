@@ -1335,6 +1335,13 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     never stopped for this. Give `--resumable` only to jobs that skip the work they already did when they run again
     (for example placeframe signage VLM, which reads its output jsonl). The stop is in `data/heavy/stops.jsonl` and
     `heavy status`.
+  - Paused job gives its GPU memory back (on, #2757): a job that the pressure governor paused keeps its GPU memory.
+    When another GPU job has waited `HEAVY_GPU_PAUSED_PREEMPT_MIN` (3; 0: off) in total for GPU memory, the monitor
+    stops the paused job in the same way as the prod preemption. The job must be `--resumable`, not prod, not
+    `--preempt never`, paused for at least that time, and it must not rank above the waiter. It is stopped only if the
+    waiter then starts. The stopped job waits again behind the waiter. After that, it can stop only jobs of a lower
+    rank by this rule, so two equal jobs do not stop each other in turns. It starts again only when the node is not
+    over its pressure profile. The job gets SIGTERM: it can save its state, but it must not exit 0 (0 means done).
   - Compute yield (on, placeframe #2509): the monitor reads the SM % of each GPU process (`nvidia-smi pmon`). A
     running GPU job of `HEAVY_GPU_COMPUTE_PRIOS` (`low`) gets SIGSTOP (its whole scope) while a GPU process of a higher
     rank uses at least `HEAVY_GPU_COMPUTE_SM_PCT` (10; 0: off) % SM in half of the last `HEAVY_GPU_COMPUTE_BUSY_S`

@@ -554,6 +554,48 @@ class RunTests(unittest.TestCase):
         for k in ("wall_s", "cpu_s", "peak_mib", "read_mib", "written_mib"):  # the old keys stay
             self.assertIn(k, rec)
 
+    def test_a_paused_job_thaws_saves_its_state_and_runs_again(self):
+        """#2757: a real frozen scope (own sleep job, own data folder, no GPU): the GPU scheduler stops it as it does
+        for a waiter; the job gets its SIGTERM, saves, and heavy runs it again with no back-off."""
+        from harness import heavy_gov, heavy_gpu
+        with tempfile.TemporaryDirectory() as d:
+            saved = Path(d) / "saved"
+            child = ("import sys, time; from pathlib import Path; from harness import config, heavy, heavy_gov, heavy_gpu\n"
+                     "config.DATA_DIR = Path(sys.argv[1]); heavy.DIR = config.DATA_DIR / 'heavy'\n"
+                     "heavy.LOG = heavy.DIR / 'jobs.jsonl'; heavy.sweep = lambda: []; heavy.gate = lambda: None\n"
+                     "heavy.room = lambda *a, **k: None; heavy.GPU_CLASSES = ('test-heavy',)\n"
+                     "heavy.gpu_free_gib = lambda: 20.0; heavy.gpu_procs = lambda *a: []; heavy.gpu_util = lambda: None\n"
+                     "heavy_gpu.start_monitor = lambda: None; config.HEAVY_PROFILE = 'compute-bound'\n"
+                     "heavy_gov.admit = lambda info, *a, **k: None\n"
+                     "heavy_gov._refresh = lambda st, p, now, *a: {**st, 'numbers': {'t': now}}\n"
+                     "saved = Path(sys.argv[1]) / 'saved'\n"
+                     "heavy_gov.decide = lambda unit, st, *a: (None, '') if saved.exists() or unit in st.get('paused', {})"
+                     " else ('pause', 'test')\n"
+                     "sys.exit(heavy.main(sys.argv[2:]))")
+            job = f"[ -e {saved} ] && exit 0; trap 'echo saved > {saved}; exit 143' TERM; sleep 300 & wait"
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_")}
+            env.update(HARNESS_NO_DOTENV="1", PYTHONPATH=str(ROOT))
+            p = subprocess.Popen([sys.executable, "-c", child, d, "--class", "test-heavy", "--mem", "100M", "--resumable",
+                                  "--", "sh", "-c", job], stderr=subprocess.PIPE, text=True, env=env, cwd=ROOT)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            unit, end = wait_for_scope(self, p), time.monotonic() + 60
+            with mock.patch.object(heavy, "DIR", Path(d) / "heavy"):
+                while not (unit in heavy_gpu._gov_paused() and any(
+                        "frozen 1" in (cg / "cgroup.events").read_text() for cg in heavy_gov._scope_dirs(unit))):
+                    self.assertLess(time.monotonic(), end, "the job did not freeze")
+                    time.sleep(0.1)
+                self.assertFalse(saved.exists())
+                heavy_gpu.requeue(unit, p.pid, "a test job waited", heavy_gpu.PAUSED_PREEMPT)
+                _, err = p.communicate(timeout=90)
+                self.assertEqual(heavy_gov.load().get("paused"), {})
+            self.assertEqual((p.returncode, saved.read_text()), (0, "saved\n"), err)
+            rec = json.loads((Path(d) / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((rec["preempts"], rec["paused_stops"], rec["preempt_why"]), (1, 1, "a test job waited"))
+        self.assertNotIn("backoff", rec.get("waits") or {})
+        self.assertNotIn("queue_since", rec)
+        self.assertIn("(scenario 18): a test job waited", err)
+        self.assertIn("no back-off", err)
+
     def test_job_stops_with_its_caller(self):
         p = self.heavy("--mem", "100M", "--max-wait", "0", "--", "sh", "-c", "sleep 300 & sleep 300; wait")
         unit = wait_for_scope(self, p) + ".scope"
@@ -1646,6 +1688,25 @@ class GpuBuildReserveTests(unittest.TestCase):
         rec = json.loads((self.data / "heavy" / "jobs.jsonl").read_text().splitlines()[-1])
         self.assertEqual((rec.get("preempts"), rec.get("requeues")), (1, None))
         self.assertIn("no back-off", "".join(c.args[0] for c in err.write.call_args_list))
+
+    def test_the_time_that_a_job_waits_for_gpu_memory(self):
+        """#2757: gpu_wait_s in the wait file counts only the waits for GPU memory; a RAM wait between does not reset it."""
+        said, clock = [], [1000.0]
+        rams, gpus = iter([None, None, "RAM (fit): x", "RAM (fit): x", None, None]), iter(["GPU memory: x"] * 3 + [None])
+
+        def tick(*a):
+            clock[0] += 10
+
+        with mock.patch.object(heavy, "time", mock.Mock(wraps=time, time=lambda: clock[0])), \
+                mock.patch.object(heavy, "_wait_tick", tick), mock.patch.object(heavy, "gate", return_value=None), \
+                mock.patch.object(heavy, "room", side_effect=lambda *a, **k: next(rams, None)), \
+                mock.patch.object(heavy, "gpu_room", side_effect=lambda *a, **k: next(gpus, None)), \
+                mock.patch.object(heavy, "_say_wait", lambda info, cls, why: said.append((info.get("reason"),
+                                                                                         info.get("gpu_wait_s", 0)))), \
+                mock.patch("harness.heavy_gov.admit", return_value=None), mock.patch("sys.stderr"):
+            slot = heavy._wait_slot("gpu", {"pid": os.getpid(), "prio": "low"}, "1G", 900, False, "low", 6.0)
+        slot.release()
+        self.assertEqual(said[:-1], [("gpu-mem", 0), ("gpu-mem", 10), ("ram", 20), ("ram", 20), ("gpu-mem", 20)])
 
     def test_status_lists_gpu_memory_by_owner(self):
         self.running(11, "low", 100, "heavy-gpu-11")

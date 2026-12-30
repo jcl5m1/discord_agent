@@ -37,7 +37,8 @@ def setUpModule():
 def C(**kw):
     c = {"low": 1.0, "margin": 1.0, "ramp_s": 120.0, "pause_max_s": 900.0, "head_s": 600.0, "max_jobs": 4,
          "default_gib": 4.5, "requeue_max": 2, "unknown_gib": 2.0, "unknown_s": 600.0, "alarm_s": 600.0,
-         "grow_gib": 0.1, "near_oom_gib": 0.25, "prod_preempt_s": 600.0, "preempt_gap_s": 60.0}
+         "grow_gib": 0.1, "near_oom_gib": 0.25, "prod_preempt_s": 600.0, "preempt_gap_s": 60.0,
+         "paused_preempt_s": 180.0}
     c.update(kw)
     return c
 
@@ -434,6 +435,149 @@ class ProdPreemptTests(unittest.TestCase):
             self.assertFalse((Path(d) / "stops.jsonl").exists())
             evs = G.read_lines("events", 0, time.time() + 10)
             self.assertEqual([e["event"] for e in evs if e.get("scenario") == G.PROD_PREEMPT], ["would_preempt"])
+
+
+class PausedPreemptTests(unittest.TestCase):
+    """#2757 (scenario 18): 12-30 a low signage VLM job, paused by the pressure governor, kept 11.2 GiB of GPU memory
+    at 0 % GPU use while a gpu-short job of 6 GiB waited."""
+    VICTIM = "heavy-gpu-3047447"
+
+    def victim(self, t, use=11.2, unit=VICTIM, paused_s=400, **kw):
+        return {**job(unit, t - 900, use, need=11.8, **{"resumable": True, **kw}),
+                "gov_paused": t - paused_s if paused_s else None}
+
+    def wait(self, pid=1204780, need=6.0, t=10_000.0, gpu_wait_s=200, age=3480, reason="gpu-mem", cls="gpu-short", **kw):
+        return {**waiter(pid, need, t - age, reason=reason, **{k: v for k, v in kw.items() if k in ("prio", "requeues")}),
+                "cls": cls, "gpu_wait_s": gpu_wait_s, "paused_stops": kw.get("paused_stops", 0),
+                "first": kw.get("first", False)}
+
+    def case(self, victim=None, wait=None, more=(), jobs=(), t=10_000.0, free=7.7, kept=4.0):
+        return snap(free, t=t, jobs=[self.victim(t, **(victim or {})), *jobs],
+                    waiters=[self.wait(t=t, **(wait or {})), *more], kept=kept)
+
+    def units(self, s, c=None, **kw):
+        c = c or C()
+        with mock.patch.object(heavy, "waiting", return_value=[]):
+            acts = G.paused_preempt(s, G.plan(s, c), c, **kw)
+        self.assertTrue(all((a["action"], a["scenario"]) == ("requeue", G.PAUSED_PREEMPT) for a in acts))
+        return [a["unit"] for a in acts]
+
+    def test_18_the_case(self):
+        s = self.case()
+        self.assertEqual(self.units(s), [self.VICTIM])
+        self.assertEqual(G.prod_preempt(s, G.plan(s, C()), C()), [])  # the prod rule alone does nothing here
+        a = G.paused_preempt(s, G.plan(s, C()), C())[0]
+        self.assertEqual(a["waiter"], 1204780)
+        for text in ("paused by the pressure governor", "11.2 GiB", "#2757"):
+            self.assertIn(text, a["why"])
+
+    def test_18_off_and_limits(self):
+        self.assertEqual(self.units(self.case(), C(paused_preempt_s=0)), [])
+        self.assertEqual(self.units(self.case(wait={"gpu_wait_s": 170})), [])  # 58 min in the queue do not count
+        self.assertEqual(self.units(self.case(victim={"paused_s": 170})), [])
+        with mock.patch.dict(os.environ, {"HEAVY_GPU_PAUSED_PREEMPT_MIN": "0"}):
+            self.assertEqual(G.cfg()["paused_preempt_s"], 0)
+        self.assertEqual(G.cfg()["paused_preempt_s"], 180)
+
+    def test_18_which_jobs_are_never_stopped(self):
+        for name, v in (("running", {"paused_s": 0}), ("not resumable", {"resumable": False}), ("prod", {"prio": "prod"}),
+                        ("never", {"preempt": "never"}), ("no GPU memory", {"use": 0.0}),
+                        ("paused by the memory rule", {"paused": True}), ("higher rank", {"prio": "normal"})):
+            with self.subTest(name):
+                self.assertEqual(self.units(self.case(victim=v)), [])
+
+    def test_18_a_waiter_of_a_higher_rank(self):
+        for prio in ("normal", "prod"):
+            self.assertEqual(self.units(self.case(wait={"prio": prio})), [self.VICTIM])
+        self.assertEqual(self.units(self.case(victim={"prio": "normal"}, wait={"prio": "normal"})), [self.VICTIM])
+
+    def test_18_only_if_the_waiter_then_starts(self):
+        self.assertEqual(self.units(self.case(victim={"use": 2.0})), [])  # 2 GiB more are not enough
+        for reason in ("ram", "pressure", "prio", "paging", "disk", "backoff"):  # another gate holds the waiter back
+            self.assertEqual(self.units(self.case(wait={"reason": reason})), [])
+        s = self.case()
+        s["paused"] = [{"unit": "heavy-gpu-5", "t": 9990}]  # no admission while the memory rule has a paused job
+        self.assertEqual(self.units(s), [])
+        self.assertEqual(self.units(self.case(free=20.0)), [])  # it fits now: no stop
+
+    def test_18_not_when_the_waiter_has_no_slot(self):
+        s = self.case(jobs=[{**job("heavy-gpu-short-9", 100, 0.5), "cls": "gpu-short"}])
+        self.assertEqual(self.units(s), [self.VICTIM])  # an extra slot
+        s["holds"] = [{"slot": "gpu-short.1", "name": "hold: big reconstruction x", "pid": 1}]
+        self.assertEqual(self.units(s), [])  # #2140: no extra slot during a GPU stage of a build
+
+    def test_18_the_job_ahead_in_the_queue_gets_the_memory(self):
+        """661895 (gpu, low, 11.8 GiB, older) takes the freed memory first: the stop is for it, not for 1204780."""
+        older = self.wait(pid=661895, need=11.8, age=8900, cls="gpu")
+        s = self.case(more=[older])
+        with mock.patch.object(heavy, "waiting", return_value=[]):
+            self.assertEqual([a["waiter"] for a in G.paused_preempt(s, G.plan(s, C()), C())], [661895])
+        s = self.case(more=[{**older, "gpu_wait_s": 60}])  # not for 1204780 either: it would still wait
+        self.assertEqual(self.units(s), [])
+        s = self.case(more=[{**older, "reason": "ram"}])  # it waits for RAM: the queue passes it over
+        self.assertEqual(self.units(s), [self.VICTIM])
+
+    def test_18_lowest_rank_smallest_and_no_more_jobs_than_needed(self):
+        t = 10_000.0
+        small, big = self.victim(t, use=5.0, unit="heavy-gpu-2"), self.victim(t, use=3.0, unit="heavy-gpu-3")
+        self.assertEqual(self.units(self.case(jobs=[small])), ["heavy-gpu-2"])  # 5 GiB are enough
+        s = self.case(victim={"use": 1.0}, jobs=[{**small, "use": 2.5}, big], wait={"need": 6.0})
+        self.assertEqual(self.units(s), ["heavy-gpu-2", "heavy-gpu-3"])  # not the job of 1 GiB
+        self.assertEqual(self.units(self.case(jobs=[small]), skip={"heavy-gpu-2"}), [self.VICTIM])
+
+    def test_18_no_turns_between_equal_jobs(self):
+        stopped = {"paused_stops": 1, "cls": "gpu"}
+        self.assertEqual(self.units(self.case(wait=stopped)), [])
+        self.assertEqual(self.units(self.case(wait={**stopped, "prio": "normal"})), [self.VICTIM])
+
+    def test_18_the_stopped_job_waits_behind_the_waiter(self):
+        now = time.time()
+        waits = [{"pid": 3047447, "class": "gpu", "prio": "low", "since": now - 9000, "queue_since": now - 5,
+                  "requeues": 2, "paused_stops": 1, "gpu_mem": 11.0, "reason": "gpu-mem"},
+                 {"pid": 1204780, "class": "gpu-short", "prio": "low", "since": now - 3480, "gpu_mem": 6.0,
+                  "gpu_wait_s": 200.0, "reason": "gpu-mem"}]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)):
+            s = G.snapshot(totals={"total": 24.0, "free": 15.0, "util": 0.0}, procs=[], held=[], waits=waits, now=now)
+            v = G.plan(s, C())
+        self.assertEqual([(x["pid"], x["verdict"]) for x in v], [(1204780, "admit"), (3047447, "wait")])
+        self.assertEqual([w["paused_stops"] for w in s["waiters"]], [1, 0])
+        self.assertEqual(s["waiters"][1]["gpu_wait_s"], 200.0)
+
+    def test_18_monitor_stops_once_logs_and_shows_it(self):
+        held = [{"unit": self.VICTIM, "pid": 3047447, "slot": "gpu.0", "prio": "low", "name": "signage vlm"}]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "on", "HARNESS_NO_DOTENV": "1"}), \
+                mock.patch.object(G, "_scope_room", return_value=None), \
+                mock.patch.object(heavy, "holders", return_value=held), mock.patch.object(G, "requeue") as rq:
+            now, state = time.time(), Path(d) / "governor.json"
+            state.write_text(json.dumps({"paused": {}}))
+            G.Monitor().tick(self.case(t=now))  # it resumed after the snapshot
+            rq.assert_not_called()
+            state.write_text(json.dumps({"paused": {self.VICTIM: {"since": now - 400, "thawed": now}}}))
+            self.assertEqual(G._gov_paused(), {})
+            state.write_text(json.dumps({"paused": {self.VICTIM: {"since": now - 400}}}))
+            m = G.Monitor()
+            m.tick(self.case(t=now))
+            rq.assert_called_once()
+            self.assertEqual((*rq.call_args[0][:2], rq.call_args[0][3]), (self.VICTIM, 3047447, G.PAUSED_PREEMPT))
+            m.tick(self.case(t=now + 10, wait={"pid": 7}))  # it stops already: not again for another waiter
+            rq.assert_called_once()
+            stop = heavy.recent_stops()[0]
+            self.assertEqual((stop["unit"], stop["scenario"], stop["state"]), (self.VICTIM, G.PAUSED_PREEMPT, "paused"))
+            self.assertIn("holds 11.2 GiB", stop["why"])
+            with mock.patch.object(heavy, "gpu_build_reserve_gib", return_value=0.0):
+                self.assertTrue(any("(#2757): 1; last: " + self.VICTIM in x for x in G.status_lines()))
+
+    def test_18_shadow_only_logs(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)), \
+                mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": "shadow", "HARNESS_NO_DOTENV": "1"}), \
+                mock.patch.object(G, "_gov_paused", return_value={self.VICTIM: 1.0}), \
+                mock.patch.object(G, "_scope_room", return_value=None), mock.patch.object(G, "requeue") as rq:
+            G.Monitor().tick(self.case(t=time.time()))
+            rq.assert_not_called()
+            self.assertFalse((Path(d) / "stops.jsonl").exists())
+            evs = G.read_lines("events", 0, time.time() + 10)
+            self.assertEqual([e["event"] for e in evs if e.get("scenario") == G.PAUSED_PREEMPT], ["would_preempt"])
 
 
 class BuildReserveTests(unittest.TestCase):

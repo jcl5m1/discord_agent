@@ -76,8 +76,13 @@ DEADLOCKS = {
     17: "prod job waits behind a long low-priority job (#2357): after HEAVY_GPU_PROD_PREEMPT_MIN the lowest-priority "
         "--resumable job that frees enough is stopped and goes back into the queue at once; a job that cannot resume "
         "is never stopped for this",
+    18: "a job paused by the pressure governor keeps its GPU memory and another job waits for it (#2757): after "
+        "HEAVY_GPU_PAUSED_PREEMPT_MIN the paused --resumable job is stopped and goes back into the queue, behind the "
+        "waiter; it never stops a job of its own rank after that (no turns)",
 }
 PROD_PREEMPT = 17
+PAUSED_PREEMPT = 18
+PREEMPTS = (PROD_PREEMPT, PAUSED_PREEMPT)  # the stopped job waits again at once, with no back-off
 
 
 # ------------------------------------------------------------------ settings
@@ -125,6 +130,9 @@ def cfg() -> dict:
             "alarm_s": _f("HEAVY_GPU_IDLE_ALARM_S", 600.0), "grow_gib": 0.1, "near_oom_gib": 0.25,
             # #2357: a prod GPU job that waited this long for GPU memory stops a resumable lower-priority job (0: off)
             "prod_preempt_s": _f("HEAVY_GPU_PROD_PREEMPT_MIN", 10.0) * 60,
+            # #2757: a GPU job that waited this long for GPU memory stops a resumable job that the pressure governor
+            # paused at least this long ago (0: off)
+            "paused_preempt_s": _f("HEAVY_GPU_PAUSED_PREEMPT_MIN", 3.0) * 60,
             "preempt_gap_s": 60.0}  # at most one preemption for one waiter in this time (the memory frees slowly)
 
 
@@ -314,6 +322,13 @@ def _paused() -> list[dict]:
     return out
 
 
+def _gov_paused() -> dict[str, float]:
+    """{unit: paused since} of the jobs that the pressure governor (heavy_gov) keeps frozen now."""
+    from . import heavy_gov
+    return {u: float(r.get("since") or 0) for u, r in (heavy_gov.load().get("paused") or {}).items()
+            if not r.get("thawed")}
+
+
 def _mem_avail() -> int:
     return H.mem_available() or 0
 
@@ -347,6 +362,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
             if p.get("container"):
                 ctr_units.add(p["unit"])
     paused = {r.get("unit"): r for r in _paused()}
+    gov = _gov_paused()
     jobs, holds = [], []
     for h in held:
         if _cls_of(h) not in H.GPU_CLASSES:
@@ -367,7 +383,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
                      "resumable": bool(h.get("resumable")), "preempts": int(h.get("preempts") or 0),
                      "preempt": h.get("preempt") or ("never" if H.is_prod(h.get("prio")) else "requeue"),
                      "requeues": int(h.get("requeues") or 0), "sig": sig, "name": h.get("name") or h.get("cmd", "")[:60],
-                     "paused": h["unit"] in paused, "limit": limit, "container": h["unit"] in ctr_units})
+                     "paused": h["unit"] in paused, "gov_paused": gov.get(h["unit"]), "limit": limit, "container": h["unit"] in ctr_units})
     hs = H.holds(held)
     wl = []
     for w in waits:
@@ -377,10 +393,13 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
         declared = float(w["gpu_mem"]) if isinstance(w.get("gpu_mem"), (int, float)) else c["default_gib"]
         wl.append({"pid": w.get("pid"), "cls": w["class"], "prio": w.get("prio") or "normal",
                    "first": bool(w.get("first")),  # placeframe work item 2526
-                   "since": float(w.get("since") or now), "need": max(declared, learned_gib(sig, pk)),
-                   "declared": declared,
+                   # #2757: a job stopped while it was paused waits again from its stop, behind the job it made room for
+                   "since": float(w.get("queue_since") or w.get("since") or now),
+                   "need": max(declared, learned_gib(sig, pk)), "declared": declared,
+                   "gpu_wait_s": float(w.get("gpu_wait_s") or 0), "paused_stops": int(w.get("paused_stops") or 0),
                    "reason": w.get("reason") or H.wait_reason(str(w.get("why") or ""), w.get("blocked")),
-                   "requeues": int(w.get("requeues") or 0), "sig": sig, "name": w.get("name") or w.get("cmd", "")[:60],
+                   "requeues": 0 if w.get("queue_since") else int(w.get("requeues") or 0),
+                   "sig": sig, "name": w.get("name") or w.get("cmd", "")[:60],
                    "hold": hold_wait(hs, w["class"], w.get("prio"), w.get("mem"), now) if w.get("reason") == "hold"
                    else None})
     kept, _ = H.build_gpu_kept(procs, held)
@@ -546,7 +565,12 @@ def low_water(s: dict, prev: dict | None, c: dict | None = None) -> list[dict]:
     return acts
 
 
-# ------------------------------------------------------------------ prod preemption (#2357)
+# ------------------------------------------------------------------ preemption (#2357, #2757)
+def _short_of_memory(v: dict) -> bool:
+    """The verdict of plan() is a wait for GPU memory (not a hold, the RAM, a memory-paused job, the job limit)."""
+    return v.get("verdict") == "wait" and (v.get("scenario") == 4 or str(v.get("why", "")).startswith("GPU memory"))
+
+
 def prod_preempt(s: dict, verdicts: list[dict], c: dict | None = None, now: float | None = None) -> list[dict]:
     """17: the oldest prod GPU waiter that waited prod_preempt_s and does not fit by GPU memory. Stop the
     lowest-priority running --resumable job (not prod, not --preempt never) whose GPU use frees enough; of those, the
@@ -560,10 +584,8 @@ def prod_preempt(s: dict, verdicts: list[dict], c: dict | None = None, now: floa
     room = s["free"] - s["kept"] - pending - c["low"]
     for w in sorted(s["waiters"], key=lambda w: w["since"]):
         v = by_pid.get(w["pid"]) or {}
-        if not H.is_prod(w["prio"]) or now - w["since"] < c["prod_preempt_s"] or v.get("verdict") != "wait":
-            continue
-        if not (v.get("scenario") == 4 or str(v.get("why", "")).startswith("GPU memory")):
-            continue  # it waits for something else (a hold, the RAM, a paused job): a stop would not help
+        if not H.is_prod(w["prio"]) or now - w["since"] < c["prod_preempt_s"] or not _short_of_memory(v):
+            continue  # not long enough, or it waits for something else: a stop would not help
         short = w["need"] + c["margin"] - room
         if short <= 0:
             continue
@@ -582,13 +604,74 @@ def prod_preempt(s: dict, verdicts: list[dict], c: dict | None = None, now: floa
     return []
 
 
+def _slot_free(w: dict, s: dict, gone: set) -> bool:
+    """A slot for the waiter after the jobs "gone" stopped: a normal one, or an extra one (plan() checks their number)."""
+    used = sum(1 for j in s["jobs"] if j["cls"] == w["cls"] and j["unit"] not in gone) + \
+        sum(1 for h in s["holds"] if _cls_of(h) == w["cls"])
+    sl = H.slots()
+    return used < sl.get(w["cls"], sl["default"]) or extra_slot_blocked(w["cls"], w, held=s["holds"]) is None
+
+
+def paused_preempt(s: dict, verdicts: list[dict], c: dict | None = None, now: float | None = None,
+                   skip=()) -> list[dict]:
+    """18 (#2757): the requeue actions for the first waiter (queue order) that waited paused_preempt_s for GPU memory
+    and starts when paused jobs give theirs back. A victim is paused by the pressure governor for paused_preempt_s,
+    --resumable, not prod, not --preempt never, holds GPU memory and does not outrank the waiter.
+    - "Starts": plan() of the GPU without the victims admits the waiter (so a job ahead of it in the queue counts),
+      and it has a slot. Its reason is gpu-mem only after the RAM, governor, priority and disk gates let it pass.
+    - No turns: the victim waits again behind the waiter ("queue_since"), and a job that this rule stopped
+      ("paused_stops") stops only jobs of a lower rank.
+    skip: units that are stopped already."""
+    c = cfg() if c is None else c
+    now = s["t"] if now is None else now
+    limit = c["paused_preempt_s"]
+    if limit <= 0:
+        return []
+    cands = [j for j in s["jobs"] if j.get("gov_paused") and now - j["gov_paused"] >= limit and j.get("resumable")
+             and not H.is_prod(j["prio"]) and j["preempt"] != "never" and not j["paused"] and j["use"] > 0
+             and j["unit"] not in skip]
+    if not cands:
+        return []
+    by_pid = {v["pid"]: v for v in verdicts}
+
+    def starts(w: dict, vs: list[dict]) -> bool:
+        gone = {j["unit"] for j in vs}
+        after = {**s, "free": s["free"] + sum(j["use"] for j in vs),
+                 "jobs": [j for j in s["jobs"] if j["unit"] not in gone]}
+        v = next(v for v in plan(after, c, now) if v["pid"] == w["pid"])
+        return v["verdict"] == "admit" and _slot_free(w, s, gone)
+
+    for w in queue(s["waiters"], now, c):
+        if w["reason"] != "gpu-mem" or w.get("gpu_wait_s", 0) < limit or not _short_of_memory(by_pid.get(w["pid"]) or {}):
+            continue
+        mine = sorted((j for j in cands if not H.outranks(j, w)
+                       and (not w.get("paused_stops") or H.outranks(w, j))), key=lambda j: (H.rank(j), j["use"]))
+        vs = next(([j] for j in mine if starts(w, [j])), None)
+        if vs is None and len(mine) > 1 and starts(w, mine):  # one is not enough: all, less those that are not needed
+            vs = mine
+            for j in reversed(mine):
+                fewer = [x for x in vs if x is not j]
+                if fewer and starts(w, fewer):
+                    vs = fewer
+        if vs:
+            return [{"action": "requeue", "unit": j["unit"], "scenario": PAUSED_PREEMPT, "waiter": w["pid"],
+                     "victim": j["name"], "victim_prio": j["prio"], "victim_gib": round(j["use"], 2),
+                     "why": f"{w['prio']} job {w['name']} waited {w['gpu_wait_s'] / 60:.0f} min for GPU memory; this "
+                            f"{j['prio']} --resumable job is paused by the pressure governor for "
+                            f"{(now - j['gov_paused']) / 60:.0f} min and holds {j['use']:.1f} GiB; it goes back into "
+                            "the queue behind that job (#2757)"} for j in vs]
+    return []
+
+
 def log_preempt_stop(a: dict, held: list[dict] | None = None) -> None:
     """A preemption in heavy's stops log (stops.jsonl, `heavy status`), as a `heavy stop` would write it."""
     h = next((h for h in (H.holders() if held is None else held) if h.get("unit") == a["unit"]), {})
-    rec = {"ts": time.time(), "by": "heavy gpu scheduler (#2357)", "why": a["why"], "unit": a["unit"],
+    paused = a["scenario"] == PAUSED_PREEMPT
+    rec = {"ts": time.time(), "by": f"heavy gpu scheduler ({'#2757' if paused else '#2357'})", "why": a["why"], "unit": a["unit"],
            "pid": h.get("pid"), "class": str(h.get("slot", "")).split(".")[0] or None, "prio": h.get("prio"),
-           "who": h.get("who"), "name": h.get("name"), "cmd": h.get("cmd"), "state": "running",
-           "rerun": "automatic: back in the queue at once (resumable)", "scenario": PROD_PREEMPT}
+           "who": h.get("who"), "name": h.get("name"), "cmd": h.get("cmd"),
+           "state": "paused" if paused else "running",
+           "rerun": "automatic: back in the queue at once (resumable)", "scenario": a["scenario"]}
     try:
         H.DIR.mkdir(parents=True, exist_ok=True)
         with H._stops().open("a") as f:
@@ -935,7 +1018,7 @@ class Monitor:
         self.seen: dict = {}
         self.unknown_since: dict = {}
         self.events_seen: dict = {}
-        self.preempted: dict = {}  # #2357: waiter pid -> time of its last preemption
+        self.preempted: dict = {}  # #2357: waiter pid (#2757: also the stopped unit) -> time of its last preemption
         # #2509 compute yield: (t, rank of the busiest higher GPU user) samples, last use above each rank, own use
         self.cy_since = time.time()
         self.cy_hist: list[tuple[float, int]] = []
@@ -979,15 +1062,22 @@ class Monitor:
         if not any(a["action"] != "none" for a in acts):  # #2357: no low-water action this tick
             pre = [a for a in prod_preempt(s, verdicts, c, now)
                    if now - self.preempted.get(a["waiter"], 0) >= c["preempt_gap_s"]]
-            if pre and pre[0]["action"] == "requeue" and m == "on" and now - self.last_act >= 5.0:
-                self.preempted[pre[0]["waiter"]] = now
-                log_preempt_stop(pre[0])
             if pre and pre[0]["action"] == "none":
                 self._event("no_preempt_victim", pre[0], key=f"no-preempt-{pre[0]['waiter']}", every=600)
                 pre = []
-            elif pre and m != "on":
-                self._event("would_preempt", pre[0], key=f"preempt-{pre[0]['unit']}", every=300)
+            if not pre:  # #2757: a job that the pressure governor paused gives its GPU memory to a waiter
+                done = {k for k, t in self.preempted.items() if now - t < c["preempt_gap_s"]}
+                pre = [a for a in paused_preempt(s, verdicts, c, now, skip=done) if a["waiter"] not in done]
+                if pre and not {a["unit"] for a in pre} <= set(_gov_paused()):
+                    pre = []  # one resumed since the snapshot
+            if pre and m != "on":
+                for a in pre:
+                    self._event("would_preempt", a, key=f"preempt-{a['unit']}", every=300)
                 pre = []
+            elif now - self.last_act >= 5.0:
+                for a in pre:
+                    self.preempted[a["waiter"]] = self.preempted[a["unit"]] = now
+                    log_preempt_stop(a)
             acts = acts + pre
         if m == "on":
             if now - self.last_act >= 5.0 and acts:  # an action needs a few seconds to show in the free memory
@@ -1599,6 +1689,10 @@ def status_lines() -> list[str]:
     if pre:
         out.append(f"  preemptions for prod GPU jobs in 24 h (#2357): {len(pre)}; last: {pre[-1].get('unit')} "
                    f"{pre[-1].get('name') or ''}: {pre[-1].get('why')}")
+    pre = [r for r in H.recent_stops() if r.get("scenario") == PAUSED_PREEMPT]
+    if pre:
+        out.append(f"  paused jobs stopped for a waiting GPU job in 24 h (#2757): {len(pre)}; last: "
+                   f"{pre[-1].get('unit')} {pre[-1].get('name') or ''}: {pre[-1].get('why')}")
     now = time.time()
     for p in _paused():
         out.append(f"  paused {now - float(p.get('t') or now):.0f} s ({p.get('method')}): {p['unit']}: {p.get('why')}")
