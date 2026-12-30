@@ -1405,17 +1405,37 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
   compiler run in the job's scope, not in a Gradle or Kotlin daemon that runs outside the limit and
   stays after the job. A choice already in the command, `GRADLE_OPTS` or `ORG_GRADLE_PROJECT_*` is kept.
 
-### Video Annotation check (work item 2572)
+### Video Annotation and Tutor Eval check (work items 2572, 2621)
 
-`harness/annotmon.py` (in the uptime monitor) checks the public route of the Video Annotation tool
-every 60 s from 28palomas. This is the one monitor of that route (agreed with Arnab's devops-agent).
-A round is good only if `/` has the title "Video Annotator" and `/api/auth-config` gives JSON with
-`google_enabled` (10 s deadline, certificate check, no redirects, no cache). Two bad rounds give one
-down alert, two good rounds give one recovery alert. If the internet of 28palomas is down too, the
-round is unknown and does not count. Alerts go to Johnny on Discord and to the agent-mail mailbox
-`devops-agent` (through `agentmail-bridge@gx10-645d`; the worklog keeps the message while gx10 is
-down). The check never restarts anything. State: `data/annotmon_state.json`. `ANNOT_MONITOR=0`
-turns it off.
+`harness/annotmon.py` (in the uptime monitor) checks the public routes of the Video Annotation and
+Tutor Eval tools (both on gx10) every 60 s from 28palomas. This is the one monitor of these routes
+(agreed with Arnab's devops-agent). One round probes the two tools in parallel (10 s deadline each,
+certificate check, no redirects, no cache):
+
+- Video Annotation is good only if `/` has the title "Video Annotator" and `/api/auth-config` gives
+  JSON with `google_enabled`.
+- Tutor Eval is good only if `/` (without sign-in, `Accept: application/json`) gives HTTP 401 with
+  the text "Sign in first" (live answer: `{"detail":"Sign in first."}`). A browser gets a 302 to the
+  sign-in page; the check does not accept a redirect. 502, 530 / Cloudflare 1033, other statuses and
+  a timeout are bad. This proves only that the tool answers, not that chat or saving works.
+
+Each tool has its own incident state (IDs `VA-...`, `TE-...`). Two bad rounds give one down alert.
+When the outage reaches 10 min from the first bad round, one second alert follows (once per
+incident). Two good rounds give one recovery alert. If the internet of 28palomas is down too, the
+round is unknown and does not count.
+
+Combined alert: all alerts of the same type that one round makes (down, 10 min, up, paused, run
+again) go out as one message that names both tools. So two outages that start in the same round
+give one down alert and one 10-minute alert. Outages that start in different rounds get their own
+alerts, and the alert of the second tool says that the other tool is down too.
+
+Alert text: "What the check saw" (facts), "Possible causes" (guesses), and for an outage the note that
+gx10 may need a person. Alerts go to Johnny on Discord and to the agent-mail mailbox `devops-agent`
+(through `agentmail-bridge@gx10-645d`; the worklog keeps the message while gx10 is down). They name the
+tools only as "Video Annotation" and "Tutor Eval" (no addresses, links or keys). The check never
+restarts anything. State: `data/annotmon_state.json` (version 2, one state for each tool and one
+outbox); a version 1 file is migrated on read without an alert. `ANNOT_MONITOR=0` turns it off.
+Tests: `.venv/bin/python -m unittest tests.test_annotmon`.
 
 ### GPU watch (automatic reboot for a lost GPU)
 
@@ -2386,7 +2406,7 @@ harness/
 ├── watchdog.py         # separate process: alerts when the harness dies or a turn stalls
 ├── nonraw.py           # kimi/muse as the OS user pfnonraw, through sudo and the launcher (#1431)
 ├── uptime.py           # separate unit: internet/system up-down event log + /uptime stats
-├── annotmon.py         # in the uptime unit: 60 s public check of Video Annotation (#2572)
+├── annotmon.py         # in the uptime unit: 60 s public check of Video Annotation and Tutor Eval (#2572, #2621)
 └── providers/
     ├── base.py         # AgentProvider ABC + registry
     ├── claude.py       # Claude Code CLI provider

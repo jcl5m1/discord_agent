@@ -20,8 +20,10 @@ with a "last alive" timestamp. Only *state changes* are appended to the log
     mem_low         available memory under 10% (memmon) {avail_pct, swap_used_pct, top}
     mem_ok          available memory back over 15%    {avail_pct}
     net_up          internet back               {down_since}
-    annot_down      Video Annotation public check down (annotmon) {incident, kind}
-    annot_up        Video Annotation public check up again        {incident, kind}
+    annot_down      Video Annotation / Tutor Eval public check down (annotmon) {tool, incident, kind}
+    annot_long      the same outage reached 10 min (one second alert)        {tool, incident, kind}
+    annot_up        public check up again                                     {tool, incident, kind}
+    annot_paused / annot_resumed  check paused / runs again (runner internet) {tool, incident, kind}
 
 A reboot is detected on startup by a changed kernel boot id: the system was
 down from the previous run's last-alive time (or its clean-stop time) to this
