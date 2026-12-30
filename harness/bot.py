@@ -508,7 +508,7 @@ def _new_server_urls(inst: Instance, before: set[int], after: set[int]) -> list[
         return []
     fresh = after - before - _announced_ports.setdefault(inst.name, set())
     fresh = {p for p in fresh if config.AGENT_PORT_START <= p <= config.AGENT_PORT_END}
-    token = inst.ensure_web_token()
+    token = inst.ensure_port_token()  # not the files token: a files link must not open the pages (#2665)
     store.put(inst)
     urls = [
         f"{config.PUBLIC_BASE_URL}/agents/{_slug(inst.name)}/{token}/{port}/"
@@ -531,6 +531,7 @@ Output formats you can choose from, in order of richness:
        {server_command}
    (or any small server). The harness detects the server and posts a public URL
    in the Discord channel automatically — you do not need to construct URLs.
+   A page link has its own token. Do not make it from the files folder link.
    Use this format whenever the result benefits from being interactive.
 2. Static HTML in a fenced ```html code block — the harness renders it to an
    image. Good for one-shot rich documents (tables, reports, layouts).
@@ -775,7 +776,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 42
+BRIEF_VERSION = 43
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -3026,6 +3027,7 @@ async def cmd_new(
     if secondary_selection is not None:
         _set_secondary(inst, secondary_selection)
     inst.ensure_web_token()
+    inst.ensure_port_token()
     store.put(inst)
     if wa:
         await wa.ensure_group(inst)  # before the first prompt, so its reply is mirrored
@@ -3663,6 +3665,7 @@ async def fire_trigger(trig: triggers.Trigger, event: dict) -> dict:
             model=trig.model, origin=f"trigger:{trig.name}",
         )
         inst.ensure_web_token()
+        inst.ensure_port_token()
         created = True
     elif not isinstance(channel, discord.TextChannel):
         channel = await guild.create_text_channel(

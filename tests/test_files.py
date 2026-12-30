@@ -23,7 +23,7 @@ class FilesEndpoint(unittest.TestCase):
         self.patch.start()
         self.store = InstanceManager(root / "inst.json")
         self.store.put(Instance(channel_id=1, name="LiveKit", provider="claude", workdir=str(root),
-                                web_token="tok123"))
+                                web_token="tok123", port_token="pagetok"))
         folder = files.files_dir("livekit")
         (folder / "charts").mkdir(parents=True)
         (folder / "charts" / "asr.png").write_bytes(b"\x89PNG fake")
@@ -65,6 +65,11 @@ class FilesEndpoint(unittest.TestCase):
         index = res[6][1].decode()
         self.assertIn("charts/asr.png", index)
         self.assertNotIn(".secret", index)
+
+    def test_page_token_does_not_open_files(self):
+        # #2665: the page port token and the files token are separate, in both directions.
+        res = self.get("/agents/livekit/pagetok/files/charts/asr.png", "/agents/livekit/pagetok/files/")
+        self.assertEqual([s for s, _ in res], [403, 403])
 
     def test_listing_is_newest_first_and_skips_dotfiles(self):
         folder = files.files_dir("livekit")

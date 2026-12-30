@@ -12,8 +12,11 @@ Only agent page ports are reachable: AGENT_PORT_START..AGENT_PORT_END (8100-8999
 private harness ports (the dashboard, this proxy). Other ports get 403 (#2664). The proxy strips
 the Tailscale-* identity headers and X-Web-Terminal-User from each request.
 
-The per-instance token (stored in the instance record) keeps random people on
-the internet from walking the URL space. HTTP only — websocket upgrades
+Two per-instance tokens (stored in the instance record) keep random people on
+the internet from walking the URL space (#2665): port_token opens the agent page
+ports, web_token opens the files folder. A files token on a port path gets 403,
+so a person with a files link cannot open the agent pages. The annotate blob
+accepts both, because the pages save to it with the port token. HTTP only — websocket upgrades
 (vite-style live reload) are not proxied in v1.
 
 It also hosts the external-trigger endpoint (see harness/triggers.py), under
@@ -23,7 +26,7 @@ the same tunnel path:
 
 and each instance's shared files folder (see harness/files.py), read-only:
 
-    GET /agents/<instance-slug>/<token>/files/<path>
+    GET /agents/<instance-slug>/<web token>/files/<path>
 
 The project-agnostic worklog dashboard uses its own token and fixed upstream:
 
@@ -118,7 +121,7 @@ def _validate(request: web.Request, store: InstanceManager):
         return None
     slug, token = m.group("slug"), m.group("token")
     inst = next((i for i in store.all() if _slug(i.name) == slug), None)
-    if inst is None or inst.web_token is None or token != inst.web_token:
+    if inst is None or token not in {t for t in (inst.web_token, inst.port_token) if t}:
         return None
     return slug
 
@@ -279,7 +282,10 @@ def build_app(store: InstanceManager, on_trigger: OnTrigger | None = None) -> we
             m.group("slug"), m.group("token"), int(m.group("port")), m.group("rest") or "/"
         )
         inst = next((i for i in store.all() if _slug(i.name) == slug), None)
-        if inst is None or inst.web_token is None or token != inst.web_token:
+        if inst is None or inst.port_token is None or token != inst.port_token:
+            if inst is not None and inst.web_token is not None and token == inst.web_token:
+                # A files token, or an old page link from before #2665. Never log the token itself.
+                log.warning("refused the files token on a page port: %s port %s", slug, port)
             return web.Response(status=403, text="bad token")
         if not port_allowed(port):  # all methods and WebSocket upgrades (#2664)
             return web.Response(status=403, text="port not allowed")
@@ -303,7 +309,8 @@ def build_app(store: InstanceManager, on_trigger: OnTrigger | None = None) -> we
                     # Buffer HTML pages so the annotate shim can be injected.
                     raw = await upstream.read()
                     raw = _inject_shim(raw, slug, token)
-                    return web.Response(body=raw, content_type=ctype)
+                    # headers=, not content_type=: aiohttp refuses a content_type with "; charset=".
+                    return web.Response(body=raw, headers={"Content-Type": ctype})
 
                 resp = web.StreamResponse(
                     status=upstream.status, reason=upstream.reason

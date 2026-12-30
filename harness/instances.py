@@ -92,7 +92,8 @@ class Instance:
     model: str | None = None  # alias or model ID; None = provider default
     stopped: bool = False  # set by /stop, cleared when /new reopens the instance
     last_message_id: str | None = None  # newest user message processed (catch-up marker)
-    web_token: str | None = None  # guards the public /agents/<slug>/<token>/ proxy path
+    web_token: str | None = None  # guards the public /agents/<slug>/<token>/files/ path (files links)
+    port_token: str | None = None  # guards the public /agents/<slug>/<token>/<port>/ path (agent pages, #2665)
     wa_group: str | None = None  # WhatsApp group JID user part (mirror chat), if any
     origin: str | None = None  # "trigger:<name>" when created by an external trigger
     worklog_briefed: bool = False  # the session has been told how to use the shared worklog
@@ -113,6 +114,16 @@ class Instance:
 
             self.web_token = secrets.token_hex(8)
         return self.web_token
+
+    def ensure_port_token(self) -> str:
+        """The token for agent page links. It differs from web_token, so a files link does not open the pages (#2665)."""
+        if not self.port_token:
+            import secrets
+
+            self.port_token = secrets.token_hex(8)
+            while self.port_token == self.web_token:  # practically never; keeps the two tokens apart
+                self.port_token = secrets.token_hex(8)
+        return self.port_token
 
 
 class InstanceManager:

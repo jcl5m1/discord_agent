@@ -394,7 +394,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
                 31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e",
                 35: "7e03e2a759482a7d", 36: "b6121fb5f9ecc7c1", 37: "7a7ecf3e834b8ae8", 38: "fbbfc41612631f45",
                 39: "3537de313065227f",
-                40: "2a1cbceb8e358b1f", 41: "66e5979482d88374", 42: "8c4896a08313cd12"}
+                40: "2a1cbceb8e358b1f", 41: "66e5979482d88374", 42: "8c4896a08313cd12", 43: "d6ffe9ee8863e8b3"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         if bot.BRIEF_VERSION >= 39:  # #2583: the remote-node paragraph is part of the onboarding text too
             text += "\0" + "".join(bot._REMOTE_NODE_TEXT.values()) + bot._REMOTE_NODES_RULES
@@ -566,7 +566,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot._warn_wide_open(listening), [])
             inst = mock.MagicMock()
             inst.name = "x"
-            inst.ensure_web_token.return_value = "t"
+            inst.ensure_port_token.return_value = "t"
             urls = bot._new_server_urls(inst, set(), set(listening))
             self.assertIn("https://h/agents/x/t/8123/", urls)
 
