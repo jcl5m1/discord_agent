@@ -206,6 +206,12 @@ Every agent on the machine shares it, so jobs stop colliding:
   under the admission lock. Why the old rules let the machine overcommit: the margin rule checked only big jobs
   (--mem >= 4G) and counted a running job with no limit as 0; the measured rule was in shadow mode and gave up after
   HEAVY_RAM_WAIT_MAX_MIN. Most of the RAM users (MinIO, Gradle daemons, containers, services) are not heavy jobs.
+- Unified memory (#2736; gx10, NVIDIA GB10): the GPU uses the system RAM, but the driver does not charge GPU memory to
+  the job's cgroup. heavy then adds the GPU memory of the job's processes (scope and labelled containers) to the RAM
+  that the job uses now, and to its learned peak. A machine has unified memory when nvidia-smi works and gives "[N/A]"
+  as memory.total. The learned peaks there have their own key "ram_uma" in peaks.json: the older "ram_all" values
+  have no GPU memory, so they do not count, and a job keeps its full --mem until its next run ends. --mem does not
+  limit GPU memory, so the expected peak can be above --mem there, up to the measured peak.
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 76 if the job
 can never fit on the GPU (#1906, HEAVY_GPU_SCHED=on) or in RAM (#2672); 2 for a usage error.
@@ -997,16 +1003,105 @@ def ram_readings() -> dict:
     return out
 
 
+UNIFIED_TIMEOUT_S = 5.0
+UNIFIED_RETRY_S = 600.0  # after a failed nvidia-smi call
+_unified: tuple[bool, float] | None = None  # (unified memory, ask again after this monotonic time)
+
+
+def unified_ram() -> bool:
+    """#2736: the GPU uses the system RAM (nvidia-smi gives "[N/A]" as memory.total). One nvidia-smi call per boot: the
+    answer is in DIR/cache/unified_ram.json. A failed or slow call, or no nvidia-smi, is not unified memory; it is not
+    saved, and this process asks again after UNIFIED_RETRY_S."""
+    global _unified
+    if _unified and time.monotonic() < _unified[1]:
+        return _unified[0]
+    cache = DIR / "cache" / "unified_ram.json"
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot = ""
+    try:
+        c = json.loads(cache.read_text())
+        if boot and c["boot"] == boot and isinstance(c["unified"], bool):
+            _unified = (c["unified"], float("inf"))
+            return _unified[0]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        p = subprocess.run(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=UNIFIED_TIMEOUT_S)
+        totals = [x.strip().lower() for x in p.stdout.splitlines() if x.strip()] if p.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        totals = []
+    na = [t in ("[n/a]", "n/a", "[not supported]") for t in totals]
+    if not totals or not all(n or re.fullmatch(r"\d+(\.\d+)?", t) for n, t in zip(na, totals)):
+        _unified = (False, time.monotonic() + UNIFIED_RETRY_S)
+        return False
+    _unified = (all(na), float("inf"))
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_name(f".unified_ram.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"boot": boot, "unified": _unified[0]}))
+        tmp.replace(cache)
+    except OSError:
+        pass
+    return _unified[0]
+
+
+def gpu_ram() -> dict[str, int] | None:
+    """#2736: the GPU memory (bytes) of each heavy unit that is system RAM: {} without unified memory, None when
+    nvidia-smi does not give it now. The cgroup numbers of the jobs do not include it."""
+    if not unified_ram():
+        return {}
+    procs = gpu_procs(timeout=UNIFIED_TIMEOUT_S)
+    if procs is None or any(p.get("unit") and p.get("unknown") for p in procs):
+        return None
+    out: dict[str, int] = {}
+    for p in procs:
+        if p.get("unit"):
+            out[p["unit"]] = out.get(p["unit"], 0) + int(p["gib"] * GIB)
+    return out
+
+
+class UnifiedPeak:
+    """#2736: the RAM peak of a running job with unified memory: the max over the samples of anon (scope and labelled
+    containers) + GPU memory at the same time. Memory that moves from anon to the GPU thus counts once."""
+
+    def __init__(self) -> None:
+        self.peak = self.good = self.bad = 0
+
+    def sample(self, unit: str, anon: int, ctrs) -> None:
+        if not unified_ram():
+            return
+        gpu = gpu_ram()
+        if gpu is None:
+            self.bad += 1
+            return
+        self.good += 1
+        self.peak = max(self.peak, anon + gpu.get(unit, 0)
+                        + sum(_anon(f"system.slice/docker-{cid}.scope") for cid in ctrs))
+
+    def mib(self, ended_at_once: bool) -> int | None:
+        """What to learn (None: nothing). A peak without most of its GPU samples can be too low: do not learn it."""
+        if not unified_ram():
+            return None
+        if self.good > self.bad:
+            return max(1, self.peak // MIB)
+        return 1 if ended_at_once else None
+
+
 def learned_ram(sig: str | None, pk: dict | None = None) -> int | None:
     """The learned RAM peak of a job signature (bytes): the max of its last 10 runs (data/heavy/gpu/peaks.json
     "ram_all", MiB: the anon peak of the scope and its labelled containers). None: no history. The older "ram" key
-    (the scope only, since #1906) is not used: a job whose memory is in its containers had a few MiB there."""
+    (the scope only, since #1906) is not used: a job whose memory is in its containers had a few MiB there.
+    #2736: with unified memory only "ram_uma" (with the GPU memory) counts; "ram_all" is too low for a GPU job."""
     if not sig:
         return None
     if pk is None:
         from . import heavy_gpu
         pk = heavy_gpu.peaks()
-    runs = [r for r in ((pk.get(sig) or {}).get("ram_all") or []) if isinstance(r, (int, float)) and r > 0]
+    key = "ram_uma" if unified_ram() else "ram_all"
+    runs = [r for r in ((pk.get(sig) or {}).get(key) or []) if isinstance(r, (int, float)) and r > 0]
     return int(max(runs) * MIB) if runs else None
 
 
@@ -1023,6 +1118,8 @@ def ram_expect(sig: str | None, mem: str, c: dict, pk: dict | None = None, coars
     if learned:
         b, src = int(learned * c["factor"]), f"{what} {learned / GIB:.1f} GiB x {c['factor']:g}"
         if limit is not None and b > limit:
+            if learned > limit and unified_ram():  # #2736: MemoryMax does not limit GPU memory
+                return learned, f"{what} {learned / GIB:.1f} GiB with GPU memory, above --mem {mem}"
             b, src = limit, src + f", at most --mem {mem}"
         return b, src
     if used is not None and c.get("nohist_fallback", 0) > 0:
@@ -1052,12 +1149,13 @@ def _anon(rel: str) -> int:
 def ram_jobs(held: list[dict], c: dict, ctrs: dict[str, list[str]] | None = None, pk: dict | None = None,
              exclude_pid: int | None = None) -> list[dict]:
     """All running heavy jobs (not holds; small ones too), one per unit: {unit, name, expect, src, used, pending}.
-    used: anon of the scope + its labelled containers; pending: what it still needs to reach its expected peak."""
+    used: anon of the scope + its labelled containers (#2736: + their GPU memory with unified memory); pending: what it still needs to reach its expected peak."""
     from . import heavy_gpu
     pk = heavy_gpu.peaks() if pk is None else pk
     jobs = [h for h in held if h.get("unit") and not (h.get("name") or "").startswith("hold:")
             and (exclude_pid is None or h.get("pid") != exclude_pid)]
     ctrs = (_containers() if jobs else {}) if ctrs is None else ctrs
+    gpu = (gpu_ram() if jobs else {}) or {}  # #2736: no reading: the job seems to need more, so others wait
     out, seen = [], set()
     for h in jobs:
         unit = h["unit"]
@@ -1068,7 +1166,7 @@ def ram_jobs(held: list[dict], c: dict, ctrs: dict[str, list[str]] | None = None
         sig = h.get("sig") or heavy_gpu.signature(cls, h.get("name") or "", h.get("cmd") or "")
         used = sum(_anon(str(cg.relative_to(CGROUP_ROOT)))
                    for cg in CGROUP_ROOT.glob(f"user.slice/user-*.slice/user@*.service/app.slice/{unit}.scope"))
-        used += sum(_anon(x) for x in ctrs.get(unit, []))
+        used += sum(_anon(x) for x in ctrs.get(unit, [])) + gpu.get(unit, 0)
         expect, src = ram_expect(sig, h.get("mem") or "", c, pk, heavy_gpu.coarse_signature(cls, h.get("cmd") or ""),
                                  used=used)
         out.append({"unit": unit, "name": h.get("name") or (h.get("cmd") or "")[:60], "expect": expect, "src": src,
@@ -1562,12 +1660,13 @@ def gpu_pending_gib(procs: list[dict] | None = None, held: list[dict] | None = N
 
 
 # ------------------------------------------------------------- GPU memory of each process (#897)
-def gpu_procs() -> list[dict] | None:
-    """The processes that use GPU memory now: {pid, gib, cgroup, unit (heavy job), container (name), name}.
+def gpu_procs(timeout: float = 20) -> list[dict] | None:
+    """The processes that use GPU memory now: {pid, gib, cgroup, unit (heavy job), container (name), name}, and
+    "unknown": True when nvidia-smi gives no number for the process (gib is 0).
     None without nvidia-smi. A process of a container labelled heavy.unit counts for that heavy job."""
     try:
         out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
-                             capture_output=True, text=True, timeout=20)
+                             capture_output=True, text=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if out.returncode != 0:
@@ -1577,10 +1676,11 @@ def gpu_procs() -> list[dict] | None:
         pid, _, mib = (x.strip() for x in line.partition(","))
         if not pid.isdigit():
             continue
+        unknown = {}
         try:
             gib = float(mib) / 1024
         except ValueError:
-            gib = 0.0
+            gib, unknown = 0.0, {"unknown": True}
         cg = ""
         try:
             for ln in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
@@ -1594,7 +1694,7 @@ def gpu_procs() -> list[dict] | None:
             name = "?"
         m = re.search(r"/(heavy-[a-z0-9-]+-\d+)\.scope", cg)
         procs.append({"pid": int(pid), "gib": gib, "cgroup": cg, "unit": m.group(1) if m else None,
-                      "container": None, "name": name})
+                      "container": None, "name": name, **unknown})
     ids = {m.group(1): p for p in procs if (m := re.search(r"docker-([0-9a-f]{12,64})\.scope", p["cgroup"]))}
     if ids and shutil.which("docker"):
         ps = _docker_ps(set(ids))
@@ -2550,6 +2650,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         _stop_unit(unit)
 
     rc, use, ctrs = 1, {}, {}
+    uma = UnifiedPeak()  # #2736: the RAM peak with the GPU memory, over all runs of this job
     ins = inputs(cmd, given_inputs or [])
     cmd = gradle_cmd(cmd, env)
     t_start, waited, yields, waits = time.time(), 0.0, 0, {}
@@ -2595,6 +2696,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                     now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
                     use = {k: max(v, use.get(k, 0)) for k, v in now.items()} or use
                     _ctr_usage(unit, ctrs)
+                    uma.sample(unit, now.get("anon", 0), ctrs)  # #2736
                     if thr[0]:  # work item 2535: the job's IO rate and its frozen fraction, also for heavy status
                         slot.update(thr[0].step(proc.pid, ctrs))
                     if not name.startswith("hold:"):  # #2189: never a hold's own scope
@@ -2665,13 +2767,14 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     # 1 GiB: 160 of 470 false waits in the #2115 shadow day.
     measured = "anon" in use or (not use and rc is not None and ran_s < 2 and not ctrs)
     ram_all_mib = max(1, ram_all // 1048576) if measured else ram_all // 1048576 or None
-    if gpu_peak or ram_all_mib:
+    ram_uma_mib = uma.mib(not use and rc is not None and ran_s < 2 and not ctrs)  # #2736
+    if gpu_peak or ram_all_mib or ram_uma_mib:
         try:
             heavy_gpu.learn(info["sig"], gpu_gib=gpu_peak or None, ram_mib=use.get("anon", 0) // 1048576 or None,
-                            ram_all_mib=ram_all_mib)
+                            ram_all_mib=ram_all_mib, ram_uma_mib=ram_uma_mib)
             coarse = heavy_gpu.coarse_signature(cls, info.get("cmd") or "")
-            if ram_all_mib and coarse:  # #2141: the RAM history of the script, for its other argument variants
-                heavy_gpu.learn(coarse, ram_all_mib=ram_all_mib)
+            if (ram_all_mib or ram_uma_mib) and coarse:  # #2141: the RAM history of the script, for its other argument variants
+                heavy_gpu.learn(coarse, ram_all_mib=ram_all_mib, ram_uma_mib=ram_uma_mib)
         except OSError:
             pass
     stopped = _take_stop_mark(info["pid"])
@@ -2682,6 +2785,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     _log({**info, "class": cls, **({"stopped": stopped} if stopped else {}), **({"stuck": True} if rc is None else {}), "end": time.time(), "wall_s": round(time.time() - t_start - waited),
           "waited_s": round(waited), "rc": rc, "mem": mem, "peak_mib": use.get("peak", 0) // 1048576,
           "anon_peak_mib": use.get("anon", 0) // 1048576,
+          **({"ram_uma_peak_mib": ram_uma_mib} if ram_uma_mib else {}),
           "cpu_s": use.get("cpu_s"), "read_mib": use.get("read", 0) // 1048576,
           "written_mib": use.get("written", 0) // 1048576, "inputs": ins,
           **({"yielded": yields} if yields else {}), **({"gpu_peak_gib": gpu_peak} if gpu_peak else {}),

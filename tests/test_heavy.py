@@ -45,6 +45,7 @@ def setUpModule():
     # work item 2535: no real IO pressure or disk busy % (a class with a default disk checks them); DiskTests set them
     for p in (mock.patch.object(config, "HEAVY_RAM_ADMIT", "off"),
               mock.patch.object(heavy, "ram_dir", return_value=Path(ram.name)),
+              mock.patch.object(heavy, "_unified", (False, float("inf"))),  # #2736: not the host's GPU
               mock.patch.object(heavy_io, "psi_some", return_value=None),
               mock.patch.object(heavy_io.Busy, "pct", return_value=None)):
         p.start()
@@ -1222,6 +1223,156 @@ class RamFitTests(unittest.TestCase):
             line = heavy.ram_fit_status()
         self.assertIn("room for a new job 13.4 GiB = 30.4 MemTotal - 3 reserve - 14.0 resident", line)
         self.assertIn("15.0 GiB in swap (not room)", line)
+
+
+class UnifiedRamTests(unittest.TestCase):
+    """#2736: with unified memory (gx10, GB10) the GPU memory of a job is RAM; the numbers are those of Gemma there."""
+    G, SIG = 1024 ** 3, "rs-gemma:gemma"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.total = "[N/A]\n"  # memory.total of the fake nvidia-smi
+        self.apps = ""  # its compute apps
+        self.fail: BaseException | int | None = None  # an exception or an exit code
+        self.calls: list = []
+        for p in (mock.patch.object(heavy, "DIR", self.root / "heavy"), mock.patch.object(heavy, "_unified", None),
+                  mock.patch.object(heavy, "CGROUP_ROOT", self.root / "cg"),
+                  mock.patch.object(heavy.subprocess, "run", self.smi),
+                  mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "fit"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def smi(self, cmd, **kw):
+        self.assertEqual(cmd[0], "nvidia-smi")
+        self.assertLessEqual(kw["timeout"], 5)
+        self.calls.append(cmd[1])
+        if isinstance(self.fail, BaseException):
+            raise self.fail
+        return subprocess.CompletedProcess(cmd, self.fail or 0, self.total if "memory.total" in cmd[1] else self.apps, "")
+
+    def scope(self, unit, anon_gib):
+        cg = self.root / "cg/user.slice/user-1000.slice/user@1000.service/app.slice" / f"{unit}.scope"
+        cg.mkdir(parents=True, exist_ok=True)
+        (cg / "memory.stat").write_text(f"anon {int(anon_gib * self.G)}\n")
+
+    def procs(self, *p):  # (unit, GiB)
+        return mock.patch.object(heavy, "gpu_procs", lambda timeout=20: [{"pid": 1, "unit": u, "gib": g} for u, g in p])
+
+    def gemma(self):
+        self.scope("heavy-rs-gemma-1", 5.1)
+        return [{"pid": 1, "unit": "heavy-rs-gemma-1", "name": "gemma", "mem": "28G", "sig": self.SIG,
+                 "slot": "rs-gemma.0"}]
+
+    def jobs(self, pk):
+        c = {**heavy.ram_cfg(), "nohist_fallback": 0.0}
+        return heavy.ram_jobs(self.gemma(), c, {}, pk)[0]
+
+    def test_detection_is_one_call_per_boot(self):
+        self.assertTrue(heavy.unified_ram())
+        self.assertTrue(heavy.unified_ram())
+        heavy._unified = None  # another heavy process
+        self.assertTrue(heavy.unified_ram())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_discrete_gpu_keeps_the_old_numbers(self):
+        self.total = "24576\n"
+        with mock.patch.object(heavy, "gpu_procs", side_effect=AssertionError("not needed")):
+            j = self.jobs({self.SIG: {"ram_all": [5324], "ram_uma": [28000]}})
+            peak = heavy.UnifiedPeak()
+            peak.sample("heavy-rs-gemma-1", 5 * self.G, {})
+        self.assertAlmostEqual(j["used"] / self.G, 5.1, places=2)
+        self.assertAlmostEqual(j["expect"] / self.G, 5324 / 1024 * 1.2, places=2)
+        self.assertIsNone(peak.mib(True))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_failed_nvidia_smi_is_not_unified_and_not_saved(self):
+        for fail, total in ((FileNotFoundError(), ""), (subprocess.TimeoutExpired("nvidia-smi", 5), ""), (9, "[N/A]\n"),
+                            (None, ""), (None, "[Unknown Error]\n"), (None, "[GPU is lost]\n")):
+            with self.subTest(fail=fail, total=total):
+                heavy._unified, self.fail, self.total = None, fail, total
+                self.assertFalse(heavy.unified_ram())
+                n = len(self.calls)
+                self.assertFalse(heavy.unified_ram())  # no second call now
+                self.assertEqual(len(self.calls), n)
+                self.assertFalse((heavy.DIR / "cache" / "unified_ram.json").exists())
+        heavy._unified, self.fail, self.total = (False, 0.0), None, "[N/A]\n"  # the retry time is over
+        self.assertTrue(heavy.unified_ram())
+
+    def test_running_job_has_no_pending_ram_for_its_gpu_memory(self):
+        with self.procs(("heavy-rs-gemma-1", 20.0), ("heavy-rs-gemma-1", 3.0), (None, 40.0), ("heavy-gpu-2", 9.0)):
+            j = self.jobs({})
+        self.assertAlmostEqual(j["used"] / self.G, 28.1, places=2)
+        self.assertEqual(j["pending"], 0)
+
+    def test_failed_reading_later_keeps_the_job_large(self):
+        self.assertTrue(heavy.unified_ram())
+        self.fail = subprocess.TimeoutExpired("nvidia-smi", 5)
+        j = self.jobs({})
+        self.assertAlmostEqual(j["pending"] / self.G, 28 - 5.1, places=2)  # others wait; no crash
+
+    def test_container_and_unknown_memory(self):
+        cid, unit = "a" * 64, "heavy-gpu-7"
+        real = Path.read_text
+
+        def read(p, *a, **k):
+            return f"0::/system.slice/docker-{cid}.scope\n" if str(p) == "/proc/4242/cgroup" else real(p, *a, **k)
+
+        self.apps = "4242, 2048\n"
+        with mock.patch.object(Path, "read_text", read), mock.patch.object(heavy.shutil, "which", return_value="x"), \
+                mock.patch.object(heavy, "_docker_ps", return_value=f"{cid} box {unit}\n"):
+            self.assertEqual(heavy.gpu_ram(), {unit: 2 * self.G})
+            self.apps = "4242, [N/A]\n"
+            self.assertIsNone(heavy.gpu_ram())
+
+    def test_old_low_peak_does_not_count(self):
+        pk, c = {self.SIG: {"ram_all": [5240, 5324]}}, heavy.ram_cfg()
+        self.assertEqual(heavy.ram_expect(self.SIG, "28G", c, pk)[0], 28 * self.G)  # the full --mem
+        pk[self.SIG]["ram_uma"] = [10240]
+        self.assertEqual(heavy.ram_expect(self.SIG, "28G", c, pk)[0], 12 * self.G)
+        # --mem does not limit GPU memory: never less than the measured peak
+        self.assertEqual(heavy.ram_expect(self.SIG, "6G", c, pk)[0], 10 * self.G)
+
+    def test_admission_beside_a_large_job(self):
+        g = self.G
+        r = {"MemTotal": 121 * g, "MemFree": 26 * g, "Active(file)": 0, "Inactive(file)": 0, "psi_full": 0.0}
+        pk = {self.SIG: {"ram_all": [5324]}}
+        info = {"pid": 9, "sig": self.SIG, "name": "gemma"}
+        self.assertIsNotNone(heavy.ram_fit("rs-gemma", "28G", [], [], {}, info, r, pk, "prod")[0])
+        heavy._unified = (False, float("inf"))  # the old numbers let it start
+        self.assertIsNone(heavy.ram_fit("rs-gemma", "28G", [], [], {}, info, r, pk, "prod")[0])
+
+    def test_peak_is_the_sum_at_one_time(self):
+        p = heavy.UnifiedPeak()
+        for anon, gpu in ((20, 1), (5, 23), (5, 22)):  # the weights move from anon to the GPU
+            with self.procs(("u", gpu)):
+                p.sample("u", anon * self.G, {})
+        with mock.patch.object(heavy, "gpu_procs", return_value=None):
+            p.sample("u", 90 * self.G, {})
+            self.assertEqual(p.mib(False), 28 * 1024)
+            bad = heavy.UnifiedPeak()
+            bad.sample("u", 5 * self.G, {})
+            self.assertIsNone(bad.mib(False))  # no GPU numbers: learn nothing
+        self.assertEqual(heavy.UnifiedPeak().mib(True), 1)
+
+    def test_run_saves_the_peak_with_the_gpu_memory(self):
+        from harness import heavy_gpu
+        cmd, name = ["sh", "-c", "x"], "gemma"
+        wait = mock.Mock(side_effect=[subprocess.TimeoutExpired("x", 1), 0])
+        with mock.patch.object(heavy, "LOG", self.root / "j.jsonl"), \
+                mock.patch.object(config, "DATA_DIR", self.root), mock.patch.object(heavy, "sweep", return_value=[]), \
+                mock.patch.object(heavy, "room", return_value=None), mock.patch.object(heavy, "_stop_unit"), \
+                mock.patch.object(heavy, "no_expand", return_value=[]), mock.patch.object(heavy, "_ctr_usage"), \
+                mock.patch.object(heavy, "yield_to", return_value=None), \
+                mock.patch.object(heavy, "_usage", return_value={"anon": 5 * self.G}), \
+                mock.patch.object(heavy, "gpu_ram", return_value={f"heavy-default-{os.getpid()}": 23 * self.G}), \
+                mock.patch.object(heavy.subprocess, "Popen", lambda *a, **k: mock.Mock(
+                    wait=wait, poll=mock.Mock(return_value=0), pid=1)):
+            self.assertEqual(heavy.run("default", cmd, "28G", "0", None, max_wait=5, force=True, name=name), 0)
+        rec = heavy_gpu.peaks()[heavy_gpu.signature("default", name, " ".join(cmd))]
+        self.assertEqual((rec["ram_all"], rec["ram_uma"]), ([5 * 1024], [28 * 1024]))
+        self.assertEqual(json.loads((self.root / "j.jsonl").read_text())["ram_uma_peak_mib"], 28 * 1024)
 
 
 class LearnedRamTests(unittest.TestCase):
