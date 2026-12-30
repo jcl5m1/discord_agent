@@ -3,6 +3,10 @@
 #
 # User rule (12-30): agents can use the MacBook for iOS builds, compute and configuration only when it is
 # plugged in and not on the phone hotspot (johnnyFi), and at least 1 GB of physical RAM must stay available.
+# Pressure profile "compute-bound" (work item 2676, user 12-30: the same profile on every compute node; Linux nodes:
+# harness/pressure.py): macOS has no PSI, so a job also pauses while the macOS memory pressure level is warn or
+# critical (kern.memorystatus_vm_pressure_level >= 2) or swap in + out is over 20 MB/s, and resumes when the level is
+# normal and swap is under 5 MB/s, after at least 120 s. A pressure pause does not stop the job (no COND_GRACE).
 #
 #   macnode check [--mem-mb N]          exit 0 only if the Mac is usable now (and N MB more RAM fits)
 #   macnode run [--mem-mb N] -- cmd...  check, then run cmd and watch it every 5 s (pause, resume, stop)
@@ -12,7 +16,8 @@
 #
 # Exit codes: the job's code for `run`; 75 when the check fails; 2 for a usage error.
 # Test overrides (do not use for real jobs): MACNODE_MIN_MB, MACNODE_RESUME_MB, MACNODE_INTERVAL,
-# MACNODE_LOW_GRACE, MACNODE_COND_GRACE, MACNODE_FAKE_FILE (if this file exists, its first line is a fake
+# MACNODE_LOW_GRACE, MACNODE_COND_GRACE, MACNODE_SWAP_MAX_MB, MACNODE_SWAP_RESUME_MB, MACNODE_MIN_PAUSE,
+# MACNODE_FAKE_PRESSURE (a file; its first line is a fake "level swap_MB/s", e.g. "4 0"), MACNODE_FAKE_FILE (if this file exists, its first line is a fake
 # condition failure such as "on battery power", or "avail N" for a fake available RAM of N MB).
 
 MIN_MB=${MACNODE_MIN_MB:-1024}          # available RAM must stay at or above this
@@ -20,6 +25,9 @@ RESUME_MB=${MACNODE_RESUME_MB:-1536}    # resume a job paused for RAM at or abov
 INTERVAL=${MACNODE_INTERVAL:-5}         # seconds between checks during `run`
 LOW_GRACE=${MACNODE_LOW_GRACE:-120}     # stop a job when RAM stays below MIN_MB this long (s)
 COND_GRACE=${MACNODE_COND_GRACE:-600}   # stop a job paused this long for any reason (s)
+SWAP_MAX_MB=${MACNODE_SWAP_MAX_MB:-20}       # work item 2676: pause above this swap in + out (MB/s)
+SWAP_RESUME_MB=${MACNODE_SWAP_RESUME_MB:-5}  # resume below this
+MIN_PAUSE=${MACNODE_MIN_PAUSE:-120}          # a pressure pause lasts at least this long (s)
 HOTSPOT_SSID=johnnyFi
 EX_UNUSABLE=75
 
@@ -37,6 +45,35 @@ avail_mb() {
         /^Pages free:/ || /^Pages inactive:/ || /^Pages speculative:/ || /^Pages purgeable:/ {
             v = $NF; sub(/\./, "", v); pages += v }
         END { if (ps == "") ps = 16384; printf "%d\n", pages * ps / 1048576 }'
+}
+
+# work item 2676: the macOS memory pressure level (1 normal, 2 warn, 4 critical) and the swapped pages (in + out).
+pressure_level() {
+    if [ -n "$MACNODE_FAKE_PRESSURE" ] && [ -f "$MACNODE_FAKE_PRESSURE" ]; then
+        head -1 "$MACNODE_FAKE_PRESSURE" | cut -d' ' -f1; return
+    fi
+    sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null || echo 1
+}
+
+swap_bytes() {  # swapins + swapouts, in bytes
+    vm_stat | awk '
+        /page size of/ { for (i = 1; i <= NF; i++) if ($i == "of") ps = $(i + 1) }
+        /^Swapins:/ || /^Swapouts:/ { v = $NF; sub(/\./, "", v); n += v }
+        END { if (ps == "") ps = 16384; printf "%.0f\n", n * ps }'
+}
+
+SWAP_PREV=""; SWAP_T=""
+swap_rate() {  # MB/s since the previous call (0 at the first call)
+    local now b rate=0
+    if [ -n "$MACNODE_FAKE_PRESSURE" ] && [ -f "$MACNODE_FAKE_PRESSURE" ]; then
+        head -1 "$MACNODE_FAKE_PRESSURE" | cut -d' ' -f2; return
+    fi
+    now=$(date +%s); b=$(swap_bytes)
+    if [ -n "$SWAP_PREV" ] && [ "$now" -gt "$SWAP_T" ]; then
+        rate=$(( (b - SWAP_PREV) / (now - SWAP_T) / 1000000 ))
+    fi
+    SWAP_PREV=$b; SWAP_T=$now
+    echo "$rate"
 }
 
 on_ac() {
@@ -109,7 +146,13 @@ do_check() {  # prints one line; returns 0 if OK
     if [ $((avail - MEM_MB)) -lt "$MIN_MB" ]; then
         echo "macnode: NOT OK: available RAM ${avail} MB - job ${MEM_MB} MB < ${MIN_MB} MB"; return 1
     fi
-    echo "macnode: OK: AC power, not on the phone hotspot, available RAM ${avail} MB (job ${MEM_MB} MB)"
+    local level rate
+    level=$(pressure_level); swap_rate >/dev/null; sleep 2; rate=$(swap_rate)
+    if [ "$level" -ge 2 ] || [ "$rate" -gt "$SWAP_MAX_MB" ]; then
+        echo "macnode: NOT OK: over the compute-bound profile: memory pressure level $level, swap $rate MB/s (work item 2676)"
+        return 1
+    fi
+    echo "macnode: OK: AC power, not on the phone hotspot, available RAM ${avail} MB (job ${MEM_MB} MB), memory pressure level $level, swap $rate MB/s"
     return 0
 }
 
@@ -137,7 +180,7 @@ on_signal() {
 }
 
 do_run() {
-    local why avail now low_since="" paused_since="" tick=0 rc
+    local why avail now low_since="" paused_since="" cond_since="" press="" level rate tick=0 rc
     if ! do_check >&2; then exit $EX_UNUSABLE; fi
     # Job control gives the job its own process group (pgid = its pid), so that signals go to it only.
     set -m
@@ -154,6 +197,14 @@ do_run() {
         now=$(date +%s)
         avail=$(avail_mb)
         if why=$(conditions_ok); then why=""; fi
+        level=$(pressure_level); rate=$(swap_rate)
+        press=""
+        if [ "$level" -ge 2 ] || [ "$rate" -gt "$SWAP_MAX_MB" ]; then
+            press="over the compute-bound profile: memory pressure level $level, swap $rate MB/s (work item 2676)"
+        elif [ $PAUSED -eq 1 ] && [ -z "$cond_since" ] && { [ "$level" -gt 1 ] || [ "$rate" -ge "$SWAP_RESUME_MB" ] ||
+                [ $((now - paused_since)) -lt "$MIN_PAUSE" ]; }; then
+            press="not calm yet: memory pressure level $level, swap $rate MB/s (resume below $SWAP_RESUME_MB MB/s, after ${MIN_PAUSE} s)"
+        fi
         if [ "$avail" -lt "$MIN_MB" ]; then
             [ -n "$low_since" ] || low_since=$now
         else
@@ -161,6 +212,7 @@ do_run() {
         fi
         if [ -n "$why" ] || [ -n "$low_since" ]; then
             [ -n "$why" ] || why="available RAM ${avail} MB < ${MIN_MB} MB"
+            [ -n "$cond_since" ] || cond_since=$now
             if [ $PAUSED -eq 0 ]; then
                 kill -STOP -- "-$JOB_PID" 2>/dev/null
                 PAUSED=1; paused_since=$now
@@ -169,14 +221,21 @@ do_run() {
             if [ -n "$low_since" ] && [ $((now - low_since)) -ge "$LOW_GRACE" ]; then
                 stop_job "available RAM stayed below ${MIN_MB} MB for ${LOW_GRACE} s (now ${avail} MB)"; break
             fi
+        elif [ -n "$press" ]; then
+            cond_since=""  # a pressure pause: no COND_GRACE stop
+            if [ $PAUSED -eq 0 ]; then
+                kill -STOP -- "-$JOB_PID" 2>/dev/null
+                PAUSED=1; paused_since=$now
+                say "PAUSED the job: $press"
+            fi
         elif [ $PAUSED -eq 1 ] && [ "$avail" -lt "$RESUME_MB" ]; then
             why="available RAM ${avail} MB < ${RESUME_MB} MB (resume level)"
         elif [ $PAUSED -eq 1 ]; then
             kill -CONT -- "-$JOB_PID" 2>/dev/null
-            PAUSED=0; paused_since=""
-            say "RESUMED the job: available RAM ${avail} MB"
+            PAUSED=0; paused_since=""; cond_since=""
+            say "RESUMED the job: available RAM ${avail} MB, memory pressure level $level, swap $rate MB/s"
         fi
-        if [ $PAUSED -eq 1 ] && [ $((now - paused_since)) -ge "$COND_GRACE" ]; then
+        if [ $PAUSED -eq 1 ] && [ -n "$cond_since" ] && [ $((now - cond_since)) -ge "$COND_GRACE" ]; then
             stop_job "the job was paused for ${COND_GRACE} s ($why)"; break
         fi
     done

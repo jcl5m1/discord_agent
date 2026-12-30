@@ -35,6 +35,10 @@ def setUpModule():
     files = mock.patch.object(heavy, "override_file", return_value=ROOT / "tests" / "absent-overrides.json")
     files.start()
     unittest.addModuleCleanup(files.stop)
+    # work item 2676: no real pressure profile (the machine's IO pressure would keep the test jobs waiting)
+    prof = mock.patch.object(config, "HEAVY_PROFILE", "off")
+    prof.start()
+    unittest.addModuleCleanup(prof.stop)
     # the old RAM rules in these tests (MeasuredRamTests set HEAVY_RAM_ADMIT); decisions never go to the machine's data
     ram = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(ram.cleanup)

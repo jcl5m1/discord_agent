@@ -320,6 +320,10 @@ HEAVY_DISK_BUDGET: str = "nvme=200,hdd=60"  # per disk: what all heavy disk jobs
 HEAVY_DISK_JOB_MB: str = "nvme=100,hdd=30"  # per disk: the share of a job without --io-mb
 HEAVY_DISK_CLASSES: str = "hdd-io=hdd,video-decode=nvme,io=nvme"  # the default disk of a class (--disk none removes it)
 HEAVY_DISK_DEVICES: str = "nvme=nvme0n1,hdd=sda"  # the physical disk (/sys/block name) of each disk name
+# Node pressure profile (work item 2676, user 12-30: "pause jobs until we are compute bound rather than memory or disk
+# bound"; harness/pressure.py has the thresholds, harness/heavy_gov.py the governor). compute-bound | shadow (log
+# only) | off. data/heavy/overrides.json and the environment win; HEAVY_GOV_<KEY> overrides one threshold.
+HEAVY_PROFILE: str = "compute-bound"
 # Memory kept for one class that build holds cannot take (placeframe #728: the ingest part of an upload runs while a
 # big reconstruction holds the machine). "class=GiB,..."; "" for none.
 HEAVY_RESERVE: str = os.environ.get("HEAVY_RESERVE", "ingest=6")

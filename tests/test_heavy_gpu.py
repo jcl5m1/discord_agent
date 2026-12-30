@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harness import heavy, heavy_gpu as G
+from harness import config, heavy, heavy_gpu as G
 
 GIB = 1024 ** 3
 
@@ -28,6 +28,10 @@ def setUpModule():
     files = mock.patch.object(heavy, "override_file", return_value=Path(__file__).parent / "absent-overrides.json")
     files.start()
     unittest.addModuleCleanup(files.stop)
+    # work item 2676: no real pressure profile (the machine's IO pressure would keep the test jobs waiting)
+    prof = mock.patch.object(config, "HEAVY_PROFILE", "off")
+    prof.start()
+    unittest.addModuleCleanup(prof.stop)
 
 
 def C(**kw):

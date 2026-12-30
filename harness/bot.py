@@ -612,11 +612,18 @@ job, start containers with `docker run $HEAVY_DOCKER_IO --memory 1g --memory-swa
 heavy can not slow a container (and a container that swaps writes to the NVMe disk).
 To pause big jobs (e.g. for a demo), use `heavy stop <job>|--class C|--all-nonprod`; never freeze or
 stop a systemd unit found by a pid lookup.
+Pressure profile "compute-bound" (user 12-30, every compute node): jobs run only while the node is not
+memory-bound or disk-bound. While IO or memory pressure, swap or a saturated disk is too high, heavy
+starts no new non-prod job and pauses running non-prod jobs one at a time; it resumes them when the
+node is calm (`heavy status` shows why). Give each job `--disk hdd|nvme|none`: then heavy pauses and
+holds back only the jobs of the busy disk.
 GPU order: 1. the local GPU; 2. Google Colab; 3. Vast.ai. Use the local GPU first. If a GPU job does
 not fit it (VRAM, or the GPU is busy for hours), run it on Google Colab: `heavy --class colab --gpu
 T4|L4 [--colab-in PATH] [--colab-out DIR] -- python train.py` (on 28palomas it runs through the DO-VPS
 relay, `HEAVY_COLAB_RELAY`; placeframe jobs use it the same way).
 Colab compute units cost the user real money: keep jobs short, and A100/H100 only with the user's OK.
+Colab and Vast.ai jobs have no pause: fit the batch in RAM, use no swap, write scratch to the local SSD,
+and run one disk-heavy step at a time.
 If Colab can not do it either (more VRAM or more GPUs), rent on Vast.ai with `vastio` only
 (rentals labelled `agent:<you>:<job>:<expiry>`; caps 20 hosts, 100 USD/day; prepaid real money):
 destroy each host when its job ends.
@@ -776,7 +783,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 43
+BRIEF_VERSION = 44
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -924,6 +931,9 @@ _REMOTE_NODES_RULES = """\
 One job per node at a time: first `wl lease node-<name> --ttl 3600 --why "..."`, renew it for a long job,
 and `wl unlease node-<name>` at the end. Delete your work folder on the node when the work item is done.
 Never change system settings or install system-wide on a node: ask the coordinator (harness-2).
+On a Linux node, run each job through `~/agent-work/bin/pressure run -- <command>`: it pauses the
+job while the node is over the compute-bound profile. On a Windows node, fit the job in RAM with no
+swap and run one disk-heavy step at a time.
 """
 
 

@@ -31,6 +31,11 @@ Every agent on the machine shares it, so jobs stop colliding:
   measures its IO rate; over its allowance on a busy disk, its scope is frozen (cgroup.freeze) for part of each
   second. Containers: `docker run $HEAVY_DOCKER_IO --memory 1g --memory-swap 1g` (--device-read-bps/
   --device-write-bps of the share; --memory-swap equal to --memory: no swap, #2661).
+- Pressure profile (work item 2676, harness/heavy_gov.py; its docstring has the design; thresholds in
+  harness/pressure.py): HEAVY_PROFILE=compute-bound (default) keeps the node compute-bound. While IO or memory pressure,
+  swap or a saturated disk is over the profile, no non-prod job starts, and the running non-prod jobs pause one at a
+  time (each job's heavy process freezes its own scope and pauses its labelled containers), lowest rank first, the
+  jobs of the saturated disk first. They resume one at a time when the node is calm. Log: data/heavy/governor.jsonl.
 - Health gate: a job waits while system health (memory) is warn or critical, or the disk is full
   (data/health.json, data/disk.json). --force skips the gate, not the slot.
 - Room next to holds: a hold is a slot taken by a program that is not a heavy job (its name starts with
@@ -1917,6 +1922,11 @@ def _stop_unit(unit: str) -> bool:
         heavy_gpu.thaw_if_paused(unit)
     except Exception:  # noqa: BLE001  a stop must not fail on this
         pass
+    try:  # work item 2676: a job paused by the pressure governor (cgroup.freeze, docker pause) is thawed first
+        from . import heavy_gov
+        heavy_gov.thaw_unit(unit)
+    except Exception:  # noqa: BLE001  a stop must not fail on this
+        pass
     try:
         subprocess.run(["systemctl", "--user", "stop", f"{unit}.scope"], capture_output=True, timeout=STOP_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as e:
@@ -2188,8 +2198,9 @@ def _unit_gone(unit: str, timeout: float = 30.0) -> None:
 
 
 def wait_reason(why: str, blocked: str | None) -> str:
-    """The reason class of a wait (#1181): health, hold, ram, paging, prio, gpu-mem, slot, disk (work item 2535)."""
-    if blocked in ("gpu-mem", "slot", "disk"):
+    """The reason class of a wait (#1181): health, hold, ram, paging, prio, gpu-mem, slot, disk (work item 2535),
+    pressure (work item 2676: the node is over its pressure profile)."""
+    if blocked in ("gpu-mem", "slot", "disk", "pressure"):
         return blocked
     if why.startswith("system health"):
         return "health"
@@ -2261,6 +2272,14 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                 paging_said = True
         if why is None:
             why = ahead(cls, prio, info["pid"])
+        if why is None and not force:  # work item 2676: no new non-prod job while the node is over its profile
+            try:
+                from . import heavy_gov
+                why = heavy_gov.admit(info)
+            except Exception as e:  # noqa: BLE001  the governor must not stop the admission
+                print(f"heavy: pressure governor: {_why(e)}", file=sys.stderr, flush=True)
+                why = None
+            blocked = "pressure" if why else None
         if why is None and disk:
             why = disk_room()
             blocked = "disk" if why else None
@@ -2462,7 +2481,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         block_prio: str = "", pausable: bool = False, preempt: str | None = None, until: float | None = None,
         block_classes: str = "", resumable: bool = False, disk: str | None = None, io_mb: float | None = None) -> int:
     cls = _cls(cls)
-    from . import heavy_gpu, heavy_io
+    from . import heavy_gpu, heavy_gov, heavy_io
+    disk_none = disk is not None and disk.strip().lower() in ("", "none")  # work item 2676: declares no disk IO
     disk = heavy_io.job_disk(cls, disk)  # work item 2535: --disk, else the default disk of the class
     if heavy_io.mode() == "off":
         disk = None
@@ -2494,7 +2514,9 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             "sig": heavy_gpu.signature(cls, name, " ".join(cmd)), **({"pausable": True} if pausable else {}),
             **({"preempt": preempt} if preempt else {}), **({"until": until} if until is not None else {}),
             **({"resumable": True} if resumable else {}),  # #2357: a prod GPU job that waits may stop it
-            **({"disk": disk, "io_mb": share} if disk else {})}  # work item 2535: the job's disk and budget share
+            **({"disk": disk, "io_mb": share} if disk else {}),  # work item 2535: the job's disk and budget share
+            **({"disk_none": True} if disk_none else {}),
+            "gov": True}  # work item 2676: this heavy pauses itself for the pressure profile (heavy_gov)
     if name.startswith("hold:") and until is None and _gpu_mode() == "on":
         info["until"] = info["since"] + heavy_gpu.hold_default_s()
         print(f"heavy: a hold needs an end (--until); this one ends in {heavy_gpu.hold_default_s() / 3600:g} h "
@@ -2517,8 +2539,11 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             pass
 
     thr: list = [None]  # work item 2535: the disk throttle of the current run
+    gov: list = [None]  # work item 2676: the pressure governor of the current run
 
     def stop(signum, frame):
+        if gov[0]:
+            gov[0].thaw()
         if thr[0]:
             thr[0].thaw()  # a frozen scope gets the SIGTERM of the stop only after a thaw
         _stop_unit(unit)
@@ -2555,13 +2580,15 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         yielded, t_run = None, time.time()
         cores = cpus or None  # #2189: the CPUQuota of the scope now (None: no limit)
         thr[0] = heavy_io.Throttle(unit, disk, share, prio, hold=name.startswith("hold:")) if disk else None
+        gov[0] = None if name.startswith("hold:") or heavy_gov.exempt(info) else heavy_gov.Gov(unit, info, thr[0])
         try:
             t0 = time.monotonic()
             while True:
                 try:
                     # Every second in the first 10 s (most decodes are that short), then every POLL seconds.
                     t = 1.0 if time.monotonic() - t0 < 10 else POLL
-                    rc = thr[0].wait(proc, t) if thr[0] else proc.wait(timeout=t)
+                    paused = gov[0] is not None and gov[0].paused  # work item 2676: no duty cycles while paused
+                    rc = thr[0].wait(proc, t) if thr[0] and not paused else proc.wait(timeout=t)
                     break
                 except subprocess.TimeoutExpired:
                     now = _usage(proc.pid)  # the scope is gone once the job ends: keep the last sample
@@ -2571,6 +2598,11 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                         slot.update(thr[0].step(proc.pid, ctrs))
                     if not name.startswith("hold:"):  # #2189: never a hold's own scope
                         cores = build_cpu_step(unit, prio, cpus, cores)
+                    if gov[0]:  # work item 2676: pause or resume this job for the node's pressure profile
+                        try:
+                            gov[0].step(proc.pid, slot, ctrs)
+                        except Exception as e:  # noqa: BLE001  the governor must not fail the job
+                            print(f"heavy: pressure governor: {_why(e)}", file=sys.stderr, flush=True)
                     w = yield_to(cls, prio, info["pid"])
                     if w:
                         yielded = (f"yielding the {cls} slot to the prod job {w.get('who')} "
@@ -2587,6 +2619,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                         break
         finally:
             ran_s = time.time() - t_run
+            if gov[0]:
+                gov[0].thaw()
             if thr[0]:
                 thr[0].thaw()
             if proc.poll() is None:
@@ -2914,6 +2948,11 @@ def status() -> str:
             lines += heavy_io.status_lines()
     except Exception as e:  # noqa: BLE001  status must not fail on this part
         lines.append(f"disk budget: ? ({e})")
+    try:
+        from . import heavy_gov
+        lines += heavy_gov.status_lines()
+    except Exception as e:  # noqa: BLE001  status must not fail on this part
+        lines.append(f"pressure profile: ? ({e})")
     lines.append(f"RAM admission (#2102, HEAVY_RAM_ADMIT): {ram_mode()}")
     if ram_mode() == "fit":
         lines.append(ram_fit_status())

@@ -28,6 +28,10 @@ def setUpModule():
     files = mock.patch.object(heavy, "override_file", return_value=ROOT / "tests" / "absent-overrides.json")
     files.start()
     unittest.addModuleCleanup(files.stop)
+    # work item 2676: no real pressure profile (the machine's IO pressure would keep the test jobs waiting)
+    prof = mock.patch.object(config, "HEAVY_PROFILE", "off")
+    prof.start()
+    unittest.addModuleCleanup(prof.stop)
     for p in (mock.patch.object(config, "HEAVY_RAM_ADMIT", "off"),
               mock.patch.object(config, "HEAVY_DISK_MODE", "on"),
               mock.patch.object(config, "HEAVY_DISK_BUDGET", "nvme=200,hdd=60"),
