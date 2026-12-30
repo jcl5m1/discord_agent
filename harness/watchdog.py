@@ -140,7 +140,9 @@ def _check_health(prev: str, now: float) -> str:
         if io:
             from . import iomon
             users = "".join(f"\n• {line}" for line in iomon.fmt_users(state.get("top_io", []), 3, 60))
-            what = (f"Disks: {iomon.fmt_disks(state.get('disks', [])) or '?'}. Top IO users:{users or ' ?'}"
+            kern = iomon.fmt_kernel(state.get("kernel_io", {}), state.get("disks", []))
+            what = (f"Disks: {iomon.fmt_disks(state.get('disks', [])) or '?'}. {kern + ' ' if kern else ''}"
+                    f"Top IO users:{users or ' ?'}"
                     "\nNo memory action (no stop, no restart) while the disk is the cause.")
         else:
             what = "Top memory: " + ", ".join(

@@ -249,6 +249,7 @@ async def run(stop: asyncio.Event, append_event: Callable[..., dict] | None = No
                                 "psi_some": some, "psi_full": full, "io_some": io_some, "io_full": io_full,
                                 "top_mem": top_mem[:5], "top_cpu": top_cpu[:5],
                                 "top_io": io_report.get("top_io", []), "disks": io_report.get("disks", []),
+                                "kernel_io": io_report.get("kernel", {}),
                                 "actions": actions, "quiet": quiet})
         except Exception:
             log.exception("memmon sample failed")

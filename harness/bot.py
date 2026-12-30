@@ -2049,8 +2049,11 @@ async def _health_loop() -> None:
             if cause == "io":
                 users = "\n".join(f"- {line}" for line in iomon.fmt_users(state.get("top_io", []), 5, 150)) \
                     or "- (none over 1 MB/s in the last seconds)"
+                kern = iomon.fmt_kernel(state.get("kernel_io", {}), state.get("disks", []))
                 prompt = (f"[System health: {level.upper()} — DISK STALL] {'; '.join(state.get('reasons', []))}.\n"
-                          f"Disks: {iomon.fmt_disks(state.get('disks', [])) or '?'}.\nTop IO users:\n{users}\n"
+                          f"Disks: {iomon.fmt_disks(state.get('disks', [])) or '?'}.\n"
+                          + (f"{kern}\n" if kern else "")
+                          + f"Top IO users:\n{users}\n"
                           + (f"Actions the monitor took:\n{acts}\n" if acts else "")
                           + _IO_ORDERS.format(advice=iomon.io_advice(iomon.stall_devices(state))))
             else:

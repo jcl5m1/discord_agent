@@ -10,6 +10,14 @@ rises while much RAM is available. See health.cause().
     s.report(ctx)            # the rates since the previous sample, with owners (owners.Context)
 
 Only sysfs and procfs are read: no scan of a disk.
+
+Below an aggregate cgroup (here /user.slice: the io controller is not delegated to user@UID.service, so its
+children have no io.stat) the IO is split per leaf cgroup (#2662): the memory.stat deltas of each leaf
+(pswpout, pswpin: swap is charged to the cgroup, never to /proc/<pid>/io), its pending dirty and writeback
+pages (file_dirty, file_writeback: the kernel flush threads write them later), and the sum of the
+/proc/<pid>/io deltas of its processes. File writeback by the flush threads can not be split to a leaf
+rate: only the pending pages show who dirtied them. The kernel totals (Dirty, Writeback, swap in/out)
+come with the report, so a flush burst or swap storm is visible.
 """
 
 from __future__ import annotations
@@ -26,6 +34,12 @@ SYS_BLOCK = Path("/sys/block")
 SYS_DEV = Path("/sys/dev/block")
 TOP_N = 5
 MIN_RATE = 1 << 20  # bytes/s: a cgroup under this is not an IO user
+PAGE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+VMSTAT = PROC / "vmstat"
+MEMINFO = PROC / "meminfo"
+FLUSH_S = 30.0  # dirty pages are flushed within about this time (vm.dirty_expire_centisecs): pending -> rate
+TOP_LEAVES = 3
+_LEAF_KEYS = ("pswpout", "pswpin", "file_dirty", "file_writeback")
 _SKIP_DISKS = ("loop", "ram", "zram", "sr", "fd")
 _names: dict[str, str] = {}  # major:minor -> device name
 
@@ -157,6 +171,76 @@ def cgroup_procs(path: str, deep: bool = False) -> dict[int, str]:
     return out
 
 
+def swap_pages() -> tuple[int, int] | None:
+    """(pswpin, pswpout) pages since boot, from /proc/vmstat, or None."""
+    try:
+        f = dict(line.split() for line in VMSTAT.read_text().splitlines() if line.startswith(("pswpin ", "pswpout ")))
+        return int(f["pswpin"]), int(f["pswpout"])
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def leaf_stats(path: str) -> dict[str, dict[str, int]]:
+    """{leaf cgroup path: {pswpout, pswpin (pages), file_dirty, file_writeback (bytes)}} of the leaf cgroups
+    below path (cgroups without child cgroups). Only memory.stat of the leaves is read."""
+    out: dict[str, dict[str, int]] = {}
+    top = CG_ROOT / path.lstrip("/")
+    for root, dirs, _files in os.walk(top):
+        if dirs:
+            continue
+        try:
+            text = Path(root, "memory.stat").read_text()
+        except OSError:
+            continue
+        vals = {}
+        for line in text.splitlines():
+            k, _, v = line.partition(" ")
+            if k in _LEAF_KEYS:
+                try:
+                    vals[k] = int(v)
+                except ValueError:
+                    pass
+        out[root[len(str(CG_ROOT)):]] = vals
+    return out
+
+
+def leaf_rates(lv0: dict, lv1: dict, procs: dict[int, str], pr0: dict, pr1: dict, dt: float,
+               n: int = TOP_LEAVES) -> list[dict]:
+    """The top n leaf cgroups of an aggregate cgroup by IO, biggest first.
+
+    Per leaf: swap out/in MB/s (memory.stat deltas), the read/write MB/s of its processes (/proc io deltas),
+    and its pending dirty + writeback pages (MB). Rank: rates + pending / FLUSH_S (pending pages are flushed
+    within about FLUSH_S). pid: the process of the leaf with the most IO, if one has a rate."""
+    per: dict[str, list] = {}  # leaf -> [proc read B/s, proc write B/s, best pid, its rate]
+    for pid, cg in procs.items():
+        if pid in pr0 and pid in pr1:
+            r = max(pr1[pid][0] - pr0[pid][0], 0) / dt
+            w = max(pr1[pid][1] - pr0[pid][1], 0) / dt
+            e = per.setdefault(cg, [0.0, 0.0, None, 0.0])
+            e[0], e[1] = e[0] + r, e[1] + w
+            if r + w > e[3] and r + w >= MIN_RATE:
+                e[2], e[3] = pid, r + w
+    out = []
+    for leaf, v1 in lv1.items():
+        v0 = lv0.get(leaf)
+        if v0 is None:
+            continue  # a new leaf: no rate yet
+        so = max(v1.get("pswpout", 0) - v0.get("pswpout", 0), 0) * PAGE / dt
+        si = max(v1.get("pswpin", 0) - v0.get("pswpin", 0), 0) * PAGE / dt
+        pending = v1.get("file_dirty", 0) + v1.get("file_writeback", 0)
+        prd, pwr, pid, _ = per.get(leaf, [0.0, 0.0, None, 0.0])
+        score = so + si + prd + pwr + pending / FLUSH_S
+        if score < MIN_RATE:
+            continue
+        out.append({"cgroup": leaf, "score": score, "swap_out_mbs": round(so / 1e6, 1), "swap_in_mbs": round(si / 1e6, 1),
+                    "write_mbs": round(pwr / 1e6, 1), "read_mbs": round(prd / 1e6, 1),
+                    "pending_mb": round(pending / 1e6), "pid": pid})
+    out.sort(key=lambda x: -x["score"])
+    for x in out:
+        del x["score"]
+    return out[:n]
+
+
 def _cg_rates(cg0: dict, cg1: dict, dt: float) -> dict[str, tuple[float, float, dict]]:
     """{cgroup path: (read bytes/s, written bytes/s, {major:minor: (read, written bytes)})} between two samples."""
     out = {}
@@ -175,7 +259,8 @@ def _attribute(path: str, rd: float, wr: float, device: str, procs: dict[int, st
     """The IO users of one busy cgroup: its processes that do the IO (deltas of proc_bytes).
 
     A cgroup can hold many processes (cron.service: all cron jobs), so its first pid is not named.
-    IO that no readable process explains stays on a cgroup line with its process count and no pid."""
+    IO that no readable process explains stays on a cgroup line with its process count and no pid: also when
+    all processes were read, since swap and page-cache writeback are charged to the cgroup, not to a process."""
     def user(cg, r, w, **kw):
         return {"cgroup": cg, "read_mbs": round(r / 1e6, 1), "write_mbs": round(w / 1e6, 1), "device": device, **kw}
 
@@ -194,7 +279,7 @@ def _attribute(path: str, rd: float, wr: float, device: str, procs: dict[int, st
         pid, cg = next(iter(procs.items()))  # the only process: it does the IO
         return [user(cg, rd, wr, pid=pid)]
     left_r, left_w = max(rd - done_r, 0.0), max(wr - done_w, 0.0)
-    if not out or (unmeasured and left_r + left_w >= MIN_RATE):
+    if not out or left_r + left_w >= MIN_RATE:
         out.append(user(path, left_r, left_w, nprocs=len(procs)))
     return out
 
@@ -225,7 +310,8 @@ class Sampler:
     """Rates between two samples: per IO user (read/write bytes/s, main device) and per disk (busy %)."""
 
     def __init__(self) -> None:
-        self.prev: tuple | None = None  # (time, cgroup bytes, aggregates, disk stats, process bytes, members)
+        # (time, cgroup bytes, aggregates, disk stats, process bytes, members, leaf memory.stat, swap pages)
+        self.prev: tuple | None = None
         self.last: tuple | None = None
 
     def sample(self) -> None:
@@ -243,7 +329,8 @@ class Sampler:
                           key=lambda p: -(rates[p][0] + rates[p][1]))[:TOP_N * 2]
             members = {p: cgroup_procs(p, p in agg) for p in busy}
         pids = {pid for m in members.values() for pid in m}
-        self.prev, self.last = self.last, (now, cg, agg, disk_stats(), proc_bytes(pids), members)
+        leaves = {p: leaf_stats(p) for p in members if p in agg}
+        self.prev, self.last = self.last, (now, cg, agg, disk_stats(), proc_bytes(pids), members, leaves, swap_pages())
 
     def rates(self) -> tuple[list[dict], list[dict]]:
         """(top IO users, busy disks) between the last two samples, biggest first.
@@ -252,14 +339,19 @@ class Sampler:
         (with nprocs and no pid)."""
         if not self.prev or not self.last:
             return [], []
-        (t0, cg0, _, dk0, pr0, _), (t1, cg1, _, dk1, pr1, members) = self.prev, self.last
+        (t0, cg0, _, dk0, pr0, _, lv0, _), (t1, cg1, agg, dk1, pr1, members, lv1, _) = self.prev, self.last
         dt = max(t1 - t0, 1e-3)
         users = []
         for path, (rd, wr, per) in _cg_rates(cg0, cg1, dt).items():
             if rd + wr < MIN_RATE:
                 continue
             main = dev_name(max(per, key=lambda d: sum(per[d])))
-            users += _attribute(path, rd, wr, main, members.get(path, {}), pr0, pr1, dt)
+            got = _attribute(path, rd, wr, main, members.get(path, {}), pr0, pr1, dt)
+            if path in agg and path in lv0 and path in lv1:
+                for u in got:
+                    if not u.get("pid") and u["cgroup"] == path:  # the IO no process explains: split it per leaf
+                        u["leaves"] = leaf_rates(lv0[path], lv1[path], members.get(path, {}), pr0, pr1, dt)
+            users += got
         users = [u for u in users if u["read_mbs"] + u["write_mbs"] > 0]
         users.sort(key=lambda u: -(u["read_mbs"] + u["write_mbs"]))
         disks = []
@@ -275,15 +367,35 @@ class Sampler:
         disks.sort(key=lambda d: -d["busy_pct"])
         return users[:TOP_N], disks[:3]
 
+    def kernel(self) -> dict:
+        """The kernel writeback state now: Dirty and Writeback MB (/proc/meminfo), and swap in/out MB/s
+        between the last two samples (/proc/vmstat), or {} without data."""
+        out: dict = {}
+        try:
+            mi = dict(line.split(":", 1) for line in MEMINFO.read_text().splitlines() if ":" in line)
+            out["dirty_mb"] = round(int(mi["Dirty"].split()[0]) * 1024 / 1e6)
+            out["writeback_mb"] = round(int(mi["Writeback"].split()[0]) * 1024 / 1e6)
+        except (OSError, KeyError, ValueError, IndexError):
+            pass
+        if self.prev and self.last and self.prev[7] and self.last[7]:
+            dt = max(self.last[0] - self.prev[0], 1e-3)
+            (i0, o0), (i1, o1) = self.prev[7], self.last[7]
+            out["swap_in_mbs"] = round(max(i1 - i0, 0) * PAGE / dt / 1e6, 1)
+            out["swap_out_mbs"] = round(max(o1 - o0, 0) * PAGE / dt / 1e6, 1)
+        return out
+
     def report(self, ctx=None) -> dict:
-        """{"top_io": [...], "disks": [...]}; each IO user has its owner and one of its commands."""
+        """{"top_io": [...], "disks": [...], "kernel": {...}}; each IO user has its owner and one of its
+        commands; an aggregate cgroup line has its top leaves ("leaves"), each with its owner."""
         users, disks = self.rates()
         if users and ctx is None:
             from . import owners
             ctx = owners.Context()
         for u in users:
             u["owner"], u["pid"], u["cmd"] = describe(u["cgroup"], ctx, u.get("pid"))
-        return {"top_io": users, "disks": disks}
+            for leaf in u.get("leaves", []):
+                leaf["owner"] = describe(leaf["cgroup"], ctx, leaf.get("pid"))[0]
+        return {"top_io": users, "disks": disks, "kernel": self.kernel()}
 
 
 def describe(cgroup: str, ctx=None, pid: int | None = None) -> tuple[str, int | None, str]:
@@ -318,8 +430,54 @@ def fmt_users(top_io: list[dict], n: int = 5, cmd_len: int = 100) -> list[str]:
             pid = f" cgroup {u.get('cgroup', '?')}" + (f", {k} process{'es' if k != 1 else ''}" if k else "")
         cmd = f": {u['cmd'][:cmd_len]}" if u.get("cmd") else ""
         out.append(f"read {u['read_mbs']:.1f} MB/s, write {u['write_mbs']:.1f} MB/s on {u.get('device', '?')} "
-                   f"[owner: {u.get('owner', '?')}]{pid}{cmd}")
+                   f"[owner: {u.get('owner', '?')}]{pid}{cmd}{fmt_leaves(u)}")
     return out
+
+
+def _leaf_name(cg: str) -> str:
+    """The last part of a cgroup path, with systemd's escapes undone (app-pf\\x2djob.slice -> app-pf-job.slice)."""
+    return cg.rsplit("/", 1)[-1].replace("\\x2d", "-")
+
+
+def fmt_leaves(u: dict) -> str:
+    """'; top leaves: unit x: swap out 38.0 MB/s, 120 MB dirty; ...' for an aggregate cgroup line, else ''.
+
+    'leaves' is in the dict only for an aggregate cgroup: an empty list says that no leaf explains the IO."""
+    if "leaves" not in u:
+        return ""
+    parts = []
+    for leaf in u["leaves"]:
+        who = leaf.get("owner") or "?"
+        name = _leaf_name(leaf["cgroup"])
+        if who == "?":
+            who = name
+        elif who == "a terminal or SSH session":
+            who = f"{who} ({name})"  # the leaf name tells which session
+        nums = [f"{k} {leaf[f]:.1f} MB/s" for k, f in (("swap out", "swap_out_mbs"), ("swap in", "swap_in_mbs"),
+                                                       ("write", "write_mbs"), ("read", "read_mbs")) if leaf.get(f)]
+        if leaf.get("pending_mb"):
+            nums.append(f"{leaf['pending_mb']} MB dirty")
+        parts.append(f"{who}: {', '.join(nums) or 'little'}" + (f" (pid {leaf['pid']})" if leaf.get("pid") else ""))
+    lead = "; top leaves (file writeback not split): "
+    return lead + "; ".join(parts) if parts else "; no leaf cgroup explains it (file writeback or ended processes)"
+
+
+def fmt_kernel(kernel: dict, disks: list[dict] | None = None) -> str:
+    """'Kernel: swap out 50.2 MB/s, swap in 9.0 MB/s, Dirty 62 MB, Writeback 0 MB.', with a note when swap
+    is the main part of the disk IO (half of the busiest disk's writes or reads, or more). '' without data."""
+    if not kernel:
+        return ""
+    parts = [f"{k} {kernel[f]:.1f} MB/s" for k, f in (("swap out", "swap_out_mbs"), ("swap in", "swap_in_mbs"))
+             if f in kernel]
+    parts += [f"{k} {kernel[f]} MB" for k, f in (("Dirty", "dirty_mb"), ("Writeback", "writeback_mb")) if f in kernel]
+    note = ""
+    if disks:
+        dw = max(d.get("write_mbs", 0) for d in disks)
+        dr = max(d.get("read_mbs", 0) for d in disks)
+        so, si = kernel.get("swap_out_mbs", 0), kernel.get("swap_in_mbs", 0)
+        if (dw >= 1 and so >= dw / 2) or (dr >= 1 and si >= dr / 2):
+            note = " Swap is the main part of the disk IO."
+    return f"Kernel: {', '.join(parts)}.{note}"
 
 
 def fmt_disks(disks: list[dict]) -> str:

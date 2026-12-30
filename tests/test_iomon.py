@@ -229,6 +229,128 @@ class DiskStallAlertTests(unittest.TestCase):
         self.assertIn("Top memory", post.call_args.args[1])
 
 
+class UserSliceLeafTests(unittest.TestCase):
+    """#2662: /user.slice has io.stat, its children not; the IO is split per leaf cgroup (memory.stat, /proc io)."""
+
+    def setUp(self):
+        base = Path.home() / ".cache"
+        base.mkdir(exist_ok=True)
+        tmp = tempfile.TemporaryDirectory(dir=base, prefix="test_iomon_")
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        cg = self.d / "cg"
+        self.us = cg / "user.slice"
+        app = self.us / "user-1000.slice" / "user@1000.service" / "app.slice"
+        self.worker = app / "app-pf\\x2djob\\x2dworker.slice" / "pf-job-worker@3.service"
+        self.agent = app / "agent-harness_2-51ac73ad.scope"
+        self.session = self.us / "user-1000.slice" / "session-7.scope"
+        self.ended = app / "run-u42.service"
+        for p in (self.worker, self.agent, self.session, self.ended):
+            p.mkdir(parents=True)
+        (self.worker / "cgroup.procs").write_text("300\n")
+        (self.agent / "cgroup.procs").write_text("400\n401\n")
+        (self.session / "cgroup.procs").write_text("500\n")
+        dm = self.d / "devices" / "dm-0"
+        (dm / "dm").mkdir(parents=True)
+        (dm / "dm" / "name").write_text("ubuntu--vg-ubuntu--lv\n")
+        (self.d / "dev").mkdir()
+        (self.d / "dev" / "252:0").symlink_to(dm)
+        (self.d / "block").mkdir()
+        (self.d / "meminfo").write_text("MemTotal: 1 kB\nDirty:  61035 kB\nWriteback:  9766 kB\n")
+        patches = [mock.patch.object(iomon, "CG_ROOT", cg), mock.patch.object(iomon, "SYS_BLOCK", self.d / "block"),
+                   mock.patch.object(iomon, "SYS_DEV", self.d / "dev"),
+                   mock.patch.object(iomon, "DISKSTATS", self.d / "diskstats"),
+                   mock.patch.object(iomon, "VMSTAT", self.d / "vmstat"),
+                   mock.patch.object(iomon, "MEMINFO", self.d / "meminfo"),
+                   mock.patch.object(iomon, "PAGE", 4096),
+                   mock.patch.object(iomon, "_under_dm", return_value=set()),
+                   mock.patch.dict(iomon._names, clear=True)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def mem(path, swpout=0, swpin=0, dirty=0, wb=0):
+        (path / "memory.stat").write_text(f"anon 1\nfile_dirty {dirty}\nfile_writeback {wb}\npswpin {swpin}\n"
+                                          f"pswpout {swpout}\nworkingset_refault_anon 0\n")
+
+    def step(self, i):
+        """Step i at t=100+10i: user.slice writes 72 MB/s; the worker swaps out 50 MB/s; the agent's pid 401
+        writes 20 MB/s; the session holds 300 MB dirty; the ended unit's counters stay flat."""
+        pages = 500 * MB // 4096
+        (self.us / "io.stat").write_text(f"252:0 rbytes={i * 164 * MB} wbytes={i * 720 * MB}\n")
+        self.mem(self.worker, swpout=i * pages, swpin=i * pages // 5)
+        self.mem(self.agent)
+        self.mem(self.session, dirty=300 * MB)
+        self.mem(self.ended)
+        (self.d / "vmstat").write_text(f"nr_free_pages 1\npswpin {i * pages // 5}\npswpout {i * pages}\n")
+        (self.d / "diskstats").write_text(f" 252 0 dm-0 1 0 {i * 164 * MB // 512} 0 1 0 {i * 720 * MB // 512} 0 0 {i * 9000} 0\n")
+
+    def report(self, steps=3):
+        s = iomon.Sampler()
+        clock = iter(100.0 + 10 * i for i in range(steps))
+        io = {400: (0, 0), 401: (0, 0), 300: (0, 0), 500: (0, 0)}
+        with mock.patch.object(iomon.time, "monotonic", side_effect=lambda: next(clock)):
+            for i in range(steps):
+                if i == 2:
+                    io = {**io, 401: (0, 200 * MB)}
+                with mock.patch.object(iomon, "proc_bytes", side_effect=lambda pids: {p: io[p] for p in pids if p in io}):
+                    self.step(i)
+                    s.sample()
+        names = {"pf-job-worker@3": "unit pf-job-worker@3", "agent-harness": "agent harness-2",
+                 "session-7": "a terminal or SSH session"}
+
+        def owner(pid, ctx, cg=None):
+            return next((v for k, v in names.items() if k in (cg or "")), "?")
+
+        with mock.patch("harness.owners.owner", side_effect=owner):
+            return s.report(ctx=object())
+
+    def test_aggregate_line_names_the_top_leaf_writers(self):
+        rep = self.report()
+        agg = [u for u in rep["top_io"] if not u.get("pid")]
+        self.assertEqual(len(agg), 1)
+        self.assertEqual(agg[0]["cgroup"], "/user.slice")
+        leaves = agg[0]["leaves"]
+        self.assertEqual([lf["owner"] for lf in leaves], ["unit pf-job-worker@3", "agent harness-2",
+                                                          "a terminal or SSH session"])
+        self.assertEqual((leaves[0]["swap_out_mbs"], leaves[0]["swap_in_mbs"]), (50.0, 10.0))
+        self.assertEqual((leaves[1]["write_mbs"], leaves[1]["pid"]), (20.0, 401))
+        self.assertEqual(leaves[2]["pending_mb"], 300)
+        line = [x for x in iomon.fmt_users(rep["top_io"], 3, 60) if "cgroup /user.slice" in x][0]
+        self.assertIn("top leaves", line)
+        self.assertIn("unit pf-job-worker@3: swap out 50.0 MB/s, swap in 10.0 MB/s", line)
+        self.assertIn("agent harness-2: write 20.0 MB/s (pid 401)", line)
+        self.assertIn("a terminal or SSH session (session-7.scope): 300 MB dirty", line)
+        self.assertNotIn("run-u42", line)  # no IO: not listed
+
+    def test_kernel_line_shows_writeback_and_swap_share(self):
+        rep = self.report()
+        self.assertEqual(rep["kernel"], {"dirty_mb": 62, "writeback_mb": 10, "swap_in_mbs": 10.0, "swap_out_mbs": 50.0})
+        text = iomon.fmt_kernel(rep["kernel"], rep["disks"])
+        self.assertTrue(text.startswith("Kernel: swap out 50.0 MB/s, swap in 10.0 MB/s, Dirty 62 MB, Writeback 10 MB."))
+        self.assertIn("Swap is the main part of the disk IO", text)
+        self.assertNotIn("main part", iomon.fmt_kernel({**rep["kernel"], "swap_out_mbs": 1.0, "swap_in_mbs": 0.0},
+                                                       rep["disks"]))
+        self.assertEqual(iomon.fmt_kernel({}), "")
+
+    def test_no_leaf_rates_after_one_sample_and_no_leaves_note(self):
+        rep = self.report(steps=2)  # leaves need two busy samples in a row
+        (agg,) = [u for u in rep["top_io"] if not u.get("pid")]
+        self.assertNotIn("leaves", agg)
+        self.assertIn("no leaf cgroup explains it", iomon.fmt_leaves({"leaves": []}))
+        self.assertEqual(iomon.fmt_leaves({}), "")
+
+    def test_alert_has_the_kernel_line(self):
+        state = {**DiskStallAlertTests.STATE, "kernel_io": {"dirty_mb": 62, "writeback_mb": 0, "swap_out_mbs": 50.0,
+                                                            "swap_in_mbs": 0.0}}
+        with mock.patch.object(health, "read_state", return_value={**state, "ts": time.time()}), \
+                mock.patch.object(watchdog, "_post_all") as post, \
+                mock.patch.object(watchdog.config, "HEARTBEAT_PATH", Path("/nonexistent")):
+            watchdog._check_health("ok", time.time())
+        self.assertIn("Kernel: swap out 50.0 MB/s, swap in 0.0 MB/s, Dirty 62 MB, Writeback 0 MB.", post.call_args.args[1])
+
+
 if __name__ == "__main__":
     unittest.main()
 
