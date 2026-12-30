@@ -392,7 +392,8 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         pins = {27: "aa578166be72adf6", 28: "8211a426201e69c2", 29: "74bd265b3eb2dbf6", 30: "d06b547b1b2e1f71",
                 31: "8c9623a6c9757c1c", 32: "70fc824a4d4fab5f", 33: "d050172d05041ff5", 34: "65a52cec3cb3895e",
                 35: "7e03e2a759482a7d", 36: "b6121fb5f9ecc7c1", 37: "7a7ecf3e834b8ae8", 38: "fbbfc41612631f45",
-                39: "3537de313065227f"}
+                39: "3537de313065227f",
+                40: "2a1cbceb8e358b1f"}
         text = bot._HARNESS_BRIEF + "\0" + bot._WORKLOG_BRIEF
         if bot.BRIEF_VERSION >= 39:  # #2583: the remote-node paragraph is part of the onboarding text too
             text += "\0" + "".join(bot._REMOTE_NODE_TEXT.values()) + bot._REMOTE_NODES_RULES

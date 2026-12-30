@@ -773,7 +773,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 39
+BRIEF_VERSION = 40
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
@@ -904,8 +904,8 @@ _REMOTE_NODE_TEXT: dict[str, str] = {
   Use it for PyTorch, ONNX, OpenCV and ffmpeg (not vLLM or Triton). The laptop can sleep or go offline.
   GPU order with this node: 1. the local GPU; 2. msi-gp66 (if the job fits 8 GB and Windows); 3. Colab; 4. Vast.ai.
 """,
-    "zbox": """- `ssh zbox`: a Linux mini PC (Ubuntu), 4 CPU cores, 7 GB RAM, no NVIDIA GPU, Python 3.14. Use it for
-  small CPU jobs only. Work in ~/agent-work/<agent>-<item>.
+    "zbox": """- `ssh zbox`: a Linux mini PC (Ubuntu), 4 CPU cores, 7 GB RAM, Python 3.14. Its GTX 1050 Mobile GPU has no NVIDIA driver yet,
+  so CUDA does not work. Use it for small CPU jobs only. Work in ~/agent-work/<agent>-<item>.
 """,
 }
 _REMOTE_NODES_RULES = """\

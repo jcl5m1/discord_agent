@@ -1996,7 +1996,7 @@ The onboarding (`_remote_nodes` in `harness/bot.py`) tells agents about them.
 | Node | Access | Hardware | Software | Use it for |
 |---|---|---|---|---|
 | `msi-gp66` | `ssh msi-gp66` (user AcradeProfile, key login, PQC kex only) | Windows 11 laptop, RTX 3080 Laptop GPU 8 GB, about 1.1 TB free on C: | Windows PowerShell 5.1 (no bash, no WSL), Python 3.12, uv | PyTorch, ONNX, OpenCV, ffmpeg |
-| `zbox` | `ssh zbox` (user johnny) | Linux mini PC, Intel i5-7500T (4 cores), 7 GB RAM, 97 GB free, Intel iGPU only (no NVIDIA) | Ubuntu 26.04, Python 3.14 | small CPU jobs only |
+| `zbox` | `ssh zbox` (user johnny) | Linux mini PC, Intel i5-7500T (4 cores), 7 GB RAM, 97 GB free, NVIDIA GTX 1050 Mobile (Pascal, sm_61), no NVIDIA driver yet (nouveau), so no CUDA | Ubuntu 26.04, Python 3.14 | small CPU jobs only |
 
 - **msi-gp66:** a base venv with torch 2.11+cu128 and numpy is in
   `C:\Users\AcradeProfile\agent-work\smoke\.venv`. Put work in
