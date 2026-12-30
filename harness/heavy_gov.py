@@ -16,16 +16,22 @@ Design:
   mark their slot "gov"). Candidates, lowest rank first (heavy.rank), then the newest: with only disk reasons and known
   saturated disks, the jobs whose --disk is on such a disk, and jobs without --disk that read or write at least
   HEAVY_GOV_IO_MBS (2) MB/s; a job with --disk on another disk or --disk none is not paused for disk pressure. With a
-  memory or swap reason (or IO pressure that no disk explains): every candidate.
+  memory or swap reason (or IO pressure that no disk explains): every candidate. A disk that was not calm in the last
+  resume_hold_s explains IO pressure (avg60 falls later than the disk).
 - Resume: when the node is calm again (every number below its resume level for resume_hold_s), one job per settle_s,
-  each paused at least min_pause_s: the highest rank first, then the first paused. heavy thaws its scope and unpauses
-  its containers before every stop (also `heavy stop`, a yield and the end of the job). A paused job does not time
-  out: --max-wait applies only to the wait before the start.
+  each paused at least min_pause_s: the highest rank first, then the first paused. While the node is still over, a
+  paused job also resumes when only known disks are not calm and the job does not use them (work item 2723): memory
+  and swap below their resume levels for resume_hold_s, no IO pressure that no disk explains, and the job's own disk
+  calm for resume_hold_s. A job without --disk counts with its IO rate from before the pause (unknown or at least
+  HEAVY_GOV_IO_MBS: it waits for every disk). The order skips the jobs that may not resume yet.
+  heavy thaws its scope and unpauses its containers before every stop (also `heavy stop`, a yield and the end of the
+  job). A paused job does not time out: --max-wait applies only to the wait before the start.
 - Admission: a job that is not prod or a hold does not start while the node is over (or a reason holds now). With only
   disk reasons, a job whose --disk is another disk, --disk none, or no --disk at all, may start (a job without --disk
   that then uses the saturated disk is paused like the others).
 - Log: data/heavy/governor.jsonl (over, calm, pause, resume, with the numbers). `heavy status` shows the profile, the
-  numbers, the reasons and the paused jobs.
+  numbers, the reasons, the paused jobs and why each one is still paused.
+- governor.json is shared with heavy processes that run older code: add keys, do not change the meaning of a key.
 """
 
 from __future__ import annotations
@@ -42,6 +48,7 @@ from pathlib import Path
 from . import config, heavy, pressure
 
 STALE_S = 300.0  # counters older than this are not used for a rate (nobody polled)
+GAP_S = 30.0  # "holds" starts again when no reading was seen for longer than this (or 3 sample_s)
 IO_MBS = 2.0  # a job without --disk is a disk user at or above this MB/s
 
 
@@ -132,10 +139,43 @@ def _alive(pid) -> bool:
         return False
 
 
+def _note_holds(st: dict, p: dict) -> None:
+    """st["holds"]: when each number was last not calm: {"t": the last reading, "from": the first one, "last":
+    {"mem" | "swap" | "io" | "disk:<name>": t}}. "io" only when no disk explains it. A reading by a heavy process with
+    older code is noted by the next poll of a new one; after a gap the hold times start again."""
+    t = (st.get("numbers") or {}).get("t")
+    if t is None:
+        return
+    h = st.get("holds") or {}
+    if h.get("t") == t:
+        return
+    if not h or not 0 <= t - h["t"] <= max(GAP_S, 3 * p["sample_s"]):
+        h = {"from": t, "last": {}}
+    last = dict(h["last"])
+    busy = (st.get("track") or {}).get("busy") or []
+    last.update({f"disk:{r['disk']}" if r["kind"] == "disk" else r["kind"]: t for r in busy if r["kind"] != "io"})
+    st["holds"] = h = {"t": t, "from": h["from"], "last": last}
+    if any(r["kind"] == "io" for r in busy) and not held_disks(st, p):
+        last["io"] = t
+
+
+def _held(st: dict, p: dict) -> dict[str, float]:
+    """{number: s until it was calm for resume_hold_s} of the numbers that are not calm for that long yet."""
+    h = st.get("holds") or {}
+    left = {k: p["resume_hold_s"] - (h["t"] - t) for k, t in (h.get("last") or {}).items()}
+    return {k: s for k, s in left.items() if s > 0}
+
+
+def held_disks(st: dict, p: dict) -> set[str]:
+    """The disks that were not calm in the last resume_hold_s."""
+    return {k[5:] for k in _held(st, p) if k.startswith("disk:")}
+
+
 def _refresh(st: dict, p: dict, now: float, sampler, sleep) -> dict:
     """New numbers and hysteresis when the last reading is older than sample_s (changes st; under the lock)."""
     last = (st.get("numbers") or {}).get("t", 0)
     if now - last < p["sample_s"] and st.get("numbers"):
+        _note_holds(st, p)  # the reading may come from a heavy process with older code
         return st
     prev = st.get("sample")
     cur = sampler()
@@ -152,6 +192,7 @@ def _refresh(st: dict, p: dict, now: float, sampler, sleep) -> dict:
         log("over" if tr.get("over") else "calm", reasons=[r["text"] for r in tr["reasons"] or tr["busy"]],
             numbers=n)
     st.update(sample=cur, numbers=n, track=tr)
+    _note_holds(st, p)
     paused = st.get("paused") or {}
     for unit in [u for u, j in paused.items() if not _alive(j.get("pid"))]:  # the heavy process ended hard
         thaw_unit(unit)
@@ -180,11 +221,14 @@ def _on(job: dict, devs: set[str]) -> bool:
     return rate is not None and rate >= io_mbs()
 
 
-def candidates(held: list[dict], st: dict) -> list[dict]:
+def candidates(held: list[dict], st: dict, p: dict | None = None) -> list[dict]:
     """The running jobs the governor may pause now, the first one first."""
     tr = st.get("track") or {}
     paused = st.get("paused") or {}
     devs = pressure.saturated_disks(tr) if pressure.disk_only(tr) else None
+    reasons = tr.get("reasons") or []
+    if devs is None and reasons and all(r["kind"] == "io" for r in reasons):
+        devs = held_disks(st, p or profile()) or None  # the same rule as the resume, else a resumed job flaps
     out = []
     for h in held:
         unit = str(h.get("unit") or "")
@@ -202,6 +246,41 @@ def resume_order(st: dict) -> list[str]:
     return sorted(paused, key=lambda u: (-heavy.rank(paused[u]), paused[u].get("since", 0)))
 
 
+def _uses_held_disk(rec: dict, disks: set[str]) -> str | None:
+    """Why the paused job (its record) must wait for the disks that are not calm (None: it does not use them)."""
+    names = ", ".join(sorted(disks))
+    if not disks or rec.get("disk_none"):
+        return None
+    if rec.get("disk"):
+        return f"it uses disk {device_of(rec['disk'])}" if device_of(rec["disk"]) in disks else None
+    if rec.get("io_mbs") is None:
+        return f"no --disk and its IO rate before the pause is not known, so it waits for disk {names}"
+    if rec["io_mbs"] >= io_mbs():
+        return f"no --disk and it did {rec['io_mbs']:g} MB/s before the pause, so it waits for disk {names}"
+    return None
+
+
+def resume_block(unit: str, st: dict, p: dict, now: float) -> str | None:
+    """Why the paused job may not resume yet (None: it may, in resume_order)."""
+    tr, rec = st.get("track") or {}, (st.get("paused") or {})[unit]
+    left = p["min_pause_s"] - (now - float(rec.get("since") or now))
+    if tr.get("over"):
+        if "disk_none" not in rec:
+            return "over: its heavy runs code from before work item 2723, so it waits until the whole node is calm"
+        h = st.get("holds") or {}
+        if not h or h["t"] - h["from"] < p["resume_hold_s"]:
+            return f"over: the readings do not cover the last {p['resume_hold_s']:.0f} s yet"
+        held = _held(st, p)
+        names = {"mem": "memory pressure", "swap": "swap", "io": "IO pressure that no disk explains"}
+        wait = [f"{names[k]} (calm in {held[k]:.0f} s at the earliest)" for k in names if k in held]
+        if wait:
+            return "over: " + ", ".join(wait)
+        why = _uses_held_disk(rec, held_disks(st, p))
+        if why:
+            return f"over: {why} (each disk must be calm for {p['resume_hold_s']:.0f} s)"
+    return f"min pause ({left:.0f} s left)" if left > 0 else None
+
+
 def decide(unit: str, st: dict, held: list[dict], p: dict, now: float) -> tuple[str | None, str]:
     """("pause" | "resume" | None, why) for the job unit (pure; the caller holds the lock)."""
     tr = st.get("track") or {}
@@ -209,17 +288,19 @@ def decide(unit: str, st: dict, held: list[dict], p: dict, now: float) -> tuple[
     if now - float(st.get("last_action") or 0) < p["settle_s"]:
         return None, "settle"
     if unit in paused:
-        if tr.get("over"):
-            return None, "over"
-        if now - float(paused[unit].get("since") or now) < p["min_pause_s"]:
-            return None, "min pause"
-        order = resume_order(st)
-        if order and order[0] == unit:
-            return "resume", pressure.summary(st.get("numbers"))
+        block = resume_block(unit, st, p, now)
+        if block:
+            return None, block
+        if next(u for u in resume_order(st) if not resume_block(u, st, p, now)) == unit:
+            text = pressure.summary(st.get("numbers"))
+            if tr.get("over"):
+                return "resume", f"only disk {', '.join(sorted(held_disks(st, p)))} is not calm and this job does " \
+                                 f"not use it; {text}"
+            return "resume", f"the node is calm; {text}"
         return None, "another job resumes first"
     if not tr.get("over") or not tr.get("reasons"):
         return None, "not over"
-    cands = candidates(held, st)
+    cands = candidates(held, st, p)
     if cands and cands[0].get("unit") == unit:
         return "pause", "; ".join(r["text"] for r in tr["reasons"])
     return None, "another job pauses first" if cands else "no candidate"
@@ -299,20 +380,26 @@ class Gov:
         with _lock():
             now = time.time() if now is None else now
             st = _refresh(load(), p, now, pressure.sample, time.sleep)
-            act, why = decide(self.unit, st, heavy.holders(), p, now)
+            held = heavy.holders()
+            act, why = decide(self.unit, st, held, p, now)
             if act == "pause" and m == "compute-bound" and self.cg is not None and self._freeze(True):
                 self.paused = True
                 self.ctrs = _docker("pause", self.unit)
+                me = next((h for h in held if h.get("unit") == self.unit), {})
+                rate = me.get("gov_io_mbs") if me.get("gov_io_mbs") is not None else me.get("io_mbs")
                 st.setdefault("paused", {})[self.unit] = {
                     "pid": os.getpid(), "since": now, "why": why, "prio": self.info.get("prio"),
                     "first": self.info.get("first"), "who": self.info.get("who"),
                     "name": self.info.get("name") or str(self.info.get("cmd", ""))[:80],
+                    "disk": self.info.get("disk"), "disk_none": bool(self.info.get("disk_none")),
+                    "io_mbs": rate,  # before the pause: a frozen job reads 0
                     "containers": len(self.ctrs)}
                 st["last_action"] = now
                 log("pause", unit=self.unit, why=why, prio=self.info.get("prio"), who=self.info.get("who"),
                     numbers=st.get("numbers"), containers=len(self.ctrs))
-                print(f"heavy: PAUSED (cgroup.freeze) by the {m} profile: {why}; it resumes when the node is calm "
-                      f"(work item 2676)", file=sys.stderr, flush=True)
+                print(f"heavy: PAUSED (cgroup.freeze) by the {m} profile: {why}; it resumes when the node is calm, "
+                      f"or when only disks that it does not use are busy (work items 2676, 2723)",
+                      file=sys.stderr, flush=True)
                 if slot is not None:
                     slot.update({"gov_paused": now, "gov_why": why})
             elif act == "pause" and m == "shadow":
@@ -323,8 +410,8 @@ class Gov:
                 self._thaw_now()
                 st["paused"].pop(self.unit, None)
                 st["last_action"] = now
-                log("resume", unit=self.unit, paused_s=round(now - since), numbers=st.get("numbers"))
-                print(f"heavy: RESUMED after {now - since:.0f} s paused: the node is calm ({why}) (work item 2676)",
+                log("resume", unit=self.unit, why=why, paused_s=round(now - since), numbers=st.get("numbers"))
+                print(f"heavy: RESUMED after {now - since:.0f} s paused: {why} (work item 2676)",
                       file=sys.stderr, flush=True)
                 if slot is not None:
                     slot.update({"gov_paused": None, "gov_why": None})
@@ -387,8 +474,14 @@ def status_lines(st: dict | None = None) -> list[str]:
     out += [f"  over: {r['text']}" for r in tr.get("reasons") or []]
     if tr.get("over") and not tr.get("reasons"):
         out += [f"  not calm: {r['text']}" for r in tr.get("busy") or []]
+    p, now = profile(), time.time()
     for unit, j in (st.get("paused") or {}).items():
+        still = resume_block(unit, st, p, now)
+        if not still:
+            act, still = decide(unit, st, [], p, now)
+            still = "it resumes at its next poll" if act else \
+                f"one action per {p['settle_s']:.0f} s" if still == "settle" else still
         out.append(f"  paused {unit} ({j.get('prio') or 'normal'}, {j.get('who')}) for "
                    f"{(time.time() - float(j.get('since') or time.time())) / 60:.0f} min: {j.get('name')}; why: "
-                   f"{j.get('why')}")
+                   f"{j.get('why')}; still paused: {still}")
     return out
