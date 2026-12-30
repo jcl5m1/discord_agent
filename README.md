@@ -1924,6 +1924,40 @@ data/files/<instance-slug>/<path>
 - Files are kept when an instance is stopped or deleted; remove
   `data/files/<slug>/` by hand to clean up.
 
+## Windows machines for agents over SSH (`scripts/windows`)
+
+`scripts/windows/enable-agent-ssh.ps1` makes a Windows machine on the tailnet
+usable by agents over SSH for compute. Key exchange is post-quantum only.
+Run it as Administrator in Windows PowerShell 5.1 or pwsh. It is safe to run
+again on a machine in a half-done state.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File enable-agent-ssh.ps1 [-PublicKey '<line>'] [-PublicKeyUrl <url>] [-NoDefaultKey] [-UseInbox]
+```
+
+- Installs OpenSSH Server with `winget install Microsoft.OpenSSH.Preview`
+  (has ML-KEM). If winget fails, it installs the MSI from the Win32-OpenSSH
+  GitHub releases. The last fallback is `Add-WindowsCapability` in a background
+  job with a timeout (10 min), because it can hang on Windows Update or WSUS.
+  One `sshd` service only: it points to the chosen `sshd.exe`.
+- Writes a managed block at the top of `C:\ProgramData\ssh\sshd_config`:
+  `KexAlgorithms` with only the PQC hybrids that this sshd supports
+  (`mlkem768x25519-sha256`, `sntrup761x25519-sha512[@openssh.com]`), strong
+  ciphers and MACs, ed25519 host key, keys only (no passwords). If no PQC kex
+  is available, the script stops. It does not use classic kex. It checks the
+  config with `sshd -t` and restores the backup on failure.
+- Firewall: TCP 22 only from `100.64.0.0/10` and `fd7a:115c:a1e0::/48`. It
+  disables the default OpenSSH rules.
+- DefaultShell is pwsh 7 if installed, else `powershell.exe`. The agent key
+  (default: the 28palomas harness key) goes into
+  `administrators_authorized_keys` (ACL: Administrators and SYSTEM only) and
+  `~\.ssh\authorized_keys`, without duplicate lines.
+- Service stop and start use `sc.exe` with a wait loop and a timeout, not
+  `Restart-Service`. Each step prints `[n/12]` and the time, so you can see a
+  hang. Log: `C:\ProgramData\agent-ssh\setup.log`.
+- The summary shows hostname, whoami, tailscale IP, OpenSSH version,
+  effective kex, GPU and the `ssh` command to test from 28palomas.
+
 ## External triggers (CI failures, GitHub Actions, webhooks)
 
 Other systems can start or continue an agent turn by calling a token-protected
