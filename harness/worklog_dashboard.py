@@ -1042,6 +1042,19 @@ summary.panel-summary { justify-content: flex-start; cursor: pointer; list-style
 .passkey-hosts label { display: inline-flex; gap: 4px; align-items: center; margin: 0; color: var(--text); font-size: 13px; }
 .passkey-row { margin: 8px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; }
 .passkey-row.refused { border-color: var(--red); }
+.passkey-inline { flex: 1 1 100%; min-width: 0; font-size: 12px; }
+.passkey-inline-status { margin: 2px 0; }
+.passkey-inline.success .passkey-inline-status { color: var(--accent); }
+.passkey-inline.error .passkey-inline-status { color: var(--red); }
+.passkey-inline .passkey-meta { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.passkey-inline .passkey-warn { color: var(--amber); }
+.passkey-inline pre { max-height: 30vh; margin: 4px 0; padding: 6px; overflow: auto; border: 1px solid var(--line); border-radius: 7px; background: #0a111b; white-space: pre-wrap; overflow-wrap: anywhere; }
+.passkey-out.error pre { border-color: var(--red); color: var(--red); }
+.passkey-inline summary { cursor: pointer; color: var(--muted); }
+.passkey-other { margin-top: 2px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 6px; color: var(--muted); background: none; font-size: 11px; }
+.passkey-pick { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0; }
+.passkey-pick .passkey-cwd { max-width: 100%; padding: 3px 5px; border: 1px solid var(--line); border-radius: 7px; color: var(--text); background: #0a111b; font: 12px ui-monospace, monospace; }
+.term-passkey { margin: 6px 0; }
 .passkey-toast { position: fixed; right: 12px; bottom: 12px; z-index: 50; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; max-width: min(560px, 94vw); padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius); color: var(--text); background: var(--panel-strong); font-size: 13px; }
 .passkey-toast.error { border-color: var(--red); }
 .passkey-toast.error #passkey-toast-text { color: var(--red); }
@@ -1279,6 +1292,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   <p id="term-status" class="reply-status" role="status"></p>
   <iframe id="term-frame" class="term-frame" title="Terminal"></iframe>
   <div id="term-answer" class="term-answer" role="group" aria-label="Answer the command" hidden></div>
+  <div id="term-passkey" class="term-passkey" role="status" aria-label="Passkey run" hidden></div>
   <div id="term-svh" class="term-svh" aria-hidden="true"></div>
   <div id="term-font" class="term-font" role="group" aria-label="Font size" hidden>
     <button id="term-font-down" class="new-cancel" type="button" title="Smaller text" aria-label="Smaller text">A−</button>
@@ -1312,8 +1326,8 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     <details id="passkey-box" class="passkey-box">
       <summary>Passkey</summary>
       <p class="term-help">Run a sudo command as root with your passkey: the button "Approve with passkey" next to a
-        sudo command (one tap, then your fingerprint: it runs on the host of the block; "Other hosts…" in the
-        dialog picks others), or "Run as root" here. Pick one host or several: one passkey approval runs it on all of them.
+        sudo command (one tap, then your fingerprint: it runs on the host of the block and the output shows in
+        the row; "Other hosts…" there picks others), or "Run as root" here. Pick one host or several: one passkey approval runs it on all of them.
         A root service on each machine checks the passkey and runs the command. Enroll a passkey once here, then
         confirm it with one sudo command on each machine.</p>
       <div id="passkey-info"></div>
@@ -1794,39 +1808,296 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     return out;
   }
 
-  function passkeyButton(command, num, hostOf) {
-    const button = node('button', 'copy passkey', 'Approve with passkey');
-    button.type = 'button';
-    button.title = 'Run this command as root on the host of the block after you approve it with your passkey. The dialog shows the full command, script and hash behind the passkey prompt. Other hosts: in the dialog.';
-    button.addEventListener('click', event => {
-      event.preventDefault();
-      void passkeyOneTap({command: command, num: num, host: hostOf ? hostOf() : ''});
-    });
-    return button;
+  // Inline passkey approval (#2704): "Approve with passkey" next to a block command runs in its row. It opens no
+  // dialog: the command in the row is the review, and the row adds the host, the hash, the warnings and the script.
+  // A tap gets the request and calls the passkey prompt at once (in the click chain: the user activation of the
+  // tap must still hold). The row then shows "Running on <host>…" and the result: on success "Done ✓" and the
+  // output (collapsed), then the row goes away (the server marked the command as ran and told the agent, #2696);
+  // on failure the end of the output in red (the server wrote it to the work item and told the agent, #2701).
+  // The fallbacks stay in the row: "Tap to approve" when the browser wants one more tap (NotAllowedError), and a
+  // small host and folder picker (no host, a working folder to pick, "Other hosts…"). A command of the terminal
+  // bar shows its state and output under the terminal (#term-passkey).
+  // origin: 'todo' (a To-do row), 'term' (the terminal bar) or 'enroll' (the enroll command of a new passkey).
+  const passkeyRuns = new Map();
+  let passkeyEpoch = 0;  // changes when a done row must go away: the To-do draws again
+  const PASSKEY_KEEP_MS = 2500;  // the "Done ✓" flash
+
+  function passkeyRunOf(command, num, origin) {
+    const key = origin + '\n' + (num || '') + '\n' + command;
+    let run = passkeyRuns.get(key);
+    if (!run) {
+      run = {key: key, command: command, num: num || null, origin: origin, phase: 'idle', group: null, meta: null,
+        keepUntil: 0, button: null, hostOf: () => '', el: node('div', 'passkey-inline')};
+      run.el.hidden = true;
+      passkeyRuns.set(key, run);
+    }
+    return run;
   }
 
-  // One tap (#2694): the block's button opens the dialog, gets the request of the block's host at once and
-  // calls the passkey prompt in the same click chain (the user activation of the tap must still hold, so
-  // nothing slow runs before it). The review stays visible behind the prompt. The dialog stops with the reason
-  // and the old buttons when it needs the form (no host, a working folder to pick, a refused request), when no
-  // passkey is enrolled, or when the prompt fails or the user cancels it (then the Approve button tries again).
-  async function passkeyOneTap(opts) {
-    passkeyOpen(opts);
-    if (!opts.host || !opts.command) return;  // no default host: the form, as "Run as root"
-    passkeyStep('busy');
-    document.getElementById('passkey-body').replaceChildren(node('div', 'passkey-meta', 'Command (host ' + opts.host + '):'),
-      node('pre', '', opts.command));
-    const group = await passkeyReview([opts.host]);
-    if (!group) { passkeyStep('form'); return; }  // passkeyReview shows the reason
-    if (!(group.allow_credentials || []).length) {
-      setPasskeyStatus('passkey-dialog-status', 'error', 'No passkey is enrolled on this host. Enroll one: More, Passkey.');
+  // True while a To-do command that just ran OK shows its "Done ✓" (the server already hides it).
+  function passkeyKeep(num, text) {
+    const command = sudoCommandOf(text);
+    const run = command ? passkeyRuns.get('todo\n' + num + '\n' + command) : null;
+    return !!run && run.phase === 'done' && run.keepUntil > Date.now();
+  }
+
+  // The button (and, in a To-do row, the status line under the row) of a sudo command. A new draw of the row
+  // gets the same status line: the state of a run stays.
+  function passkeyControls(command, num, hostOf, origin) {
+    const run = passkeyRunOf(command, num, origin || 'todo');
+    if (hostOf) run.hostOf = hostOf;
+    const button = node('button', 'copy passkey', 'Approve with passkey');
+    button.type = 'button';
+    button.title = 'Run this command as root on the host of the row after you approve it with your passkey. ' +
+      'The row shows the host, the hash and then the output.';
+    button.addEventListener('click', event => { event.preventDefault(); void passkeyInlineRun(run); });
+    run.button = button;
+    passkeyPaint(run);
+    return run.origin === 'term' ? [button] : [button, run.el];
+  }
+
+  function passkeyPaint(run) {
+    const b = run.button;
+    if (!b) return;
+    b.textContent = run.phase === 'tap' ? 'Tap to approve' : run.phase === 'running' ? 'Running…' : 'Approve with passkey';
+    b.disabled = run.phase === 'busy' || run.phase === 'running';
+  }
+
+  function passkeySet(run, phase, kind, text, more) {
+    run.phase = phase;
+    run.el.hidden = false;
+    run.el.className = 'passkey-inline' + (kind ? ' ' + kind : '');
+    const parts = [node('div', 'passkey-inline-status', text)];
+    if (run.meta && phase !== 'pick') parts.push(...run.meta);
+    parts.push(...(more || []));
+    if (run.origin !== 'enroll' && ['tap', 'done', 'failed', 'error'].includes(phase)) {
+      const other = node('button', 'passkey-other', 'Other hosts…');
+      other.type = 'button';
+      other.title = 'Pick other hosts or a working folder, then approve';
+      other.addEventListener('click', event => { event.preventDefault(); passkeyPicker(run, null, 'Pick the hosts.'); });
+      parts.push(other);
+    }
+    run.el.replaceChildren(...parts);
+    passkeyPaint(run);
+  }
+
+  // The review in small text: host and hash (the full text in the tooltip), the warnings, the script (collapsed).
+  function passkeyMeta(data) {
+    const out = [];
+    data.requests.filter(r => r.ok).forEach(req => {
+      const meta = node('div', 'passkey-meta', (req.helper_host || req.host) + ' · SHA-256 ' + String(req.hash || '').slice(0, 16) + '…');
+      meta.title = 'SHA-256 ' + req.hash + '\nRequest ' + req.id + (req.run && req.run !== req.command ? '\nRuns as root (bash -c): ' + req.run : '') +
+        (req.run_cwd ? '\nIn the folder ' + req.run_cwd : '') + '\nExpires in ' + Math.round((req.expires_in || 0) / 60) +
+        ' min · timeout ' + Math.round((req.timeout || 0) / 60) + ' min';
+      out.push(meta);
+      (req.warnings || []).forEach(text => out.push(node('div', 'passkey-warn', text)));
+      if (req.script !== null && req.script !== undefined) {
+        const script = node('details', 'passkey-script');
+        script.append(node('summary', '', 'Script ' + req.script_path + ' (this copy runs)'), node('pre', '', req.script));
+        out.push(script);
+      }
+    });
+    if (data.cwd_guess) out.push(node('div', 'passkey-warn', 'Working folder (the repo of the work item): ' + data.cwd_guess));
+    return out;
+  }
+
+  // The small host and folder picker in the row.
+  function passkeyPicker(run, ctx, text) {
+    run.group = null;
+    const chosen = ctx && ctx.hosts ? ctx.hosts : [run.hostOf()].filter(Boolean);
+    const box = node('div', 'passkey-pick');
+    const boxes = termHostList.map(h => {
+      const input = node('input');
+      input.type = 'checkbox';
+      input.dataset.host = h.name;
+      input.checked = chosen.includes(h.name);
+      const label = node('label');
+      label.append(input, document.createTextNode(h.label));
+      return {input: input, label: label};
+    });
+    const hostRow = node('div', 'passkey-hosts');
+    if (boxes.length) hostRow.append(...boxes.map(b => b.label));
+    else hostRow.append(node('span', 'passkey-meta', 'No host list yet (open the terminal once).'));
+    box.append(hostRow);
+    let folder = null;
+    if (ctx && ctx.need) {
+      const choices = ctx.choices || [];
+      if (choices.length) {
+        folder = node('select', 'passkey-cwd');
+        folder.append(...choices.map(dir => { const o = node('option', '', dir); o.value = dir; return o; }));
+        folder.value = choices[0];
+      } else {
+        folder = node('input', 'passkey-cwd');
+        folder.type = 'text';
+        folder.placeholder = 'The working folder (absolute path)';
+      }
+      const label = node('label', 'passkey-meta', 'Working folder: ');
+      label.append(folder);
+      box.append(label);
+    }
+    const go = node('button', 'copy passkey', 'Approve with passkey');
+    go.type = 'button';
+    go.addEventListener('click', event => {
+      event.preventDefault();
+      const hosts = boxes.length ? boxes.filter(b => b.input.checked).map(b => b.input.dataset.host) : chosen;
+      run.phase = 'idle';
+      void passkeyInlineRun(run, {hosts: hosts, cwd: folder ? String(folder.value || '').trim() : ''});
+    });
+    const cancel = node('button', 'new-cancel', 'Cancel');
+    cancel.type = 'button';
+    cancel.addEventListener('click', event => {
+      event.preventDefault();
+      run.phase = 'idle';
+      run.el.hidden = true;
+      run.el.replaceChildren();
+      passkeyPaint(run);
+    });
+    box.append(go, cancel);
+    passkeySet(run, 'pick', ctx && ctx.need ? 'error' : '', text, [box]);
+    if (!termHostList.length && !(ctx && ctx.loaded)) {
+      void loadTermHosts().then(() => {
+        if (run.phase === 'pick' && termHostList.length) passkeyPicker(run, {...(ctx || {hosts: chosen}), loaded: true}, text);
+      });
+    }
+  }
+
+  // A tap on the row's button (or "Approve" of the picker: pick = {hosts, cwd}).
+  async function passkeyInlineRun(run, pick) {
+    if (run.phase === 'busy' || run.phase === 'running') return;
+    if (run.origin === 'term') {
+      const box = document.getElementById('term-passkey');
+      box.replaceChildren(run.el);
+      box.hidden = false;
+    }
+    if (run.phase === 'tap' && run.group && !pick) { await passkeyInlineApprove(run, run.group); return; }
+    const hosts = pick ? pick.hosts : [run.hostOf()].filter(Boolean);
+    const cwd = pick ? pick.cwd : '';
+    run.meta = null;
+    run.group = null;
+    if (!window.PublicKeyCredential || !navigator.credentials) {
+      passkeySet(run, 'error', 'error', 'This browser has no passkey support here (it needs the HTTPS tailnet link).');
       return;
     }
-    if (group.requests.some(r => !r.ok)) {
-      setPasskeyStatus('passkey-dialog-status', 'error', 'A host refused the request (see below). Approve runs it on the others.');
+    if (!hosts.length) { passkeyPicker(run, null, 'Pick the host to run it on.'); return; }
+    passkeySet(run, 'busy', '', 'Asking ' + hosts.join(', ') + '…');
+    let reply;
+    try {
+      reply = await passkeyFetch('passkey-multi-request', {command: run.command, hosts: hosts, num: run.num, cwd: cwd || null});
+    } catch (error) {
+      passkeySet(run, 'error', 'error', error.message);
       return;
     }
-    await passkeyApprove();
+    const data = reply.data;
+    const need = (data.requests || []).find(r => r.need_cwd);
+    if (!reply.ok && need) {
+      const choices = need.choices || [];
+      if (choices.length === 1 && !cwd) {  // one folder has it: ask again with it (no picker)
+        run.phase = 'idle';
+        await passkeyInlineRun(run, {hosts: hosts, cwd: choices[0]});
+        return;
+      }
+      passkeyPicker(run, {hosts: hosts, need: need.need_cwd, choices: choices}, 'The script path ' + need.need_cwd +
+        ' is relative: pick the working folder, then approve.');
+      return;
+    }
+    if (!reply.ok) { passkeySet(run, 'error', 'error', data.text || ('HTTP ' + reply.status)); return; }
+    run.meta = passkeyMeta(data);
+    const good = data.requests.filter(r => r.ok);
+    if (!(data.allow_credentials || []).length) {
+      passkeySet(run, 'error', 'error', 'No passkey is enrolled on ' + good.map(r => r.helper_host || r.host).join(', ') +
+        '. Enroll one: More, Passkey.');
+      return;
+    }
+    const refused = data.requests.filter(r => !r.ok);
+    if (refused.length) {
+      run.group = data;
+      passkeySet(run, 'tap', 'error', 'Refused on ' + refused.map(r => r.host + ' (' + (r.text || 'refused') + ')').join(', ') +
+        '. Tap to approve runs it on ' + good.map(r => r.helper_host || r.host).join(', ') + '.');
+      return;
+    }
+    await passkeyInlineApprove(run, data);
+  }
+
+  async function passkeyInlineApprove(run, group) {
+    run.group = group;
+    passkeySet(run, 'busy', '', 'Waiting for your passkey…');
+    let cred;
+    try {
+      cred = await navigator.credentials.get({publicKey: {
+        challenge: b64uToBytes(group.challenge), rpId: group.rp_id, userVerification: 'required', timeout: 120000,
+        allowCredentials: (group.allow_credentials || []).map(id => ({type: 'public-key', id: b64uToBytes(id)}))}});
+    } catch (error) {
+      // NotAllowedError: the user cancelled, it timed out, or the browser wants a new tap (no user activation
+      // after the request). The request stays valid: "Tap to approve" tries again with it.
+      passkeySet(run, 'tap', error && error.name === 'NotAllowedError' ? '' : 'error',
+        error && error.name === 'NotAllowedError'
+          ? 'No approval yet (cancelled, timed out, or the browser wants one more tap). Tap to approve.'
+          : 'No approval: ' + (error && error.message ? error.message : error) + '. Tap to approve.');
+      return;
+    }
+    run.group = null;  // one attempt for each challenge
+    const names = group.requests.filter(r => r.ok).map(r => r.helper_host || r.host);
+    passkeySet(run, 'running', '', 'Running on ' + names.join(', ') + '…');
+    let reply;
+    try {
+      reply = await passkeyFetch('passkey-multi-approve', {group: group.group, credential: {
+        id: bytesToB64u(cred.rawId), client_data_json: bytesToB64u(cred.response.clientDataJSON),
+        authenticator_data: bytesToB64u(cred.response.authenticatorData), signature: bytesToB64u(cred.response.signature)}});
+    } catch (error) {
+      passkeySet(run, 'error', 'error', 'Refused: ' + error.message);
+      return;
+    }
+    const results = reply.data.results || [];
+    if (!results.some(r => r.ok)) {
+      passkeySet(run, 'error', 'error', 'Refused: ' + (reply.data.text || results.map(r => (r.helper_host || r.host) + ': ' + (r.text || '?')).join('; ') || 'no result'));
+      return;
+    }
+    const rows = results.map(r => ({host: r.helper_host || r.host, id: r.id, done: !r.ok, ok: !!r.ok,
+      text: r.ok ? '' : 'refused: ' + (r.text || '?'), tail: ''}));
+    const started = Date.now();
+    while (rows.some(r => !r.done) && Date.now() - started < 720000) {
+      await new Promise(resolve => window.setTimeout(resolve, 2000));
+      await Promise.all(rows.filter(r => !r.done).map(async r => {
+        let result;
+        try { result = await passkeyPost('passkey-result', {id: r.id}); } catch (error) { return; }
+        if (result.state !== 'done') return;
+        r.done = true;
+        r.ok = result.exit_code === 0 && !result.timed_out;
+        r.text = result.timed_out ? 'timed out' : 'exit code ' + result.exit_code;
+        r.tail = result.output_tail || '';
+      }));
+      const waiting = rows.filter(r => !r.done).map(r => r.host);
+      if (waiting.length) passkeySet(run, 'running', '', 'Running on ' + waiting.join(', ') + '…');
+    }
+    const output = rows.filter(r => r.done && r.text).map(r => (rows.length > 1 ? '== ' + r.host + ' (' + r.text + ')\n' : '') + (r.tail || '(no output)')).join('\n');
+    const waiting = rows.filter(r => !r.done);
+    if (waiting.length) {
+      passkeySet(run, 'failed', '', 'No result yet from ' + waiting.map(r => r.host).join(', ') + '.' +
+        (run.num ? ' The server writes it to #' + run.num + ' when it comes.' : ''));
+      return;
+    }
+    if (rows.every(r => r.ok)) {
+      const out = node('details', 'passkey-out');
+      out.append(node('summary', '', 'Output'), node('pre', '', output));
+      run.keepUntil = Date.now() + PASSKEY_KEEP_MS;
+      passkeySet(run, 'done', 'success', 'Done ✓ on ' + rows.map(r => r.host).join(', ') + ' (exit 0).', [out]);
+      window.setTimeout(() => {  // the server hid the command: draw the To-do and the terminal bar again
+        run.keepUntil = 0;
+        passkeyEpoch++;
+        void refresh();
+        if (termEnabled) void loadTermHosts();
+      }, PASSKEY_KEEP_MS);
+      return;
+    }
+    const failed = rows.filter(r => !r.ok);
+    const out = node('details', 'passkey-out error');
+    out.open = true;
+    const copy = node('button', 'copy', 'Copy error');
+    copy.type = 'button';
+    copy.addEventListener('click', event => { event.preventDefault(); void copyText(output, copy); });
+    out.append(node('summary', '', 'Output end'), node('pre', '', output), copy);
+    passkeySet(run, 'failed', 'error', (run.num ? 'Error sent to the agent (#' + run.num + '). ' : 'Failed. ') +
+      failed.map(r => r.host + ': ' + r.text).join('; ') + '.', [out]);
   }
 
   // The dialog steps: 'form' (command, hosts, folder; Review), 'busy' (the request is on its way: no Review,
@@ -2170,7 +2441,10 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     if (local.ok && (local.credentials || []).length) {
       setPasskeyStatus('passkey-status', 'success', made + 'Approve the enroll command with a passkey that is enrolled here. ' +
         'The command must end with ' + data.fingerprint + '.');
-      await passkeyOneTap({command: data.install, num: null, host: 'local'});
+      const row = node('div', 'copy-block');
+      row.append(node('code', '', data.install), ...passkeyControls(data.install, null, () => 'local', 'enroll'));
+      document.getElementById('passkey-next').append(row);
+      await passkeyInlineRun(passkeyRunOf(data.install, null, 'enroll'));
       return;
     }
     setPasskeyStatus('passkey-status', '', made + 'The enroll command starts in the terminal…');
@@ -2352,7 +2626,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
     select.value = entry && entry.host ? entry.host : '';
     row.append(node('code', '', text), select, runButton(num, index, () => select.value));
     const sudo = sudoCommandOf(text);
-    if (sudo) row.append(passkeyButton(sudo, num, () => select.value));
+    if (sudo) row.append(...passkeyControls(sudo, num, () => select.value, 'todo'));
     row.append(...replies);
     return withAnswer(row);
   }
@@ -3130,7 +3404,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
   function renderTodo(groups) {
     const nums = groups.flatMap(group => (group.items || []).map(item => item.num));
     if (!changed('todo', [groups, nums.map(num => replyFeedback.get(num) || null),
-      nums.map(num => replyPending.has(num)), termEnabled, termBacklog, termHostList])) return;
+      nums.map(num => replyPending.has(num)), termEnabled, termBacklog, termHostList, passkeyEpoch])) return;
     const section = document.getElementById('todo');
     const container = document.getElementById('todo-groups');
     const panels = [];
@@ -3162,14 +3436,14 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
         li.append(line, node('div', 'todo-meta', (item.title || '') + ' · ' + (item.owner || 'no owner')));
         // A command that ran OK with passkey (#2696) has no block: only the others wait for the user.
         const ran = item.ran || [];
-        if (item.commands && item.commands.length) item.commands.forEach((text, i) => { if (!ran.includes(i)) li.append(commandBlock(text, item.num, i)); });
+        if (item.commands && item.commands.length) item.commands.forEach((text, i) => { if (!ran.includes(i) || passkeyKeep(item.num, text)) li.append(commandBlock(text, item.num, i)); });
         else if (item.command) li.append(copyBlock(item.command));
         // Sudo commands in the sentences of the reason, that no command block has (#2674).
         if (termEnabled) sudoCommandsIn(item.reason).filter(c => !(item.commands || []).some(x => x.includes(c)) &&
-          !(item.ran_commands || []).includes(c)).forEach(c => {
+          (!(item.ran_commands || []).includes(c) || passkeyKeep(item.num, c))).forEach(c => {
           const row = node('div', 'copy-block');
           const entry = termBacklog.find(e => e.num === item.num && e.host);
-          row.append(node('code', '', c), passkeyButton(c, item.num, () => entry ? entry.host : ''));
+          row.append(node('code', '', c), ...passkeyControls(c, item.num, () => entry ? entry.host : '', 'todo'));
           li.append(row);
         });
         if (item.answered) {
@@ -4576,7 +4850,7 @@ footer { margin-top: 22px; color: #718299; font-size: 11px; text-align: center; 
       const code = node('div', 'copy-block');
       code.append(node('code', '', entry.command), runButton(entry.num, entry.index, () => termHost.value));
       const sudo = sudoCommandOf(entry.command);
-      if (sudo) code.append(passkeyButton(sudo, entry.num, () => termHost.value));
+      if (sudo) code.append(...passkeyControls(sudo, entry.num, () => termHost.value, 'term'));
       const lastOfItem = !rows.slice(i + 1).some(other => other.num === entry.num);
       if (lastOfItem) code.append(...replyButtons(entry.num, result => {
         if (result) setTermStatus(result.kind, result.text);

@@ -707,7 +707,7 @@ class BlockCommandTests(unittest.TestCase):
 
     def test_page_has_run_buttons(self):
         html = page()
-        self.assertIn("item.commands.forEach((text, i) => { if (!ran.includes(i)) li.append(commandBlock(text, item.num, i)); })", html)
+        self.assertIn("item.commands.forEach((text, i) => { if (!ran.includes(i) || passkeyKeep(item.num, text)) li.append(commandBlock(text, item.num, i)); })", html)
         self.assertIn("fetch('terminal-run'", html)
         self.assertIn("body: JSON.stringify({num: num, index: index, host: host})", html)
         self.assertIn('id="term-backlog"', html)
@@ -886,7 +886,7 @@ class AnswerTests(unittest.TestCase):
         self.assertIn("if (!termEnabled) {", body)
         self.assertIn("row.append(node('code', '', text), select, runButton(num, index, () => select.value));\n"
                       "    const sudo = sudoCommandOf(text);\n"
-                      "    if (sudo) row.append(passkeyButton(sudo, num, () => select.value));\n"
+                      "    if (sudo) row.append(...passkeyControls(sudo, num, () => select.value, 'todo'));\n"
                       "    row.append(...replies);", body)
         self.assertNotIn("copyBlock", body[body.index("const row = node('div', 'copy-block');"):])
         # The terminal backlog: the replies after the last command of an item.
@@ -1251,7 +1251,7 @@ class SudoDetectionTest(unittest.TestCase):
         if not node:
             self.skipTest("no node")
         html = page()
-        code = html[html.index("  function sudoCommandOf("):html.index("  function passkeyButton(")]
+        code = html[html.index("  function sudoCommandOf("):html.index("  const passkeyRuns = ")]
         script = code + "\nconst texts = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n" \
                         "console.log(JSON.stringify(texts.map(t => [sudoCommandOf(t), sudoCommandsIn(t)])));\n"
         out = subprocess.run([node, "-e", script], input=json.dumps(texts), capture_output=True, text=True, timeout=30)
@@ -1313,8 +1313,11 @@ const document = {
 ['passkey-approve', 'passkey-edit', 'passkey-toast'].forEach(id => { document.getElementById(id).hidden = true; });
 function node(tag, className, text) { const el = fake(tag); el.className = className || ''; el.textContent = text || ''; return el; }
 async function readJson(response) { return response.json(); }
-const termHostList = [];
-async function loadTermHosts() {}
+let termHostList = scenario.hosts || [];
+async function loadTermHosts() { events.push('hosts'); }
+let termEnabled = true;
+async function refresh() { events.push('refresh'); }
+async function copyText() {}
 const window = {PublicKeyCredential: function () {}, setTimeout: f => f()};
 const replies = {'passkey-multi-request': scenario.request,
   'passkey-multi-approve': scenario.approve || {ok: true, results: [{ok: true, id: 'r1', host: 'h1', helper_host: 'h1'}]},
@@ -1335,31 +1338,33 @@ const navigator = {credentials: {get: async opts => {
 
 ONE_TAP_RUN = r"""
 (async () => {
-  await passkeyOneTap({command: 'sudo systemctl restart foo', num: 7, host: 'h1'});
-  const g = id => document.getElementById(id);
+  const origin = scenario.origin || 'todo';
+  const host = scenario.host === undefined ? 'h1' : scenario.host;
+  const controls = passkeyControls('sudo systemctl restart foo', 7, () => host, origin);
+  const run = passkeyRunOf('sudo systemctl restart foo', 7, origin);
   const text = el => [el.textContent || '', ...(el.children || []).map(text)].join('|');
-  console.log(JSON.stringify({events: events, status: g('passkey-dialog-status').textContent,
-    approveHidden: g('passkey-approve').hidden, formHidden: g('passkey-form').hidden,
-    reviewHidden: g('passkey-review').hidden, open: g('passkey-dialog').open,
-    body: text(g('passkey-body')), toastHidden: g('passkey-toast').hidden, toast: g('passkey-toast-text').textContent,
-    toastClass: g('passkey-toast').className, results: text(g('passkey-results'))}));
-  if (scenario.showLast) {
-    passkeyShowLast();
-    console.error(JSON.stringify({open: g('passkey-dialog').open, results: text(g('passkey-results')),
-      status: g('passkey-dialog-status').textContent}));
-  }
+  await passkeyInlineRun(run);
+  const first = {phase: run.phase, button: run.button.textContent};
+  if (scenario.retap) { scenario.get = 'ok'; await passkeyInlineRun(run); }
+  const g = id => document.getElementById(id);
+  console.log(JSON.stringify({events: events, phase: run.phase, first: first, button: run.button.textContent,
+    disabled: run.button.disabled, row: text(run.el), rowClass: run.el.className, controls: controls.length,
+    inRow: controls.includes(run.el), term: text(g('term-passkey')), termHidden: g('term-passkey').hidden,
+    dialog: g('passkey-dialog').open, keep: passkeyKeep(7, 'sudo systemctl restart foo'), epoch: passkeyEpoch,
+    open: (run.el.children.find(c => (c.className || '').startsWith('passkey-out')) || {}).open || false}));
 })();
 """
 
 GOOD_REQUEST = {"ok": True, "group": "g1", "challenge": "AAAA", "rp_id": "x.ts.net", "allow_credentials": ["AQI"],
                 "command": "sudo systemctl restart foo", "num": 7, "cwd_guess": None,
-                "requests": [{"ok": True, "host": "h1", "helper_host": "h1", "hash": "abc", "id": "r1",
+                "requests": [{"ok": True, "host": "h1", "helper_host": "h1", "hash": "abcdef0123456789abcdef", "id": "r1",
                               "expires_in": 300, "timeout": 600, "allow_credentials": ["AQI"], "warnings": []}]}
 
 
 class PasskeyOneTapTest(unittest.TestCase):
-    """#2694: the block's "Approve with passkey" button is one tap, then the OS passkey prompt. The test runs the
-    page's passkey code in node with a fake DOM, fetch and navigator.credentials."""
+    """#2704: the row's "Approve with passkey" runs inline: no dialog. One tap gets the request and calls the
+    passkey prompt; the row shows the state and the output. The test runs the page's passkey code in node with a
+    fake DOM, fetch and navigator.credentials."""
 
     def run_tap(self, request, get="ok", **more):
         import shutil
@@ -1373,79 +1378,103 @@ class PasskeyOneTapTest(unittest.TestCase):
         out = subprocess.run([node, "-e", script], input=json.dumps({"request": request, "get": get, **more}),
                              capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
-        got = json.loads(out.stdout)
-        if more.get("showLast"):
-            got["shown"] = json.loads(out.stderr)
-        return got
+        return json.loads(out.stdout)
 
-    def test_one_tap_asks_the_block_host_then_the_passkey(self):
+    def test_one_tap_asks_the_row_host_then_the_passkey_without_a_dialog(self):
         got = self.run_tap(GOOD_REQUEST)
         ev = got["events"]
-        self.assertEqual([e for e in ev if not e.startswith("body:")][:4],
-                         ["dialog", "fetch:passkey-multi-request", "get:x.ts.net", "fetch:passkey-multi-approve"])
+        self.assertEqual([e for e in ev if not e.startswith("body:")][:3],
+                         ["fetch:passkey-multi-request", "get:x.ts.net", "fetch:passkey-multi-approve"])
+        self.assertNotIn("dialog", ev)
+        self.assertFalse(got["dialog"])
         body = json.loads(next(e for e in ev if e.startswith("body:"))[5:])
         self.assertEqual(body["hosts"], ["h1"])
         self.assertEqual(body["num"], 7)
-        self.assertIn("sudo systemctl restart foo", got["body"])  # the review stays visible
-        self.assertIn("SHA-256 abc", got["body"])
-        self.assertIn("Done on 1 of 1 host(s).", got["status"])
+        self.assertTrue(got["inRow"])
+        self.assertIn("h1 · SHA-256 abcdef0123456789…", got["row"])  # host and hash in small text
 
-    def test_success_closes_the_dialog_and_shows_a_toast(self):
-        # #2696: each host accepts, so the dialog closes by itself; the toast gives the final result.
-        got = self.run_tap(GOOD_REQUEST, showLast=True)
+    def test_success_shows_done_and_collapsed_output_then_the_row_goes(self):
+        got = self.run_tap(GOOD_REQUEST)
+        self.assertEqual(got["phase"], "done")
+        self.assertIn("Done ✓ on h1 (exit 0).", got["row"])
+        self.assertIn("Output|fine", got["row"])
         self.assertFalse(got["open"])
-        self.assertFalse(got["toastHidden"])
-        self.assertEqual(got["toast"], "Approved on h1 (#7): ran OK, exit 0.")
-        self.assertNotIn("error", got["toastClass"])
-        # "Show output" opens the dialog with the result again.
-        self.assertTrue(got["shown"]["open"])
-        self.assertIn("h1: exit code 0", got["shown"]["results"])
-        self.assertIn("fine", got["shown"]["results"])
-        self.assertIn("Done on 1 of 1 host(s).", got["shown"]["status"])
+        self.assertIn("success", got["rowClass"])
+        # After the flash: the To-do draws again (the server hid the ran command) and the terminal bar too.
+        self.assertIn("refresh", got["events"])
+        self.assertIn("hosts", got["events"])
+        self.assertEqual(got["epoch"], 1)
+        self.assertFalse(got["keep"])
 
-    def test_failed_run_gives_an_error_toast(self):
+    def test_failure_shows_the_error_tail_expanded(self):
         got = self.run_tap(GOOD_REQUEST, result={"ok": True, "state": "done", "exit_code": 2, "output_tail": "boom"})
-        self.assertEqual(got["toast"], "Approved on h1 (#7): failed, exit 2.")
-        self.assertIn("error", got["toastClass"])
-        self.assertIn("Done on 0 of 1 host(s).", got["status"])
-
-    def test_refused_approval_keeps_the_dialog_open(self):
-        got = self.run_tap(GOOD_REQUEST, approve={"ok": False, "results": [
-            {"ok": False, "id": "r1", "host": "h1", "helper_host": "h1", "text": "bad signature"}]})
+        self.assertEqual(got["phase"], "failed")
+        self.assertIn("Error sent to the agent (#7). h1: exit code 2.", got["row"])
+        self.assertIn("boom", got["row"])
+        self.assertIn("Copy error", got["row"])
         self.assertTrue(got["open"])
-        self.assertTrue(got["toastHidden"])
-        self.assertIn("refused: bad signature", got["results"])
+        self.assertIn("error", got["rowClass"])
+        self.assertNotIn("refresh", got["events"])
+        self.assertEqual(got["button"], "Approve with passkey")
 
-    def test_cancel_keeps_the_dialog_with_approve(self):
+    def test_refused_approval_shows_in_the_row(self):
+        got = self.run_tap(GOOD_REQUEST, approve={"ok": False, "text": "h1: bad signature", "results": [
+            {"ok": False, "id": "r1", "host": "h1", "helper_host": "h1", "text": "bad signature"}]})
+        self.assertEqual(got["phase"], "error")
+        self.assertIn("Refused: h1: bad signature", got["row"])
+
+    def test_cancel_gives_tap_to_approve_then_one_tap_runs_it(self):
         got = self.run_tap(GOOD_REQUEST, get="cancel")
         self.assertNotIn("fetch:passkey-multi-approve", got["events"])
-        self.assertTrue(got["open"])
-        self.assertFalse(got["approveHidden"])
-        self.assertIn("Tap Approve with passkey to try again", got["status"])
+        self.assertEqual(got["phase"], "tap")
+        self.assertEqual(got["button"], "Tap to approve")
+        self.assertIn("Tap to approve", got["row"])
+        got = self.run_tap(GOOD_REQUEST, get="cancel", retap=True)
+        self.assertEqual(got["first"], {"phase": "tap", "button": "Tap to approve"})
+        self.assertEqual(got["events"].count("fetch:passkey-multi-request"), 1)  # the same request again
+        self.assertIn("fetch:passkey-multi-approve", got["events"])
+        self.assertEqual(got["phase"], "done")
 
     def test_no_enrolled_passkey_stops_before_the_prompt(self):
         got = self.run_tap({**GOOD_REQUEST, "allow_credentials": []})
         self.assertFalse(any(e.startswith("get:") for e in got["events"]))
-        self.assertIn("No passkey is enrolled", got["status"])
-        self.assertFalse(got["approveHidden"])
+        self.assertIn("No passkey is enrolled on h1", got["row"])
 
-    def test_need_cwd_shows_the_form(self):
+    def test_need_cwd_with_choices_shows_the_inline_picker(self):
         got = self.run_tap({"ok": False, "text": "no host gave a request", "requests": [
-            {"ok": False, "host": "h1", "need_cwd": "ops/x.sh", "choices": ["/a", "/b"]}]})
+            {"ok": False, "host": "h1", "need_cwd": "ops/x.sh", "choices": ["/a", "/b"]}]},
+            hosts=[{"name": "h1", "label": "H1"}, {"name": "h2", "label": "H2"}])
         self.assertFalse(any(e.startswith("get:") for e in got["events"]))
-        self.assertFalse(got["formHidden"])
-        self.assertFalse(got["reviewHidden"])
-        self.assertTrue(got["approveHidden"])
-        self.assertIn("Pick the working folder", got["status"])
+        self.assertFalse(got["dialog"])
+        self.assertEqual(got["phase"], "pick")
+        self.assertIn("pick the working folder", got["row"])
+        self.assertIn("/a|", got["row"])
+        self.assertIn("H2", got["row"])
 
-    def test_fetch_failure_shows_the_form(self):
+    def test_no_host_shows_the_inline_picker(self):
+        got = self.run_tap(GOOD_REQUEST, host="")
+        self.assertNotIn("fetch:passkey-multi-request", got["events"])
+        self.assertEqual(got["phase"], "pick")
+        self.assertIn("Pick the host", got["row"])
+
+    def test_fetch_failure_shows_in_the_row(self):
         got = self.run_tap({"ok": False, "text": "helper down", "requests": []})
         self.assertFalse(any(e.startswith("get:") for e in got["events"]))
-        self.assertFalse(got["formHidden"])
-        self.assertEqual(got["status"], "helper down")
+        self.assertEqual(got["phase"], "error")
+        self.assertIn("helper down", got["row"])
 
-    def test_page_has_other_hosts(self):
-        self.assertIn(">Other hosts…</button>", page())
+    def test_terminal_bar_shows_the_output_under_the_terminal(self):
+        got = self.run_tap(GOOD_REQUEST, origin="term", result={"ok": True, "state": "done", "exit_code": 1,
+                                                                 "output_tail": "nope"})
+        self.assertEqual(got["controls"], 1)  # only the button in the bar row
+        self.assertFalse(got["termHidden"])
+        self.assertIn("nope", got["term"])
+        self.assertIn("Error sent to the agent (#7)", got["term"])
+
+    def test_page_has_the_inline_flow(self):
+        html = page()
+        self.assertIn('id="term-passkey"', html)
+        self.assertNotIn("passkeyOneTap", html)
 
 
 ENROLL_EXTRA = r"""
@@ -1482,7 +1511,7 @@ ENROLL_RUN = r"""
   await passkeyEnroll();
   const g = id => document.getElementById(id);
   console.log(JSON.stringify({events: events, status: g('passkey-status').textContent,
-    open: g('passkey-dialog').open, dialogStatus: g('passkey-dialog-status').textContent}));
+    open: g('passkey-dialog').open, next: JSON.stringify(g('passkey-next').children.map(c => c.children.map(x => x.textContent)))}));
 })();
 """
 
@@ -1514,7 +1543,10 @@ class PasskeyEnrollConfirmTest(unittest.TestCase):
         self.assertIn("get:x.ts.net", ev)
         self.assertIn("fetch:passkey-multi-approve", ev)
         self.assertNotIn("fetch:passkey-enroll-terminal", ev)
+        self.assertNotIn("dialog", ev)
+        self.assertFalse(got["open"])
         self.assertIn("aaaa-bbbb-cccc-dddd", got["status"])
+        self.assertIn("Approve with passkey", got["next"])  # the enroll command row with its inline state
 
     def test_first_passkey_runs_the_command_in_the_terminal(self):
         for local in ({"ok": True, "host": "box", "credentials": []}, {"ok": False, "text": "not running"}):
