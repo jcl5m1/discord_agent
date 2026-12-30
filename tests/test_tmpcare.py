@@ -62,7 +62,7 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(tmpcare.decide(entry(self.root, "flutter_tools.Y", 23), set(), {}, NOW)[0], "keep")
 
     def test_python_temp_folders_go_after_six_hours(self):
-        for name in ("tmp81ip5kui", "pf_test_incidents_8fwxr2b7", "pf_test_bad_machines_s_4kcm6"):
+        for name in ("tmp81ip5kui", "pf_test_incidents_8fwxr2b7", "pf_test_bad_machines_s_4kcm6h"):
             self.assertEqual(tmpcare.decide(entry(self.root, name, 7), set(), {}, NOW)[0], "remove", name)
         self.assertEqual(tmpcare.decide(entry(self.root, "tmpiob2tuby", 5), set(), {}, NOW)[0], "keep")
         self.assertEqual(tmpcare.decide(entry(self.root, "tmp-my-build", 7), set(), {}, NOW)[0], "keep")
