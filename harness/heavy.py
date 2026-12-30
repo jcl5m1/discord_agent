@@ -56,7 +56,7 @@ Every agent on the machine shares it, so jobs stop colliding:
   owner of a hold keeps its build's cap below the machine's RAM less the reserve (placeframe #728: the ingest part of
   an upload, the frames of a recording, runs while a big reconstruction holds the machine).
 - Limits: the job runs in its own systemd scope (systemd-run --user --scope) with MemoryMax (--mem),
-  MemorySwapMax (--swap) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
+  MemorySwapMax (--swap; default HEAVY_SWAP, else 0: no swap, #2672; it was 1G) and, with --cpus, CPUQuota. Over the limit, the kernel stops the job, not the
   machine. The scope is named heavy-<class>-<pid>; HEAVY_UNIT holds the name.
 - User bus (#2341): heavy sets XDG_RUNTIME_DIR=/run/user/<uid> and DBUS_SESSION_BUS_ADDRESS=unix:path=
   $XDG_RUNTIME_DIR/bus if they are unset, so a cron caller needs no env lines. Values that are set stay.
@@ -185,9 +185,24 @@ Every agent on the machine shares it, so jobs stop colliding:
   the holds' growth covers its peak (#2221). A job that ends before its first usage sample (< 1 s) learns a 1 MiB
   peak, so it is below HEAVY_RAM_MIN_GIB next time (#2221). HEAVY_RAM_URGENT_PRIOS (prod) jobs need only
   MemAvailable - floor. The log has "branch" (small, psi, swap, urgent, room, wait-limit).
+- RAM fit (#2672, user 12-30: "queue jobs that don't fit in physical RAM, reduce swap"; HEAVY_RAM_ADMIT=fit, the
+  default; off | shadow | on keep the rules above). A job starts only if its expected peak (as above: learned peak x
+  HEAVY_RAM_PEAK_FACTOR, at most --mem; no history: --mem) <= MemTotal - HEAVY_RAM_RESERVE_GIB (3: the OS and a floor
+  of page cache) - resident memory now (MemTotal - MemFree - file cache - KReclaimable - SwapCached: anon, shmem,
+  unreclaimable kernel and driver memory of every process, heavy or not) - what running heavy jobs may still take to
+  reach their expected peaks (a running job with no history keeps its full --mem; HEAVY_RAM_FIT_NOHIST=used: the
+  #2141 estimate) - what holds with a declared peak may still take (peak - the anon of their cgroup). Swap is never
+  room. Every job of HEAVY_RAM_MIN_GIB or more is checked. No time limit: a job that does not fit waits (until
+  --max-wait), and heavy status says what it waits for and the room now. HEAVY_RAM_URGENT_PRIOS (prod) jobs skip the
+  room of running jobs and holds, not the physical RAM. A job whose expected peak is above MemTotal - reserve can
+  never fit: heavy exits 76 at once and says to use Colab, Vast.ai or a smaller batch (not holds). PSI, the swap %,
+  paging, holds without a declared peak, --block-prio and the class reserve stay. The check and the slot take run
+  under the admission lock. Why the old rules let the machine overcommit: the margin rule checked only big jobs
+  (--mem >= 4G) and counted a running job with no limit as 0; the measured rule was in shadow mode and gave up after
+  HEAVY_RAM_WAIT_MAX_MIN. Most of the RAM users (MinIO, Gradle daemons, containers, services) are not heavy jobs.
 
 Exit code: the job's; 75 if it waited longer than --max-wait; 71 if its scope did not stop (#1889); 76 if the job
-can never fit on the GPU (#1906, HEAVY_GPU_SCHED=on); 2 for a usage error.
+can never fit on the GPU (#1906, HEAVY_GPU_SCHED=on) or in RAM (#2672); 2 for a usage error.
 Give-up file (placeframe #2455): when HEAVY_GIVEUP_FILE is set, exit 75 first writes a JSON file at that path
 (rc, why: the last "heavy: waiting:" text, reason, class, name, cmd, max_wait_s, waited_s, pid, at). The caller reads
 it instead of searching the log. Without the variable heavy writes nothing (as before).
@@ -833,8 +848,11 @@ def _ram_verdict(mode: str, cls: str, mem: str, held: list[dict], declared: list
     now = time.time()
     since = _ram_wait_since.get(pid) if pid is not None else None
     try:
-        new, nums = ram_measured(cls, mem, held, declared, ctrs, avail=avail, info=info, readings=readings,
-                                 prio=prio, wait_s=now - since if since else 0.0)
+        if mode == "fit":  # #2672: no wait limit; a job waits until it fits
+            new, nums = ram_fit(cls, mem, held, declared, ctrs, info=info, readings=readings, prio=prio)
+        else:
+            new, nums = ram_measured(cls, mem, held, declared, ctrs, avail=avail, info=info, readings=readings,
+                                     prio=prio, wait_s=now - since if since else 0.0)
     except Exception as e:  # noqa: BLE001  the new rule must never break a wait; the old rule decides
         print(f"heavy: measured RAM rule failed ({e!r}); the old RAM rule decides (#2102)", file=sys.stderr,
               flush=True)
@@ -849,7 +867,9 @@ def _ram_verdict(mode: str, cls: str, mem: str, held: list[dict], declared: list
             _ram_decision(mode, cls, mem, info, old, pg or new, nums)
         except Exception:  # noqa: BLE001  a log line must never break a wait
             pass
-    return (pg or new) if mode == "on" else old
+    if nums.get("branch") == "never":
+        return new  # #2672: not a wait; heavy exits NOFIT_RC
+    return (pg or new) if ram_admits(mode) else old
 
 
 def _room_margin(cls: str, mem: str, need: int | None, jobs: list[dict], declared: list[dict], in_reserve: bool,
@@ -921,7 +941,12 @@ MIB = 1024 ** 2
 def ram_mode() -> str:
     """HEAVY_RAM_ADMIT (#2102): the override file wins over the environment, which wins over config.py."""
     v = (override("HEAVY_RAM_ADMIT") or os.environ.get("HEAVY_RAM_ADMIT") or config.HEAVY_RAM_ADMIT).strip().lower()
-    return v if v in ("shadow", "on") else "off"
+    return v if v in ("shadow", "on", "fit") else "off"
+
+
+def ram_admits(mode: str | None = None) -> bool:
+    """The measured rule (on) or the fit rule (fit, #2672) decides; both check every job, under the admission lock."""
+    return (ram_mode() if mode is None else mode) in ("on", "fit")
 
 
 def ram_cfg() -> dict:
@@ -935,17 +960,25 @@ def ram_cfg() -> dict:
             "nohist_fallback": _num("HEAVY_RAM_NOHIST_FALLBACK_GIB", config.HEAVY_RAM_NOHIST_FALLBACK_GIB),
             "wait_max_min": _num("HEAVY_RAM_WAIT_MAX_MIN", config.HEAVY_RAM_WAIT_MAX_MIN),
             "hold_wait": _num("HEAVY_RAM_HOLD_WAIT_GIB", config.HEAVY_RAM_HOLD_WAIT_GIB),
+            "reserve": max(0.0, _num("HEAVY_RAM_RESERVE_GIB", config.HEAVY_RAM_RESERVE_GIB)),
+            "fit_nohist": (override("HEAVY_RAM_FIT_NOHIST") or os.environ.get("HEAVY_RAM_FIT_NOHIST")
+                           or config.HEAVY_RAM_FIT_NOHIST).strip().lower(),
             "urgent": {p.strip().lower() for p in (override("HEAVY_RAM_URGENT_PRIOS") or os.environ.get(
                 "HEAVY_RAM_URGENT_PRIOS") or config.HEAVY_RAM_URGENT_PRIOS).split(",") if p.strip()}}
 
 
+MEMINFO_KEYS = ("MemAvailable", "SwapTotal", "SwapFree", "MemTotal", "MemFree", "Active(file)", "Inactive(file)",
+                "KReclaimable", "SwapCached")
+
+
 def ram_readings() -> dict:
-    """MemAvailable, SwapTotal, SwapFree (bytes) of /proc/meminfo and the memory PSI "full avg10" (%)."""
+    """MemAvailable, SwapTotal, SwapFree, and for the fit rule (#2672) MemTotal, MemFree, Active(file),
+    Inactive(file), KReclaimable, SwapCached (bytes) of /proc/meminfo, and the memory PSI "full avg10" (%)."""
     out: dict = {}
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             k, _, v = line.partition(":")
-            if k in ("MemAvailable", "SwapTotal", "SwapFree"):
+            if k in MEMINFO_KEYS:
                 out[k] = int(v.split()[0]) * 1024
     except (OSError, ValueError, IndexError):
         pass
@@ -1102,6 +1135,125 @@ def ram_measured(cls: str, mem: str, held: list[dict], declared: list[dict], ctr
             f"running jobs to reach their peaks"
             + (" (" + ", ".join(f"{j['unit']} {j['pending'] / GIB:.1f}" for j in growing) + ")" if growing else "")
             + f" - {for_holds / GIB:.1f} for holds"), nums
+
+
+# ------------------------------------------------------------- physical RAM fit (#2672)
+# User 12-30: "Queue jobs that don't fit in physical RAM and reduce/eliminate swap usage." The rules above admitted
+# jobs that pushed the services into swap (8.1 TB swapped out in 24 days): the margin rule (the default before) checked
+# only jobs of --mem >= 4G and counted a running job with no limit as 0; the measured rule was only in shadow mode,
+# gave up after HEAVY_RAM_WAIT_MAX_MIN and counted a running job without history as its use + 1 GiB.
+RAM_NEVER = "RAM (fit, #2672): this job can never fit"
+
+
+def ram_resident(r: dict) -> int | None:
+    """The memory that is resident and that the kernel can not drop (bytes): MemTotal - MemFree - the file cache
+    (Active(file) + Inactive(file)) - reclaimable kernel memory - SwapCached (pages that are also in swap). So: anon,
+    shmem, unreclaimable kernel memory and driver memory. What is in swap does not count (it is not in RAM)."""
+    try:
+        return max(0, r["MemTotal"] - r["MemFree"] - r["Active(file)"] - r["Inactive(file)"]
+                   - r.get("KReclaimable", 0) - r.get("SwapCached", 0))
+    except (KeyError, TypeError):
+        if r.get("MemTotal") and r.get("MemAvailable") is not None:
+            return r["MemTotal"] - r["MemAvailable"]  # an older kernel or a test: what MemAvailable does not count
+        return None
+
+
+def _fit_parts(held: list[dict], declared: list[dict], c: dict, ctrs: dict | None = None, pk: dict | None = None,
+               exclude_pid: int | None = None) -> tuple[list[dict], int, int]:
+    """(running jobs, what they may still take to reach their expected peaks, what holds may still take) (#2672).
+    A running job with no history keeps its full --mem unless HEAVY_RAM_FIT_NOHIST=used (the #2141 estimate).
+    A hold keeps its declared peak less the anon memory of its cgroup now."""
+    cj = c if c["fit_nohist"] == "used" else {**c, "nohist_fallback": 0.0}
+    jobs = ram_jobs(held, cj, ctrs, pk, exclude_pid=exclude_pid)
+    for_holds = sum(max(0, h["peak"] - (_anon(h["cgroup"]) if h.get("cgroup") else 0)) for h in declared)
+    return jobs, sum(j["pending"] for j in jobs), for_holds
+
+
+def ram_fit(cls: str, mem: str, held: list[dict], declared: list[dict], ctrs: dict | None = None,
+            info: dict | None = None, readings: dict | None = None, pk: dict | None = None,
+            prio: str | None = None) -> tuple[str | None, dict]:
+    """The physical RAM fit rule (#2672): (why the job waits, or None; the numbers in GiB for the log).
+    A job starts when its expected peak (ram_expect: learned peak x factor, at most --mem; no history: --mem)
+    <= MemTotal - HEAVY_RAM_RESERVE_GIB - resident memory now (ram_resident) - what running heavy jobs may still take
+    to reach their expected peaks - what holds with a declared peak may still take (_fit_parts). Swap is never room.
+    No time limit: a job waits until it fits. HEAVY_RAM_URGENT_PRIOS (prod) jobs need only MemTotal - reserve -
+    resident. A job whose expected peak is above MemTotal - reserve can never fit: branch "never" (heavy exits
+    NOFIT_RC; holds are exempt). PSI and the swap % still stop admissions.
+    nums["branch"]: small, never, psi, swap, urgent, room."""
+    c = ram_cfg()
+    r = ram_readings() if readings is None else readings
+    total = r.get("MemTotal") or mem_total()
+    resident = ram_resident({**r, "MemTotal": total}) if total else None
+    if not total or resident is None:
+        return None, {}  # no /proc/meminfo: do not block
+    info = info or {}
+    from . import heavy_gpu
+    pk = heavy_gpu.peaks() if pk is None else pk
+    sig = info.get("sig") or heavy_gpu.signature(cls, info.get("name") or "", info.get("cmd") or "")
+    need, src = ram_expect(sig, mem, c, pk, heavy_gpu.coarse_signature(cls, info.get("cmd") or ""))
+    g = lambda b: round(b / GIB, 2)  # noqa: E731
+    cap = total - int(c["reserve"] * GIB)
+    if need < c["min"] * GIB:
+        return None, {"need": g(need), "src": src, "branch": "small"}
+    if need > cap and not str(info.get("name") or "").startswith("hold:"):
+        return (f"{RAM_NEVER}: it needs {need / GIB:.1f} GiB ({src}) > {cap / GIB:.1f} GiB = MemTotal "
+                f"{total / GIB:.1f} - reserve {c['reserve']:g} (HEAVY_RAM_RESERVE_GIB). Run it on Colab (heavy --class "
+                f"colab) or Vast.ai, or use a smaller batch and a smaller --mem"), \
+            {"need": g(need), "src": src, "total": g(total), "reserve": c["reserve"], "branch": "never"}
+    jobs, for_jobs, for_holds = _fit_parts(held, declared, c, ctrs, pk, exclude_pid=info.get("pid"))
+    free = cap - resident
+    left = free - for_jobs - for_holds
+    swap_total, swap_free = r.get("SwapTotal") or 0, r.get("SwapFree")
+    swap_used = swap_total - swap_free if swap_total and swap_free is not None else None
+    swap_pct = 100.0 * swap_used / swap_total if swap_used is not None else None
+    psi = r.get("psi_full")
+    nums = {"need": g(need), "src": src, "total": g(total), "reserve": c["reserve"], "resident": g(resident),
+            "for_jobs": g(for_jobs), "for_holds": g(for_holds), "room": g(left), "psi_full": psi,
+            "swap_used": None if swap_used is None else g(swap_used), "jobs": len(jobs), "branch": "room"}
+    if psi is not None and c["psi_full_max"] > 0 and psi >= c["psi_full_max"]:
+        nums["branch"] = "psi"
+        return (f"RAM (fit, #2672): memory pressure full {psi:.0f}% >= {c['psi_full_max']:g}% "
+                f"(HEAVY_RAM_PSI_FULL_MAX)"), nums
+    if swap_pct is not None and c["swap_max_pct"] > 0 and swap_pct >= c["swap_max_pct"]:
+        nums["branch"] = "swap"
+        return (f"RAM (fit, #2672): swap {swap_pct:.0f}% used >= {c['swap_max_pct']:g}% "
+                f"(HEAVY_RAM_SWAP_MAX_PCT)"), nums
+    head = (f"{total / GIB:.1f} MemTotal - {c['reserve']:g} reserve (HEAVY_RAM_RESERVE_GIB) - {resident / GIB:.1f} "
+            f"resident now")
+    if prio and prio in c["urgent"]:  # #2141: smaller jobs can not starve a prod job; it must still fit in RAM
+        nums["branch"] = "urgent"
+        if need <= free:
+            return None, nums
+        return (f"RAM (fit, #2672): this {prio} job needs {need / GIB:.1f} GiB ({src}); room {free / GIB:.1f} GiB = "
+                f"{head}; it waits until the job fits in RAM"), nums
+    if need <= left:
+        return None, nums
+    growing = sorted((j for j in jobs if j["pending"] > 0), key=lambda j: -j["pending"])[:3]
+    return (f"RAM (fit, #2672): this job needs {need / GIB:.1f} GiB ({src}); room {left / GIB:.1f} GiB = {head} - "
+            f"{for_jobs / GIB:.1f} for running jobs to reach their peaks"
+            + (" (" + ", ".join(f"{j['unit']} {j['pending'] / GIB:.1f}" for j in growing) + ")" if growing else "")
+            + f" - {for_holds / GIB:.1f} for holds; it waits until the job fits in RAM"), nums
+
+
+def ram_fit_status() -> str:
+    """One line for heavy status: the room of the fit rule now (#2672)."""
+    try:
+        r, c = ram_readings(), ram_cfg()
+        total = r.get("MemTotal") or mem_total()
+        resident = ram_resident(r)
+        if not total or resident is None:
+            return "RAM fit (#2672): no /proc/meminfo"
+        held = holders()
+        hs = [h for h in holds(held) if h["peak"] is not None]
+        _, for_jobs, for_holds = _fit_parts(held, one_per_cgroup(hs) if fix_1181() else hs, c)
+        cap = total - c["reserve"] * GIB
+        swap = (r.get("SwapTotal") or 0) - (r.get("SwapFree") or 0)
+        return (f"RAM fit (#2672): room for a new job {(cap - resident - for_jobs - for_holds) / GIB:.1f} GiB = "
+                f"{total / GIB:.1f} MemTotal - {c['reserve']:g} reserve - {resident / GIB:.1f} resident - "
+                f"{for_jobs / GIB:.1f} for running jobs to reach their peaks - {for_holds / GIB:.1f} for holds; "
+                f"{swap / GIB:.1f} GiB in swap (not room); a job over {cap / GIB:.1f} GiB can never fit and fails")
+    except Exception as e:  # noqa: BLE001  status must not fail on this part
+        return f"RAM fit (#2672): ? ({e})"
 
 
 def ram_dir() -> Path:
@@ -2041,6 +2193,8 @@ def wait_reason(why: str, blocked: str | None) -> str:
         return blocked
     if why.startswith("system health"):
         return "health"
+    if why.startswith("RAM (fit") and "HEAVY_RAM_SWAP_MAX_PCT" not in why:  # #2672: its room text names swap
+        return "ram"
     if "job waits for the" in why and "class first" in why:
         return "prio"
     if "swap" in why or "pages" in why:
@@ -2075,7 +2229,7 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
 
     def take_ram(fn):  # #2102: in mode on the measured RAM rule is checked again under one lock with the slot take
         ram_late[0] = None
-        if ram_mode() != "on":  # #2141: in mode on the measured rule checks every job
+        if not ram_admits():  # #2141: in mode on (and fit, #2672) the measured rule checks every job
             return fn()
         with ram_admit_lock():
             ram_late[0] = room(cls, mem, kind=info.get("kind"), prio=prio, info=info, paging=False)
@@ -2095,6 +2249,10 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
         if why is None:
             paging_s = time.time() - paging_since if paging_since else 0.0
             why = room(cls, mem, kind=info.get("kind"), prio=prio, paging_s=paging_s, info=info)  # checked before the slot, so a waiting job does not keep a slot
+            if why and why.startswith(RAM_NEVER):  # #2672: no wait; the job fails at once
+                _say_wait(info, cls, None)
+                _count_wait(waits, last)
+                raise RamNeverFits(why)
             if why and wait_reason(why, None) == "paging":
                 paging_since = paging_since or time.time()
             elif paging_since and not paging_said and paging_s >= swap_wait_max_s() > 0:
@@ -2253,7 +2411,11 @@ class NeverFits(Exception):
     """#1906 (5): the job's GPU memory need is more than the GPU has without the reserve: it is never queued."""
 
 
-NOFIT_RC = 76  # heavy's exit code for a job that can never fit on the GPU (#1906)
+class RamNeverFits(NeverFits):
+    """#2672: the job's expected RAM peak is more than MemTotal - HEAVY_RAM_RESERVE_GIB: it is never queued."""
+
+
+NOFIT_RC = 76  # heavy's exit code for a job that can never fit on the GPU (#1906) or in RAM (#2672)
 GAVE_UP_RC = 75  # heavy's exit code when it waited longer than --max-wait
 GIVEUP_ENV = "HEAVY_GIVEUP_FILE"  # placeframe #2455: the caller's path of the give-up file
 
@@ -2314,7 +2476,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
     prio = prio_name(prio)
     who = os.environ.get("WORKLOG_WORKER") or os.environ.get("USER", "?")
     unit = f"heavy-{cls}-{os.getpid()}"
-    rerun = (["heavy", "--class", cls, "--mem", mem] + (["--swap", swap] if swap != "1G" else [])
+    rerun = (["heavy", "--class", cls, "--mem", mem] + (["--swap", swap] if swap != config.HEAVY_SWAP else [])
              + (["--cpus", f"{cpus:g}"] if cpus else []) + (["--name", name] if name else [])
              + (["--prio", prio] if prio != "normal" else []) + (["--gpu-mem", f"{gpu_mem:g}"] if gpu_mem is not None else [])
              + (["--kind", kind] if kind else []) + (["--pausable"] if pausable else [])
@@ -2373,6 +2535,9 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         try:
             slot = _wait_slot(cls, info, mem, max_wait, force, prio, gpu_mem, waits,  # each wait (also after a yield): max_wait
                               steady_s=yield_steady_s() if level else 0.0, disk=disk)
+        except RamNeverFits as e:
+            print(f"heavy: {e} (exit {NOFIT_RC})", file=sys.stderr, flush=True)
+            return NOFIT_RC
         except NeverFits as e:
             print(f"heavy: this job can never fit on this GPU: {e}. Use a bigger GPU (Colab/Vast) or a smaller "
                   f"--gpu-mem (#1906)", file=sys.stderr, flush=True)
@@ -2750,6 +2915,8 @@ def status() -> str:
     except Exception as e:  # noqa: BLE001  status must not fail on this part
         lines.append(f"disk budget: ? ({e})")
     lines.append(f"RAM admission (#2102, HEAVY_RAM_ADMIT): {ram_mode()}")
+    if ram_mode() == "fit":
+        lines.append(ram_fit_status())
     if _gpu_mode() != "off":  # #1906
         try:
             from . import heavy_gpu
@@ -2832,7 +2999,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="heavy", add_help=True)
     ap.add_argument("--class", dest="cls", default="default", help="slot class (video-decode, gpu, ml-cpu, ...)")
     ap.add_argument("--mem", default=config.HEAVY_MEM, help="memory limit, e.g. 8G")
-    ap.add_argument("--swap", default="1G", help="swap limit")
+    ap.add_argument("--swap", default=config.HEAVY_SWAP, help="swap limit, the scope's MemorySwapMax (default "
+                    "$HEAVY_SWAP, else 0: no swap, #2672; e.g. --swap 1G)")
     ap.add_argument("--cpus", type=float, help="CPU limit in cores")
     ap.add_argument("--name", default="", help="a short label for status and the log")
     ap.add_argument("--input", action="append", default=[], metavar="PATH",

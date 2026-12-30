@@ -325,8 +325,17 @@ HEAVY_DISK_DEVICES: str = "nvme=nvme0n1,hdd=sda"  # the physical disk (/sys/bloc
 HEAVY_RESERVE: str = os.environ.get("HEAVY_RESERVE", "ingest=6")
 # Measured RAM admission of big heavy jobs (#2102, harness/heavy.py ram_measured). heavy reads these at each check;
 # data/heavy/overrides.json and the environment win over these defaults. off | shadow (log only, the old RAM rule
-# decides) | on (the measured rule decides).
-HEAVY_RAM_ADMIT: str = "shadow"
+# decides) | on (the measured rule decides) | fit (#2672, default: the physical RAM fit rule, heavy.ram_fit, decides).
+HEAVY_RAM_ADMIT: str = "fit"
+# #2672 (user 12-30: "queue jobs that do not fit in physical RAM, reduce swap"): the fit rule keeps this much of
+# MemTotal for the OS and a floor of page cache. A job starts only if its expected peak <= MemTotal - this - resident
+# memory now (anon, shmem, unreclaimable kernel; swap is not room) - what running jobs and holds may still take.
+HEAVY_RAM_RESERVE_GIB: float = 3.0
+# #2672: a RUNNING job with no learned peak keeps its full --mem in the fit rule ("mem"), or the #2141 estimate
+# min(--mem, max(anon now + margin, fallback)) ("used").
+HEAVY_RAM_FIT_NOHIST: str = "mem"
+# #2672: the default --swap (the scope's MemorySwapMax) of a heavy job: 0, no swap (before: 1G). --swap 1G overrides.
+HEAVY_SWAP: str = os.environ.get("HEAVY_SWAP", "0")
 HEAVY_RAM_FLOOR_GIB: float = 4.0  # MemAvailable kept free below every admission (health warn is at 10 % = 3 GiB)
 HEAVY_RAM_PEAK_FACTOR: float = 1.2  # learned RAM peak x this (the peak is sampled every 5 s)
 HEAVY_RAM_PSI_FULL_MAX: float = 10.0  # memory PSI full avg10 % at which big jobs wait (12-17..12-24: p99 9 %); 0: off
