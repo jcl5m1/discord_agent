@@ -58,7 +58,7 @@ HAS_SYSTEMD = shutil.which("systemd-run") and subprocess.run(
 # heavy in a child process, isolated from the machine (#1717): its own data folder (no live health gate, holds, waiters
 # or slots of other test runs), no .env and no HEAVY_* settings, and no sweep of the machine's real scopes.
 _CHILD = ("import sys; from pathlib import Path; from harness import config, heavy; "
-          "config.DATA_DIR = Path(sys.argv[1]); heavy.DIR = config.DATA_DIR / 'heavy'; "
+          "config.HEAVY_PROFILE = 'off'; config.DATA_DIR = Path(sys.argv[1]); heavy.DIR = config.DATA_DIR / 'heavy'; "
           "heavy.LOG = heavy.DIR / 'jobs.jsonl'; heavy.sweep = lambda: []; sys.exit(heavy.main(sys.argv[2:]))")
 
 
