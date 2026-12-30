@@ -1958,6 +1958,36 @@ powershell -ExecutionPolicy Bypass -File enable-agent-ssh.ps1 [-PublicKey '<line
 - The summary shows hostname, whoami, tailscale IP, OpenSSH version,
   effective kex, GPU and the `ssh` command to test from 28palomas.
 
+## Ubuntu Server machines (`scripts/ubuntu`)
+
+`scripts/ubuntu/make-autoinstall-usb.py` makes a USB stick that installs Ubuntu
+Server on a PC (amd64, UEFI) with no questions. After the install the machine
+joins Wi-Fi and the tailnet by itself, with SSH by key only. Run it on macOS or
+Linux; it needs only Python 3.9 or newer.
+
+```bash
+python3 scripts/ubuntu/make-autoinstall-usb.py [--iso <file>] [--rebuild] [--no-agent-key]
+```
+
+- **Stick:** the wizard lists USB disks only. If the stick already has Ubuntu
+  Server on a writable partition, it keeps the image and changes only the setup.
+  If not, it **erases the stick** after you type `erase <disk>`, downloads the
+  newest LTS image, checks its SHA-256, copies it and checks each file. Use a
+  stick of 4 GB or more. The image stays in `~/.cache/discord_agent/ubuntu`.
+- **Questions:** machine name, timezone, disk serial, login, SSH key, Wi-Fi name
+  and password, and Tailscale key. It also offers to authorize the 28palomas
+  agent key. The installer finds the Wi-Fi card by itself.
+- **Disk serial:** get it on the machine with `lsblk -dno NAME,SIZE,MODEL,SERIAL`.
+  With a serial, the stick **erases that disk with no question** 5 seconds after
+  it starts. Without one, the installer stops and asks for the disk.
+- **No second install:** after the install, the stick starts the installed system.
+  Run the wizard again to install the same machine again.
+- **Secrets:** the stick holds the Wi-Fi password and the Tailscale key. Use a
+  one-time key, and delete `autoinstall.yaml` from the stick after the install.
+- **No keyboard on the machine:** if it runs Linux, plug in the stick and run
+  `sudo bash boot-usb-once.sh` there. It starts the stick on the next restart only.
+- Tailscale log on the new machine: `journalctl -u tailscale-firstboot`.
+
 ## External triggers (CI failures, GitHub Actions, webhooks)
 
 Other systems can start or continue an agent turn by calling a token-protected
@@ -2193,6 +2223,8 @@ bin/wl, bin/wl.cmd      # the `wl` command agents use (stdlib Python)
 bin/gdoc, bin/gmail     # the `gdoc` and `gmail` commands agents use
 run.sh                  # starts the harness and the watchdog on Linux
 run.ps1                 # starts the harness and the watchdog on Windows
+scripts/windows/        # enable-agent-ssh.ps1: Windows machine for agents over SSH
+scripts/ubuntu/         # make-autoinstall-usb.py: USB stick that installs Ubuntu Server with no questions
 tools/nonraw/           # pfnonraw-launch and setup_nonraw_user.sh (non-raw provider user, #1431)
 ```
 
