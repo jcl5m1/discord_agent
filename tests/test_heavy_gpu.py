@@ -736,7 +736,8 @@ class ShadowTests(unittest.TestCase):
 
 
 def CC(**kw):
-    c = {"sm_pct": 10.0, "busy_s": 10.0, "quiet_s": 60.0, "pause_max_s": 1800.0, "run_s": 300.0, "prios": {"low"}}
+    c = {"sm_pct": 10.0, "busy_s": 10.0, "quiet_s": 60.0, "pause_max_s": 1800.0, "run_s": 300.0, "prios": {"low"},
+         "protect_sm_pct": 1.0, "protect_classes": set()}
     c.update(kw)
     return c
 
@@ -868,6 +869,139 @@ class ComputeYieldTests(unittest.TestCase):
                 self.assertEqual(G.pause("heavy-gpu-3", "low water", 8.0), "sigstop")
             self.assertEqual(sigs[-2:], [("heavy-gpu-3", "SIGCONT"), ("heavy-gpu-3", "SIGSTOP")])
             self.assertEqual(G.compute_records(), [])
+
+
+class BurstProtectionTests(unittest.TestCase):
+    """#2807: one GPU use of a protected job (Gemma in a live call) stops all GPU jobs of a lower --prio."""
+    GEMMA = "heavy-rs-gemma-9"
+
+    def _snap(self, t, jobs, prio="prod", protect=True, first=()):
+        s = snap(10.0, t=t, jobs=jobs)
+        s.update(procs=[gproc(9, self.GEMMA)] + [gproc(j["pid"], j["unit"]) for j in jobs],
+                 unit_prio={self.GEMMA: prio, **{j["unit"]: j["prio"] for j in jobs}},
+                 unit_first={u: True for u in first}, unit_protect={self.GEMMA: True} if protect else {})
+        return s
+
+    def _monitor(self, d, mode="on", **env):
+        self.sigs = []
+        for p in (mock.patch.object(heavy, "DIR", Path(d)),
+                  mock.patch.dict(os.environ, {"HEAVY_GPU_SCHED": mode, **env}),
+                  mock.patch.object(G, "_scope_room", return_value=None),
+                  mock.patch.object(G, "_signal_scope", side_effect=lambda u, sg: self.sigs.append((u, sg)))):
+            p.start()
+            self.addCleanup(p.stop)
+        sm = mock.patch.object(G, "sm_use")
+        self.addCleanup(sm.stop)
+        return G.Monitor(), sm.start()
+
+    def test_one_burst_stops_normal_and_low_until_quiet(self):
+        jobs = [job("heavy-gpu-1", 1, 8.0), job("heavy-gpu-2", 2, 8.0, prio="normal"),
+                job("heavy-gpu-3", 3, 8.0, prio="prod")]
+        with tempfile.TemporaryDirectory() as d:
+            m, sm = self._monitor(d)
+            t0 = time.time()
+            sm.return_value = {1: 40.0, 2: 40.0, 3: 40.0, 9: 0.0}
+            m.tick(self._snap(t0, jobs[:2]))
+            self.assertEqual(self.sigs, [])
+            sm.return_value = {1: 40.0, 2: 40.0, 3: 40.0, 9: 7.0}  # a burst of 1 s in a mean over 14 s
+            m.tick(self._snap(t0 + 1, jobs))
+            self.assertEqual(sorted(self.sigs), [("heavy-gpu-1", "SIGSTOP"), ("heavy-gpu-2", "SIGSTOP")])
+            sm.return_value = {}
+            m.tick(self._snap(t0 + 55, jobs[:2]))
+            self.assertEqual(len(self.sigs), 2)
+            m.tick(self._snap(t0 + 62, jobs[:2]))
+            self.assertEqual(sorted(self.sigs[2:]), [("heavy-gpu-1", "SIGCONT"), ("heavy-gpu-2", "SIGCONT")])
+
+    def test_without_protection_the_burst_and_normal_jobs_do_not_count(self):
+        jobs = [job("heavy-gpu-1", 1, 8.0), job("heavy-gpu-2", 2, 8.0, prio="normal")]
+        with tempfile.TemporaryDirectory() as d:
+            m, sm = self._monitor(d)
+            t0 = time.time()
+            for i in range(12):
+                sm.return_value = {1: 40.0, 2: 0.0, 9: 90.0 if i % 4 == 0 else 0.0}
+                m.tick(self._snap(t0 + i, jobs, protect=False))
+            self.assertEqual(self.sigs, [])
+
+    def test_never_the_same_or_a_higher_prio(self):
+        norm, prod = job("heavy-gpu-2", 2, 8.0, prio="normal"), job("heavy-gpu-3", 3, 8.0, prio="prod")
+        own = {"heavy-gpu-2": 100.0, "heavy-gpu-3": 100.0}
+        for prio, first in (("normal", ()), ("prod", (self.GEMMA,))):  # a first prod does not stop a plain prod
+            s = self._snap(100.0, [norm, prod] if prio == "normal" else [prod], prio=prio, first=first)
+            rank, _ = G.protect_busy(s, {9: 50.0}, CC())
+            self.assertEqual(G.compute_plan(s, [], {}, own, {}, CC(), 100.0, 0.0, {r: 100.0 for r in range(rank)}), [])
+
+    def test_limit_window_and_other_prod_use(self):
+        norm = job("heavy-gpu-2", 2, 8.0, prio="normal")
+        s = self._snap(2000.0, [norm])
+        r = G.prio_rank("normal")
+
+        def acts(rec, prot, snap_=s, above=None):
+            return [a["action"] for a in G.compute_plan(snap_, [], above or {}, {"heavy-gpu-2": 2000.0},
+                                                        {"heavy-gpu-2": rec}, CC(), 2000.0, 0.0, prot)]
+        stopped = {"unit": "heavy-gpu-2", "t": 1900.0, "stopped": True}
+        self.assertEqual(acts(stopped, {r: 1990.0}), [])
+        self.assertEqual(acts({**stopped, "t": 200.0}, {r: 1990.0}), ["window"])
+        self.assertEqual(acts({**stopped, "stopped": False, "run_until": 2100.0}, {r: 1990.0}), [])
+        self.assertEqual(acts(stopped, {r: 1930.0}, above={r: 2000.0}), ["continue"])  # another prod job does not hold it
+        self.assertEqual(acts(stopped, {r: 1990.0}, self._snap(2000.0, [norm], protect=False)), ["continue"])  # ended
+
+    def test_shadow_logs_and_sends_no_signal(self):
+        with tempfile.TemporaryDirectory() as d:
+            m, sm = self._monitor(d, mode="shadow")
+            sm.return_value = {2: 40.0, 9: 7.0}
+            m.tick(self._snap(time.time(), [job("heavy-gpu-2", 2, 8.0, prio="normal")]))
+            evs = [e for e in G.read_lines("events", 0, time.time() + 100) if e["event"] == "would_compute_stop"]
+            self.assertEqual((self.sigs, len(evs), evs[0]["unit"]), ([], 1, "heavy-gpu-2"))
+            self.assertIn(self.GEMMA, evs[0]["busy"])
+
+    def test_dead_monitor_continues_a_normal_job(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._monitor(d)
+            G.compute_stop("heavy-gpu-2", "burst")
+            with mock.patch.object(G, "monitor_alive", return_value=False):
+                self.assertEqual(len(G._recover_compute(time.time())), 1)
+            self.assertEqual(self.sigs[-1], ("heavy-gpu-2", "SIGCONT"))
+
+    def test_snapshot_finds_the_flag_and_the_class_of_a_running_job(self):
+        held = [{"slot": "rs-gemma.0", "unit": self.GEMMA, "prio": "prod"},
+                {"slot": "gpu.0", "unit": "heavy-gpu-2", "pid": 2, "prio": "normal", "protect_compute": True},
+                {"slot": "gpu.1", "unit": "heavy-gpu-3", "pid": 3}]
+        tot = {"total": 24.0, "free": 10.0, "util": 0.0}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d)):
+            s = G.snapshot(tot, procs=[], held=held, waits=[])
+            self.assertEqual(set(s["unit_protect"]), {"heavy-gpu-2"})
+            f = Path(d) / "overrides.json"
+            f.write_text(json.dumps({"settings": {"HEAVY_GPU_PROTECT_CLASSES": "rs-gemma"}}))
+            with mock.patch.object(heavy, "override_file", return_value=f):
+                s = G.snapshot(tot, procs=[], held=held, waits=[])
+            self.assertEqual(set(s["unit_protect"]), {"heavy-gpu-2", self.GEMMA})
+
+    def test_unified_memory_only_the_compute_yield(self):
+        out = mock.Mock(stdout="[N/A], [N/A], 96\n")
+        with mock.patch.object(G.subprocess, "run", return_value=out), \
+                mock.patch.object(heavy, "unified_ram", return_value=True):
+            tot = G._gpu_totals()
+        self.assertEqual((tot["unified"], tot["util"]), (True, 96.0))
+        with mock.patch.object(G.subprocess, "run", return_value=out), \
+                mock.patch.object(heavy, "unified_ram", return_value=False):
+            self.assertIsNone(G._gpu_totals())
+        with tempfile.TemporaryDirectory() as d:
+            m, sm = self._monitor(d)
+            sm.return_value = {2: 40.0, 9: 7.0}
+            s = {**self._snap(time.time(), [job("heavy-gpu-2", 2, 8.0, prio="normal")]), "free": 0.1, "unified": True}
+            with mock.patch.object(G, "low_water") as low, mock.patch.object(G, "plan") as plan:
+                m.tick(s)
+            low.assert_not_called()
+            plan.assert_not_called()
+            self.assertEqual(self.sigs, [("heavy-gpu-2", "SIGSTOP")])
+
+    def test_option_reaches_run(self):
+        seen = {}
+        with mock.patch.object(heavy, "run", lambda *a, **k: seen.update(a=a) or 0):
+            heavy.main(["--class", "gpu", "--protect-compute", "--", "true"])
+            self.assertIs(seen["a"][-1], True)
+            heavy.main(["--class", "gpu", "--", "true"])
+            self.assertIs(seen["a"][-1], False)
 
 
 if __name__ == "__main__":

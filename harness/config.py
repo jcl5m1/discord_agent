@@ -403,6 +403,12 @@ HEAVY_GPU_COMPUTE_QUIET_S: float = 60.0
 HEAVY_GPU_COMPUTE_PAUSE_MAX_S: float = 1800.0
 HEAVY_GPU_COMPUTE_RUN_S: float = 300.0
 HEAVY_GPU_COMPUTE_PRIOS: str = "low"
+# #2807: burst protection. A job with --protect-compute, or a job of a class in HEAVY_GPU_PROTECT_CLASSES ("rs-gemma,..."),
+# uses the GPU in short bursts (a call AI). One sample with HEAVY_GPU_PROTECT_SM_PCT % SM stops all GPU jobs of a lower
+# --prio, not only those of HEAVY_GPU_COMPUTE_PRIOS. The quiet time, the pause limit and the run window are the same.
+# 1 %: on gx10 the driver gives the mean SM % of the last 14 s, so a burst of 1 s can be only about 7 %.
+HEAVY_GPU_PROTECT_CLASSES: str = ""
+HEAVY_GPU_PROTECT_SM_PCT: float = 1.0
 # Disk space alerts (harness/disk.py): % used for warn and critical, MB free for full, % used to clear.
 DISK_WARN_PCT: float = float(os.environ.get("DISK_WARN_PCT", "90"))
 DISK_CRIT_PCT: float = float(os.environ.get("DISK_CRIT_PCT", "95"))

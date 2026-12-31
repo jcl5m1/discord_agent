@@ -1376,6 +1376,17 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     `heavy-gpu-check.timer` continues a stopped job when no monitor runs. A job in a container is never stopped.
     First real case (12-29): the signage VLM job `heavy-gpu-1501414` (vLLM, `--prio low`) was stopped for 1717 s while
     the container `pf-edge-gpu` used 37 % SM; after SIGCONT it wrote its output again and ended with exit code 0.
+  - Burst protection (on, #2807): for a job that uses the GPU in short bursts, such as the AI of a live call. Start it
+    with `--protect-compute`, or put its class in `HEAVY_GPU_PROTECT_CLASSES` (`"rs-gemma"`; default empty). The class
+    setting also covers a job that runs already. One sample with `HEAVY_GPU_PROTECT_SM_PCT` (1) % SM stops each running
+    GPU job of a lower `--prio`, also normal jobs. A stopped job continues after `HEAVY_GPU_COMPUTE_QUIET_S` (60 s)
+    without GPU use of a protected job. The pause limit and the run window of the compute yield stay. A prod job never
+    stops. Only jobs of the classes `gpu` and `gpu-short` stop, and a job in a container does not. The first burst of a
+    call shares the GPU for about 1 to 2 s, until the next sample. With `HEAVY_GPU_COMPUTE_SM_PCT` 0 it is off too.
+    On gx10 (GB10) the SM % is the mean of the last 14 s: a burst of 1 s can show as only about 7 %, and the value goes back
+    to 0 about 14 s after the last use. A health check that asks the model for an answer counts as use.
+  - Unified memory (gx10, #2807): the GPU has no memory numbers of its own. There the monitor does only the compute
+    yield. The low-water, preemption and admission rules by GPU memory do not run; the RAM rules decide.
   - One rank scale (placeframe work item 2523): every rule that compares priorities (slot order and first source,
     yield, GPU memory preemption and requeue, compute yield) uses `heavy.rank(job, first=True)` and
     `heavy.outranks(a, b)`: phone prod (prod + `HEAVY_FIRST=1`) > other prod = containers = build holds > normal >

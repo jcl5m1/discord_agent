@@ -305,8 +305,10 @@ def _gpu_totals() -> dict | None:
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total,memory.free,utilization.gpu",
                               "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout
-        total, free, util = (float(x) for x in out.splitlines()[0].split(","))
-        return {"total": total / 1024, "free": free / 1024, "util": util}
+        total, free, util = (x.strip() for x in out.splitlines()[0].split(","))
+        if not re.match(r"\d", total) and H.unified_ram():  # #2807: gx10: "[N/A]"; the GPU memory is the system RAM
+            return {"total": (H.mem_total() or 0) / GIB, "free": _mem_avail() / GIB, "util": float(util), "unified": True}
+        return {"total": float(total) / 1024, "free": float(free) / 1024, "util": float(util)}
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return None
 
@@ -356,6 +358,7 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
     held = H.holders() if held is None else held
     waits = H.waiting() if waits is None else waits
     c = cfg()
+    protect_classes = compute_cfg()["protect_classes"]
     pk = peaks()
     use: dict = {}
     ctr_units = set()
@@ -420,7 +423,10 @@ def snapshot(totals: dict | None = None, procs: list[dict] | None = None, held: 
             # #2509: the compute yield needs the owner of each GPU process
             "procs": procs, "unit_prio": {h["unit"]: h.get("prio") or "normal" for h in held if h.get("unit")},
             # placeframe work item 2526: the "first" mark of each unit (phone first also in the compute yield)
-            "unit_first": {h["unit"]: True for h in held if h.get("unit") and h.get("first")}}
+            "unit_first": {h["unit"]: True for h in held if h.get("unit") and h.get("first")},
+            # #2807: the units with burst protection (--protect-compute, or their class has it)
+            "unit_protect": {h["unit"]: True for h in held if h.get("unit") and
+                             (h.get("protect_compute") or _cls_of(h) in protect_classes)}}
 
 
 # ------------------------------------------------------------------ admission (plan)
@@ -770,12 +776,17 @@ def thaw_if_paused(unit: str) -> None:
 def compute_cfg() -> dict:
     cf = H.config
     prios = os.environ.get("HEAVY_GPU_COMPUTE_PRIOS") or cf.HEAVY_GPU_COMPUTE_PRIOS
+    # overrides.json first: the class of a service that runs already gets the protection at once
+    classes = (H.override("HEAVY_GPU_PROTECT_CLASSES") or os.environ.get("HEAVY_GPU_PROTECT_CLASSES")
+               or cf.HEAVY_GPU_PROTECT_CLASSES)
     return {"sm_pct": _f("HEAVY_GPU_COMPUTE_SM_PCT", cf.HEAVY_GPU_COMPUTE_SM_PCT),
             "busy_s": _f("HEAVY_GPU_COMPUTE_BUSY_S", cf.HEAVY_GPU_COMPUTE_BUSY_S),
             "quiet_s": _f("HEAVY_GPU_COMPUTE_QUIET_S", cf.HEAVY_GPU_COMPUTE_QUIET_S),
             "pause_max_s": _f("HEAVY_GPU_COMPUTE_PAUSE_MAX_S", cf.HEAVY_GPU_COMPUTE_PAUSE_MAX_S),
             "run_s": _f("HEAVY_GPU_COMPUTE_RUN_S", cf.HEAVY_GPU_COMPUTE_RUN_S),
-            "prios": {x.strip().lower() for x in prios.split(",") if x.strip()}}
+            "prios": {x.strip().lower() for x in prios.split(",") if x.strip()},
+            "protect_sm_pct": _f("HEAVY_GPU_PROTECT_SM_PCT", cf.HEAVY_GPU_PROTECT_SM_PCT),
+            "protect_classes": {x.strip() for x in classes.split(",") if x.strip()}}
 
 
 def sm_use() -> dict[int, float] | None:
@@ -837,6 +848,26 @@ def compute_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
     return best, ", ".join(names)
 
 
+# #2807: burst protection. Gemma on gx10 answers a caller in bursts of about 1 s with pauses. The rule above does not see
+# them (half of the samples, 10 % SM), and it stops only low jobs. For a protected job one busy sample is enough, and
+# every GPU job of a lower --prio stops. The "first" mark does not count here: a prod job never stops for a prod job.
+def guard_rank(s: dict) -> int:
+    """The highest --prio rank of a running protected job (-1: none). GPU jobs of a lower rank stop for its bursts."""
+    prio_of = s.get("unit_prio") or {}
+    return max((prio_rank(prio_of.get(u)) for u in s.get("unit_protect") or {}), default=-1)
+
+
+def protect_busy(s: dict, sm: dict[int, float], c: dict) -> tuple[int, str]:
+    """(the highest --prio rank of a protected job that uses the GPU now, -1: none; the text of those processes)."""
+    prio_of, best, names = s.get("unit_prio") or {}, -1, []
+    for p in s.get("procs") or []:
+        v = sm.get(p["pid"], 0.0)
+        if p.get("unit") in (s.get("unit_protect") or {}) and v > 0 and v >= c["protect_sm_pct"]:
+            best = max(best, prio_rank(prio_of.get(p["unit"])))
+            names.append(f"{p['unit']} {v:.0f} % SM (protected)")
+    return best, ", ".join(names)
+
+
 def _cdir() -> Path:
     return gdir() / "compute"
 
@@ -884,13 +915,16 @@ def compute_continue(unit: str, run_until: float | None = None) -> bool:
 
 
 def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, float], own_last: dict[str, float],
-                 recs: dict[str, dict], c: dict, now: float, since: float) -> list[dict]:
+                 recs: dict[str, dict], c: dict, now: float, since: float,
+                 last_prot: dict[int, float] | None = None) -> list[dict]:
     """The compute yield actions of one tick: {"action": "stop" | "continue" | "window" | "drop", "unit", "why"}.
     hist: (t, rank of the busiest higher user) samples of the last busy_s; last_above[r]: the last time a process of a
     rank above r used the SM (since: the monitor's start, the default); own_last[unit]: the last time the job itself
-    used the SM."""
+    used the SM. last_prot[r] (#2807): the last time a protected job of a --prio rank above r used the GPU."""
     acts = []
     jobs = {j["unit"]: j for j in s["jobs"]}
+    last_prot = last_prot or {}
+    guard = guard_rank(s)
     for unit, rec in recs.items():
         j = jobs.get(unit)
         if j is None:  # the job ended (SIGCONT all the same: a job missing from one reading must not stay stopped)
@@ -906,7 +940,11 @@ def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, f
         r = prio_rank(j["prio"], bool(j.get("first")))
         age = now - float(rec.get("t") or now)
         quiet = now - last_above.get(r, since)
-        if c["sm_pct"] <= 0 or j["prio"] not in c["prios"]:
+        guarded = guard > prio_rank(j["prio"])
+        if guarded:  # #2807: only the protected jobs count for a job that the normal rule never stops
+            quiet_p = now - last_prot.get(prio_rank(j["prio"]), since)
+            quiet = min(quiet, quiet_p) if j["prio"] in c["prios"] else quiet_p
+        if c["sm_pct"] <= 0 or not (guarded or j["prio"] in c["prios"]):
             acts.append({"action": "continue", "unit": unit, "why": "the compute yield is off for this job"})
         elif quiet >= c["quiet_s"]:
             acts.append({"action": "continue", "unit": unit,
@@ -919,9 +957,17 @@ def compute_plan(s: dict, hist: list[tuple[float, int]], last_above: dict[int, f
         return acts
     recent = [h for h in hist if now - h[0] <= c["busy_s"]]
     for j in s["jobs"]:
-        if j["unit"] in recs or j["prio"] not in c["prios"] or j.get("paused") or j.get("container"):
+        guarded = guard > prio_rank(j["prio"])
+        if j["unit"] in recs or not (guarded or j["prio"] in c["prios"]) or j.get("paused") or j.get("container"):
             continue
         if now - own_last.get(j["unit"], -1e18) > c["busy_s"]:  # it does not use the SM now: nothing to share
+            continue
+        ago = now - last_prot.get(prio_rank(j["prio"]), -1e18)
+        if guarded and ago < c["quiet_s"]:  # #2807: also a job that starts between two bursts of a call
+            acts.append({"action": "stop", "unit": j["unit"], "name": j["name"], "protect": True,
+                         "why": f"a protected job of a higher priority used the GPU {ago:.0f} s ago"})
+            continue
+        if j["prio"] not in c["prios"]:
             continue
         r = prio_rank(j["prio"], bool(j.get("first")))
         above = [h for h in recent if h[1] > r]
@@ -1028,6 +1074,8 @@ class Monitor:
         self.cy_hist: list[tuple[float, int]] = []
         self.cy_above: dict[int, float] = {}
         self.cy_own: dict[str, float] = {}
+        self.cy_prot: dict[int, float] = {}  # #2807: last use of a protected job above each rank, and its text
+        self.cy_pwho = ""
 
     @staticmethod
     def _zero() -> dict:
@@ -1045,7 +1093,8 @@ class Monitor:
         for j in s["jobs"]:
             self.live_peaks[j["unit"]] = max(self.live_peaks.get(j["unit"], 0.0), round(j["use"], 2))
             j["scope_room"] = _scope_room(j["unit"], j.get("limit"))
-        verdicts = plan(s, c)
+        uni = bool(s.get("unified"))  # #2807: the GPU memory is RAM: the RAM rules decide, here only the compute yield
+        verdicts = [] if uni else plan(s, c)
         # shadow simulation: what the would-be admitted jobs would use (their need), until they start or end
         for v in verdicts:
             if v["verdict"] == "admit" and v["pid"] not in self.virtual and m == "shadow":
@@ -1062,8 +1111,8 @@ class Monitor:
             if pid not in waiting_pids or self.virtual[pid]["until"] < now:
                 self.virtual.pop(pid)
         virt = sum(v["need"] for v in self.virtual.values())
-        acts = low_water(s, prev, c)
-        if not any(a["action"] != "none" for a in acts):  # #2357: no low-water action this tick
+        acts = [] if uni else low_water(s, prev, c)
+        if not uni and not any(a["action"] != "none" for a in acts):  # #2357: no low-water action this tick
             pre = [a for a in prod_preempt(s, verdicts, c, now)
                    if now - self.preempted.get(a["waiter"], 0) >= c["preempt_gap_s"]]
             if pre and pre[0]["action"] == "none":
@@ -1102,19 +1151,25 @@ class Monitor:
             self._flush(s)
 
     def _compute(self, s: dict, m: str) -> None:
-        """#2509: the compute yield. Mode on: stop and continue low jobs; shadow: log what it would do and continue
-        the jobs that are still stopped."""
+        """#2509: the compute yield. Mode on: stop and continue low jobs (#2807: and each job below a protected one);
+        shadow: log what it would do and continue the jobs that are still stopped."""
         c = compute_cfg()
         now = s["t"]
         recs = {r["unit"]: r for r in compute_records()}
-        cand = [j for j in s["jobs"] if j["prio"] in c["prios"] and not j.get("container")]
+        guard = guard_rank(s)
+        cand = [j for j in s["jobs"] if not j.get("container")
+                and (j["prio"] in c["prios"] or guard > prio_rank(j["prio"]))]
         who = ""
-        if c["sm_pct"] > 0 and s.get("procs") and (cand or recs):  # pmon only while a low job runs or is stopped
+        if c["sm_pct"] > 0 and s.get("procs") and (cand or recs):  # pmon only while such a job runs or is stopped
             sm = sm_use() or {}
             rank, who = compute_busy(s, sm, c)
             self.cy_hist = [h for h in self.cy_hist if now - h[0] <= c["busy_s"]] + [(now, rank)]
             for r in range(rank):  # a job of rank r sees a GPU user above its rank
                 self.cy_above[r] = now
+            prank, pwho = protect_busy(s, sm, c)
+            self.cy_pwho = pwho or self.cy_pwho
+            for r in range(prank):
+                self.cy_prot[r] = now
             for p in s.get("procs") or []:
                 if p.get("unit") and sm.get(p["pid"], 0.0) > 0:
                     self.cy_own[p["unit"]] = now
@@ -1123,14 +1178,15 @@ class Monitor:
         live = {j["unit"] for j in s["jobs"]}
         self.cy_own = {u: t for u, t in self.cy_own.items() if u in live}
         acts = compute_plan(s, self.cy_hist, self.cy_above, self.cy_own, recs,
-                            c if m == "on" else {**c, "sm_pct": 0.0}, now, self.cy_since)
+                            c if m == "on" else {**c, "sm_pct": 0.0}, now, self.cy_since, self.cy_prot)
         if m != "on":
-            for a in compute_plan(s, self.cy_hist, self.cy_above, self.cy_own, {}, c, now, self.cy_since):
-                self._event("would_compute_stop", {**a, "busy": who}, key=f"would-cstop-{a['unit']}", every=300)
+            for a in compute_plan(s, self.cy_hist, self.cy_above, self.cy_own, {}, c, now, self.cy_since,
+                                  self.cy_prot):
+                self._event("would_compute_stop", {**a, "busy": self.cy_pwho if a.get("protect") else who}, key=f"would-cstop-{a['unit']}", every=300)
         for a in acts:
-            rec = {**a, "busy": who}
+            rec = {**a, "busy": self.cy_pwho if a.get("protect") else who}
             if a["action"] == "stop":
-                compute_stop(a["unit"], f"{a['why']} ({who})", now)
+                compute_stop(a["unit"], f"{a['why']} ({rec['busy']})", now)
                 self._event("compute_stop", rec, every=0)
             elif a["action"] == "continue":
                 if compute_continue(a["unit"]):
@@ -1435,7 +1491,7 @@ def admit(cls: str, info: dict, reason: str = "slot") -> tuple[bool, str, int | 
     waits = [w for w in H.waiting() if w.get("pid") != info["pid"]]
     waits.append({**info, "class": cls, "reason": reason})
     s = snapshot(waits=waits)
-    if s is None:
+    if s is None or s.get("unified"):
         return H.gpu_room(cls, info.get("gpu_mem"), info.get("prio") or "normal") is None, \
             "no GPU reading: the old rule decides", None
     me = next((v for v in plan(s) if v["pid"] == info["pid"]), None)
@@ -1706,6 +1762,9 @@ def status_lines() -> list[str]:
     cc = compute_cfg()
     out.append("  compute yield (#2509): " + (f"--prio {','.join(sorted(cc['prios']))} GPU jobs stop while a higher "
                                                f"rank uses >= {cc['sm_pct']:g} % SM" if cc["sm_pct"] > 0 else "off"))
+    if cc["sm_pct"] > 0 and cc["protect_classes"]:
+        out.append(f"  burst protection (#2807): classes {','.join(sorted(cc['protect_classes']))}: all GPU jobs of a "
+                   f"lower --prio stop while a job of these uses the GPU")
     try:
         h = json.loads((gdir() / "health.json").read_text())
         if now - float(h.get("t") or 0) < 300:

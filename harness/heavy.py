@@ -2604,7 +2604,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         force: bool, name: str = "", given_inputs: list[str] | None = None, prio: str | None = None,
         gpu_mem: float | None = None, kind: str | None = None, pass_kinds: str = "", pass_prio: str = "",
         block_prio: str = "", pausable: bool = False, preempt: str | None = None, until: float | None = None,
-        block_classes: str = "", resumable: bool = False, disk: str | None = None, io_mb: float | None = None) -> int:
+        block_classes: str = "", resumable: bool = False, disk: str | None = None, io_mb: float | None = None,
+        protect_compute: bool = False) -> int:
     cls = _cls(cls)
     from . import heavy_gpu, heavy_gov, heavy_io, heavy_ram
     disk_none = disk is not None and disk.strip().lower() in ("", "none")  # work item 2676: declares no disk IO
@@ -2625,7 +2626,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
              + (["--cpus", f"{cpus:g}"] if cpus else []) + (["--name", name] if name else [])
              + (["--prio", prio] if prio != "normal" else []) + (["--gpu-mem", f"{gpu_mem:g}"] if gpu_mem is not None else [])
              + (["--kind", kind] if kind else []) + (["--pausable"] if pausable else [])
-             + (["--resumable"] if resumable else [])
+             + (["--resumable"] if resumable else []) + (["--protect-compute"] if protect_compute else [])
              + (["--preempt", preempt] if preempt else [])
              + (["--disk", disk] if disk else []) + (["--io-mb", f"{io_mb:g}"] if disk and io_mb else [])
              + [x for k, v in lists.items() if v for x in (f"--{k.replace('_', '-')}", ",".join(v))]
@@ -2639,6 +2640,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
             "sig": heavy_gpu.signature(cls, name, " ".join(cmd)), **({"pausable": True} if pausable else {}),
             **({"preempt": preempt} if preempt else {}), **({"until": until} if until is not None else {}),
             **({"resumable": True} if resumable else {}),  # #2357: a prod GPU job that waits may stop it
+            **({"protect_compute": True} if protect_compute else {}),  # #2807: its GPU bursts stop lower GPU jobs
             **({"disk": disk, "io_mb": share} if disk else {}),  # work item 2535: the job's disk and budget share
             **({"disk_none": True} if disk_none else {}),
             "gov": True}  # work item 2676: this heavy pauses itself for the pressure profile (heavy_gov)
@@ -3220,6 +3222,9 @@ def main(argv: list[str] | None = None) -> int:
                     "rank below it while the pressure governor has it paused (HEAVY_GPU_PAUSED_PREEMPT_MIN, #2757). A job of any "
                     "class may be stopped while the available RAM stays low (HEAVY_RAM_PREEMPT_MIN, #2784). It "
                     "gets SIGTERM and must not exit 0 then, else it counts as done (default: $HEAVY_RESUMABLE=1)")
+    ap.add_argument("--protect-compute", action="store_true", help="(#2807) the job uses the GPU in short bursts (a call "
+                    "AI): one GPU use stops all running GPU jobs of a lower --prio (SIGSTOP), also normal jobs, until 60 s "
+                    "without use. Needs HEAVY_GPU_SCHED=on. For a whole class: HEAVY_GPU_PROTECT_CLASSES")
     ap.add_argument("--pausable", action="store_true", help="GPU job (#1906): the job tolerates a pause (CUDA "
                     "checkpoint + SIGSTOP) when the GPU memory runs low: no live network streams, no cross-job "
                     "locks, no docker (default: $HEAVY_PAUSABLE=1)")
@@ -3262,7 +3267,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     return run(a.cls, argv[i + 1:], a.mem, a.swap, a.cpus, a.max_wait, a.force, a.name, a.input, a.prio,
                a.gpu_mem, a.kind, a.pass_kinds, a.pass_prio, a.block_prio, a.pausable, a.preempt, until,
-               a.block_classes, a.resumable, a.disk, a.io_mb)
+               a.block_classes, a.resumable, a.disk, a.io_mb, a.protect_compute)
 
 
 if __name__ == "__main__":
