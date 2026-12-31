@@ -30,6 +30,9 @@ limit). Then the level stays ok, the state has "quiet" (with the cgroup's owner)
 logs it. If that cgroup is near its cap and is a heavy job, the bot tells the job's owner (worklog send).
 
 Victim order (Actor.act, #2142):
+  0. Large scripts that an agent started outside heavy (HEALTH_SCRIPT_GIB or more, harness/rogue.py, #2834), biggest
+     first, until they free enough. No heavy job stops in that round. The agent gets one message. HEALTH_SCRIPT_FIRST=0:
+     off. At warn or worse the agent gets one warning per script (Actor.warn_scripts).
   1. Non-prod heavy jobs (prio not prod; holds are not jobs), biggest first, with the `heavy stop`
      semantic (the job's scope and its labelled containers; heavy logs the stop and the rerun command).
      One action stops as many as are needed to free enough (need_mib: MemAvailable back to
@@ -90,6 +93,7 @@ PROTECTED_CMD = re.compile(r"-m harness\.(bot|uptime|watchdog)\b|harness/(bot|up
 CONTAINER = re.compile(r"docker[-/]([0-9a-f]{64})")
 HEAVY_UNIT = re.compile(r"\b(heavy-[a-z0-9-]+-\d+)\.scope\b")  # a heavy job's own scope heavy-<class>-<pid>
 RESTOP_S = 120.0  # seconds a heavy job that the monitor stopped is not chosen again
+WARN_SCRIPTS_S = 10.0  # seconds between two searches for large scripts to warn about (#2834)
 CG_ROOT = Path("/sys/fs/cgroup")
 GROW_WINDOW = 300.0  # seconds of memory history used to tell if a container grows
 GROW_MIB = 512  # a container that grew less than this in GROW_WINDOW is flat
@@ -481,7 +485,8 @@ def _unit_labels() -> dict[str, str]:
 def heavy_view() -> dict:
     """What act() needs from heavy (read only): {"jobs": running heavy jobs of this user (not holds), biggest first,
     {unit, prio, cls, who, name, size_mib, job}; "holds": [{unit, reason, cgroup, peak_mib, used_mib}];
-    "labels": container id -> heavy.unit}. size_mib: memory.current of the job's scope + its labelled containers."""
+    "labels": container id -> heavy.unit; "pids": all processes that hold a slot}.
+    size_mib: memory.current of the job's scope + its labelled containers."""
     from . import heavy
     held = heavy.holders()
     labels = _unit_labels() if held else {}
@@ -520,7 +525,7 @@ def heavy_view() -> dict:
                      "who": h.get("who"), "name": name or str(h.get("cmd") or "")[:60], "size_mib": size,
                      "job": {**h, "state": "running", "class": str(h.get("slot", "")).split(".")[0], "hold": False}})
     jobs.sort(key=lambda j: -j["size_mib"])
-    return {"jobs": jobs, "holds": holds, "labels": labels}
+    return {"jobs": jobs, "holds": holds, "labels": labels, "pids": {h["pid"] for h in held if h.get("pid")}}
 
 
 def link(p: dict, view: dict) -> dict:
@@ -558,8 +563,8 @@ def _hold_text(h: dict) -> str:
 
 
 class Actor:
-    """The last-resort action at `critical`: stop non-prod heavy jobs, else the biggest process that is safe to
-    stop; a process covered by a heavy hold is the last choice (see the module doc, victim order).
+    """The last-resort action at `critical`: stop large agent scripts outside heavy, then non-prod heavy jobs,
+    else the biggest process that is safe to stop; a process covered by a heavy hold is the last choice (see the module doc, victim order).
 
     No action while the cause is a disk stall ("io"), and none while RAM available is at or above
     HEALTH_WARN_PCT (need_mib() == 0, #2396); a pending SIGTERM is still escalated first. A container is restarted only if it grows;
@@ -579,6 +584,10 @@ class Actor:
         self.mem_ok_noted = False
         self.skip_noted = 0.0
         self.stopped: dict[str, float] = {}  # heavy unit -> when the monitor stopped it
+        self.scripts: dict[int, tuple] = {}  # pid -> (rogue.Proc, when SIGTERM was sent), #2834
+        self.scripts_tried: dict[tuple, float] = {}  # (pid, start time) of a stopped script -> when
+        self.scripts_told: set[tuple] = set()  # (pid, start time) of the scripts whose agent got a message
+        self.scripts_checked = 0.0
         self.view = heavy_view  # tests replace these
         self.need = need_mib
 
@@ -624,6 +633,79 @@ class Actor:
             p.setdefault("skipped", why)
         return why
 
+    # ----- large agent scripts outside heavy (#2834, harness/rogue.py)
+    def _find_scripts(self, view: dict, extra: set[int], now: float) -> list:
+        """The candidates, biggest first; none if it is off, or if the holders of heavy slots are not known."""
+        if not config.HEALTH_SCRIPT_FIRST or view.get("pids") is None:
+            return []
+        from . import rogue
+        self.scripts_tried = {k: t for k, t in self.scripts_tried.items() if now - t < RESTOP_S}
+        try:
+            return [s for s in rogue.find(config.HEALTH_SCRIPT_GIB * 1024, view, extra)
+                    if not s.skip and s.key not in self.scripts_tried]
+        except Exception:
+            log.exception("health: could not search for large scripts")
+            return []
+
+    def _tell(self, script, stopped: bool) -> None:
+        """Send the message in a thread (the worklog can be slow, or the bot restarts): 3 tries."""
+        def run() -> None:
+            from . import rogue
+            for delay in (0, 20, 60):
+                self.sleep(delay)
+                if rogue.tell(script, stopped):
+                    return
+        self.scripts_told.add(script.key)
+        threading.Thread(target=run, daemon=True, name="script-owner").start()
+
+    def warn_scripts(self, extra_protected: set[int] = frozenset(), now: float | None = None) -> None:
+        """Called at each sample with the RAM at warn or worse: one message per large script to its agent."""
+        now = time.time() if now is None else now
+        if not config.HEALTH_SCRIPT_FIRST or now - self.scripts_checked < WARN_SCRIPTS_S:
+            return
+        self.scripts_checked = now
+        for s in self._find_scripts(self.view(), extra_protected, now):
+            if s.key not in self.scripts_told:
+                self._tell(s, False)
+
+    def _kill_scripts(self, now: float) -> str | None:
+        """SIGKILL for what is left of a script KILL_AFTER seconds after its SIGTERM."""
+        from . import rogue
+        due = []
+        for pid, (p, sent) in list(self.scripts.items()):
+            if not rogue.same(p) or now - sent >= RESTOP_S:  # it ended, or the critical time is long over
+                self.scripts.pop(pid)
+            elif now - sent >= KILL_AFTER:
+                self.scripts.pop(pid)
+                due.append(p)
+        if not due:
+            return None
+        lines = [self._record("kill", p.pid, "", 0, rogue.send(p, signal.SIGKILL)) for p in due]
+        return "; ".join(lines)
+
+    def _stop_scripts(self, scripts: list, need: int, now: float) -> str | None:
+        """SIGTERM to the biggest scripts until they free enough. None if none could be stopped."""
+        from . import rogue
+        lines, freed = [], 0
+        for s in scripts:
+            if lines and freed >= need:
+                break
+            self.scripts_tried[s.key] = now
+            results = {p.pid: rogue.send(p, signal.SIGTERM) for p in s.tree}
+            self.scripts.update({p.pid: (p, now) for p in s.tree if results[p.pid] == "ok"})
+            result = results[s.root.pid]
+            if result in ("ok", "gone"):
+                freed += s.size_mib
+            line = self._record("stop script", s.root.pid, rogue.shown(s.root.cmd), s.size_mib, result, owner=f"agent {s.label}",
+                                processes=len(s.tree), why=f"a large agent script outside heavy goes before a heavy job; {need} MiB needed")
+            if result in ("ok", "gone"):
+                lines.append(line)
+            if result == "ok":
+                self._tell(s, True)
+        if lines:
+            self.last_action = now
+        return "; ".join(lines) or None
+
     def drain(self) -> list[str]:
         """The lines the restart threads wrote since the last call."""
         with self.lock:
@@ -649,6 +731,8 @@ class Actor:
             elif now - sent >= KILL_AFTER:
                 self.pending.pop(pid)
                 return self._record("kill", pid, "", 0, self._signal(pid, signal.SIGKILL))
+        if self.scripts and (line := self._kill_scripts(now)):
+            return line
         need = self.need()
         if need == 0:  # #2396: RAM available is at or above the warn level; a stop frees nothing that is short
             if self.mem_ok_noted:
@@ -661,7 +745,7 @@ class Actor:
                 self.append_event("health_action", action="none", result=line, cause="ram_ok")
             return line
         self.mem_ok_noted = False
-        if self.pending or now - self.last_action < KILL_AFTER:
+        if self.pending or self.scripts or now - self.last_action < KILL_AFTER:
             return None
         top = [dict(p) for p in top_mem]
         try:
@@ -678,6 +762,8 @@ class Actor:
                    and j["unit"] not in self.stopped]
         if need is None:  # /proc/meminfo unreadable: act as before #2396 (take the biggest non-prod job)
             need = 0
+        if (scripts := self._find_scripts(view, extra_protected, now)) and (line := self._stop_scripts(scripts, need, now)):
+            return line
         batch, freed = [], 0
         for j in nonprod:  # biggest first, until they free enough
             batch.append(j)

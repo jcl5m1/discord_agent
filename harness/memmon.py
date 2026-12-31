@@ -241,6 +241,11 @@ async def run(stop: asyncio.Event, append_event: Callable[..., dict] | None = No
                 done = await asyncio.to_thread(actor.act, top_mem, _bot_pid(), cause)
                 if done:
                     actions = (actions + [{"ts": now, "text": done}])[-10:]
+            if level != "ok" and cause == "memory":  # #2834: tell the agent of a large script outside heavy
+                try:
+                    await asyncio.to_thread(actor.warn_scripts, _bot_pid())
+                except Exception:
+                    log.exception("memmon: the search for large scripts failed")
             for line in actor.drain():  # results of container restarts (verified in a thread)
                 actions = (actions + [{"ts": now, "text": line}])[-10:]
             health.write_state({"ts": now, "level": level, "cause": cause if level != "ok" else None,

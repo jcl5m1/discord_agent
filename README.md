@@ -1135,7 +1135,17 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   and the kernel flushes them later at full speed (measured in placeframe #2170). The advice also names `IOReadBandwidthMax` for user units only
   if the io controller is delegated to `user@UID.service` (here it is not). The monitor takes no
   memory action then (no stop, no restart). Under 2 x `HEALTH_WARN_PCT` available, the cause is memory, as before.
-- **The monitor acts at `critical`** (cause memory). It stops the biggest process (at least
+- **Large agent scripts outside `heavy` stop first** (#2834, `harness/rogue.py`). An agent must run anything
+  over 2 GB through `heavy`. At `critical`, the monitor first stops a script (with its child processes) that uses
+  `HEALTH_SCRIPT_GIB` (2) or more of RAM + swap: SIGTERM, then SIGKILL after 15 s. No heavy job stops in that round.
+  The agent gets one worklog message with the pid, the command, the RAM and the `heavy` form to start it again. When
+  the RAM is at `warn` or worse, the agent gets one warning per script before that. The script must be in the
+  scope of an agent session (`agent-*.scope`), and a tool shell of the claude CLI started it, or it is detached. A
+  tree with an agent CLI, a node process, a browser, a database, a container client, an MCP server, a harness program,
+  a `heavy` client or a holder of a heavy slot is never stopped by this rule. If the class of a process is not clear,
+  the rule skips it, and the order below applies. The monitor signals single processes, never a scope, and it checks the
+  start time directly before each signal. `HEALTH_SCRIPT_FIRST=0` turns the stop and the warning off.
+- **The monitor acts at `critical`** (cause memory). It stops non-prod heavy jobs, or the biggest process (at least
   1 GB) that is safe to stop: SIGTERM, then SIGKILL after 15 s. It never stops the agents, the harness,
   the desktop, sshd, databases or container daemons. Each action is a
   `health_action` event. `HEALTH_ACTIONS=0` turns this off.

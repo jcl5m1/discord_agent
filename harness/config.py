@@ -323,6 +323,10 @@ HEALTH_WARN_REPEAT_MIN: float = float(os.environ.get("HEALTH_WARN_REPEAT_MIN", "
 # (MemAvailable at 2 x HEALTH_WARN_PCT or more): then no memory action (health.cause).
 HEALTH_IO_PSI_PCT: float = float(os.environ.get("HEALTH_IO_PSI_PCT", "50"))
 HEALTH_ACTIONS: bool = os.environ.get("HEALTH_ACTIONS", "1").lower() not in ("0", "false", "no", "off")
+# #2834: a script that an agent started outside heavy and that uses this much RAM + swap (GiB) or more (harness/rogue.py):
+# its agent gets a message at warn, and at critical the monitor stops it before any heavy job. Off: the order of before.
+HEALTH_SCRIPT_FIRST: bool = os.environ.get("HEALTH_SCRIPT_FIRST", "1").lower() not in ("0", "false", "no", "off")
+HEALTH_SCRIPT_GIB: float = float(os.environ.get("HEALTH_SCRIPT_GIB", "2"))
 HEALTH_AGENT: str = os.environ.get("HEALTH_AGENT", "")  # instance name; default: the one in the harness repo
 # heavy (bin/heavy): machine-wide slots per job class, and the default memory limit of a job.
 HEAVY_SLOTS: str = os.environ.get("HEAVY_SLOTS", "video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,colab=1,default=3")

@@ -81,6 +81,7 @@ class QuietStallLoopTests(unittest.TestCase):
                     mock.patch.object(config, "MEM_MONITOR", True), \
                     mock.patch.object(memmon, "_quick", return_value=(avail, 37.0, 22.0, 5.0)), \
                     mock.patch.object(memmon, "TIGHT_EVERY", 0.01), \
+                    mock.patch.object(health.Actor, "warn_scripts") as self.warn_scripts, \
                     mock.patch.object(iomon, "psi", return_value=(1.0, 0.0)), \
                     mock.patch.object(health, "psi_some", return_value=(22.0, some300)), \
                     mock.patch.object(health, "hot_cgroups", return_value=[dict(h, cg=cg) for h in hot]), \
@@ -103,8 +104,10 @@ class QuietStallLoopTests(unittest.TestCase):
         self.assertEqual(s["level"], "ok")
         self.assertEqual(s["quiet"]["kind"], "local")
         self.assertEqual(s["quiet"]["worker"], "w@m")
+        self.warn_scripts.assert_not_called()
 
     def test_low_ram_still_warns(self):
         s = self.run_once(8.0, [{"some": 20.0, "current": 1300, "limit": 5120}])
         self.assertEqual(s["level"], "warn")
         self.assertIsNone(s["quiet"])
+        self.warn_scripts.assert_called()  # #2834
