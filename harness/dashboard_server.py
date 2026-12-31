@@ -448,7 +448,7 @@ async def file(request):
     query = request.query
     status, headers, body = await asyncio.to_thread(STORE.read, lambda state, _: file_response(state, MACHINE, query))
     if isinstance(body, Path):
-        return web.FileResponse(body, headers=headers)
+        return await files.gated_response(request, "", body, headers) or web.FileResponse(body, headers=headers)
     return web.Response(status=status, headers=headers, text=body if status != 302 else None)
 
 
@@ -889,6 +889,7 @@ def shared_target(rel: str) -> Path | None:
 
 def shared_index(folder: Path, rel: str) -> str:
     """A simple index of a folder: subfolders first, then files, newest first; no dotfiles."""
+    channel = next((part for part in rel.split("/") if part), "")
     entries = []
     for entry in folder.iterdir():
         if entry.name.startswith("."):
@@ -901,7 +902,8 @@ def shared_index(folder: Path, rel: str) -> str:
     rows = "".join(
         f'<tr><td><a href="{urllib.parse.quote(name)}{"/" if is_dir else ""}">{html.escape(name)}{"/" if is_dir else ""}</a></td>'
         f'<td>{"" if is_dir else files.human_size(st.st_size)}</td>'
-        f'<td>{time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))}</td></tr>'
+        f'<td>{time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))}</td>'
+        f'{"<td>no source record</td>" if not is_dir and files.unrecorded(channel, folder / name) else ""}</tr>'
         for _, _, name, is_dir, st in sorted(entries)) or '<tr><td colspan="3">(empty)</td></tr>'
     title = html.escape("files / " + rel.strip("/") if rel.strip("/") else "files")
     up = '<p><a href="../">../</a></p>' if rel.strip("/") else ""
@@ -922,6 +924,11 @@ async def shared_files(request):
             raise web.HTTPFound(request.rel_url.raw_path + "/", headers=NO_STORE)
         text = await asyncio.to_thread(shared_index, target, rel)
         return web.Response(body=text.encode(), headers={**FILE_HEADERS, "Content-Type": "text/html; charset=utf-8"})
+    channel = next(part for part in rel.split("/") if part)
+    headers = {**FILE_HEADERS, "Content-Type": shared_file_type(target)}
+    gated = await files.gated_response(request, channel, target, headers)  # the source gate (#2890)
+    if gated is not None:
+        return gated
     # The file itself, not web.FileResponse: that also serves a sibling "<name>.gz", which could be a symlink out
     # of the folder.
     try:
@@ -929,7 +936,7 @@ async def shared_files(request):
     except OSError:
         return _not_found()
     with handle:
-        response = web.StreamResponse(headers={**FILE_HEADERS, "Content-Type": shared_file_type(target)})
+        response = web.StreamResponse(headers=headers)
         response.content_length = os.fstat(handle.fileno()).st_size
         await response.prepare(request)
         if request.method != "HEAD":

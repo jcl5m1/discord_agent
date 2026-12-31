@@ -45,7 +45,7 @@ from typing import Awaitable, Callable
 import discord
 from aiohttp import web
 
-from . import config, coordinator, feed, idlemon, linkjobs, progress, tokenuse, worklog_dashboard
+from . import config, coordinator, feed, files, idlemon, linkjobs, progress, tokenuse, worklog_dashboard
 from .access_log import RedactingAccessLogger
 from .worklog import (CANON, CHECKIN_EVERY, DISPATCHED_TEXT, HEARTBEAT_TEXT, PERSON_RE, TEXT_MAX, CommandError,
                       Worklog, decode, encode, fmt_time, harness_release, is_activity, machine_key, no_progress,
@@ -1516,8 +1516,7 @@ class WorklogService:
             return web.Response(status=403, text="bad worklog token")
         status, headers, body = worklog_dashboard.file_response(self.state, self.machine, request.query)
         if isinstance(body, Path):
-            response = web.FileResponse(body, headers=headers)
-            return response
+            return await files.gated_response(request, "", body, headers) or web.FileResponse(body, headers=headers)
         return web.Response(status=status, headers=headers, text=body if status != 302 else None)
 
     async def _dashboard_events(self, request: web.Request) -> web.StreamResponse:

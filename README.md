@@ -2014,6 +2014,49 @@ data/files/<instance-slug>/<path>
 - Files are kept when an instance is stopped or deleted; remove
   `data/files/<slug>/` by hand to clean up.
 
+**Source gate (#2890).** Real camera pictures must not get into these folders
+without a record of their source. The gate applies to the channels in
+`FILES_GATE_CHANNELS` (patterns on the channel slug, default
+`placeframe,placeframe-*`). `FILES_GATE` is the mode:
+
+- `off`: no check.
+- `shadow` (default): serve each file as before. Log each file that `on` would
+  refuse, once per file and process.
+- `on`: send such a file only with a record. Else the answer is 404
+  `No source record`.
+
+`data/files_gate.json` wins over the environment and applies at once, with no
+restart: `{"mode": "on", "channels": "placeframe,placeframe-*"}` (both keys are
+optional). A bad file or an unknown mode means `on`.
+
+The record is an entry in `data/files/<slug>/sources.json`:
+
+```json
+{"version": 1, "files": {"charts/a.png": {"sha256": "...", "source": "drawing",
+  "made": "2026-12-31T10:00:00Z", "by": "<worker>"}}}
+```
+
+- `source` is `synthetic`, `drawing`, `page` or `capture:<id>`. A capture also
+  needs `made` in UTC. The sha256 must be that of the file now.
+- These files need a record: pictures and videos (by extension or by content),
+  PDF, PostScript, RTF, office files, archives and compressed files, all other
+  files that are not text (a NUL byte), and each text file (HTML, SVG, JSON,
+  notebook, ...) with an embedded picture (a `data:` URI or base64 data).
+- Other text files, `sources.json` and the folder index need no record. The
+  index marks files with no record.
+- A missing or bad `sources.json` refuses the pictures only.
+- The gate uses the resolved path. A link does not help, also not from another
+  channel. It checks and sends the same open file.
+- One function decides (`files.refusal`). The proxy, the dashboard's shared
+  files and the worklog file links (`file?path=`) use it.
+- Limits: the gate can not see a wrong `source`. It does not find pictures that a
+  script builds from numbers or that text hides on purpose. A process that writes
+  into the same open file during the answer can change what is sent. Discord
+  uploads, `gdoc` and the agents' own web servers do not use the gate.
+
+`python -m harness.files check <slug>` lists the files that `on` refuses, with
+counts by reason (exit code 0: none, 1: some, 2: no such folder).
+
 ## Windows machines for agents over SSH (`scripts/windows`)
 
 `scripts/windows/enable-agent-ssh.ps1` makes a Windows machine on the tailnet

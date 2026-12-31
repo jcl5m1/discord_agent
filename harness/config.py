@@ -276,6 +276,11 @@ DASHBOARD_LEGACY_TOKEN_FILE: Path = DATA_DIR / "files" / "harness-2" / "worklog"
 # the dashboard token: a report page must not learn the dashboard token from its own URL.
 DASHBOARD_FILES_TOKEN_FILE: Path = Path(os.path.expanduser(
     os.environ.get("DASHBOARD_FILES_TOKEN_FILE", "") or str(DATA_DIR / "dashboard_files_token")))
+# Source gate of the shared files folders (#2890, harness/files.py): off | shadow (serve, log what "on" refuses) | on,
+# and the channels it applies to (fnmatch patterns on the channel slug). data/files_gate.json wins, with no restart.
+FILES_GATE: str = os.environ.get("FILES_GATE", "") or "shadow"
+FILES_GATE_CHANNELS: str = os.environ.get("FILES_GATE_CHANNELS", "") or "placeframe,placeframe-*"
+FILES_GATE_FILE: Path = DATA_DIR / "files_gate.json"
 # Read-only topic feed (harness/feed.py) for a trusted outside computer: the dashboard server
 # also listens here and serves only GET /api/feed (Bearer key from `wl feed-key add`). Port 0: off.
 # It is a separate port so that it can be published without the dashboard (tailnet only: no Funnel, #1422).

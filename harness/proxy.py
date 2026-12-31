@@ -43,6 +43,7 @@ The project-agnostic worklog dashboard uses its own token and fixed upstream:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -208,12 +209,14 @@ async def _files(request: web.Request) -> web.StreamResponse:
     if target is None or any(part.startswith(".") for part in rel.split("/") if part):
         return web.Response(status=404, text="not found")
     if target.is_file():
-        return web.FileResponse(target, headers={"Cache-Control": "no-cache"})
+        headers = {"Cache-Control": "no-cache"}
+        return await files.gated_response(request, slug, target, headers) or web.FileResponse(target, headers=headers)
     if target.is_dir() or rel == "":
         if rel and not rel.endswith("/"):
             raise web.HTTPFound(request.path + "/")
         base = f"/agents/{slug}/{token}/files/"
-        return web.Response(text=files.index_html(slug, rel.strip("/"), base), content_type="text/html")
+        page = await asyncio.to_thread(files.index_html, slug, rel.strip("/"), base)
+        return web.Response(text=page, content_type="text/html")
     return web.Response(status=404, text="not found")
 
 
