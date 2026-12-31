@@ -1137,7 +1137,7 @@ class RamFitTests(unittest.TestCase):
                   mock.patch.object(heavy, "swap_rate", return_value=0.0),
                   mock.patch.object(heavy, "mem_total", return_value=int(30.4 * self.G)),
                   mock.patch("harness.heavy_gpu.peaks", lambda: self.peaks),
-                  mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "fit"})):
+                  mock.patch.dict(os.environ, {"HEAVY_RAM_ADMIT": "fit", "HEAVY_RAM_RESERVE_GIB": "3"})):
             p.start()
             self.addCleanup(p.stop)
 

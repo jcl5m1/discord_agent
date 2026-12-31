@@ -209,7 +209,7 @@ Every agent on the machine shares it, so jobs stop colliding:
   MemAvailable - floor. The log has "branch" (small, psi, swap, urgent, room, wait-limit).
 - RAM fit (#2672, user 12-30: "queue jobs that don't fit in physical RAM, reduce swap"; HEAVY_RAM_ADMIT=fit, the
   default; off | shadow | on keep the rules above). A job starts only if its expected peak (as above: learned peak x
-  HEAVY_RAM_PEAK_FACTOR, at most --mem; no history: --mem) <= MemTotal - HEAVY_RAM_RESERVE_GIB (3: the OS and a floor
+  HEAVY_RAM_PEAK_FACTOR, at most --mem; no history: --mem) <= MemTotal - HEAVY_RAM_RESERVE_GIB (4: the OS and a floor
   of page cache) - resident memory now (MemTotal - MemFree - file cache - KReclaimable - SwapCached: anon, shmem,
   unreclaimable kernel and driver memory of every process, heavy or not) - what running heavy jobs may still take to
   reach their expected peaks (a running job with no history keeps its full --mem; HEAVY_RAM_FIT_NOHIST=used: the
