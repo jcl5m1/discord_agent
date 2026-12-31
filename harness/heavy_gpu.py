@@ -775,7 +775,9 @@ def thaw_if_paused(unit: str) -> None:
 # {"stopped": false, "run_until": t} for the run window after the pause limit).
 def compute_cfg() -> dict:
     cf = H.config
-    prios = os.environ.get("HEAVY_GPU_COMPUTE_PRIOS") or cf.HEAVY_GPU_COMPUTE_PRIOS
+    # overrides.json first: a running monitor takes a change at its next tick
+    prios = (H.override("HEAVY_GPU_COMPUTE_PRIOS") or os.environ.get("HEAVY_GPU_COMPUTE_PRIOS")
+             or cf.HEAVY_GPU_COMPUTE_PRIOS)
     # overrides.json first: the class of a service that runs already gets the protection at once
     classes = (H.override("HEAVY_GPU_PROTECT_CLASSES") or os.environ.get("HEAVY_GPU_PROTECT_CLASSES")
                or cf.HEAVY_GPU_PROTECT_CLASSES)

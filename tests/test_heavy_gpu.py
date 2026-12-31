@@ -975,6 +975,10 @@ class BurstProtectionTests(unittest.TestCase):
             with mock.patch.object(heavy, "override_file", return_value=f):
                 s = G.snapshot(tot, procs=[], held=held, waits=[])
             self.assertEqual(set(s["unit_protect"]), {"heavy-gpu-2", self.GEMMA})
+            f.write_text(json.dumps({"settings": {"HEAVY_GPU_COMPUTE_PRIOS": "low,normal"}}))
+            with mock.patch.object(heavy, "override_file", return_value=f), \
+                    mock.patch.dict(os.environ, {"HEAVY_GPU_COMPUTE_PRIOS": "low"}):
+                self.assertEqual(G.compute_cfg()["prios"], {"low", "normal"})
 
     def test_unified_memory_only_the_compute_yield(self):
         out = mock.Mock(stdout="[N/A], [N/A], 96\n")
