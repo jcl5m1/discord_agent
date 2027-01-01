@@ -27,6 +27,17 @@ Design:
   together with a small --memory (the write limit holds only then) and --memory-swap equal to --memory (#2661: a
   container without --memory-swap may swap as much as its --memory; swap writes go to the NVMe disk outside every
   limit, and on 12-30 most NVMe writes were swap).
+- Yield (work item 2996): while a job of a higher priority waits for the disk of a running --prio low job (for the
+  budget, or for the pressure profile because of this disk), the low job yields. Normal and prod jobs never yield.
+  - Share: the low job writes the floor HEAVY_DISK_YIELD_MB (5 MB/s; 0 or off: no yield) as "io_mb" in its slot file
+    and its full share as "io_full". A heavy with older code reads "io_mb", so it counts the floor. A heavy with this
+    code does not count a yielding job against a job of a higher priority: two normal shares are the full HDD budget,
+    and the floor must not keep the second one out.
+  - Speed: a container can not be throttled from here, so the low job is paused and runs in turns
+    (heavy_gov.Gov.yield_step): YIELD_PAUSE_S paused, then a run that is long enough for the mean of its share. Only a
+    job that uses the disk in a real share is paused, and only when the waiter still waits after YIELD_AFTER_S or the
+    disk is busy. HEAVY_DISK_MODE admit, or HEAVY_PROFILE shadow or off: only the share shrinks.
+  - Back: when no one waits, the job gets what the budget has left, up to its full share (under the disk lock).
 - HEAVY_DISK_MODE: on (default; admission and throttle) | admit (admission only) | off (no disk rules).
 - `heavy status` shows each disk: budget, the shares in use, the busy %, and per job the measured MB/s and the frozen
   fraction.
@@ -53,6 +64,8 @@ OVER = 1.1  # a job is over its allowance above this factor (noise of the sample
 PERIOD_S = 1.0  # one freeze duty cycle
 SAMPLE_S = 0.5  # the first busy sample of a process waits this long for a second /proc/diskstats read
 CG_ROOT = Path("/sys/fs/cgroup")
+YIELD_PAUSE_S = 300.0  # work item 2996: one pause of a yielding job (the node is calm only after resume_hold_s, 60 s)
+YIELD_AFTER_S = 30.0  # the smaller share alone often lets the waiter start: no pause before this
 
 
 # ------------------------------------------------------------- settings
@@ -108,6 +121,15 @@ def class_disk(cls: str) -> str | None:
     return _pairs("HEAVY_DISK_CLASSES", config.HEAVY_DISK_CLASSES).get(cls)
 
 
+def yield_mb() -> float:
+    """HEAVY_DISK_YIELD_MB (work item 2996): the smallest share of a low job that yields; 0: off."""
+    v = _text("HEAVY_DISK_YIELD_MB", config.HEAVY_DISK_YIELD_MB).lower()
+    try:
+        return 0.0 if v == "off" else max(0.0, float(v))
+    except ValueError:
+        return float(config.HEAVY_DISK_YIELD_MB)
+
+
 def exempt(prio: str | None) -> bool:
     return (prio or "normal") in {p.strip() for p in _text("HEAVY_DISK_EXEMPT_PRIOS", "prod").split(",")}
 
@@ -157,6 +179,35 @@ def allowance(disk: str, own: float, held: list[dict] | None = None, pid: int | 
     """What a running job may use: the budget less the shares of the other jobs on the disk, at least its share."""
     others = sum(u["share"] for u in users(disk, held, pid))
     return max(own, budgets().get(disk, own) - others)
+
+
+# ------------------------------------------------------------- a low job yields (work item 2996)
+def waits_for(w: dict, disk: str) -> bool:
+    """The waiting job waits for this disk: for its budget, or for the pressure profile because this disk is busy."""
+    return w.get("disk") == disk and (w.get("blocked") == "disk" or (
+        w.get("blocked") == "pressure" and f"jobs with --disk {disk} start" in str(w.get("why"))))
+
+
+def yields_to(disk: str, prio: str | None, waiters: list[dict] | None = None) -> dict | None:
+    """The waiting job that a running job of prio yields the disk to (None: no yield). Only low jobs yield."""
+    if prio != "low" or yield_mb() <= 0 or mode() == "off":
+        return None
+    return next((w for w in (heavy.waiting() if waiters is None else waiters)
+                 if waits_for(w, disk) and heavy.outranks(w, prio, first=False)), None)
+
+
+def yield_share(disk: str, full: float, now_mb: float, prio: str | None, pid: int | None = None,
+                held: list[dict] | None = None, waiters: list[dict] | None = None) -> tuple[float, dict | None]:
+    """(the share of a running job now, the job it yields to). full: its declared share; now_mb: its share until now."""
+    floor = min(full, yield_mb())
+    w = yields_to(disk, prio, waiters)
+    if w:
+        return floor, w
+    if now_mb >= full or floor <= 0 or mode() == "off":
+        return full, None
+    us = users(disk, held, pid)
+    left = budgets().get(disk, full) - sum(u["share"] for u in us)
+    return (min(full, max(floor, left)) if us else full), None
 
 
 # ------------------------------------------------------------- disk busy
@@ -219,7 +270,8 @@ def room(disk: str, own: float, info: dict, busy: Busy, held: list[dict] | None 
         why = pressure(disk, busy)
         if why:
             return f"the {disk} disk is busy: {why}", "pressure"
-    us = users(disk, held, pid)
+    us = [u for u in users(disk, held, pid)  # work item 2996: a job that yields does not keep a higher priority out
+          if not (u.get("io_full") and heavy.outranks(info, u, first=False))]
     used, budget = sum(u["share"] for u in us), budgets().get(disk, 0.0)
     if us and used + own > budget:
         who = ", ".join(f"{_name(u)} {u['share']:g}" for u in us)
@@ -326,6 +378,7 @@ class Throttle:
         self.frac, self.rate, self.cg = 0.0, None, None
         self.frozen = False
         self.said = False
+        self.disk_busy = False  # at the last step
 
     def _set(self, on: bool) -> None:
         if self.cg is None or self.frozen == on:
@@ -355,7 +408,7 @@ class Throttle:
             self.frac = 0.0
         else:
             allow = allowance(self.disk, self.own, pid=os.getpid())
-            busy = pressure(self.disk, self.busy) is not None
+            busy = self.disk_busy = pressure(self.disk, self.busy) is not None
             frac = freeze_frac(self.rate, allow, busy, self.frac, exempt(self.prio) or self.cg is None)
             if frac and not self.frac:
                 print(f"heavy: the {self.disk} disk is busy and this job uses {self.rate:.0f} MB/s, over its "
@@ -407,5 +460,6 @@ def status_lines(held: list[dict] | None = None, busy: Busy | None = None) -> li
             rate = u.get("io_mbs")
             out.append(f"    {_name(u)} {u.get('unit') or 'in-process'}: share {u['share']:g} MB/s"
                        + (f", measured {rate:g} MB/s" if rate is not None else "")
-                       + (f", frozen {u['io_frozen']:.0%}" if u.get("io_frozen") else ""))
+                       + (f", frozen {u['io_frozen']:.0%}" if u.get("io_frozen") else "")
+                       + (f"; YIELDS (full share {u['io_full']:g}): {u.get('io_yield')}" if u.get("io_full") else ""))
     return out

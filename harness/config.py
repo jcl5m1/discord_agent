@@ -352,6 +352,9 @@ REMOTE_NODES_SSH_CONFIG: Path = Path(os.path.expanduser(
 HEAVY_DISK_MODE: str = "on"  # on (admission and throttle) | admit (admission only) | off
 HEAVY_DISK_BUDGET: str = "nvme=200,hdd=60"  # per disk: what all heavy disk jobs together may use
 HEAVY_DISK_JOB_MB: str = "nvme=100,hdd=30"  # per disk: the share of a job without --io-mb
+# work item 2996: while a job of a higher priority waits for the disk of a running --prio low job, the share of the low
+# job goes down to this floor (MB/s). 0 or off: low jobs do not yield on a disk.
+HEAVY_DISK_YIELD_MB: str = "5"
 HEAVY_DISK_CLASSES: str = "hdd-io=hdd,video-decode=nvme,io=nvme"  # the default disk of a class (--disk none removes it)
 HEAVY_DISK_DEVICES: str = "nvme=nvme0n1,hdd=sda"  # the physical disk (/sys/block name) of each disk name
 # Node pressure profile (work item 2676, user 12-30: "pause jobs until we are compute bound rather than memory or disk

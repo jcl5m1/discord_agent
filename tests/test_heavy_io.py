@@ -207,6 +207,78 @@ class WaitTests(unittest.TestCase):
         b.release()
 
 
+class YieldTests(unittest.TestCase):
+    """Work item 2996: a low job yields its disk while a job of a higher priority waits for it."""
+    LOW = {"slot": "default.1", "pid": 2, "who": "w2", "name": "index", "prio": "low", "disk": "hdd", "io_mb": 30.0}
+
+    def w(self, **kw):
+        return {"pid": 9, "who": "w9", "name": "check", "disk": "hdd", "blocked": "disk", "prio": "normal", **kw}
+
+    def share(self, waiters=(), now=30.0, prio="low", held=(), full=30.0):
+        s, w = heavy_io.yield_share("hdd", full, now, prio, 2, list(held), list(waiters))
+        return s, w and w["pid"]
+
+    def test_low_yields_while_a_higher_priority_waits(self):
+        self.assertEqual(self.share([self.w()]), (5.0, 9))
+        self.assertEqual(self.share([self.w(prio="prod")]), (5.0, 9))
+        self.assertEqual(self.share([self.w()], full=3.0, now=3.0), (3.0, 9))  # its share is below the floor
+
+    def test_no_yield_for_other_waiters(self):
+        for w in (self.w(prio="low"), self.w(prio="low", first=True), self.w(disk="nvme"), self.w(blocked="slot"),
+                  self.w(blocked="pressure", why="non-prod jobs start when it is calm")):  # it waits for memory
+            self.assertEqual(self.share([w]), (30.0, None))
+
+    def test_a_waiter_of_the_pressure_profile_counts(self):
+        from harness import heavy_gov, pressure
+        n = {"t": time.time(), "io_psi": 1.0, "mem_psi": 0.0, "swap_mbs": 0.0,
+             "disks": {"sda": {"busy": 95.0, "await_ms": 50.0, "iops": 9.0}}}
+        st = {"numbers": n, "track": {"over": True}, "watch": {"t": n["t"], "from": 0, "over": {}, "hist": [],
+                                                               "hot": {"disk:sda": n["t"]}}}
+        with mock.patch.object(config, "HEAVY_PROFILE", "compute-bound"), \
+                mock.patch.object(heavy_gov, "refresh", return_value=st):  # the real text of heavy_gov.admit
+            why = heavy_gov.admit({"pid": 9, "prio": "normal", "disk": "hdd"})
+        self.assertIn(pressure.DEFAULT_PROFILE, why)
+        self.assertEqual(self.share([self.w(blocked="pressure", why=why)]), (5.0, 9))
+
+    def test_normal_and_prod_are_not_shrunk(self):
+        for prio in ("normal", "prod", None):
+            self.assertEqual(self.share([self.w(prio="prod")], prio=prio), (30.0, None))
+
+    def test_the_share_comes_back_as_far_as_the_budget_allows(self):
+        self.assertEqual(self.share(now=5.0), (30.0, None))
+        h = [holder("default", 3, disk="hdd", io_mb=40)]
+        self.assertEqual(self.share(now=5.0, held=h), (20.0, None))
+        self.assertEqual(self.share(now=5.0, held=h * 2), (5.0, None))
+        self.assertEqual(self.share(now=30.0, held=h * 2), (30.0, None))  # it never yielded: no change
+
+    def test_switch_off(self):
+        for v in ("0", "off"):
+            with mock.patch.dict(os.environ, {"HEAVY_DISK_YIELD_MB": v}):
+                self.assertEqual(self.share([self.w()]), (30.0, None))
+                self.assertEqual(self.share([self.w()], now=5.0), (30.0, None))
+
+    def test_admission(self):
+        def room(info, *held):
+            return heavy_io.room("hdd", 30, info, FakeBusy(), list(held), [], pressure_ok=True)[1]
+        normal, low = {"pid": 1, "prio": "normal"}, {"pid": 1, "prio": "low"}
+        n = holder("default", 3, prio="normal", disk="hdd", io_mb=30)
+        yields = {**self.LOW, "io_mb": 5.0, "io_full": 30.0}
+        self.assertEqual(room(normal, n, self.LOW), "budget")  # an old slot file, or a low job before it yields
+        self.assertIsNone(room(normal, n, yields))  # 30 + 30: the floor does not keep the normal job out
+        self.assertEqual(room(normal, n, n, yields), "budget")
+        self.assertEqual(room(low, n, yields), "budget")  # a low job counts the floor
+        # a waiting heavy with older code knows only "io_mb": the smaller share lets it in
+        old = {k: v for k, v in yields.items() if k != "io_full"}
+        self.assertIsNone(room(normal, old))
+        self.assertIsNone(room(normal, {k: v for k, v in self.LOW.items() if k != "io_mb"}))  # the default share
+
+    def test_status_says_who_yields_and_why(self):
+        h = {**self.LOW, "io_mb": 5.0, "io_full": 30.0, "io_yield": "the normal job w9 (check) waits for the hdd disk"}
+        with mock.patch.object(heavy_io, "psi_some", return_value=None):
+            text = "\n".join(heavy_io.status_lines([h], FakeBusy()))
+        self.assertIn("share 5 MB/s; YIELDS (full share 30): the normal job w9 (check) waits for the hdd disk", text)
+
+
 class MeterTests(unittest.TestCase):
     def test_rate_of_the_scope_sum_and_containers(self):
         t = [0.0]

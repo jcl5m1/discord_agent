@@ -1304,6 +1304,24 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
     (`--device-read-bps /dev/sda:30mb --device-write-bps /dev/sda:30mb` for the share), `HEAVY_DISK` and
     `HEAVY_IO_MB`. Start the container with `docker run $HEAVY_DOCKER_IO --memory 1g --label heavy.unit=$HEAVY_UNIT
     ...`. The flags work only at `docker run`, and the write limit holds only with a small `--memory`.
+  - A low job yields its disk (#2996): while a job of a higher priority waits for the disk of a running `--prio low`
+    job, the low job yields. Normal and prod jobs never yield, and two normal jobs do not change each other.
+    - Share: the low job's share goes down to `HEAVY_DISK_YIELD_MB` (5 MB/s). A job of a higher priority does not count
+      it: two normal shares are the full HDD budget, so the 5 MB/s must not keep the second job out. The sum of the
+      shares can thus be over the budget by 5 MB/s for each low job.
+    - Speed: if the waiter still waits after 30 s, or the disk is busy, the low job is paused and runs in turns (its
+      scope and its containers, with the pause of the pressure profile). A pause is at most 5 min. Then the job runs
+      long enough for the mean of its share (share 30, floor 5: 1 min of 6). A job that does not use the disk in a
+      real share is not paused. With `HEAVY_DISK_MODE=admit`, or `HEAVY_PROFILE` `shadow` or `off`, only the share changes.
+    - Back: when no one waits, the job gets what the budget has left, up to its full share.
+    - Off: `HEAVY_DISK_YIELD_MB` `0` or `off`.
+    - A low job that started before this change does not yield. A waiter that started before it counts the floor.
+    - `heavy status` shows `YIELDS (full share N)` and the job that waits; a paused job is also in the list of the
+      pressure profile, with the time until it runs again.
+    - Why (01-01): a low job did 31 MB/s on the HDD for 100 min while normal jobs waited up to 47 min. First the
+      pressure profile kept them (at most 15 min), then the disk budget (35 of 60 MB/s in use, 30 needed). The profile
+      paused the low job twice for 2 min only: machine-wide IO pressure did not fall by 25 %, so each pause was "no
+      help" and the next one could come only after 30 min.
   - `HEAVY_DISK_MODE`: `on` (default), `admit` (admission only, no throttle) or `off`. The disk settings come from
     `data/heavy/overrides.json`, the environment, then `harness/config.py`.
   - `heavy status` shows each disk: the shares in use of the budget, the busy %, and for each disk job its share, the

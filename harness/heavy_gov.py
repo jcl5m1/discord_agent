@@ -45,6 +45,11 @@ Design:
   Only containers that heavy stopped get SIGCONT; a container that someone paused with docker stays paused.
 - "watch" in governor.json (_watch): for each number since when it is over, and when it was last not calm after it was
   over ("hot": swap between its two levels does not count while only a disk was over).
+- Yield of a disk (work item 2996, Gov.yield_step; the rules are in harness/heavy_io.py): a --prio low job also pauses
+  while a job of a higher priority waits for its disk. This pause needs no "over" and no cooldown: on 01-01 a low job
+  did 31 MB/s on the HDD for 100 min, because its pauses "did not help" (IO pressure is machine-wide) and because a disk
+  between 70 % and 90 % busy keeps the node "over" but is no reason for a pause. Its record has "yield": the disk, and
+  only its own heavy resumes it, after heavy_io.YIELD_PAUSE_S at the latest.
 - Admission: a job that is not prod or a hold does not start while memory or swap is over or not calm again. While only
   a disk is busy, only the jobs that declare that disk (--disk) wait, at most max_pause_s.
 - GPU memory (#2757): a paused GPU job keeps its GPU memory. The GPU scheduler stops and requeues a paused --resumable
@@ -366,6 +371,10 @@ def resume_rule(unit: str, st: dict, p: dict, now: float) -> tuple[bool, str]:
     tr, rec = st.get("track") or {}, (st.get("paused") or {})[unit]
     if rec.get("thawed"):
         return False, "it runs: a newer heavy thawed it"
+    if rec.get("yield"):  # work item 2996: Gov.yield_step of its own heavy resumes it
+        from . import heavy_io
+        left = heavy_io.YIELD_PAUSE_S - (now - float(rec.get("since") or now))
+        return False, f"it yields the {rec['yield']} disk; it runs again in {max(0.0, left):.0f} s at the latest"
     age = now - float(rec.get("since") or now)
     if age < p["min_pause_s"]:
         return False, f"min pause ({p['min_pause_s'] - age:.0f} s left)"
@@ -705,6 +714,12 @@ class Gov:
         self.use = heavy_use.Use()
         self.io: dict | None = None  # the measured disk use (heavy_use.Use.step)
         self.ctrs: list[str] = []
+        # work item 2996: the disk share now, since when a waiter wants the disk, paused for it, the last resume
+        self.share: float | None = None
+        self.said: tuple = ()
+        self.wanted: float | None = None
+        self.yielding = False
+        self.since = self.ran_since = 0.0
 
     def _freeze(self, on: bool) -> bool:
         if self.cg is None:
@@ -725,6 +740,8 @@ class Gov:
             if self.paused:
                 self.thaw("HEAVY_PROFILE off")
             return
+        if self.yielding:
+            return  # work item 2996: yield_step resumes it
         if self.cg is None:
             self.cg = heavy_io.scope_cgroup(pid, self.unit)
         if self.thr is None and self.cg is not None and not self.paused:  # a job without --disk: its IO rate
@@ -745,37 +762,12 @@ class Gov:
             held = heavy.holders()
             act, why = decide(self.unit, st, held, p, now)
             if act == "pause" and m == "compute-bound" and self.cg is not None and self._freeze(True):
-                self.paused = True
-                self.ctrs = _running(self.unit)
-                for cid in self.ctrs:
-                    (st.get("stuck") or {}).pop(cid, None)  # stopped on purpose again
-                me = next((h for h in held if h.get("unit") == self.unit), {})
                 kinds = {r["kind"] for r in active_reasons(st, p)}
-                rate = me.get("gov_io_mbs") if me.get("gov_io_mbs") is not None else me.get("io_mbs")
-                st.setdefault("paused", {})[self.unit] = {
-                    "pid": os.getpid(), "since": now, "why": why, "prio": self.info.get("prio"),
-                    "first": self.info.get("first"), "who": self.info.get("who"),
-                    "name": self.info.get("name") or str(self.info.get("cmd", ""))[:80],
-                    "disk": self.info.get("disk"), "disk_none": bool(self.info.get("disk_none")),
-                    "io_mbs": rate, "io": me.get("gov_io"),  # before the pause: a frozen job reads 0
-                    # work item 2724: paused for memory or swap (also), and the IO numbers before the pause
-                    "mem": bool(kinds & {"mem", "swap"}),
-                    "base": _means(st, [k for k in _by_key(active_reasons(st, p)) if k not in ("mem", "swap")],
-                                   st["numbers"]["t"] - EFFECT_S, st["numbers"]["t"]),
-                    "containers": len(self.ctrs), "ctrs": self.ctrs}
                 st["last_action"] = now
-                _save(st)  # before the first signal: after a crash of this process the ids are known (#2798)
-                errs = {}
-                for cid in self.ctrs:
-                    if not self.paused:  # a signal handler stopped the job meanwhile
-                        break
-                    err = _stop_ctr(cid)
-                    if err:  # a known state: the whole container is stopped, or it runs
-                        errs[cid[:12]] = f"it runs on: {err}"
-                        _cont_ctrs(st, self.unit, [cid])
-                log("pause", unit=self.unit, why=why, prio=self.info.get("prio"), who=self.info.get("who"),
-                    numbers=st.get("numbers"), containers=len(self.ctrs), io=me.get("gov_io"),
-                    **({"ctr_errors": errs} if errs else {}))
+                # work item 2724: paused for memory or swap (also), and the IO numbers before the pause
+                self._stopped(st, held, why, now, mem=bool(kinds & {"mem", "swap"}),
+                              base=_means(st, [k for k in _by_key(active_reasons(st, p)) if k not in ("mem", "swap")],
+                                          st["numbers"]["t"] - EFFECT_S, st["numbers"]["t"]))
                 print(f"heavy: PAUSED (cgroup.freeze, SIGSTOP of its containers) by the {m} profile: {why}; it resumes when the node is calm, "
                       f"when the pause does not help, or after {p['max_pause_s'] / 60:.0f} min if the node does not "
                       f"swap (work items 2676, 2724)",
@@ -800,9 +792,117 @@ class Gov:
                 rescue(st, p, now)
             _save(st)
 
+    def _stopped(self, st: dict, held: list[dict], why: str, now: float, **rec) -> None:
+        """The scope is frozen: write the record (with the keys rec) and stop the containers (under the lock)."""
+        self.paused = True
+        self.ctrs = _running(self.unit)
+        for cid in self.ctrs:
+            (st.get("stuck") or {}).pop(cid, None)  # stopped on purpose again
+        me = next((h for h in held if h.get("unit") == self.unit), {})
+        rate = me.get("gov_io_mbs") if me.get("gov_io_mbs") is not None else me.get("io_mbs")
+        st.setdefault("paused", {})[self.unit] = {
+            "pid": os.getpid(), "since": now, "why": why, "prio": self.info.get("prio"),
+            "first": self.info.get("first"), "who": self.info.get("who"),
+            "name": self.info.get("name") or str(self.info.get("cmd", ""))[:80],
+            "disk": self.info.get("disk"), "disk_none": bool(self.info.get("disk_none")),
+            "io_mbs": rate, "io": me.get("gov_io"),  # before the pause: a frozen job reads 0
+            **rec, "containers": len(self.ctrs), "ctrs": self.ctrs}
+        _save(st)  # before the first signal: after a crash of this process the ids are known (#2798)
+        errs = {}
+        for cid in self.ctrs:
+            if not self.paused:  # a signal handler stopped the job meanwhile
+                break
+            err = _stop_ctr(cid)
+            if err:  # a known state: the whole container is stopped, or it runs
+                errs[cid[:12]] = f"it runs on: {err}"
+                _cont_ctrs(st, self.unit, [cid])
+        log("pause", unit=self.unit, why=why, prio=self.info.get("prio"), who=self.info.get("who"),
+            numbers=st.get("numbers"), containers=len(self.ctrs), io=me.get("gov_io"),
+            **({"ctr_errors": errs} if errs else {}))
+
+    def yield_step(self, slot=None, now: float | None = None) -> None:
+        """One poll of a --prio low disk job (work item 2996): its share of the disk budget now, and the pause or the
+        resume that keeps its mean IO at this share. The rules are in the docstring of heavy_io."""
+        from . import heavy_io
+        if self.thr is None or self.info.get("prio") != "low":
+            return
+        now = time.time() if now is None else now
+        disk, full = self.thr.disk, self.thr.own
+        old = full if self.share is None else self.share
+        args = (disk, full, old, "low", os.getpid())
+        share, w = heavy_io.yield_share(*args)
+        if share > old:  # no admission between this check and the larger share in the slot file
+            with heavy_io.lock(disk):
+                share, w = heavy_io.yield_share(*args)
+                self._say_share(slot, share, w)
+        else:
+            self._say_share(slot, share, w)
+        self.wanted = (self.wanted or now) if w else None
+        on = heavy_io.mode() == "on" and mode() == "compute-bound"
+        if self.yielding:
+            age = now - self.since
+            if share >= full or age >= heavy_io.YIELD_PAUSE_S or not on:
+                why = f"its share of the {disk} disk is {share:g} of {full:g} MB/s; " + (
+                    "it runs again" if share >= full or not on else f"it runs for {self._run_s():.0f} s")
+                with _lock():
+                    st = load()
+                    self._thaw_now(st)
+                    self.ran_since = now
+                    (st.get("paused") or {}).pop(self.unit, None)
+                    _save(st)
+                log("resume", unit=self.unit, why=why, paused_s=round(age))
+                print(f"heavy: RESUMED after {age:.0f} s paused: {why} (work item 2996)", file=sys.stderr, flush=True)
+                if slot is not None:
+                    slot.update({"gov_paused": None, "gov_why": None})
+            return
+        if not on or self.paused or share >= full or self.cg is None or not self.io \
+                or now - self.ran_since < self._run_s() \
+                or not (self.thr.disk_busy or (w and now - self.wanted >= heavy_io.YIELD_AFTER_S)):
+            return
+        with _lock():
+            st = load()
+            use = heavy_use.causes(self.io, {device_of(disk)}, _iops(st), profile())
+            if not use or not self._freeze(True):
+                return
+            why = f"{self.said[1]}; {use}"
+            self.yielding, self.since = True, now
+            self._stopped(st, heavy.holders(), why, now, mem=False, base={}, **{"yield": disk})
+            _save(st)
+        print(f"heavy: PAUSED (cgroup.freeze, SIGSTOP of its containers): {why}; it runs again after "
+              f"{heavy_io.YIELD_PAUSE_S / 60:.0f} min at the latest (HEAVY_DISK_YIELD_MB, work item 2996)",
+              file=sys.stderr, flush=True)
+        if slot is not None:
+            slot.update({"gov_paused": now, "gov_why": why})
+
+    def _run_s(self) -> float:
+        """How long the job runs after a pause of YIELD_PAUSE_S, so that its mean IO is its share now."""
+        from . import heavy_io
+        f = self.share / self.thr.own
+        return heavy_io.YIELD_PAUSE_S * f / (1 - f) if f < 1 else 0.0
+
+    def _say_share(self, slot, share: float, w: dict | None) -> None:
+        """Write the share into the slot file when it changes: "io_mb" is the share that all heavy processes count."""
+        self.share = share
+        disk, full = self.thr.disk, self.thr.own
+        why = None
+        if w:
+            why = (f"the {w.get('prio') or 'normal'} job {w.get('who')} ({w.get('name') or str(w.get('cmd', ''))[:50]}) "
+                   f"waits for the {disk} disk")
+        elif share < full:
+            why = f"jobs that started meanwhile use the rest of the {disk} budget"
+        if (share, why) == (self.said or (full, None)):
+            return
+        if (why is None) != (not self.said or self.said[1] is None):
+            print(f"heavy: {disk} disk share {share:g} of {full:g} MB/s: {why or 'no job waits for the disk'} "
+                  f"(HEAVY_DISK_YIELD_MB, work item 2996)", file=sys.stderr, flush=True)
+        self.said = (share, why)
+        if slot is not None:
+            slot.update({"io_mb": share, "io_full": full if why else None, "io_yield": why})
+
     def _thaw_now(self, st: dict) -> None:
         self._freeze(False)
-        self.paused = False
+        self.paused = self.yielding = False
+        self.ran_since = time.time()
         _cont_ctrs(st, self.unit, self.ctrs)
         self.use, self.io = heavy_use.Use(), None  # measure again: the paused time is not a rate
 

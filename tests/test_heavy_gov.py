@@ -647,6 +647,104 @@ class GovStepTests(unittest.TestCase):
         self.assertEqual((self.cg / "cgroup.freeze").read_text(), "0")
         self.assertIn(mock.call({"gov_io": use()}), slot.update.call_args_list)
 
+    # ---- work item 2996: a low job yields its disk
+    def yield_setup(self, prio="low", **st):
+        from harness import heavy_io
+        self.info["prio"] = prio
+        self.put({"numbers": N(sda=(80, 40)), "track": {"over": True, "reasons": [], "busy": []}, **st})
+        slot = heavy.take_slot("default", {**self.info, "io_mb": 30.0})
+        self.addCleanup(slot.release)
+        g = heavy_gov.Gov(self.unit, self.info, heavy_io.Throttle(self.unit, "hdd", 30.0, prio))
+        g.cg, g.io = self.cg, HEAVY_IO
+        return g, slot
+
+    def waiter(self, on=True, **kw):
+        heavy._say_wait({"pid": os.getppid(), "who": "w", "name": "check", "prio": "normal", "disk": "hdd",
+                         "blocked": "disk", **kw}, "hdd-io", "waits" if on else None)
+
+    def mine(self):
+        return next(h for h in heavy.holders() if h.get("unit") == self.unit)
+
+    def frozen(self):
+        return (self.cg / "cgroup.freeze").read_text() == "1"
+
+    def test_yield_share_then_pause_in_turns_then_back(self):
+        # the governor itself may not pause this job (cooldown), as on 01-01
+        g, slot = self.yield_setup(nopause={self.unit: {"until": time.time() + 9000}})
+        t = time.time()
+        g.yield_step(slot, now=t)
+        self.assertNotIn("io_full", self.mine())
+        self.waiter()
+        g.yield_step(slot, now=t)
+        self.assertEqual((self.mine()["io_mb"], self.mine()["io_full"]), (5.0, 30.0))
+        self.assertFalse(self.frozen())  # the smaller share alone may let the waiter start
+        g.yield_step(slot, now=t + 30)
+        self.assertTrue(self.frozen() and g.paused)
+        st = heavy_gov.load()
+        self.assertEqual(st["paused"][self.unit]["yield"], "hdd")
+        self.assertIn("waits for the hdd disk", "\n".join(heavy_gov.status_lines(st)))
+        self.assertIsNone(heavy_gov._next(st, P, t + 9000))  # only its own heavy resumes it
+        g.step(1, slot, now=t + 200)
+        self.assertTrue(self.frozen())
+        g.yield_step(slot, now=t + 329)
+        self.assertTrue(self.frozen())
+        g.yield_step(slot, now=t + 330)  # the pause is bounded: 300 s, then 60 s of run (5 of 30 MB/s)
+        self.assertFalse(self.frozen() or g.paused)
+        self.assertEqual(heavy_gov.load()["paused"], {})
+        g.io = HEAVY_IO
+        g.yield_step(slot, now=t + 389)
+        self.assertFalse(self.frozen())
+        g.yield_step(slot, now=t + 390)
+        self.assertTrue(self.frozen())
+        self.waiter(on=False)
+        g.yield_step(slot, now=t + 395)  # no one waits: it runs at once with its full share
+        self.assertFalse(self.frozen())
+        self.assertEqual((self.mine()["io_mb"], self.mine()["io_full"], self.mine()["gov_paused"]), (30.0, None, None))
+
+    def test_a_normal_job_does_not_yield(self):
+        g, slot = self.yield_setup("normal")
+        self.waiter(prio="prod")
+        for dt in (0, 60, 600):
+            g.yield_step(slot, now=time.time() + dt)
+        self.assertFalse(self.frozen())
+        self.assertEqual(self.mine()["io_mb"], 30.0)
+
+    def test_yield_switch_off_ends_a_pause(self):
+        g, slot = self.yield_setup()
+        self.waiter()
+        g.yield_step(slot, now=time.time())
+        g.yield_step(slot, now=time.time() + 60)
+        self.assertTrue(self.frozen())
+        with mock.patch.dict(os.environ, {"HEAVY_DISK_YIELD_MB": "0"}):
+            g.yield_step(slot, now=time.time() + 65)
+            self.assertFalse(self.frozen())
+            g.yield_step(slot, now=time.time() + 600)
+        self.assertFalse(self.frozen())
+        self.assertEqual((self.mine()["io_mb"], self.mine()["io_full"]), (30.0, None))
+
+    def test_yield_without_io_or_with_the_profile_off_changes_only_the_share(self):
+        g, slot = self.yield_setup()
+        self.waiter()
+        g.io = use()
+        g.yield_step(slot, now=time.time())
+        g.yield_step(slot, now=time.time() + 60)
+        self.assertFalse(self.frozen())
+        g.io = HEAVY_IO
+        with mock.patch.object(config, "HEAVY_PROFILE", "off"):
+            g.yield_step(slot, now=time.time() + 60)
+        self.assertFalse(self.frozen())
+        self.assertEqual(self.mine()["io_mb"], 5.0)
+
+    def test_a_stop_during_a_yield_pause_thaws(self):
+        g, slot = self.yield_setup()
+        self.waiter()
+        g.yield_step(slot, now=time.time())
+        g.yield_step(slot, now=time.time() + 60)
+        self.assertTrue(self.frozen())
+        g.thaw()
+        self.assertFalse(self.frozen() or g.yielding)
+        self.assertEqual(heavy_gov.load()["paused"], {})
+
     def test_a_running_job_thaws_a_starved_job_of_older_code(self):
         g = heavy_gov.Gov(self.unit, self.info)
         self.put(over_state(paused={"heavy-gpu-2": {"pid": 2, "since": time.time() - 9000}},

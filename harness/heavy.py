@@ -30,7 +30,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   to the shares of the running disk jobs, and while the disk is busy (IO pressure, busy %). While it runs, heavy
   measures its IO rate; over its allowance on a busy disk, its scope is frozen (cgroup.freeze) for part of each
   second. Containers: `docker run $HEAVY_DOCKER_IO --memory 1g --memory-swap 1g` (--device-read-bps/
-  --device-write-bps of the share; --memory-swap equal to --memory: no swap, #2661).
+  --device-write-bps of the share; --memory-swap equal to --memory: no swap, #2661). While a job of a higher priority
+  waits for the disk of a running --prio low job, the low job yields: its share goes down to HEAVY_DISK_YIELD_MB (5;
+  0: off), and it runs in turns with pauses of at most 5 min (work item 2996).
 - Pressure profile (work item 2676, harness/heavy_gov.py; its docstring has the design; thresholds in
   harness/pressure.py): HEAVY_PROFILE=compute-bound (default) keeps the node compute-bound. While memory pressure or
   swap is over the profile, no non-prod job starts and the running non-prod jobs pause one at a time, lowest rank
@@ -2734,11 +2736,12 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                     if gov[0]:  # work item 2676: pause or resume this job for the node's pressure profile
                         try:
                             gov[0].step(proc.pid, slot, ctrs)
+                            gov[0].yield_step(slot)  # work item 2996: a low job yields its disk
                         except Exception as e:  # noqa: BLE001  the governor must not fail the job
                             print(f"heavy: pressure governor: {_why(e)}", file=sys.stderr, flush=True)
                     ram_mark = heavy_ram.poll(info, slot, proc, ctrs) if ram_give else None
                     if ram_mark:
-                        frozen = gov[0] is not None and gov[0].paused
+                        frozen = gov[0] is not None and gov[0].paused and not gov[0].yielding
                         break
                     w = yield_to(cls, prio, info["pid"])
                     if w:
