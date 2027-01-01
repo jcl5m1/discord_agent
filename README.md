@@ -18,8 +18,13 @@ Discord — designed for driving agents from your phone.
   under `background_turns` (not `turns`) in `data/heartbeat.json`. `/update` waits for it like
   for a running turn (a restart stops the subagents). A message sent then goes into the session, and the turn takes
   its slot back while the agent answers. The turn gives its concurrency slot back meanwhile, and messages sent to
-  the channel go into the running session. Input closes when no background task is left after a result, or after
-  `BACKGROUND_WAIT_MAX_HOURS` (12). When the last task ends, the harness waits for the turn that the CLI starts
+  the channel go into the running session. Input closes when no background task is left after a result, or when
+  the agent and its tasks show no activity for `BACKGROUND_WAIT_MAX_HOURS` (12). A busy agent thus keeps its input
+  open for any time. With its input closed, the CLI reads no message, but it can live on for its tasks. The harness
+  therefore ends the process 20 s after the input closed if the tasks hang or a message waits. The unread messages
+  then get a turn of their own in the same session. The harness does the same when a person's message stays unread
+  for `STEER_UNREAD_MAX` seconds (300; 0 turns it off) although the main agent is idle. If the agent still works
+  (a long tool call), it only logs a warning. When the last task ends, the harness waits for the turn that the CLI starts
   for the task notification: that turn can start new subagents, and its result decides. If the CLI starts no turn
   within 20 s, input closes. A result before the CLI reads the prompt (a resumed session reports the tasks that the
   previous process stopped) does not end the turn. The log shows the background task count after each result.

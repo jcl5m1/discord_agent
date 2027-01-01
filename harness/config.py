@@ -87,6 +87,9 @@ STEER_RUNNING_TURNS: bool = os.environ.get("STEER_RUNNING_TURNS", "true").lower(
 # Seconds a message sent into a running turn is held before the agent gets it,
 # so a quick edit or delete in Discord changes or removes it first.
 STEER_HOLD: float = float(os.environ.get("STEER_HOLD", "10"))
+# Seconds a person's message may stay unread in a running turn. After that, an idle agent's process is ended, so
+# that the message gets a turn of its own (#2955); a working agent only gets a log line. 0 disables it.
+STEER_UNREAD_MAX: float = float(os.environ.get("STEER_UNREAD_MAX", "300"))
 # Seconds a message to an idle agent waits before its turn starts, so deleting it
 # (e.g. sent to the wrong channel) or editing it right away takes effect first.
 SEND_DELAY: float = float(os.environ.get("SEND_DELAY", "5"))
@@ -185,7 +188,8 @@ if not ALLOW_AGENT_API_KEYS:
             IGNORED_API_KEYS.append(_var)
 
 # --- Shared worklog (all agents on the server, every machine; see worklog.py) ---
-# How long a turn may stay open for the agent's background tasks (subagents, background commands) after its reply.
+# How long a turn stays open for the agent's background tasks (subagents, background commands) after its reply
+# while the agent and its tasks show no activity. Each activity starts the time again.
 BACKGROUND_WAIT_MAX: float = float(os.environ.get("BACKGROUND_WAIT_MAX_HOURS", "12")) * 3600
 # After a restart, give each agent whose turn (or background work) the restart cut off a resume turn.
 AUTO_RESUME: bool = os.environ.get("AUTO_RESUME", "true").lower() not in {"0", "false", "no"}

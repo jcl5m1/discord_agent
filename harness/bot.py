@@ -2607,7 +2607,7 @@ def _steer(inst: Instance, message: discord.Message, text: str | None = None) ->
     if not _can_steer(inst):
         return False
     text = text if text is not None else message.content
-    turn["steered"][turn["control"].send(text)] = message
+    turn["steered"][turn["control"].send(text, person=_from_person(message))] = message
     pending.remember(message.id, text)
     log.info("[%s] message %s sent into the running turn", inst.name, message.id)
     _wa_task(_react(message, "⏩"))
@@ -2781,7 +2781,7 @@ async def _edit_steered(inst: Instance, message_id: int, text: str, message) -> 
     else:
         # Already handed over: tell the agent within the same turn.
         turn["steered"][control.send(
-            f"[The user edited their message above. It now reads:]\n{text}"
+            f"[The user edited their message above. It now reads:]\n{text}", person=True
         )] = message
         log.info("[%s] message %s edited after the agent got it; correction sent", inst.name, message_id)
     await _react(message, "✏️")

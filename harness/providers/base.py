@@ -43,8 +43,10 @@ class TurnControl:
         # Ordered current text of every live input, including delivered input.
         # A failover uses this to preserve corrections and retractions.
         self.messages: dict[str, str] = {}
+        # When each message from a person was sent: these must not stay unread for long.
+        self.person_sent: dict[str, float] = {}
 
-    def send(self, text: str) -> str:
+    def send(self, text: str, person: bool = False) -> str:
         import time
         import uuid
 
@@ -52,6 +54,8 @@ class TurnControl:
         self.unread.add(message_id)
         self.held[message_id] = [text, time.monotonic()]
         self.messages[message_id] = text
+        if person:
+            self.person_sent[message_id] = self.held[message_id][1]
         return message_id
 
     def edit(self, message_id: str, text: str) -> bool:

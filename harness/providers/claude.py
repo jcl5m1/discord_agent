@@ -32,7 +32,8 @@ log = logging.getLogger("discord_agent.claude")
 # waiting — the warning exists so a hung subprocess is visible in the logs.
 _STALL_WARN_INTERVAL = 300.0  # seconds
 # After a turn ends with a message unread, how long to wait for Claude to start
-# answering it before closing its input.
+# answering it before closing its input. Also how long a process may live on with its
+# input closed when a message waits, or when its background tasks hang.
 _UNREAD_GRACE = 20
 
 
@@ -208,7 +209,18 @@ class ClaudeProvider(AgentProvider):
             # input stays open: with input closed, the CLI exits at the end of its next turn (e.g. the one that
             # reports a finished subagent) and stops every background task still running.
             background: list = []
-            holding_since: float | None = None
+            holding = False
+            # The last event of the main agent or its tasks: BACKGROUND_WAIT_MAX counts from here, so a busy
+            # agent keeps its input open and only hung tasks reach the limit (#2955).
+            last_activity = started
+            # With input closed, the CLI can live on for as long as its background tasks run, and it reads no
+            # message (#2955). `ended`: the harness stopped it for that; this is not an error of the turn.
+            closed_at: float | None = None
+            tasks_hang = ended = False
+            # When the main agent's turn ended (None while it works), for messages that it leaves unread.
+            main_idle_since: float | None = None
+            warned_unread: set[str] = set()
+            silent = 0.0  # seconds without any line from the CLI
             # Set when the background tasks end after the reply. The CLI then usually starts a turn for their task
             # notifications, and that turn can start new background tasks: its result decides. If no turn starts
             # within _UNREAD_GRACE, input is closed.
@@ -223,8 +235,24 @@ class ClaudeProvider(AgentProvider):
             await proc.stdin.drain()
 
             def close_stdin() -> None:
+                nonlocal closed_at
+                closed_at = closed_at or time.monotonic()
                 if not proc.stdin.is_closing():
                     proc.stdin.close()  # Claude exits once its input ends
+
+            def check_unread(now: float) -> None:
+                """Safety net: a person's message that stays unread although the main agent is idle."""
+                if control is None or closed_at or config.STEER_UNREAD_MAX <= 0:
+                    return
+                late = {m for m in unread if now - control.person_sent.get(m, now) > config.STEER_UNREAD_MAX}
+                if late and main_idle_since and now - main_idle_since > _UNREAD_GRACE:
+                    log.warning("claude pid=%d: %d message(s) from a person unread for more than %.0f s although "
+                                "the agent is idle; closing input", proc.pid, len(late), config.STEER_UNREAD_MAX)
+                    close_stdin()
+                elif late - warned_unread:  # e.g. a long foreground tool call: the agent reads it after that
+                    warned_unread.update(late)
+                    log.warning("claude pid=%d: %d message(s) from a person unread for more than %.0f s; "
+                                "the agent still works", proc.pid, len(late), config.STEER_UNREAD_MAX)
 
             async def relay() -> None:
                 nonlocal interrupt_requested
@@ -269,18 +297,32 @@ class ClaudeProvider(AgentProvider):
                 hold_task = asyncio.get_running_loop().create_task(hand_over_when_due())
 
             while True:
-                line = await read_line(
-                    proc, _UNREAD_GRACE if (waiting_since or drained_since) else _STALL_WARN_INTERVAL)
-                # Checked at each line too: the CLI's keep_alive events can prevent a read timeout.
-                if holding_since and time.monotonic() - holding_since > config.BACKGROUND_WAIT_MAX:
-                    log.warning("claude pid=%d: background tasks still running after %.0f h; closing input",
+                # Checked after each line too: the CLI's keep_alive events can prevent a read timeout.
+                now = time.monotonic()
+                if holding and not closed_at and now - last_activity > config.BACKGROUND_WAIT_MAX:
+                    log.warning("claude pid=%d: background tasks run, but no activity for %.1f h; closing input",
                                 proc.pid, config.BACKGROUND_WAIT_MAX / 3600)
-                    holding_since = drained_since = None
+                    tasks_hang = True
                     close_stdin()
+                check_unread(now)
+                if closed_at and (tasks_hang or unread) and now - closed_at > _UNREAD_GRACE \
+                        and proc.returncode is None:
+                    # The bot gives the unread messages a turn of their own when this turn ends.
+                    log.warning("claude pid=%d still runs %.0fs after its input closed (%d background task(s), "
+                                "%d unread message(s)); ending it",
+                                proc.pid, now - closed_at, len(background), len(unread))
+                    ended = True
+                    await kill_process_tree(proc)
+                    break
+                wait = _UNREAD_GRACE if (waiting_since or drained_since or closed_at or unread) \
+                    else _STALL_WARN_INTERVAL
+                line = await read_line(proc, wait)
+                silent = silent + wait if line is None else 0.0
                 if line is None:
                     if drained_since:
                         log.info("claude pid=%d: background tasks done and no further turn; closing input", proc.pid)
-                        drained_since = holding_since = None
+                        drained_since = None
+                        holding = False
                         close_stdin()
                         continue
                     if waiting_since:
@@ -289,12 +331,13 @@ class ClaudeProvider(AgentProvider):
                         waiting_since = None
                         close_stdin()
                         continue
-                    log.warning(
-                        "claude pid=%d silent for %.0fs (elapsed %.0fs, %d tools so far) "
-                        "— subprocess has not exited; still waiting",
-                        proc.pid, _STALL_WARN_INTERVAL,
-                        time.monotonic() - started, tool_count,
-                    )
+                    if silent >= _STALL_WARN_INTERVAL:
+                        log.warning(
+                            "claude pid=%d silent for %.0fs (elapsed %.0fs, %d tools so far) "
+                            "— subprocess has not exited; still waiting",
+                            proc.pid, silent, time.monotonic() - started, tool_count,
+                        )
+                        silent = 0.0
                     continue
                 if not line:
                     break
@@ -309,6 +352,11 @@ class ClaudeProvider(AgentProvider):
                 etype = event.get("type")
                 if etype != "keep_alive":
                     waiting_since = None
+                if etype in ("assistant", "user", "result", "system"):
+                    last_activity = time.monotonic()
+                if (etype in ("assistant", "user") and not event.get("parent_tool_use_id")) or (
+                        etype == "system" and (event.get("subtype") == "init" or event.get("status") == "compacting")):
+                    main_idle_since = None  # the main agent works (again)
                 if drained_since and (etype in ("assistant", "user", "result")
                                       or (etype == "system" and event.get("subtype") == "init")):
                     drained_since = None  # a further turn started: its result decides
@@ -328,10 +376,10 @@ class ClaudeProvider(AgentProvider):
                     continue
                 if etype == "system" and event.get("subtype") == "background_tasks_changed":
                     background = list(event.get("tasks") or [])
-                    if holding_since:  # reported only after the reply: before it, the turn is still working
+                    if holding:  # reported only after the reply: before it, the turn is still working
                         log.info("claude pid=%d: %d background task(s) running", proc.pid, len(background))
                         yield StreamEvent(kind="background", text=str(len(background)))
-                    if not background and holding_since and not unread:
+                    if not background and holding and not unread:
                         # Don't close input yet: a task notification turn can start new background tasks, and
                         # with input closed, the CLI stops them when that turn ends.
                         drained_since = time.monotonic()
@@ -364,6 +412,7 @@ class ClaudeProvider(AgentProvider):
                             name = block.get("name") or "tool"
                             yield StreamEvent(kind="status", text=f"⚙️ tool #{tool_count}: {name}")
                 elif etype == "result":
+                    main_idle_since = time.monotonic()
                     if not interrupt_requested:
                         await hand_over()  # anything still held gets a further turn
                     log.info("claude pid=%d: result; %d background task(s), %d unread message(s)%s",
@@ -375,14 +424,14 @@ class ClaudeProvider(AgentProvider):
                         result_error = str(event.get("result") or event.get("subtype") or "claude error")
                         close_stdin()
                     elif background and not unread and not prompt_unread:
-                        if not holding_since:
+                        if not holding:
                             log.info("claude pid=%d: %d background task(s) running; input stays open",
                                      proc.pid, len(background))
-                        holding_since = holding_since or time.monotonic()
+                        holding = True
                         yield StreamEvent(kind="background", text=str(len(background)))
                         yield StreamEvent(kind="idle")  # the main agent's turn ended: only background runs
                     elif not unread and not prompt_unread:
-                        holding_since = None
+                        holding = False
                         close_stdin()
                     else:
                         # A message (or the prompt) sent near the end hasn't been read yet;
@@ -410,7 +459,7 @@ class ClaudeProvider(AgentProvider):
                                   reset_at=limit_reset or limits.reset_from_text(said))
             elif interrupted:
                 yield StreamEvent(kind="interrupted", text=final_text, session_id=captured_session)
-            elif returncode != 0 or result_error:
+            elif (returncode != 0 and not ended) or result_error:
                 err = result_error or stderr_data.decode("utf-8", "replace").strip()
                 yield StreamEvent(
                     kind="error",

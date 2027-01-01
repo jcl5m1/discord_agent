@@ -14,6 +14,8 @@ from harness import bot, config, limits, resume
 from harness.instances import Instance, InstanceManager
 from harness.pending import PendingTurns
 from harness.providers.base import StreamEvent
+from harness.providers.claude import ClaudeProvider
+from tests.test_claude_stream import closed_input_fake
 from tests.test_discord_recovery import RecoveryChannel, RecoveryMessage, RecoveryStatus
 from tests.test_fallback import ScriptedProvider
 
@@ -223,6 +225,39 @@ class TurnSegmentTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(bot._run_turn(self.inst, "do the work", self.first), 3)
         bot._global_semaphore.release()
         wl.run.assert_not_awaited()
+
+    async def steer_when_closed(self, mode, event_kind, **fake):
+        """A real Claude provider with a fake CLI: steer a person's message in once the input is closed."""
+        self.inst.workdir = closed_input_fake(self, **fake)
+        message = RecoveryMessage(self.channel, 801, "are you there?")
+        steered = []
+
+        class Provider(ClaudeProvider):
+            async def run_turn(inner, workdir, prompt, *args, **kwargs):
+                async for event in ClaudeProvider.run_turn(inner, workdir, prompt, *args, **kwargs):
+                    yield event
+                    if event.kind == event_kind and not steered:
+                        steered.append(bot._steer(self.inst, message))
+
+        queued = mock.AsyncMock()
+        await self.bot_semaphore_acquire()
+        with mock.patch.object(bot, "get_provider", return_value=Provider()), \
+                mock.patch.object(bot, "_process_user_message", new=queued):
+            result = await asyncio.wait_for(bot._run_turn(self.inst, mode, self.first), 15)
+            await asyncio.sleep(0)
+        bot._global_semaphore.release()
+        self.assertEqual(result, "done")
+        self.assertEqual(steered, [True])
+        queued.assert_awaited_once_with(self.inst, message)
+        self.assertNotIn(self.inst.channel_id, bot._active_turns)
+
+    async def test_message_after_the_input_closed_is_queued_as_a_new_turn(self):
+        # #2955: the process works on with its input closed, and the message cannot reach it.
+        await self.steer_when_closed("linger", "status")
+
+    async def test_message_unread_by_an_idle_agent_is_queued_as_a_new_turn(self):
+        # Also proves that _steer marks a Discord message as a person's (only those end an idle process).
+        await self.steer_when_closed("hang", "idle", unread_max=0.5)
 
 
 if __name__ == "__main__":

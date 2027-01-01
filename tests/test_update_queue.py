@@ -22,7 +22,7 @@ class FakeControl:
     def __init__(self):
         self.sent = []
 
-    def send(self, text):
+    def send(self, text, person=False):
         self.sent.append(text)
         return len(self.sent)
 

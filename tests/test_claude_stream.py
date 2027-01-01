@@ -144,10 +144,6 @@ class HoldTests(unittest.TestCase):
         self.assertEqual([m for m, _ in c.take_held()], [new])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # A fake CLI with one background task, as the real CLI reports it. If its input closes while the task runs, it
 # gives up on the task after a short time (the real CLI after about 10 minutes) and exits: the task dies.
 FAKE_BACKGROUND = r'''
@@ -400,3 +396,126 @@ class ClaudeBackgroundSequenceTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     async def _collect(stream):
         return [ev async for ev in stream]
+
+
+# #2955. The prompt names the scenario. With its input closed, the real CLI lives on while its background tasks run.
+FAKE_CLOSED_INPUT = r'''
+import json, select, sys, time
+def out(ev): print(json.dumps(ev), flush=True)
+def say(text): out({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+def result(): out({"type": "result", "subtype": "success", "is_error": False})
+def tasks(*ids): out({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": i} for i in ids]})
+def replay(ev): out({"type": "user", "isReplay": True, "uuid": ev["uuid"], "message": ev["message"]})
+first = json.loads(sys.stdin.readline())
+out({"type": "system", "subtype": "init", "session_id": "sess-c"})
+replay(first)
+mode = first["message"]["content"].split()[-1]
+if mode == "busy":  # a coordinator: one task always runs, and short turns go on past the limit
+    tasks("t1"); say("started"); result()
+    for n in range(10):
+        if select.select([sys.stdin], [], [], 0.3)[0]:
+            line = sys.stdin.readline()
+            if not line:
+                say(" | input closed"); sys.exit(0)
+            ev = json.loads(line); replay(ev); say(" | read: " + ev["message"]["content"]); result()
+        else:
+            say(" | turn %d" % n); result()
+    tasks(); say(" | all done"); result()
+    sys.stdin.readline()
+elif mode == "hang":  # the main agent is idle, the task hangs, and the CLI never looks at its input again
+    tasks("t1"); say("started"); result()
+    while True:
+        out({"type": "keep_alive"}); time.sleep(0.1)
+elif mode == "linger":  # input closes after the result, but the process works on without it
+    say("reply"); result()
+    while True:
+        time.sleep(0.1); out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}})
+elif mode == "tool":  # a long foreground tool call; the message is read after it
+    tasks("t1"); say("started"); result()
+    out({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Bash"}]}})
+    time.sleep(1.5)
+    ev = json.loads(sys.stdin.readline()); replay(ev); say(" | read: " + ev["message"]["content"])
+    tasks(); result()
+    sys.stdin.readline()
+'''
+
+
+def closed_input_fake(case, limit=3600.0, unread_max=3600.0):
+    """Install FAKE_CLOSED_INPUT with short times for a test case; returns its workdir."""
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    fake = Path(tmp.name) / "claude"
+    fake.write_text("#!" + sys.executable + "\n" + FAKE_CLOSED_INPUT)
+    fake.chmod(0o755)
+    for target, attr, value in ((config, "CLAUDE_BIN", str(fake)), (config, "STEER_HOLD", 0),
+                                (config, "BACKGROUND_WAIT_MAX", limit), (config, "STEER_UNREAD_MAX", unread_max),
+                                (claude_module, "_UNREAD_GRACE", 0.5), (claude_module, "_STALL_WARN_INTERVAL", 0.5)):
+        patcher = mock.patch.object(target, attr, value)
+        patcher.start()
+        case.addCleanup(patcher.stop)
+    return tmp.name
+
+
+class ClosedInputTests(unittest.IsolatedAsyncioTestCase):
+    """#2955: a busy agent keeps its input; a process that takes no input ends, and its messages stay unread."""
+
+    async def play(self, workdir, mode, send_on=None, person=True, timeout=15):
+        """Run the scenario; send one message at the first event of kind send_on. Returns (events, control, id)."""
+        control, events, sent = TurnControl(), [], None
+
+        async def run():
+            nonlocal sent
+            async for ev in ClaudeProvider().run_turn(workdir, mode, None, "haiku", control=control):
+                events.append(ev)
+                if ev.kind == send_on and sent is None:
+                    sent = control.send("hello", person=person)
+        await asyncio.wait_for(run(), timeout)
+        return events, control, sent
+
+    async def test_busy_agent_past_the_limit_keeps_its_input(self):
+        workdir = closed_input_fake(self, limit=1.5)
+        events, control, _ = await self.play(workdir, "busy")
+        self.assertEqual(events[-1].kind, "done")
+        self.assertIn("turn 9", events[-1].text)  # 3 s after the first reply
+        self.assertIn("all done", events[-1].text)
+        self.assertNotIn("input closed", events[-1].text)
+
+    async def test_hung_tasks_end_the_process_at_the_limit(self):
+        workdir = closed_input_fake(self, limit=0.5)
+        with self.assertLogs("discord_agent.claude", "WARNING") as logs:
+            events, _, _ = await self.play(workdir, "hang")
+        self.assertEqual(events[-1].kind, "done")  # not an error: the reply was complete
+        self.assertEqual(events[-1].session_id, "sess-c")
+        self.assertIn("no activity", "\n".join(logs.output))
+
+    async def test_message_sent_after_the_input_closed_ends_the_process(self):
+        workdir = closed_input_fake(self)
+        events, control, sent = await self.play(workdir, "linger", send_on="status")
+        self.assertEqual(events[-1].kind, "done")
+        self.assertEqual(control.unread, {sent})  # the bot queues it again
+
+    async def test_person_message_unread_by_an_idle_agent_ends_the_process(self):
+        workdir = closed_input_fake(self, unread_max=0.5)
+        with self.assertLogs("discord_agent.claude", "WARNING") as logs:
+            events, control, sent = await self.play(workdir, "hang", send_on="idle")
+        self.assertEqual(events[-1].kind, "done")
+        self.assertEqual(control.unread, {sent})
+        self.assertIn("although the agent is idle", "\n".join(logs.output))
+
+    async def test_automated_message_does_not_end_a_process_with_background_tasks(self):
+        workdir = closed_input_fake(self, unread_max=0.5)
+        with self.assertRaises(asyncio.TimeoutError):
+            await self.play(workdir, "hang", send_on="idle", person=False, timeout=3)
+
+    async def test_long_tool_call_only_logs_an_unread_message(self):
+        workdir = closed_input_fake(self, unread_max=0.5)
+        with self.assertLogs("discord_agent.claude", "WARNING") as logs:
+            events, control, _ = await self.play(workdir, "tool", send_on="status")
+        self.assertIn("read: hello", events[-1].text)
+        self.assertFalse(control.unread)
+        self.assertEqual(sum("still works" in line for line in logs.output), 1)
+        self.assertNotIn("closing input", "\n".join(logs.output))
+
+
+if __name__ == "__main__":
+    unittest.main()
