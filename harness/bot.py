@@ -694,6 +694,11 @@ Put git worktrees, clones, builds, APKs and other large output on the SSD: a wor
 `~/github/<repo>-wt-<name>`, other scratch in a folder under your home folder (the project may name
 one). Never in /tmp. Delete them when the work item is done. A timer removes /tmp folders of done
 work items and /tmp folders unchanged for 24 h that nothing uses (`python -m harness.tmpcare status`).
+Large copies: write a backup of another computer, and each copy over 2 GB that no job reads soon, directly
+to the large secondary drive, never first to the main disk. On 28palomas use
+`/mnt/hdd12t/users/jcl5m1/offload/<topic>` (mode 700) and run the copy with `heavy --class hdd-io --disk hdd`.
+If `mountpoint -q /mnt/hdd12t` fails, stop and say so. Before you write more than 2 GB on the main disk,
+make sure that 50 GB stay free after it (`df -h /`; on a disk under 250 GB: 20 %).
 Gmail drafts: when the user asks for an email, write it as a Gmail draft with
 `gmail draft --to <address> --subject "..." --body-file <file>` (on your PATH;
 also --cc, --bcc, --html, --attach FILE, --reply-to-thread ID). It prints the
@@ -851,7 +856,7 @@ def _instance_for_worker(worker: str) -> Instance | None:
 # existing sessions then get the new version once, on their next turn.
 # tests/test_fallback.py pins the text of each version: a text change without a new version fails there (#1479:
 # 7e21ea5 added the pause rule without a raise, so running sessions did not get it).
-BRIEF_VERSION = 49
+BRIEF_VERSION = 50
 
 _BRIEF_UPDATED = """\
 [the harness onboarding below was updated; read all of it again and follow it
