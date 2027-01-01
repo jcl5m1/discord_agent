@@ -1233,7 +1233,10 @@ of a 30 GB machine that was short of memory (#1024).
   untracked files or commits on no remote branch, system and tool folders
   (`systemd-private-*`, `tmux-*`, `claude-*`, …), lock, pid and socket files, and
   files under 1 MB. A clean registered worktree goes with `git worktree remove`.
-  Each removal is a line in `data/tmpcare.jsonl`.
+  The log is `data/tmpcare.jsonl`: one line for each removal of 10 MB or more, one
+  line per run for all the smaller ones (count, bytes, sample paths), and a failure
+  at most once a day for the same path. At 20 MB it becomes `tmpcare.jsonl.1` (one
+  old copy).
 - **The flag**: the state is in `data/tmp.json` (size, the biggest entries and
   why each stays). Over 4 GB (`TMP_WARN_GB`) the bot tells the health agent, with
   the biggest entries, to have their owners move or delete them (again every 3 h

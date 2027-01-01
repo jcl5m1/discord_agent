@@ -3,6 +3,7 @@
     .venv/bin/python -m unittest tests.test_tmpcare
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -174,8 +175,88 @@ class RunTests(unittest.TestCase):
             self.assertFalse(old.exists())
             self.assertEqual(state["level"], "warn")
             self.assertTrue((data / "tmp.json").exists())
-            self.assertEqual(len((data / "tmpcare.jsonl").read_text().splitlines()), 2)
+            lines = (data / "tmpcare.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(x)["count"] for x in lines], [2])  # two small removals: one line
             self.assertIn("removed", tmpcare.format_state(state))
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
+class LogTests(unittest.TestCase):
+    """#2966: the log stays small."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.data = Path(t.name) / "data"
+        self.log = self.data / "tmpcare.jsonl"
+        self.old = self.data / "tmpcare.jsonl.1"
+        for name, value in (("STATE_PATH", self.data / "tmp.json"), ("ACTIONS_PATH", self.log)):
+            p = mock.patch.object(tmpcare, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def clean(self, sizes: dict[str, int], results: dict | None = None, now: float = NOW, remove: bool = True) -> dict:
+        """A run over made-up entries; results: name -> what remove_entry returns (or raises)."""
+        plan = [{"path": f"/none/{n}", "name": n, "dir": True, "bytes": b, "idle_h": 30.0, "action": "remove",
+                 "why": "unchanged 30.0 h"} for n, b in sizes.items()]
+
+        def remove_entry(p, _worktrees):
+            r = (results or {}).get(p.name, "removed")
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        with mock.patch.object(tmpcare, "plan", return_value=plan), \
+                mock.patch.object(tmpcare, "remove_entry", side_effect=remove_entry):
+            return tmpcare.run(Path("/none"), remove=remove, now=now)
+
+    def lines(self) -> list[dict]:
+        return [json.loads(x) for x in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_small_removals_are_one_line_and_large_ones_have_their_own(self):
+        big = tmpcare.LOG_ENTRY_BYTES
+        state = self.clean({**{f"s{i}": i for i in range(100)}, "big": big, "under": big - 1})
+        own, small = self.lines()
+        self.assertEqual((own["path"], own["bytes"], own["result"]), ("/none/big", big, "removed"))
+        self.assertEqual((small["count"], small["bytes"]), (101, sum(range(100)) + big - 1))
+        self.assertEqual(small["samples"], ["/none/under", "/none/s99", "/none/s98", "/none/s97", "/none/s96"])
+        self.assertEqual(len(state["removed"]), 102)
+
+    def test_no_line_without_a_removal(self):
+        self.clean({})
+        self.clean({"a": 1}, remove=False)
+        self.assertEqual(self.lines(), [])
+
+    def test_a_failure_is_logged_once_a_day_for_each_path(self):
+        bad = {"a": "failed: x", "b": "failed: y"}
+        for i in range(96):  # 24 h, a run each 15 min
+            self.clean({"a": 0}, bad, NOW + i * 900)
+        self.assertEqual([x["path"] for x in self.lines()], ["/none/a"])
+        self.clean({"a": 0, "b": 0}, bad, NOW + 95 * 900)
+        self.assertEqual([x["path"] for x in self.lines()], ["/none/a", "/none/b"])
+        self.clean({"a": 0, "b": 0}, bad, NOW + 24 * H)
+        self.assertEqual([x["path"] for x in self.lines()], ["/none/a", "/none/b", "/none/a"])
+        self.assertEqual(self.lines()[-1]["result"], "failed: x")
+
+    def test_a_broken_failure_file_is_ignored(self):
+        self.data.mkdir()
+        for text in ("{", "[]", '{"/none/a": "x"}'):
+            (self.data / "tmpcare-failed.json").write_text(text)
+            self.clean({"a": 0}, {"a": "failed: x"})
+        self.assertEqual(len(self.lines()), 3)
+
+    def test_removals_before_an_exception_are_logged(self):
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.clean({"a": 1, "b": 1}, {"b": subprocess.TimeoutExpired("git", 120)})
+        self.assertEqual([x["samples"] for x in self.lines()], [["/none/a"]])
+
+    def test_the_log_rotates_with_one_old_copy(self):
+        with mock.patch.object(tmpcare, "LOG_MAX_BYTES", 1):
+            for name in ("a", "b", "c"):
+                self.clean({name: 1})
+        self.assertEqual(self.lines()[0]["samples"], ["/none/c"])
+        self.assertEqual(json.loads(self.old.read_text())["samples"], ["/none/b"])
+        self.assertEqual(sorted(p.name for p in self.data.iterdir()), ["tmp.json", "tmpcare.jsonl", "tmpcare.jsonl.1"])
 
 
 if __name__ == "__main__":

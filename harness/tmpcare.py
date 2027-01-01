@@ -19,7 +19,12 @@ It keeps:
     `git worktree remove`, so its registration goes too;
   - system and tool folders (KEEP_PREFIXES: systemd, X11, tmux, ssh, Claude Code's task output, ...), sockets,
     lock and pid files, and files under MIN_FILE_BYTES.
-Each removal is a line in data/tmpcare.jsonl. The state (size of /tmp, the biggest entries, what was kept and why,
+The log is data/tmpcare.jsonl (#2966: one line for each removal made it 400 MB):
+  - a removed entry of LOG_ENTRY_BYTES or more has its own line;
+  - the smaller ones of a run are one line: "count", "bytes" and the biggest few as "samples";
+  - a failure has its own line, at most one each FAIL_LOG_H for the same path (times in data/tmpcare-failed.json);
+  - over LOG_MAX_BYTES the file becomes tmpcare.jsonl.1 (one old copy) and a new one starts.
+The state (size of /tmp, the biggest entries, what was kept and why,
 level "warn" over WARN_BYTES) is in data/tmp.json; the bot tells the health agent while it is "warn".
 
     python -m harness.tmpcare status          the state now (no removal)
@@ -43,6 +48,10 @@ from . import config
 ROOT = Path("/tmp")
 STATE_PATH: Path = config.DATA_DIR / "tmp.json"
 ACTIONS_PATH: Path = config.DATA_DIR / "tmpcare.jsonl"
+LOG_ENTRY_BYTES = 10 << 20  # a removal this large has its own log line
+LOG_MAX_BYTES = 20_000_000
+LOG_SAMPLES = 5
+FAIL_LOG_H = 24.0
 WARN_BYTES = int(float(os.environ.get("TMP_WARN_GB", "4")) * 2**30)  # /tmp over this: health "warn" (#1024)
 IDLE_H = 24.0
 TEMPFILE_IDLE_H = 6.0
@@ -75,14 +84,23 @@ def run(root: Path = ROOT, remove: bool = True, report_only: bool = False, now: 
     """One pass: decide for each entry, remove what may go (if remove), write and return the state."""
     now = time.time() if now is None else now
     entries = [] if report_only else plan(root, now)
-    removed = []
-    for e in entries:
-        if e["action"] != "remove":
-            continue
-        if remove:
-            e["result"] = remove_entry(Path(e["path"]), e.get("worktrees", []))
-            _log_action(e, now)
-        removed.append(e)
+    removed, small = [], []
+    failed = _read_failed(now) if remove else {}
+    try:
+        for e in entries:
+            if e["action"] != "remove":
+                continue
+            if remove:
+                e["result"] = remove_entry(Path(e["path"]), e.get("worktrees", []))
+                if e["result"] != "removed":
+                    _log_failure(e, failed, now)
+                elif e["bytes"] >= LOG_ENTRY_BYTES:
+                    _log({"ts": now, **_entry_summary(e)})
+                else:
+                    small.append(e)
+            removed.append(e)
+    finally:  # also when a removal raises: what is gone is in the log
+        _log_small(small, now)
     used = used_bytes(root)
     top = sorted((_entry_summary(e) for e in (entries or describe(root, now))
                   if not (remove and e.get("result") == "removed")), key=lambda x: -x["bytes"])[:TOP_N]
@@ -369,10 +387,45 @@ def _write_state(state: dict) -> None:
     tmp.replace(STATE_PATH)
 
 
-def _log_action(e: dict, now: float) -> None:
+def _log(rec: dict) -> None:
+    """Add a line to the log; a full log first becomes the one old copy (.1)."""
     ACTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if ACTIONS_PATH.stat().st_size >= LOG_MAX_BYTES:
+            ACTIONS_PATH.replace(ACTIONS_PATH.with_name(ACTIONS_PATH.name + ".1"))
+    except FileNotFoundError:
+        pass
     with ACTIONS_PATH.open("a") as f:
-        f.write(json.dumps({"ts": now, **_entry_summary(e)}) + "\n")
+        f.write(json.dumps(rec) + "\n")
+
+
+def _log_small(small: list[dict], now: float) -> None:
+    if small:
+        biggest = sorted(small, key=lambda e: -e["bytes"])[:LOG_SAMPLES]
+        _log({"ts": now, "action": "remove", "result": "removed", "count": len(small),
+              "bytes": sum(e["bytes"] for e in small), "samples": [e["path"] for e in biggest]})
+
+
+def _failed_path() -> Path:
+    return ACTIONS_PATH.with_name("tmpcare-failed.json")
+
+
+def _read_failed(now: float) -> dict[str, float]:
+    """Path -> time of its last failure line, for the lines of the last FAIL_LOG_H."""
+    try:
+        return {p: t for p, t in json.loads(_failed_path().read_text()).items() if 0 <= now - t < FAIL_LOG_H * 3600}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def _log_failure(e: dict, failed: dict[str, float], now: float) -> None:
+    if e["path"] in failed:
+        return
+    _log({"ts": now, **_entry_summary(e)})
+    failed[e["path"]] = now
+    tmp = _failed_path().with_suffix(".tmp")
+    tmp.write_text(json.dumps(failed))
+    tmp.replace(_failed_path())
 
 
 if __name__ == "__main__":
