@@ -5,7 +5,7 @@ main disk's level rises) it checks the disk that holds the home folder:
 
 - at DISK_CLEAN_PCT (85%) used: clean caches and temporary files that are safe
   to delete (CLEANERS: package caches, thumbnails, old files in /tmp, dangling
-  Docker images and build cache, stopped containers older than a week);
+  Docker images and build cache; never a container, also not a stopped one);
 - at DISK_OFFLOAD_PCT (90%) used, if DISK_OFFLOAD_TO is set: move cold data to
   the secondary drive until the disk is under DISK_OFFLOAD_TARGET (80%). Cold
   data = a folder of at least OFFLOAD_MIN_GB under the home folder where no file
@@ -151,8 +151,8 @@ def clean() -> list[str]:
     if shutil.which("docker"):
         out.append("docker image prune (dangling): " + _tool(["docker", "image", "prune", "-f"]))
         out.append("docker builder prune: " + _tool(["docker", "builder", "prune", "-f"]))
-        out.append("docker container prune (stopped 7+ days): "
-                   + _tool(["docker", "container", "prune", "-f", "--filter", "until=168h"]))
+        # No "container prune": its until filter compares the create time, so it removed a service container that
+        # was stopped on purpose some hours before (01-01, pf-edge-gpu). A stopped container uses almost no space.
     out.append(f"total freed: {disk.fmt_bytes(max(0, shutil.disk_usage(HOME).free - before))}")
     return out
 
