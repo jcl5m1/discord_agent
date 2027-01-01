@@ -47,6 +47,10 @@ class PendingTurns:
         self._turns.setdefault(message_id, []).append(turn)
         return turn
 
+    def holds(self, turn: PendingTurn) -> bool:
+        """The turn is registered and not finished."""
+        return any(t is turn for t in self._turns.get(turn.message_id, []))
+
     def finish(self, turn: PendingTurn) -> None:
         turns = self._turns.get(turn.message_id, [])
         if turn in turns:
@@ -82,6 +86,12 @@ class PendingTurns:
     def queued(self, message_id: int) -> bool:
         """A turn for this message (not an edit follow-up) waits or runs now."""
         return any(t.edit_of is None and not t.deleted for t in self._turns.get(message_id, []))
+
+    def older_waits(self, channel_id: int, message_id: int) -> bool:
+        """A message of this channel older than message_id still waits for the agent."""
+        return any(t.channel_id == channel_id and mid < message_id and t.edit_of is None
+                   and not t.started and not t.deleted
+                   for mid, turns in self._turns.items() for t in turns)
 
     def remember(self, message_id: int, content: str) -> None:
         """Record a message the agent got without queueing (sent into a running

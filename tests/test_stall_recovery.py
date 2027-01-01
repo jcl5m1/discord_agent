@@ -350,7 +350,8 @@ class StallRecoveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(int(in_continuation) + queued.await_count, 1)
         if not in_continuation:
-            queued.assert_awaited_once_with(inst, unread_message)
+            queued.assert_awaited_once_with(inst, unread_message, mock.ANY)
+            self.assertEqual(queued.await_args.args[2].prompt(), "unread correction")
 
     async def test_secondary_stalls_record_handoff_and_preserve_primary(self):
         inst = self.instance(session_id="claude-original")

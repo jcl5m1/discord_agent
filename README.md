@@ -342,6 +342,14 @@ $env:PLAYWRIGHT_BROWSERS_PATH = ".pw-browsers"
   works. ⏩ = sent into the turn, ✅ = the agent has read it; the reply continues
   in the same message. For kimi and muse, or with `STEER_RUNNING_TURNS=false`,
   they wait for the turn to finish.
+- A message that waits for the channel also goes into the next turn that takes input,
+  as soon as that turn starts: messages of persons first, then worklog prompts. This
+  covers messages that an ended turn did not read, and messages found by the catch-up
+  after a restart. Automated worklog prompts that a turn did not read are put together
+  as one prompt.
+- After a restart or a reconnect, the bot reads the channel history for messages that the
+  agent did not get (the catch-up). It starts at the newest message of a person that the
+  agent has read. It skips a message older than 24 h if the agent already got a newer one.
 - A message to an idle agent waits `SEND_DELAY` seconds (default 5, typing
   indicator showing) before its turn starts, so deleting it (say, sent to the wrong
   channel) or fixing a typo right away means the agent never sees it, or sees only

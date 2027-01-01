@@ -248,7 +248,8 @@ class TurnSegmentTests(unittest.IsolatedAsyncioTestCase):
         bot._global_semaphore.release()
         self.assertEqual(result, "done")
         self.assertEqual(steered, [True])
-        queued.assert_awaited_once_with(self.inst, message)
+        queued.assert_awaited_once_with(self.inst, message, mock.ANY)
+        self.assertEqual(queued.await_args.args[2].prompt(), "are you there?")
         self.assertNotIn(self.inst.channel_id, bot._active_turns)
 
     async def test_message_after_the_input_closed_is_queued_as_a_new_turn(self):

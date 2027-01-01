@@ -1,9 +1,9 @@
 """Discord user messages that the agent already got, kept across restarts (#2404).
 
 The catch-up after a restart or a gateway reconnect reads the channel history after the
-channel's last_message_id. That marker moves only when a turn ends, so during a long turn
-it is behind: the message of the running turn and the messages sent into that turn come
-after it. Without this record, each reconnect queued those messages again as new turns.
+channel's last_message_id. That marker moves when a turn ends and when the agent reads a
+person's message in a running turn, so it can be behind: the message of the running turn and
+unread messages sent into that turn come after it. Without this record, each reconnect queued those messages again as new turns.
 
 A message is recorded when its turn starts or when the agent reads it in a running turn.
 The catch-up skips recorded messages. The record keeps the newest KEEP ids per channel.
@@ -66,6 +66,11 @@ def add(channel_id: int, message_id: int | str) -> None:
     ids.append(mid)
     del ids[:-KEEP]
     _save(data)
+
+
+def newest(channel_id: int) -> int:
+    """The newest Discord message of this channel that the agent got; 0 when none is recorded."""
+    return max((int(i) for i in _load().get(str(channel_id), []) if i.isdigit()), default=0)
 
 
 def seen(channel_id: int, message_id: int | str) -> bool:

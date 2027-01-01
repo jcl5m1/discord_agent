@@ -9,6 +9,8 @@ resumes the stored provider session.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import gzip
 import io
 import json
@@ -443,6 +445,64 @@ def _channel_lock(channel_id: int) -> asyncio.Lock:
     if channel_id not in _channel_locks:
         _channel_locks[channel_id] = asyncio.Lock()
     return _channel_locks[channel_id]
+
+
+@dataclasses.dataclass(eq=False)
+class _Waiter:
+    """A message that waits for its channel. give() puts it into the running turn; True when the message
+    is done (also when it is obsolete by then)."""
+
+    give: Callable[[], bool]
+    person: bool
+    given: asyncio.Future
+
+
+_waiting: dict[int, list[_Waiter]] = {}
+
+
+def _give_waiting(inst: Instance) -> None:
+    """Put the messages that wait for the channel into the turn that runs now, persons first (#2956).
+
+    Such a turn can stay open for many hours for its background tasks: nothing must wait for its end."""
+    for waiter in sorted(_waiting.get(inst.channel_id, []), key=lambda w: not w.person):
+        if _can_steer(inst) and not waiter.given.done() and waiter.give():
+            waiter.given.set_result(None)
+
+
+@contextlib.asynccontextmanager
+async def _channel_turn(inst: Instance, give: Callable[[], bool] | None = None, person: bool = False):
+    """Hold the channel lock and a global slot for a turn, and yield True.
+
+    With give: when a turn that takes input runs, or starts while this message waits, the message goes
+    into that turn instead. Then this yields False and holds nothing."""
+    lock = _channel_lock(inst.channel_id)
+    if give is None:
+        await lock.acquire()
+    elif _can_steer(inst) and give():
+        yield False
+        return
+    else:
+        waiter = _Waiter(give, person, asyncio.get_running_loop().create_future())
+        _waiting.setdefault(inst.channel_id, []).append(waiter)
+        acquire = asyncio.ensure_future(lock.acquire())
+        mine = False
+        try:
+            await asyncio.wait({acquire, waiter.given}, return_when=asyncio.FIRST_COMPLETED)
+            mine = not waiter.given.done()
+        finally:
+            _waiting[inst.channel_id].remove(waiter)
+            if not mine:
+                # Given away, or cancelled. The lock can have become ours at the same moment.
+                acquire.cancel()
+                acquire.add_done_callback(lambda t: None if t.cancelled() else lock.release())
+        if not mine:
+            yield False
+            return
+    try:
+        async with _global_semaphore:
+            yield True
+    finally:
+        lock.release()
 
 
 def _listening_ports() -> set[int]:
@@ -1392,6 +1452,7 @@ async def _run_turn(
             if disregard_note := _disregard_notes.pop(inst.channel_id, None):
                 prompt = f"{disregard_note}\n\n{prompt}"
             extra = {"control": turn["control"]} if turn["control"] else {}
+            _give_waiting(inst)
             # HARNESS_AGENT names the session's systemd scope (agent-<name>-<id>.scope, #1069).
             extra["env"] = {"HARNESS_AGENT": inst.name}
             await _wait_for_worklog(inst.name, interrupt_wait)
@@ -1483,6 +1544,8 @@ async def _run_turn(
                     if (msg := turn["steered"].pop(event.text, None)) is not None:
                         if isinstance(msg, discord.Message):
                             delivered.add(inst.channel_id, msg.id)  # a later catch-up skips it (#2404)
+                            if _from_person(msg):
+                                _move_marker(inst, msg.id)
                         _wa_task(_react(msg, "✅"))
                         await new_segment(msg)  # the answer to it goes in a message of its own
                 elif event.kind == "interrupted":
@@ -1713,21 +1776,55 @@ async def _run_turn(
             # Messages sent into the turn that the agent never read: after an
             # interrupt they're dropped like the rest of the queue; otherwise they
             # get a turn of their own.
-            for msg in turn["steered"].values():
-                if interrupted:
+            if interrupted:
+                for msg in turn["steered"].values():
                     log.info("[%s] message %s sent into the turn was dropped by the interrupt",
                              inst.name, msg.id)
-                elif str(getattr(msg, "content", "")).startswith(update_queue.DRAIN_TAG):
-                    # The turn ended anyway: that is what the drain prompt asks for. No new turn.
-                    log.info("[%s] update drain prompt not read before the turn ended; dropped", inst.name)
-                elif isinstance(msg, _QuietAnchor) and store.get(inst.channel_id) is inst:
-                    log.info("[%s] worklog prompt wasn't read before the turn ended; queued", inst.name)
-                    asyncio.get_running_loop().create_task(on_message_simple(
-                        msg.channel, msg.content, skip_if=lambda text=msg.content: _idlemon_stale(text),
-                        automated=not _from_person(msg)))
-                elif store.get(inst.channel_id) is inst:
-                    log.info("[%s] message %s wasn't read before the turn ended; queued", inst.name, msg.id)
-                    asyncio.get_running_loop().create_task(_process_user_message(inst, msg))
+            elif store.get(inst.channel_id) is inst:
+                _requeue_unread(inst, turn)
+
+
+# The start of a correction (_edit_steered): the agent already had the message.
+_EDIT_NOTE = "[The user edited their message above. It now reads:]\n"
+
+
+def _requeue_unread(inst: Instance, turn: dict) -> None:
+    """Queue the messages that an ended turn did not read: persons first, then one turn for all automated
+    worklog prompts. The first becomes the next turn and the others go into it (_channel_turn)."""
+    create_task = asyncio.get_running_loop().create_task
+    texts: dict[int, tuple[discord.Message, list[str]]] = {}  # a message and its corrections are one entry
+    for sent_id, msg in turn["steered"].items():
+        text = turn["control"].messages.get(sent_id) if turn["control"] else None
+        texts.setdefault(msg.id, (msg, []))[1].append(text or str(getattr(msg, "content", "")))
+    prompts: list[str] = []
+    for msg, sent in sorted(texts.values(), key=lambda e: not _from_person(e[0])):
+        if sent[0].startswith(update_queue.DRAIN_TAG):
+            # The turn ended anyway: that is what the drain prompt asks for. No new turn.
+            log.info("[%s] update drain prompt not read before the turn ended; dropped", inst.name)
+        elif not isinstance(msg, _QuietAnchor):
+            log.info("[%s] message %s wasn't read before the turn ended; queued", inst.name, msg.id)
+            # Registered now, with the newest text, so an edit or a delete finds it at any time.
+            corrected = sent[0].startswith(_EDIT_NOTE)
+            text = sent[0] if len(sent) == 1 and not corrected else (
+                pending.last_text(msg.id) or sent[-1].removeprefix(_EDIT_NOTE))
+            create_task(_process_user_message(inst, msg, pending.add(
+                msg.id, text, edit_of="(your session has it)" if corrected else None, channel_id=inst.channel_id)))
+        elif _from_person(msg):
+            log.info("[%s] worklog message of a person wasn't read before the turn ended; queued", inst.name)
+            create_task(on_message_simple(msg.channel, msg.content, anchor=msg))
+        elif stale := _idlemon_stale(msg.content):
+            log.info("[%s] unread worklog prompt dropped: %s", inst.name, stale)
+        else:
+            prompts.append(msg.content)
+            channel = msg.channel
+    if prompts:
+        log.info("[%s] %d worklog prompt(s) weren't read before the turn ended; queued as one", inst.name, len(prompts))
+        prompt = prompts[0] if len(prompts) == 1 else (
+            f"[{len(prompts)} worklog prompts that the previous turn did not read, oldest first]\n\n"
+            + "\n\n".join(prompts))
+        create_task(on_message_simple(
+            channel, prompt, automated=True, anchor=_QuietAnchor(channel, prompt),
+            skip_if=lambda: "; ".join(why) if all(why := [_idlemon_stale(p) for p in prompts]) else None))
 
 
 @client.event
@@ -2306,7 +2403,7 @@ async def _reminder_turn(
     worker: str, num: int, channel: discord.TextChannel, prompt: str, anchor: discord.Message
 ) -> None:
     ran = await on_message_simple(channel, prompt, skip_if=lambda: _checkin_reminder_stale(worker, num),
-                                  automated=True)
+                                  automated=True, anchor=anchor)
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -2336,7 +2433,8 @@ async def _dispatch_turn(
 ) -> None:
     ran = await on_message_simple(
         channel, prompt,
-        skip_if=lambda: (held and _held_for_update(*held)) or _dispatch_stale(worker, num), automated=True)
+        skip_if=lambda: (held and _held_for_update(*held)) or _dispatch_stale(worker, num), automated=True,
+        anchor=anchor)
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -2365,7 +2463,8 @@ async def _offer_turn(
 ) -> None:
     ran = await on_message_simple(
         channel, prompt,
-        skip_if=lambda: (held and _held_for_update(*held)) or _offer_stale(worker, num), automated=True)
+        skip_if=lambda: (held and _held_for_update(*held)) or _offer_stale(worker, num), automated=True,
+        anchor=anchor)
     if not ran:
         await _discord_cosmetic(
             anchor.edit(content=f"{anchor.content} — obsolete, no turn needed"),
@@ -2473,7 +2572,7 @@ async def _worklog_deliver(worker: str, sender: str, text: str) -> None:
         asyncio.get_running_loop().create_task(
             on_message_simple(channel, prompt,
                               skip_if=lambda: _held_for_update(*held) or _idlemon_stale(prompt),
-                              automated=not PERSON_RE.match(sender)))
+                              automated=not PERSON_RE.match(sender), anchor=anchor))
 
 
 def _reply_line(text: str) -> str:
@@ -2684,12 +2783,33 @@ async def _process_user_message(
     Registered before the first await, so an edit or delete that arrives while
     the message waits for the channel is applied to it. A catch-up message that
     the agent got while it waited (e.g. in the turn it waited for) is skipped.
+    When a turn that takes input runs, or starts first, the message goes into it.
     """
     global _last_channel_id
     fresh = turn is None
     turn = turn or pending.add(message.id, message.content, channel_id=message.channel.id)
     _last_channel_id = message.channel.id
-    if notice := _busy_notice(inst, steered=False):
+
+    def obsolete() -> bool:
+        if turn.deleted:
+            log.info("[%s] message %s deleted before its turn; skipped", inst.name, message.id)
+            return True
+        if catch_up and delivered.seen(message.channel.id, message.id):
+            log.info("[%s] catch-up message %s was already given to the agent; skipped", inst.name, message.id)
+            return True
+        return False
+
+    def give() -> bool:
+        if obsolete():
+            return True
+        if not _steer(inst, message, turn.prompt()):
+            return False
+        # Finished at once: from now on, _edit_steered and _drop_deleted handle an edit or a delete.
+        turn.started = True
+        pending.finish(turn)
+        return True
+
+    if not _can_steer(inst) and (notice := _busy_notice(inst, steered=False)):
         await message.channel.send(notice)
     if wa:
         verb = "edited" if turn.edit_of is not None else "(Discord)"
@@ -2700,36 +2820,43 @@ async def _process_user_message(
             # fixing a typo happens before the agent ever sees it.
             async with message.channel.typing():
                 await asyncio.sleep(config.SEND_DELAY)
-        async with _channel_lock(message.channel.id):
-            async with _global_semaphore:
-                if turn.deleted:
-                    log.info("[%s] message %s deleted before its turn; skipped", inst.name, message.id)
-                    return
-                if catch_up and delivered.seen(message.channel.id, message.id):
-                    log.info("[%s] catch-up message %s was already given to the agent; skipped",
-                             inst.name, message.id)
-                    return
-                turn.started = True
-                delivered.add(message.channel.id, message.id)
-                _running_message[message.channel.id] = (message.id, turn.content)
-                try:
-                    async with message.channel.typing():
-                        status_msg = await asyncio.wait_for(
-                            message.channel.send("🤔 …"), DISCORD_REPLY_TIMEOUT
-                        )
-                        await _run_turn_recovering(inst, turn.prompt(), status_msg)
-                finally:
-                    if _running_message.get(message.channel.id, (None,))[0] == message.id:
-                        _running_message.pop(message.channel.id, None)
-        if store.get(message.channel.id) is inst:  # not /delete'd mid-turn
-            inst.last_message_id = str(message.id)
-            store.put(inst)
+        async with _channel_turn(inst, give, person=_from_person(message)) as mine:
+            if not mine or obsolete():
+                return
+            turn.started = True
+            delivered.add(message.channel.id, message.id)
+            _running_message[message.channel.id] = (message.id, turn.content)
+            try:
+                async with message.channel.typing():
+                    status_msg = await asyncio.wait_for(
+                        message.channel.send("🤔 …"), DISCORD_REPLY_TIMEOUT
+                    )
+                    await _run_turn_recovering(inst, turn.prompt(), status_msg)
+            finally:
+                if _running_message.get(message.channel.id, (None,))[0] == message.id:
+                    _running_message.pop(message.channel.id, None)
+        _move_marker(inst, message.id)
         await _react(message, "✅")
     except Exception:
         log.exception("message turn failed for %s", inst.name)
         await _react(message, "❌")
     finally:
-        pending.finish(turn)
+        if pending.holds(turn):  # not when give() finished it: an edit since then is newer
+            pending.finish(turn)
+
+
+def _move_marker(inst: Instance, message_id: int) -> None:
+    """Move the catch-up marker to a message that the agent got: only forward, and not past an older
+    message that still waits (a catch-up after a restart must find that one)."""
+    turn = _active_turns.get(inst.channel_id)
+    steered = turn["steered"].values() if turn else ()
+    if (store.get(inst.channel_id) is not inst  # /delete'd mid-turn
+            or int(inst.last_message_id or 0) >= message_id
+            or pending.older_waits(inst.channel_id, message_id)
+            or any(0 < m.id < message_id and _from_person(m) for m in steered)):
+        return
+    inst.last_message_id = str(message_id)
+    store.put(inst)
 
 
 @client.event
@@ -2781,7 +2908,7 @@ async def _edit_steered(inst: Instance, message_id: int, text: str, message) -> 
     else:
         # Already handed over: tell the agent within the same turn.
         turn["steered"][control.send(
-            f"[The user edited their message above. It now reads:]\n{text}", person=True
+            _EDIT_NOTE + text, person=True
         )] = message
         log.info("[%s] message %s edited after the agent got it; correction sent", inst.name, message_id)
     await _react(message, "✏️")
@@ -2868,11 +2995,13 @@ async def _process_whatsapp_message(inst: Instance, text: str, sender: str) -> N
     if notice := _busy_notice(inst, steered=False):
         await channel.send(notice)
     try:
-        async with _channel_lock(channel.id):
-            async with _global_semaphore:
-                async with channel.typing():
-                    status_msg = await asyncio.wait_for(channel.send("🤔 …"), DISCORD_REPLY_TIMEOUT)
-                    await _run_turn_recovering(inst, text, status_msg)
+        give = (lambda: _steer(inst, mirror, text)) if mirror is not None else None
+        async with _channel_turn(inst, give, person=True) as mine:
+            if not mine:
+                return
+            async with channel.typing():
+                status_msg = await asyncio.wait_for(channel.send("🤔 …"), DISCORD_REPLY_TIMEOUT)
+                await _run_turn_recovering(inst, text, status_msg)
         if mirror:
             await mirror.add_reaction("✅")
     except Exception:
@@ -2886,8 +3015,8 @@ def _already_taken(inst: Instance, message_id: int) -> bool:
     """The harness already has this Discord message: given to the agent (now or before a
     restart), queued for a turn, running as the current turn, or sent into the running turn.
 
-    The catch-up marker (last_message_id) moves only when a turn ends, so a catch-up after a
-    gateway reconnect during a long turn sees these messages again (#2404)."""
+    The catch-up marker (last_message_id) can be behind these messages, so a catch-up after a
+    gateway reconnect during a long turn sees them again (#2404)."""
     running = _running_message.get(inst.channel_id)
     return bool(
         delivered.seen(inst.channel_id, message_id)
@@ -2897,12 +3026,17 @@ def _already_taken(inst: Instance, message_id: int) -> bool:
     )
 
 
+CATCH_UP_MAX_AGE = 24 * 3600  # seconds
+
+
 async def _catch_up(inst: Instance) -> None:
     """Process user messages that arrived while the harness was offline.
 
     Uses the per-channel last-processed message id as a persistent marker, so
     a restart after a crash or a long downtime still answers everything sent
-    to managed channels in the meantime.
+    to managed channels in the meantime. A message older than CATCH_UP_MAX_AGE
+    is skipped when the agent already got a newer one: it was not missed in a
+    downtime, the record of delivered messages just doesn't have it (#2956).
     """
     if not inst.last_message_id or inst.stopped:
         return
@@ -2911,9 +3045,11 @@ async def _catch_up(inst: Instance) -> None:
         log.warning("catch-up: channel %s for %s not in cache", inst.channel_id, inst.name)
         return
     log.info("catching up in #%s since message %s", channel.name, inst.last_message_id)
+    newest = delivered.newest(inst.channel_id)
+    tasks = []
     try:
         async for msg in channel.history(
-            after=discord.Object(id=int(inst.last_message_id)), oldest_first=True
+            after=discord.Object(id=int(inst.last_message_id)), oldest_first=True, limit=None
         ):
             if msg.type is not discord.MessageType.default or msg.author.bot:
                 continue
@@ -2921,7 +3057,13 @@ async def _catch_up(inst: Instance) -> None:
                 log.info("[%s] catch-up: message %s was already given to the agent; skipped",
                          inst.name, msg.id)
                 continue
-            await _process_user_message(inst, msg, catch_up=True)
+            if msg.id < newest and time.time() - (_snowflake_time(msg.id) or 0) > CATCH_UP_MAX_AGE:
+                log.info("[%s] catch-up: message %s is older than 24 h and than the newest delivered message; "
+                         "skipped", inst.name, msg.id)
+                continue
+            # All at once, in order: the first becomes a turn and the others go into it.
+            turn = pending.add(msg.id, msg.content, channel_id=inst.channel_id)
+            tasks.append(asyncio.ensure_future(_process_user_message(inst, msg, turn, catch_up=True)))
     except discord.Forbidden:
         log.warning(
             "catch-up skipped for %s: bot lacks 'Read Message History' in that channel — "
@@ -2930,6 +3072,9 @@ async def _catch_up(inst: Instance) -> None:
         )
     except Exception:
         log.exception("catch-up failed for %s", inst.name)
+    for failed in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(failed, Exception):
+            log.error("catch-up message failed for %s: %r", inst.name, failed)
 
 
 def _model_label(inst: Instance) -> str:
@@ -3673,6 +3818,7 @@ async def on_message_simple(
     *,
     skip_if: Callable[[], str | None] | None = None,
     automated: bool = False,
+    anchor=None,
 ) -> bool:
     """Run one turn for a prompt. False when skip_if found the turn obsolete.
 
@@ -3680,6 +3826,8 @@ async def on_message_simple(
     the turn would really start — and returns why the turn is no longer needed.
     automated: an automated input (not a person) gave the prompt. Its no-op reply is not
     posted (harness/noop.py, #2429). Keep it False for any prompt that a person gave.
+    anchor: the message (or _QuietAnchor) of the prompt. With it, the prompt goes into a turn that
+    takes input, if one runs or starts first; without it, the prompt always gets its own turn.
     """
     global _last_channel_id
     inst = store.get(channel.id)
@@ -3688,15 +3836,22 @@ async def on_message_simple(
     _last_channel_id = channel.id
     if wa:
         _wa_task(wa.send_text(inst, f"💬 (Discord prompt):\n{prompt}"))
-    async with _channel_lock(channel.id):
-        async with _global_semaphore:
-            if skip_if is not None and (obsolete := skip_if()):
-                log.info("[%s] turn skipped: %s", inst.name, obsolete)
-                return False
+    skipped = False
+
+    def obsolete() -> bool:
+        nonlocal skipped
+        if skip_if is not None and (why := skip_if()):
+            log.info("[%s] turn skipped: %s", inst.name, why)
+            skipped = True
+        return skipped
+
+    give = (lambda: obsolete() or _steer(inst, anchor, prompt)) if anchor is not None else None
+    async with _channel_turn(inst, give, person=not automated) as mine:
+        if mine and not obsolete():
             async with channel.typing():
                 status_msg = await asyncio.wait_for(channel.send("🤔 …"), DISCORD_REPLY_TIMEOUT)
                 await _run_turn_recovering(inst, prompt, status_msg, automated=automated)
-    return True
+    return not skipped
 
 
 async def fire_trigger(trig: triggers.Trigger, event: dict) -> dict:
