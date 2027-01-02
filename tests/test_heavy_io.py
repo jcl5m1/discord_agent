@@ -279,6 +279,200 @@ class YieldTests(unittest.TestCase):
         self.assertIn("share 5 MB/s; YIELDS (full share 30): the normal job w9 (check) waits for the hdd disk", text)
 
 
+class CountTests(unittest.TestCase):
+    """Work item 3007: the counted share of a job from its measured use."""
+
+    def count(self, *parts, own=30.0):
+        c = heavy_io.Count(own)
+        for rate, s in parts:
+            for _ in range(int(s / 5)):
+                c.add(rate, 5.0)
+        return c
+
+    def test_warm_up_floor_margin_and_limit(self):
+        self.assertIsNone(self.count((2, 295)).share())
+        self.assertEqual(self.count((2, 300)).share(), 5.0)
+        self.assertEqual(self.count((8, 300)).share(), 12.0)
+        self.assertEqual(self.count((25, 300)).share(), 30.0)
+        self.assertEqual(self.count((1, 300), own=2.0).share(), 2.0)  # never over the declared share
+
+    def test_peak_of_ten_minutes(self):
+        self.assertEqual(self.count((12, 60), (1, 540)).share(), 18.0)
+        self.assertEqual(self.count((12, 60), (1, 660)).share(), 5.0)
+        self.assertEqual(self.count((1, 300), (60, 5)).share(), 7.5)  # 5 s at 60 MB/s: smoothed over 1 min
+
+    def test_a_rise_counts_before_the_minute_ends(self):
+        c = self.count((1, 600), (30, 20))
+        self.assertEqual(c.share(), 15.0)
+        for _ in range(8):
+            c.add(30, 5.0)
+        self.assertEqual(c.share(), 30.0)
+
+    def test_no_io_seen_keeps_the_declared_share(self):
+        self.assertIsNone(self.count((0, 3000)).share())
+        self.assertEqual(self.count((1, 60), (0, 3000)).share(), 5.0)
+
+    def steps(self, thr, polls, ctrs=None, mbs=2.0, client=False, paused=False):
+        """polls of 5 s at mbs MB/s: the last slot fields."""
+        cg = Path("/nonexistent/u.scope")
+        with mock.patch.object(heavy_io, "scope_cgroup", return_value=cg), \
+                mock.patch.object(heavy_io, "docker_client", return_value=client), \
+                mock.patch.object(heavy_io, "psi_some", return_value=None), \
+                mock.patch.object(heavy, "holders", return_value=[]), \
+                mock.patch.object(heavy_io, "scope_bytes", side_effect=lambda c: int(self.bytes)):
+            for _ in range(polls):
+                self.t += 5.0
+                self.bytes += mbs * 5e6
+                out = thr.step(1, ctrs or {}, paused)
+        return out
+
+    def throttle(self, busy=10, **kw):
+        self.t, self.bytes = 0.0, 0.0
+        thr = heavy_io.Throttle("u", "hdd", 30, "low", **kw)
+        thr.meter, thr.busy = heavy_io.Meter(clock=lambda: self.t), FakeBusy(busy)
+        return thr
+
+    def test_step_writes_the_counted_share_and_skips_paused_time(self):
+        thr = self.throttle()
+        self.assertIsNone(self.steps(thr, 31)["io_count"])
+        self.assertIsNone(self.steps(thr, 300, mbs=0, paused=True)["io_count"])
+        self.assertIsNone(self.steps(thr, 29)["io_count"])
+        self.assertEqual(self.steps(thr, 1)["io_count"], 5.0)
+        out = self.steps(thr, 24, mbs=40)  # it wants more on a calm disk: no freeze
+        self.assertEqual((out["io_count"], out["io_frozen"]), (30.0, 0.0))
+
+    def test_the_throttled_time_is_taken_out(self):
+        thr = self.throttle()
+        thr.cg, thr.rate, thr.frac, thr.meter.dt = Path("/nonexistent/u.scope"), 5.0, 0.5, 5.0
+        with mock.patch.object(heavy_io, "docker_client", return_value=False):
+            for _ in range(60):
+                c = thr._counted({}, False)
+        self.assertEqual(c, 15.0)  # 5 MB/s while frozen half the time: 10 x 1.5
+
+    def test_no_measure_for_containers_holds_and_the_switch(self):
+        self.assertIsNone(self.steps(self.throttle(), 100, client=True)["io_count"])  # docker without a label
+        self.assertIsNone(self.steps(self.throttle(), 100, ctrs={"c": {"cpu_s": 1}})["io_count"])  # no io.stat
+        self.assertEqual(self.steps(self.throttle(), 100, ctrs={"c": {"read": 0, "written": 0}}, client=True)["io_count"],
+                         5.0)
+        self.assertIsNone(self.steps(self.throttle(hold=True), 100)["io_count"])
+        for v in ("declared", "off"):
+            with mock.patch.dict(os.environ, {"HEAVY_DISK_COUNT": v}):
+                self.assertIsNone(self.steps(self.throttle(), 100)["io_count"])
+
+    def test_docker_client(self):
+        with tempfile.TemporaryDirectory() as d:
+            for pid, comm in ((11, "bash"), (12, "docker")):
+                Path(d, str(pid)).mkdir()
+                Path(d, str(pid), "comm").write_text(comm + "\n")
+            with mock.patch.object(heavy_io.iomon, "PROC", Path(d)):
+                for pids, want in (((11, 13), False), ((11, 12), True)):
+                    with mock.patch.object(heavy_io.iomon, "cgroup_procs", return_value=dict.fromkeys(pids, "/x")):
+                        self.assertEqual(heavy_io.docker_client(heavy_io.CG_ROOT / "x"), want)
+
+
+class LoanTests(unittest.TestCase):
+    """Work item 3007: a start on room that the measured use of the running jobs freed."""
+
+    def setUp(self):
+        self.a = holder("default", 2, prio="low", disk="hdd", io_mb=30, io_count=5.0)
+        self.b = holder("default", 3, prio="low", disk="hdd", io_mb=30, io_count=5.0)
+
+    def room(self, *held, prio="low", busy=10, psi=None, calm=None, ok=True, own=30):
+        from harness import heavy_gov
+        self.info = {"pid": 1, "prio": prio, "io_loan": 1.0}
+        with mock.patch.object(heavy_io, "psi_some", return_value=psi), \
+                mock.patch.object(heavy_gov, "disk_not_calm", side_effect=[calm]):
+            return heavy_io.room("hdd", own, self.info, FakeBusy(busy), list(held), [], pressure_ok=ok)
+
+    def test_a_job_of_the_same_priority_starts_on_freed_room(self):
+        self.assertEqual(self.room(self.a, self.b), (None, None))
+        self.assertAlmostEqual(self.info["io_loan"], time.time(), delta=5)
+        self.assertEqual(self.room(self.a), (None, None))  # the declared shares fit: no loan
+        self.assertNotIn("io_loan", self.info)
+        self.assertEqual(self.room(self.a, {**self.b, "io_count": 30.0})[1], "budget")
+        self.assertEqual(self.room(self.a, {**self.b, "io_count": None})[1], "budget")  # no measure
+
+    def test_a_busy_disk_gives_no_loan_to_any_priority(self):
+        for prio in ("low", "normal", "prod"):  # pressure_ok: after 900 s of waits, or --force
+            for kw in ({"busy": 95}, {"busy": 60, "psi": 50}, {"calm": "sda await 80 ms"}):
+                why, kind = self.room(self.a, self.b, prio=prio, **kw)
+                self.assertEqual(kind, "budget")
+                self.assertIn("the disk is not calm", why)
+                self.assertNotIn("io_loan", self.info)
+        self.assertEqual(self.room(self.a, prio="prod", busy=95), (None, None))  # no loan: as before
+
+    def test_one_loan_at_a_time(self):
+        c = holder("default", 4, prio="low", disk="hdd", io_mb=10, io_loan=time.time() - 60)
+        why, kind = self.room(self.a, self.b, c, own=10)
+        self.assertEqual(kind, "budget")
+        self.assertIn("w4 (job4) started on such room 60 s ago", why)
+        self.assertEqual(self.room(self.a, self.b, {**c, "io_loan": time.time() - 301}, own=10), (None, None))
+
+    def test_no_reading_no_loan(self):
+        from harness import heavy_gov
+        with mock.patch.object(heavy_io, "psi_some", return_value=None), \
+                mock.patch.object(heavy_gov, "disk_not_calm", side_effect=OSError("x")):
+            self.assertEqual(heavy_io.room("hdd", 30, {"pid": 1}, FakeBusy(1), [self.a, self.b], [])[1], "budget")
+
+    def test_switch_and_hand_written_io_mb(self):
+        with mock.patch.dict(os.environ, {"HEAVY_DISK_COUNT": "declared"}):
+            self.assertEqual(self.room(self.a, self.b)[1], "budget")
+        byhand = {**self.a, "io_mb": 5, "io_count": None}  # older code, io_mb changed by hand
+        self.assertEqual(self.room(byhand), (None, None))
+        self.assertNotIn("io_loan", self.info)
+        self.assertEqual(heavy_io.users("hdd", [{**self.a, "io_mb": 3, "io_count": 12.0}])[0]["counted"], 3)
+
+    def test_a_yielding_job_counts_the_smaller_value(self):
+        y = {**self.a, "io_mb": 5.0, "io_full": 30.0, "io_count": 20.0}
+        self.assertEqual(heavy_io.users("hdd", [y])[0]["counted"], 5.0)
+        # back (#2996): the job gets the room that the others do not use
+        self.assertEqual(heavy_io.yield_share("hdd", 30, 5.0, "low", 9, [self.a, self.b], [])[0], 30)
+        full = [{**h, "io_count": 30.0} for h in (self.a, self.b)]
+        self.assertEqual(heavy_io.yield_share("hdd", 30, 5.0, "low", 9, full, [])[0], 5.0)
+
+    def test_the_lender_keeps_its_share_and_the_loan_gives_way(self):
+        loan = holder("default", 4, prio="low", disk="hdd", io_mb=30, io_count=30.0, io_loan=1.0)
+        busy_b = {**self.b, "io_count": 30.0}
+        self.assertEqual(heavy_io.allowance("hdd", 30, [self.a, busy_b, loan], 2, prio="low"), 30)  # a wants it back
+
+        def borrower(*held, prio="low"):
+            return heavy_io.allowance("hdd", 30, list(held), 4, loan=True, prio=prio)
+        self.assertEqual(borrower(self.a, self.b), 30)
+        self.assertEqual(borrower({**self.a, "io_count": 15.0}, busy_b), 15)
+        self.assertEqual(borrower({**self.a, "io_count": 30.0}, busy_b), 5)
+        self.assertEqual(borrower({**self.a, "io_count": 30.0}, busy_b, prio="normal"), 30)  # it outranks them
+        self.assertEqual(borrower(self.a), 30)  # the declared shares fit again
+        self.assertEqual(borrower(), 60)
+
+    def test_slot_take_keeps_the_loan_and_status_shows_both_shares(self):
+        from harness import heavy_gov
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(heavy, "DIR", Path(d) / "heavy"), \
+                mock.patch.object(config, "DATA_DIR", Path(d)), \
+                mock.patch.object(config, "HEAVY_SLOTS", "hdd-io=1,default=4"), \
+                mock.patch.object(heavy_io, "psi_some", return_value=None), \
+                mock.patch.object(heavy_io.Busy, "pct", return_value=10.0), \
+                mock.patch.object(heavy_gov, "disk_not_calm", return_value=None):
+            slots = [heavy.take_slot("default", h) for h in (self.a, self.b)]
+            info = {"pid": os.getppid(), "who": "me", "name": "new", "prio": "low", "disk": "hdd", "io_mb": 30}
+            slots.append(heavy._wait_slot("default", info, "64M", 0.1, False, "low", None, disk="hdd"))
+            lease = heavy.Lease("hdd-io", "copy", disk="hdd", io_mb=10)
+            try:
+                self.assertIsNotNone(slots[-1])
+                mine = next(h for h in heavy.holders() if h["pid"] == os.getppid())
+                self.assertAlmostEqual(mine["io_loan"], time.time(), delta=5)
+                self.assertFalse(lease.take())  # a second start must wait for the measure
+                self.assertIn("its use is measured for 300 s first", lease.why)
+                text = "\n".join(heavy_io.status_lines(busy=FakeBusy(10)))
+                self.assertIn("hdd (sda): 40 of 60 MB/s in use (declared 90), 10 % busy", text)
+                self.assertIn("share 30 MB/s, counted 5 MB/s", text)
+                self.assertIn("share 30 MB/s, started on freed room", text)
+            finally:
+                lease.release()
+                for s in slots:
+                    if s:
+                        s.release()
+
+
 class MeterTests(unittest.TestCase):
     def test_rate_of_the_scope_sum_and_containers(self):
         t = [0.0]
@@ -307,6 +501,8 @@ class MeterTests(unittest.TestCase):
         b = heavy_io.Busy(stats=lambda: next(reads), clock=lambda: t[0], sleep=sleep)
         self.assertAlmostEqual(b.pct("hdd"), 100.0)  # 900 ms busy in 0.5 s: capped at 100
         t[0] += 1.0
+        self.assertAlmostEqual(b.pct("hdd"), 10.0)
+        t[0] += 0.01  # the second check of one admission: the same answer, no new read
         self.assertAlmostEqual(b.pct("hdd"), 10.0)
         self.assertIsNone(b.pct("tape"))
 
@@ -341,9 +537,10 @@ class ThrottleTests(unittest.TestCase):
                     mock.patch.object(heavy_io, "scope_bytes", side_effect=lambda c: next(byts)), \
                     mock.patch.object(heavy_io, "psi_some", return_value=None), \
                     mock.patch.object(heavy, "holders", return_value=[]):
-                self.assertEqual(thr.step(1, {}), {"io_mbs": None, "io_frozen": 0.0})
+                self.assertEqual(thr.step(1, {}), {"io_mbs": None, "io_frozen": 0.0, "io_count": None})
                 t[0] = 1.0
-                self.assertEqual(thr.step(1, {}), {"io_mbs": 120.0, "io_frozen": 0.5})  # allowance 60 of 60
+                self.assertEqual(thr.step(1, {}),  # allowance 60 of 60
+                                 {"io_mbs": 120.0, "io_frozen": 0.5, "io_count": None})
             writes = []
 
             class Proc:

@@ -960,6 +960,24 @@ def admit(info: dict, force: bool = False, now: float | None = None) -> str | No
             f"{p['resume_hold_s']:.0f} s); now: {why}")
 
 
+def disk_not_calm(disk: str) -> str | None:
+    """Why the heavy disk was not calm for the last resume_hold_s (None: it was), also with HEAVY_PROFILE off: the
+    mean await (0 for a reading below the busy resume level) is at the resume level, or there are no readings for that
+    long (work item 3007). The mean, not the peak: on 01-01 almost no minute of the HDD had no reading over 20 ms."""
+    st, p, dev = refresh(), profile(), device_of(disk)
+    w, hold = st.get("watch") or {}, p["resume_hold_s"]
+    if not w or dev not in ((st.get("numbers") or {}).get("disks") or {}):
+        return f"no reading of {dev}"
+    if w["t"] - w["from"] < hold:
+        return f"the readings do not cover the last {hold:.0f} s yet"
+    ms = [r[4].get(dev) or 0.0 for r in w["hist"] if w["t"] - r[0] < hold]
+    mean = sum(ms) / max(1, len(ms))
+    if mean >= p["disk_await_resume_ms"]:
+        return (f"{dev} mean await {mean:.0f} ms (readings at {p['disk_busy_resume']:g} % busy or more) in the last {hold:.0f} s "
+                f"(calm below {p['disk_await_resume_ms']:g} ms)")
+    return None
+
+
 # ------------------------------------------------------------- status
 def status_lines(st: dict | None = None) -> list[str]:
     m = mode()

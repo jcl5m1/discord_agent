@@ -32,7 +32,9 @@ Every agent on the machine shares it, so jobs stop colliding:
   second. Containers: `docker run $HEAVY_DOCKER_IO --memory 1g --memory-swap 1g` (--device-read-bps/
   --device-write-bps of the share; --memory-swap equal to --memory: no swap, #2661). While a job of a higher priority
   waits for the disk of a running --prio low job, the low job yields: its share goes down to HEAVY_DISK_YIELD_MB (5;
-  0: off), and it runs in turns with pauses of at most 5 min (work item 2996).
+  0: off), and it runs in turns with pauses of at most 5 min (work item 2996). After 5 min of running, a job counts
+  with its measured use x 1.5 (HEAVY_DISK_COUNT measured; declared: off); a start on room freed this way needs a calm
+  disk, one start per 5 min (work item 3007).
 - Pressure profile (work item 2676, harness/heavy_gov.py; its docstring has the design; thresholds in
   harness/pressure.py): HEAVY_PROFILE=compute-bound (default) keeps the node compute-bound. While memory pressure or
   swap is over the profile, no non-prod job starts and the running non-prod jobs pause one at a time, lowest rank
@@ -2422,8 +2424,10 @@ def _wait_slot(cls: str, info: dict, mem: str, max_wait: float, force: bool, pri
                 elif not ok:
                     fits_since = None
                 if ok:
-                    run_info = {**info, "run_since": time.time()}
-                    slot = take(lambda: take_slot(cls, run_info) or heavy_gpu.take_extra_slot(cls, run_info))
+                    def take_any():  # info as it is after disk_room (#3007: "io_loan")
+                        run_info = {**info, "run_since": time.time()}
+                        return take_slot(cls, run_info) or heavy_gpu.take_extra_slot(cls, run_info)
+                    slot = take(take_any)
                     if slot is not None:
                         print(f"heavy: GPU memory fits ({why}): the job starts (#1906)", file=sys.stderr, flush=True)
                         _say_wait(info, cls, None)
@@ -2713,7 +2717,8 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
         yielded, t_run = None, time.time()
         ram_mark, frozen = None, False  # #2784
         cores = cpus or None  # #2189: the CPUQuota of the scope now (None: no limit)
-        thr[0] = heavy_io.Throttle(unit, disk, share, prio, hold=name.startswith("hold:")) if disk else None
+        thr[0] = heavy_io.Throttle(unit, disk, share, prio, hold=name.startswith("hold:"),
+                                   loan=bool(info.get("io_loan"))) if disk else None
         gov[0] = None if name.startswith("hold:") or heavy_gov.exempt(info) else heavy_gov.Gov(unit, info, thr[0])
         try:
             t0 = time.monotonic()
@@ -2730,7 +2735,7 @@ def run(cls: str, cmd: list[str], mem: str, swap: str, cpus: float | None, max_w
                     _ctr_usage(unit, ctrs)
                     uma.sample(unit, now.get("anon", 0), ctrs)  # #2736
                     if thr[0]:  # work item 2535: the job's IO rate and its frozen fraction, also for heavy status
-                        slot.update(thr[0].step(proc.pid, ctrs))
+                        slot.update(thr[0].step(proc.pid, ctrs, paused))
                     if not name.startswith("hold:"):  # #2189: never a hold's own scope
                         cores = build_cpu_step(unit, prio, cpus, cores)
                     if gov[0]:  # work item 2676: pause or resume this job for the node's pressure profile

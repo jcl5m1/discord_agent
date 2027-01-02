@@ -1322,10 +1322,28 @@ heavy colab-login     # the user's one-time Colab sign-in on this machine
       pressure profile kept them (at most 15 min), then the disk budget (35 of 60 MB/s in use, 30 needed). The profile
       paused the low job twice for 2 min only: machine-wide IO pressure did not fall by 25 %, so each pause was "no
       help" and the next one could come only after 30 min.
+  - Measured use (#3007): a running job that uses much less than its share does not keep the full share against the
+    waiting jobs.
+    - Counted share: after 5 min of running, a job counts with the peak of its 1-min means of the last 10 min x 1.5, at
+      least 5 MB/s, at most its share. Paused time does not count. When its use rises, the counted share rises.
+    - The full share counts for a job that heavy can not measure: in-process holders, holds, a job that started before
+      this change, a job with containers without the label `heavy.unit`, and a job that never did 0.1 MB/s.
+    - A start on room that is free only because of the counted shares has stricter rules for all priorities, also prod
+      and `--force`: the disk is not busy (the pressure rule above, with no end after 900 s), its mean await in the last 60 s is
+      below 20 ms (a reading below 70 % busy counts as 0), and no other job started on such room in the last 5 min. A HDD with
+      random reads can be 100 % busy at a few MB/s: then no job starts on freed room.
+    - Throttle: the smaller counted share never slows its job; the job may always use its full share. While the disk is
+      busy and the full shares do not fit, the jobs that started on freed room give way: they may use what the
+      counted shares of the other jobs leave (jobs of a lower priority do not count), at least 5 MB/s.
+    - Off: `HEAVY_DISK_COUNT` `declared` (default `measured`), for example in `data/heavy/overrides.json`.
+    - In the slot file, `io_mb` stays the declared share, `io_count` is the counted share, and `io_loan` is the time of
+      a start on freed room. The smaller of `io_mb` and `io_count` counts, so a smaller `io_mb` written by hand holds.
+      A waiter that started before this change reads only `io_mb`: it waits as before.
+    - Why (01-01): two low jobs with 30 MB/s each did 0.2-7 MB/s on the HDD, and 9 low jobs waited up to 216 min.
   - `HEAVY_DISK_MODE`: `on` (default), `admit` (admission only, no throttle) or `off`. The disk settings come from
     `data/heavy/overrides.json`, the environment, then `harness/config.py`.
-  - `heavy status` shows each disk: the shares in use of the budget, the busy %, and for each disk job its share, the
-    measured MB/s and the frozen fraction. The disk stall message of the health monitor points to it.
+  - `heavy status` shows each disk: the counted shares in use of the budget (and the declared sum if it is different),
+    the busy %, and for each disk job its share, its counted share, the measured MB/s and the frozen fraction. The disk stall message of the health monitor points to it.
 
 - **Slots:** `HEAVY_SLOTS` (default `video-decode=1,gpu=1,ml-cpu=2,android-emulator=1,colab=1,default=3`)
   machine-wide slots per class; a job waits for a free one and says who holds them.

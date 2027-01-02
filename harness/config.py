@@ -355,6 +355,9 @@ HEAVY_DISK_JOB_MB: str = "nvme=100,hdd=30"  # per disk: the share of a job witho
 # work item 2996: while a job of a higher priority waits for the disk of a running --prio low job, the share of the low
 # job goes down to this floor (MB/s). 0 or off: low jobs do not yield on a disk.
 HEAVY_DISK_YIELD_MB: str = "5"
+# work item 3007: what a running disk job counts in the budget. measured: its measured use x 1.5 (5 MB/s to its share) after
+# 5 min of running; declared: always its share (--io-mb).
+HEAVY_DISK_COUNT: str = "measured"
 HEAVY_DISK_CLASSES: str = "hdd-io=hdd,video-decode=nvme,io=nvme"  # the default disk of a class (--disk none removes it)
 HEAVY_DISK_DEVICES: str = "nvme=nvme0n1,hdd=sda"  # the physical disk (/sys/block name) of each disk name
 # Node pressure profile (work item 2676, user 12-30: "pause jobs until we are compute bound rather than memory or disk

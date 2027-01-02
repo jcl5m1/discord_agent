@@ -38,9 +38,28 @@ Design:
     job that uses the disk in a real share is paused, and only when the waiter still waits after YIELD_AFTER_S or the
     disk is busy. HEAVY_DISK_MODE admit, or HEAVY_PROFILE shadow or off: only the share shrinks.
   - Back: when no one waits, the job gets what the budget has left, up to its full share (under the disk lock).
+- Measured use (work item 3007): a running job that uses much less than its share does not keep the full share against
+  the waiting jobs. HEAVY_DISK_COUNT: measured (default) | declared (off: only the declared shares count).
+  - Counted share: each heavy measures its own job (Count). After COUNT_WARMUP_S (5 min) of running, it writes "io_count"
+    into its slot file: the peak of the 1-min means of the last 10 min x 1.5, at least 5 MB/s, at most the declared
+    share. Paused time does not count, and the time that the throttle froze is taken out of the rate. When the use
+    rises, the counted share rises at the next poll. "io_mb" does not change: it stays the declared share (or the floor
+    of a yielding job, or a value that someone wrote by hand), and the smaller of the two counts.
+  - No measure, so the declared share counts: in-process holders, holds, a heavy with older code, a job whose
+    containers have no io.stat or no label (a docker client runs in the scope), and a job that never did 0.1 MB/s (its IO is
+    possibly in a place that heavy does not see).
+  - A start on freed room (the declared shares do not fit, the counted shares do) is a loan, with stricter rules
+    (loan_block), because a HDD can be 100 % busy at a few MB/s. They hold for all priorities, also prod, with
+    --force and after HEAVY_DISK_PRESSURE_WAIT_MAX_S: no pressure (as above); the mean await of the disk in
+    the last 60 s is below the resume level of the pressure profile, 20 ms (heavy_gov.disk_not_calm); and no other loan started in the last
+    COUNT_WARMUP_S, so its use is in the measure. The slot of the new job has "io_loan": the time of the start.
+  - Throttle: the smaller counted share never slows its job: the allowance stays at least the declared share. If that
+    job wants its share back while the disk is busy, the jobs on loan give way: their allowance is what the
+    counted shares of the other jobs leave (not of jobs of a lower priority), at least 5 MB/s. On a calm disk no one is slowed.
+  - A heavy with older code reads only "io_mb": it waits as before and can not skip the rules for a loan.
 - HEAVY_DISK_MODE: on (default; admission and throttle) | admit (admission only) | off (no disk rules).
-- `heavy status` shows each disk: budget, the shares in use, the busy %, and per job the measured MB/s and the frozen
-  fraction.
+- `heavy status` shows each disk: budget, the shares in use (counted, and declared if different), the busy %, and per
+  job the declared and the counted share, the measured MB/s and the frozen fraction.
 """
 
 from __future__ import annotations
@@ -66,6 +85,13 @@ SAMPLE_S = 0.5  # the first busy sample of a process waits this long for a secon
 CG_ROOT = Path("/sys/fs/cgroup")
 YIELD_PAUSE_S = 300.0  # work item 2996: one pause of a yielding job (the node is calm only after resume_hold_s, 60 s)
 YIELD_AFTER_S = 30.0  # the smaller share alone often lets the waiter start: no pause before this
+# work item 3007: the counted share of a running job
+COUNT_WARMUP_S = 300.0  # no counted share before this run time; also the time between two starts on freed room
+COUNT_BUCKET_S = 60.0  # the rate is smoothed over this time
+COUNT_BUCKETS = 10  # the peak is taken over this many buckets
+COUNT_MARGIN = 1.5
+COUNT_FLOOR = 5.0  # MB/s
+COUNT_SEEN = 0.1  # MB/s: a job that never did this much has no measure
 
 
 # ------------------------------------------------------------- settings
@@ -130,6 +156,11 @@ def yield_mb() -> float:
         return float(config.HEAVY_DISK_YIELD_MB)
 
 
+def counting() -> bool:
+    """HEAVY_DISK_COUNT (work item 3007): the measured use of a job counts (measured), or its declared share."""
+    return _text("HEAVY_DISK_COUNT", config.HEAVY_DISK_COUNT).lower() not in ("declared", "off", "0")
+
+
 def exempt(prio: str | None) -> bool:
     return (prio or "normal") in {p.strip() for p in _text("HEAVY_DISK_EXEMPT_PRIOS", "prod").split(",")}
 
@@ -166,19 +197,28 @@ def holder_disk(h: dict) -> tuple[str | None, float]:
 
 
 def users(disk: str, held: list[dict] | None = None, pid: int | None = None) -> list[dict]:
-    """The slot holders on a disk (not the job pid), each with "share"."""
+    """The slot holders on a disk (not the job pid), each with "share" (declared) and "counted" (work item 3007)."""
+    on = counting()
     out = []
     for h in heavy.holders() if held is None else held:
         d, s = holder_disk(h)
         if d == disk and (pid is None or h.get("pid") != pid):
-            out.append({**h, "share": s})
+            c = h.get("io_count") if on else None
+            out.append({**h, "share": s, "counted": s if c is None else min(s, float(c))})
     return out
 
 
-def allowance(disk: str, own: float, held: list[dict] | None = None, pid: int | None = None) -> float:
-    """What a running job may use: the budget less the shares of the other jobs on the disk, at least its share."""
-    others = sum(u["share"] for u in users(disk, held, pid))
-    return max(own, budgets().get(disk, own) - others)
+def allowance(disk: str, own: float, held: list[dict] | None = None, pid: int | None = None, loan: bool = False,
+              prio: str | None = None) -> float:
+    """What a running job may use: the budget less the declared shares of the other jobs on the disk, at least its
+    own declared share. A job on loan (work item 3007) gives way while the declared shares do not fit: it may use what the
+    counted shares of the others leave (not of the jobs that it outranks), at least COUNT_FLOOR."""
+    us, budget = users(disk, held, pid), budgets().get(disk, own)
+    left = budget - sum(u["share"] for u in us)
+    if loan and left < own:
+        left = budget - sum(u["counted"] for u in us if not heavy.outranks(prio, u, first=False))
+        return min(own, max(COUNT_FLOOR, left))
+    return max(own, left)
 
 
 # ------------------------------------------------------------- a low job yields (work item 2996)
@@ -206,7 +246,7 @@ def yield_share(disk: str, full: float, now_mb: float, prio: str | None, pid: in
     if now_mb >= full or floor <= 0 or mode() == "off":
         return full, None
     us = users(disk, held, pid)
-    left = budgets().get(disk, full) - sum(u["share"] for u in us)
+    left = budgets().get(disk, full) - sum(u["counted"] for u in us)
     return (min(full, max(floor, left)) if us else full), None
 
 
@@ -221,6 +261,7 @@ class Busy:
     def __init__(self, stats=iomon.disk_stats, clock=time.monotonic, sleep=time.sleep):
         self.stats, self.clock, self.sleep = stats, clock, sleep
         self.prev: tuple[float, dict] | None = None
+        self.last: dict[str, float | None] = {}
 
     def pct(self, disk: str) -> float | None:
         dev = devices().get(disk)
@@ -231,12 +272,14 @@ class Busy:
             self.prev = (now, self.stats())
             self.sleep(SAMPLE_S)
             now = self.clock()
+        elif now - self.prev[0] < SAMPLE_S and disk in self.last:
+            return self.last[disk]  # the second check of one admission: a window of some ms says nothing
         cur = self.stats()
         (t0, old), self.prev = self.prev, (now, cur)
         dt = now - t0
-        if dev not in cur or dev not in old or dt <= 0:
-            return None
-        return max(0.0, min(100.0, 100 * (cur[dev][2] - old[dev][2]) / (dt * 1000)))
+        known = dev in cur and dev in old and dt > 0
+        self.last = {disk: max(0.0, min(100.0, 100 * (cur[dev][2] - old[dev][2]) / (dt * 1000))) if known else None}
+        return self.last[disk]
 
 
 def pressure(disk: str, busy: Busy, psi: float | None = None) -> str | None:
@@ -257,9 +300,27 @@ def _name(h: dict) -> str:
     return f"{h.get('who')} ({h.get('name') or str(h.get('cmd', ''))[:50]})"
 
 
+def loan_block(disk: str, busy: Busy, us: list[dict]) -> str | None:
+    """Why no job may start now on room that the measured use of the jobs us freed (work item 3007; None: it may)."""
+    for u in us:
+        age = time.time() - float(u.get("io_loan") or 0)
+        if age < COUNT_WARMUP_S:
+            return f"{_name(u)} started on such room {age:.0f} s ago: its use is measured for {COUNT_WARMUP_S:.0f} s first"
+    why = pressure(disk, busy)
+    if why is None:
+        from . import heavy_gov
+        try:
+            why = heavy_gov.disk_not_calm(disk)
+        except Exception as e:  # noqa: BLE001  no reading: no loan
+            why = f"no reading of the disk ({e})"
+    return f"the disk is not calm: {why}" if why else None
+
+
 def room(disk: str, own: float, info: dict, busy: Busy, held: list[dict] | None = None,
          waiters: list[dict] | None = None, pressure_ok: bool = False) -> tuple[str | None, str | None]:
-    """(why the disk job must wait, the kind: prio | pressure | budget), or (None, None): it may start."""
+    """(why the disk job must wait, the kind: prio | pressure | budget), or (None, None): it may start. A start on freed
+    room sets info["io_loan"] (work item 3007), which then goes into the slot file."""
+    info.pop("io_loan", None)
     if mode() == "off":
         return None, None
     pid = info.get("pid")
@@ -270,13 +331,21 @@ def room(disk: str, own: float, info: dict, busy: Busy, held: list[dict] | None 
         why = pressure(disk, busy)
         if why:
             return f"the {disk} disk is busy: {why}", "pressure"
-    us = [u for u in users(disk, held, pid)  # work item 2996: a job that yields does not keep a higher priority out
+    on_disk = users(disk, held, pid)
+    us = [u for u in on_disk  # work item 2996: a job that yields does not keep a higher priority out
           if not (u.get("io_full") and heavy.outranks(info, u, first=False))]
     used, budget = sum(u["share"] for u in us), budgets().get(disk, 0.0)
     if us and used + own > budget:
+        counted, freed = sum(u["counted"] for u in us), ""
+        if counted + own <= budget:
+            no = loan_block(disk, busy, on_disk)
+            if no is None:
+                info["io_loan"] = time.time()
+                return None, None
+            freed = f"; the measured use ({counted:g} MB/s counted) leaves room, but {no} (HEAVY_DISK_COUNT)"
         who = ", ".join(f"{_name(u)} {u['share']:g}" for u in us)
         return (f"the {disk} disk budget is in use: {used:g} of {budget:g} MB/s ({who}); this job needs {own:g} "
-                f"(HEAVY_DISK_BUDGET)"), "budget"
+                f"(HEAVY_DISK_BUDGET){freed}"), "budget"
     return None, None
 
 
@@ -351,6 +420,47 @@ def scope_bytes(cg: Path) -> int:
     return total
 
 
+def docker_client(cg: Path) -> bool:
+    """A container client runs in the scope: the job does IO in containers, outside the scope."""
+    for pid in iomon.cgroup_procs(str(cg)[len(str(CG_ROOT)):], deep=True):
+        try:
+            if (iomon.PROC / str(pid) / "comm").read_text().startswith(("docker", "podman")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+class Count:
+    """The counted share of a running job (work item 3007) from its measured rate; the rules are in the module docstring."""
+
+    def __init__(self, own: float):
+        self.own = own
+        self.reset()
+
+    def reset(self) -> None:
+        self.ran = self.top = self.mb = self.s = 0.0  # run time, peak ever, and the MB and seconds of the open bucket
+        self.means: list[float] = []
+
+    def add(self, rate: float, dt: float) -> None:
+        self.ran, self.mb, self.s = self.ran + dt, self.mb + rate * dt, self.s + dt
+        self.top = max(self.top, self._open())
+        if self.s >= COUNT_BUCKET_S:
+            self.means = [*self.means, self._open()][-COUNT_BUCKETS:]
+            self.mb = self.s = 0.0
+
+    def _open(self) -> float:
+        """The mean of the open bucket, as if the rest of it had no IO: a rise counts before the bucket ends."""
+        return self.mb / max(self.s, COUNT_BUCKET_S)
+
+    def share(self) -> float | None:
+        """MB/s, or None: not measured long enough, or no IO seen at all."""
+        if self.ran < COUNT_WARMUP_S or self.top < COUNT_SEEN:
+            return None
+        peak = max([*self.means, self._open()])
+        return round(min(self.own, max(COUNT_FLOOR, peak * COUNT_MARGIN)), 1)
+
+
 class Meter:
     """The IO rate of a job between two samples: the delta of the scope's sum (scope_bytes) plus the delta of the
     containers' cumulative bytes. A sum that drops (a process ended and nobody in the scope reaped it) gives 0."""
@@ -358,6 +468,7 @@ class Meter:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.prev: tuple[float, int, int] | None = None
+        self.dt = 0.0  # the time between the last two samples
 
     def rate(self, procs: int, ctr_bytes: int = 0) -> float | None:
         """MB/s since the previous call (None at the first call)."""
@@ -366,15 +477,17 @@ class Meter:
         if prev is None or now <= prev[0]:
             return None
         t0, p0, c0 = prev
+        self.dt = now - t0
         return (max(0, procs - p0) + max(0, ctr_bytes - c0)) / (now - t0) / MB
 
 
 class Throttle:
     """The disk rules of one running job: measure, decide the frozen fraction, and run the duty cycles."""
 
-    def __init__(self, unit: str, disk: str, own: float, prio: str, hold: bool = False):
+    def __init__(self, unit: str, disk: str, own: float, prio: str, hold: bool = False, loan: bool = False):
         self.unit, self.disk, self.own, self.prio, self.hold = unit, disk, own, prio, hold
-        self.meter, self.busy = Meter(), Busy()
+        self.loan = loan  # work item 3007: it started on room that the measured use of other jobs freed
+        self.meter, self.busy, self.count = Meter(), Busy(), Count(own)
         self.frac, self.rate, self.cg = 0.0, None, None
         self.frozen = False
         self.said = False
@@ -397,17 +510,29 @@ class Throttle:
                 pass
         self.frozen = False
 
-    def step(self, pid: int, ctrs: dict) -> dict:
-        """One poll: the rate since the last poll and the frozen fraction for the next one. Returns the slot fields."""
+    def _counted(self, ctrs: dict, paused: bool) -> float | None:
+        """The counted share after the poll (work item 3007). Call it before self.frac changes."""
+        if self.cg is None or self.hold or not counting():
+            return None
+        if any("read" not in c for c in ctrs.values()) or (not ctrs and docker_client(self.cg)):
+            self.count.reset()  # IO that heavy does not see
+        elif self.rate is not None and not paused:
+            self.count.add(self.rate / max(1e-3, 1.0 - self.frac), self.meter.dt)
+        return self.count.share()
+
+    def step(self, pid: int, ctrs: dict, paused: bool = False) -> dict:
+        """One poll: the rate since the last poll and the frozen fraction for the next one. Returns the slot fields.
+        paused: the governor kept the job paused since the last poll."""
         if self.cg is None:
             self.cg = scope_cgroup(pid, self.unit)
         procs = scope_bytes(self.cg) if self.cg is not None else 0
         ctr = sum(c.get("read", 0) + c.get("written", 0) for c in ctrs.values())
         self.rate = self.meter.rate(procs, ctr)
+        counted = self._counted(ctrs, paused)
         if self.rate is None or mode() != "on" or self.hold:
             self.frac = 0.0
         else:
-            allow = allowance(self.disk, self.own, pid=os.getpid())
+            allow = allowance(self.disk, self.own, pid=os.getpid(), loan=self.loan, prio=self.prio)
             busy = self.disk_busy = pressure(self.disk, self.busy) is not None
             frac = freeze_frac(self.rate, allow, busy, self.frac, exempt(self.prio) or self.cg is None)
             if frac and not self.frac:
@@ -420,7 +545,8 @@ class Throttle:
                       f"({docker_flags(self.disk, self.own)}) and a small --memory (work item 2535)",
                       file=sys.stderr, flush=True)
             self.frac = frac
-        return {"io_mbs": None if self.rate is None else round(self.rate, 1), "io_frozen": self.frac}
+        return {"io_mbs": None if self.rate is None else round(self.rate, 1), "io_frozen": self.frac,
+                "io_count": counted}
 
     def wait(self, proc, timeout: float) -> int:
         """proc.wait(timeout) with the duty cycles: frozen frac of each PERIOD_S. Raises TimeoutExpired."""
@@ -454,12 +580,16 @@ def status_lines(held: list[dict] | None = None, busy: Busy | None = None) -> li
     for disk, budget in budgets().items():
         us = users(disk, held)
         pct = busy.pct(disk)
-        out.append(f"  {disk} ({devices().get(disk, '?')}): {sum(u['share'] for u in us):g} of {budget:g} MB/s in use"
+        declared, counted = (sum(u[k] for u in us) for k in ("share", "counted"))
+        out.append(f"  {disk} ({devices().get(disk, '?')}): {counted:g} of {budget:g} MB/s in use"
+                   + (f" (declared {declared:g})" if counted != declared else "")
                    + (f", {pct:.0f} % busy" if pct is not None else ""))
         for u in us:
             rate = u.get("io_mbs")
             out.append(f"    {_name(u)} {u.get('unit') or 'in-process'}: share {u['share']:g} MB/s"
+                       + (f", counted {u['counted']:g} MB/s" if u["counted"] != u["share"] else "")
                        + (f", measured {rate:g} MB/s" if rate is not None else "")
                        + (f", frozen {u['io_frozen']:.0%}" if u.get("io_frozen") else "")
+                       + (", started on freed room" if u.get("io_loan") else "")
                        + (f"; YIELDS (full share {u['io_full']:g}): {u.get('io_yield')}" if u.get("io_full") else ""))
     return out

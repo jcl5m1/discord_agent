@@ -647,6 +647,23 @@ class GovStepTests(unittest.TestCase):
         self.assertEqual((self.cg / "cgroup.freeze").read_text(), "0")
         self.assertIn(mock.call({"gov_io": use()}), slot.update.call_args_list)
 
+    # ---- work item 3007: may a job start on freed room of the disk
+    def test_disk_not_calm(self):
+        from harness import config
+        now = time.time()
+
+        def why(rows, disk="hdd", first=100):
+            n = {**N(sda=(50, 5)), "t": now}
+            w = {"t": now, "from": now - first, "over": {}, "hot": {},
+                 "hist": [[now - a, 1, 0, 0, {"sda": ms}] for a, ms in rows]}
+            with mock.patch.object(heavy_gov, "refresh", return_value={"numbers": n, "watch": w}), \
+                    mock.patch.object(config, "HEAVY_DISK_DEVICES", "nvme=nvme9n9,hdd=sda"):
+                return heavy_gov.disk_not_calm(disk)
+        self.assertIsNone(why([(90, 80.0), (50, 25.0), (0, 12.0)]))  # the 80 ms are older than 60 s
+        self.assertIn("sda mean await 40 ms", why([(50, 80.0), (0, 0.0)]))
+        self.assertIn("do not cover", why([(0, 0.0)], first=30))
+        self.assertIn("no reading of nvme9n9", why([(0, 0.0)], disk="nvme"))
+
     # ---- work item 2996: a low job yields its disk
     def yield_setup(self, prio="low", **st):
         from harness import heavy_io
