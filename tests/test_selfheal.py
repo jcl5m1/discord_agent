@@ -1,17 +1,20 @@
-"""self-heal loop (work item 2690, harness/selfheal.py): detection, owner mapping, rate limit, escalation.
+"""self-heal loop (work items 2690 and 3012, harness/selfheal.py): detection, owner mapping, rate limit, escalation.
 
-Only fakes: fake reasons, fake health.json lines, fake cgroup folders, a fake wl. Nothing is sent and nothing is paused.
+Only fakes: fake reasons, fake health.json lines, fake cgroup folders, a fake wl or a worklog in memory (MemWl). Nothing is sent and nothing is paused.
 
     .venv/bin/python -m unittest tests.test_selfheal
 """
 
+import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from harness import selfheal as sh
+from harness import worklog, worklog_service
 
 M = "m1"
 IO = [{"kind": "io", "text": "IO pressure 60 % (avg60; max 30)"}]
@@ -27,6 +30,28 @@ def C(key, kind="io", owner="placeframe@m1", text="read 80 MB/s on sda", owner_t
 def run(st, t, reasons=IO, busy=BUSY, heavy_left=False, culprits=(), tuned=False):
     with mock.patch.object(sh, "me", return_value="harness-2@m1"):
         return sh.step(st, t, reasons, busy, heavy_left, list(culprits), "IO pressure 60 %", tuned, M)
+
+
+class MemWl:
+    """A wl runner on a real Worklog in memory: the real commands and rules, and nothing leaves the test."""
+
+    def __init__(self):
+        self.state, self.n, self.calls = worklog.Worklog(), 0, []
+
+    def __call__(self, argv, timeout=60.0):
+        self.calls.append(list(argv))
+        try:
+            text, ev, _ = worklog.run_command(self.state, argv, "", set())
+        except worklog.CommandError as e:
+            return False, str(e)
+        if ev is None:
+            return True, text
+        self.n += 1
+        now_id = int((time.time() - 1420070400) * 1000) << 22
+        return self.state.apply(now_id + self.n, ev)
+
+    def cmds(self, name):
+        return [c for c in self.calls if c[0] == name]
 
 
 def sends(acts):
@@ -172,6 +197,74 @@ class Owners(unittest.TestCase):
         self.assertEqual(sorted(links), ["a", "d"])
 
 
+class ItemNumbers(unittest.TestCase):
+    """Work item 3012: the owner from a work item number in the unit name."""
+
+    def setUp(self):
+        p = mock.patch.object(sh, "me", return_value="harness-2@m1")
+        p.start()
+        self.addCleanup(p.stop)
+
+    LIST = ("#2830 p1 claimed  placeframe@m1/sub-2830 (5m ago) [placeframe] Person masks\n"
+            "#2145 p2 claimed  placeframe-compute@m1/sub-9 (LAPSED) [placeframe] Redact again\n"
+            "#2914 p2 blocked  om@m1/sub-1                 [om] Proof\n"
+            "#2915 p2 blocked  gone@m1                     [om] Proof\n"
+            "#2916 p2 open                                 [om] write to x@m1 about it\n"
+            "#2917 p2 blocked  johnny@lgitech.net          [om] A person holds it\n")
+    WORKERS = "Agents and subagents:\n  om@m1       stale  seen 01-01 10:00 on m1  x\n"
+
+    def own(self, key, links=None, rules=sh.DEFAULT_RULES):
+        self.wl = mock.Mock(side_effect=lambda argv, t: (True, {"list": self.LIST, "workers": self.WORKERS}[argv[0]]))
+        return sh.owner_of(C(key), links or {}, rules, M, sh.ItemOwners(M, self.wl))[0]
+
+    def test_numbers(self):
+        for key, want in {"sub2830-pcseries.service": [2830], "om360-proof-2914.service": [2914],
+                          "om360-proof-2914b.service": [2914], "pf-reredact-2145-w0": [2145],
+                          "pf-sub893-review.service": [893], "2145-sub2830.service": [2830, 2145],
+                          "pf-signage-418bad1c.service": [], "pf-floorplan-02e299e6.service": [],
+                          "pf-check-f6049ff-1798856610.service": [], "backup-20261230.service": [],
+                          "backup-2026-12-30.service": [], "pf-frames-light-4fc0cc6d-10348.scope": [],
+                          "x-2145.scope": [], "tmux-spawn-377f66e9-6b50-4804-987a-c9993b453e97.scope": [],
+                          "rtx-3090-test.service": [], "rtx3090.service": [], "om360.service": []}.items():
+            self.assertEqual(sh.item_numbers(key), want, key)
+
+    def test_owner_from_number(self):
+        self.assertEqual(self.own("sub2830-pcseries.service"), "placeframe@m1")
+        self.assertEqual(len(self.wl.call_args_list), 1)
+        self.assertEqual(self.own("pf-reredact-2145-w0"), "placeframe-compute@m1")  # before the rule ^pf-
+        self.assertEqual(self.own("om360-proof-2914.service"), "om@m1")  # blocked, the agent still exists
+
+    def test_no_owner_from_number(self):
+        for n in (2915, 2916, 2917, 1234):  # agent gone, open, a person, done or unknown
+            self.assertIsNone(self.own(f"job-{n}.service"), n)
+        self.assertEqual(self.own("pf-x-1234.service"), "placeframe@m1")  # the general rule
+
+    def test_link_and_file_rule_first_and_no_read(self):
+        links = {"sub2830-pcseries": {"by": "q@m1/sub-1", "task": 7}}
+        self.assertEqual(self.own("sub2830-pcseries.service", links), "q@m1")
+        rules = [("^sub28", "r@{host}"), *sh.DEFAULT_RULES]
+        self.assertEqual(self.own("sub2830-pcseries.service", rules=rules), "r@m1")
+        self.assertIsNone(self.own("gnome-shell.service"))
+        self.wl.assert_not_called()
+
+    def test_one_read_per_tick_and_worklog_down(self):
+        wl = mock.Mock(return_value=(True, self.LIST))
+        items = sh.ItemOwners(M, wl)
+        self.assertEqual([bool(items(n)) for n in (2830, 2145, 1)], [True, True, False])
+        self.assertEqual(wl.call_count, 1)
+        self.assertIsNone(sh.ItemOwners(M, mock.Mock(side_effect=OSError("down")))(2830))
+
+    def test_real_list_format(self):
+        wl = MemWl()
+        wl(["add", "one", "--as", "p@m1"])
+        wl(["claim", "1", "--as", "p@m1/sub-1"])
+        self.assertEqual(sh.ItemOwners(M, wl)(1), "p@m1/sub-1")
+        wl(["block", "1", "wait", "--as", "p@m1/sub-1"])
+        self.assertEqual(sh.ItemOwners(M, wl)(1), "p@m1/sub-1")
+        wl(["done", "1", "ok", "--as", "p@m1/sub-1"])
+        self.assertIsNone(sh.ItemOwners(M, wl)(1))
+
+
 class RateLimit(unittest.TestCase):
     def test_one_message_per_owner_cause_per_6h(self):
         cs = [C("pf-a.service"), C("pf-b.service")]
@@ -236,14 +329,28 @@ class Escalation(unittest.TestCase):
         st, acts = run(st, sh.HOLD_S + sh.ESCALATE_S + 600, culprits=cs)
         self.assertEqual(self.blocks(acts), [])
 
-    def test_escalates_with_stop_when_tuned(self):
+    def test_stop_goes_to_the_coordinator_when_tuned(self):
         st, cs = self.episode()
         st, acts = run(st, sh.HOLD_S + sh.ESCALATE_S, culprits=cs, tuned=True)
-        self.assertIn("`systemctl --user stop pf-a.service`", self.blocks(acts)[0]["text"])
+        self.assertEqual(self.blocks(acts), [])
+        e = [a for a in acts if a["do"] == "escalate"]
+        self.assertEqual([a["to"] for a in e], ["harness-2@m1"])
+        for part in ("pf-a.service", "owner placeframe@m1, asked 2.0 h ago", "read 80 MB/s on sda", "IO pressure 60 %",
+                     "`systemctl --user stop pf-a.service`"):
+            self.assertIn(part, e[0]["text"])
+        self.assertNotIn("Needs user OK", e[0]["text"])
+        with mock.patch.object(sh, "mode", return_value="on"):
+            self.assertTrue(any("escalated to harness-2@m1" in x for x in sh.status_lines(st, now=1)))
+        st, acts = run(st, sh.HOLD_S + sh.ESCALATE_S + 600, culprits=cs, tuned=True)
+        self.assertEqual(acts, [])  # once
         cs = [C("placeframe-minio-1", owner_text="container placeframe-minio-1 (MemoryMax 8G)")]
         st, _ = self.episode(cs=cs)
         st, acts = run(st, sh.HOLD_S + sh.ESCALATE_S, culprits=cs, tuned=True)
-        self.assertIn("`docker stop placeframe-minio-1`", self.blocks(acts)[0]["text"])
+        self.assertIn("`docker stop placeframe-minio-1`", acts[-1]["text"])
+
+    def test_no_known_owner(self):
+        text = sh.escalation(C("x.service", owner=None), None, "s", 7200, ["p@m1"], M)
+        self.assertIn("no known owner, not asked about this", text)
 
     def test_no_escalation_when_calm(self):
         st, cs = self.episode()
@@ -266,7 +373,7 @@ class Escalation(unittest.TestCase):
 
 
 class Containers(unittest.TestCase):
-    """Work item 2798: a container that hangs is reported to its owner, else to the user."""
+    """Work item 2798: a container that hangs is reported to its owner, else to the coordinator (3012)."""
 
     def tick(self, problem, held=(), ok=True):
         from harness import heavy, heavy_gov
@@ -276,13 +383,16 @@ class Containers(unittest.TestCase):
                 mock.patch.object(sh, "write_log"), mock.patch.object(sh, "load_rules", return_value=[]), \
                 mock.patch.object(sh, "me", return_value="harness-2@m1"):
             sh.containers_tick(seen, M, False, 0, wl)
-        return [c.args[0][:2] for c in wl.call_args_list if c.args[0][0] != "links"], seen["c1"]["told"]
+        calls = [c.args[0] for c in wl.call_args_list if c.args[0][0] != "links"]
+        self.senders = [c[c.index("--as") + 1] for c in calls]
+        return [c[:2] for c in calls], seen["c1"]["told"]
 
-    def test_owner_or_block(self):
+    def test_owner_or_coordinator(self):
         p = {"cid": "c1", "name": "box", "unit": "heavy-gpu-1", "text": "x"}
         held = [{"unit": "heavy-gpu-1", "who": "placeframe@m1/sub-3"}]
         self.assertEqual(self.tick(p, held), ([["send", "placeframe@m1"]], True))
-        self.assertEqual(self.tick(p), ([["block", str(sh.ITEM)]], True))
+        self.assertEqual(self.tick(p), ([["send", "harness-2@m1"]], True))
+        self.assertEqual(self.senders, ["harness@m1"])
         self.assertEqual(self.tick(p, held, ok=False)[1], False)  # sent again at the next tick
         self.assertEqual(self.tick(None)[0], [])
 
@@ -296,13 +406,30 @@ class Execute(unittest.TestCase):
                 sh.execute([{"do": "send", "to": "p@m1", "cause": "io", "text": "t"}], M, True, 1.0, fake)
                 fake.assert_not_called()
                 sh.execute([{"do": "send", "to": "p@m1", "cause": "io", "text": "t"},
-                            {"do": "block", "text": "Needs user OK: x"}], M, False, 2.0, fake)
+                            {"do": "escalate", "to": "h@m1", "text": "t"}], M, False, 2.0, fake)
             argv = [c.args[0] for c in fake.call_args_list]
             self.assertEqual(argv[0][:2], ["send", "p@m1"])
             self.assertIn("--task", argv[0])
-            self.assertEqual(argv[1][:2], ["block", str(sh.ITEM)])
+            self.assertEqual(argv[0][-2:], ["--as", "h@m1"])
+            self.assertEqual((argv[1][:2], argv[1][-2:]), (["send", "h@m1"], ["--as", "harness@m1"]))
             events = [json.loads(x)["event"] for x in (Path(d) / "l.jsonl").read_text().splitlines()]
-            self.assertEqual(events, ["send", "send", "block"])
+            self.assertEqual(events, ["send", "send", "escalate"])
+
+    def test_coordinator_message_is_delivered(self):
+        """The real delivery rule of the worklog service: the message to me() must reach the agent's session."""
+        got = []
+
+        async def deliver(to, by, text):
+            got.append((to, by))
+
+        svc = mock.Mock(hub_worker="", on_hub_message=None, deliver=deliver)
+        svc.my_workers.return_value = {"h@m1"}
+        with mock.patch.object(sh, "me", return_value="h@m1"):
+            for by in ("h@m1", sh.sender("h@m1", M)):
+                msg = worklog.Message(1, by, "h@m1", None, 0.0, "t")
+                asyncio.run(worklog_service.WorklogService._side_effects(svc, {"op": "send"}, [msg]))
+            self.assertEqual(sh.sender("p@m1", M), "h@m1")
+        self.assertEqual(got, [("h@m1", "harness@m1")])  # the message from h@m1 to itself is dropped
 
     def test_status_lines(self):
         st, _ = Escalation().episode()
@@ -312,6 +439,46 @@ class Execute(unittest.TestCase):
         self.assertTrue(any(x.startswith("  asked placeframe@m1 about io") for x in lines))
         with mock.patch.object(sh, "mode", return_value="on"):
             self.assertIn("calm", sh.status_lines({}, now=1)[0])
+
+
+class SudoRequest(unittest.TestCase):
+    """Work item 3012: the sudo request reaches the user when ITEM is done, with no duplicate."""
+
+    def setUp(self):
+        for name, value in (("me", mock.Mock(return_value="h@m1")), ("ITEM", 1)):
+            p = mock.patch.object(sh, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.wl = MemWl()
+        self.wl(["add", "loop", "--as", "h@m1/sub-1"])
+        self.wl(["claim", "1", "--as", "h@m1"])
+        self.tasks = self.wl.state.tasks
+
+    def test_item_not_done(self):
+        self.assertTrue(sh.sudo_request("Needs user OK: x", M, self.wl)[0])
+        self.assertEqual((len(self.tasks), self.tasks[1].status), (1, "blocked"))
+
+    def test_wl_block_opens_a_done_item_again(self):
+        self.wl(["done", "1", "the result", "--as", "h@m1"])
+        self.assertTrue(self.wl(["block", "1", "x", "--as", "h@m1"])[0])
+        self.assertEqual((self.tasks[1].status, self.tasks[1].result), ("blocked", "x"))
+
+    def test_item_done(self):
+        self.wl(["done", "1", "the result", "--as", "h@m1"])
+        for _ in range(2):
+            self.assertTrue(sh.sudo_request("Needs user OK: x", M, self.wl)[0])
+        self.assertEqual((self.tasks[1].status, self.tasks[1].result), ("done", "the result"))
+        self.assertEqual((len(self.tasks), self.tasks[2].status, self.tasks[2].result),
+                         (2, "blocked", "Needs user OK: x"))
+        self.assertEqual(len(self.wl.cmds("block")), 1)
+        self.wl(["release", "2", "--as", "h@m1"])  # not blocked any more: the same item is used again
+        self.assertTrue(sh.sudo_request("Needs user OK: y", M, self.wl)[0])
+        self.assertEqual((len(self.tasks), self.tasks[2].status), (2, "blocked"))
+
+    def test_no_list_no_new_item(self):
+        wl = mock.Mock(return_value=(False, "down"))
+        self.assertFalse(sh.sudo_request("x", M, wl)[0])
+        self.assertEqual(wl.call_count, 1)
 
 
 if __name__ == "__main__":

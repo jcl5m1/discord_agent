@@ -1169,6 +1169,13 @@ machine thrashes, and it freezes. `harness/health.py` watches for it:
   container to run, then tries `docker start` 3 times over 3 min. Each result is an event
   (`container_restart`, or `container_down`). If the container still does not run, the monitor posts a
   loud alert (🛑) with the command to start it (`docker start <name>`).
+- **The self-heal loop asks the owners** (#2690, #3012, `harness/selfheal.py`, in `discord-agent-uptime.service`). When
+  the disk or memory pressure stays over the compute-bound profile for 15 min and no heavy job is left to pause, each
+  owner of a top unit gets one `wl send` (at most one per cause in 6 h). The owner comes from the agent scope, the
+  `wl link`, `data/heavy/selfheal_owners.json`, the work item number in the unit name (`sub2830-pcseries`), or a
+  general name rule. If the pressure stays 2 h more, the harness agent of the machine gets one message with the
+  possible stop command and decides. The user gets only the sudo request for
+  `scripts/disk-tuning/apply-recommended.sh` (`wl block`). The loop never stops a unit. `SELFHEAL_MODE=dry|off`.
 - **The watchdog alerts** in Discord when the level rises, or when the cause changes
   (disk stall / memory).
 

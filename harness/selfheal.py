@@ -1,8 +1,8 @@
 """selfheal: the self-monitor loop for memory and disk thrash (work item 2690).
 
 User 12-30: "I am spending too much time reviewing dev ops optimization and resolving thrashing. I need you to self
-monitor better." The harness detects the thrash, asks the owner, and asks the user only for a root, money or delete
-action, as one line.
+monitor better." The harness detects the thrash, asks the owner, and then asks its coordinator (the harness agent of
+this machine, me()). The user gets only the sudo request of 6, as one line (work item 3012).
 
 Where it runs: in the uptime monitor (discord-agent-uptime.service, harness/uptime.py), as diskcare and memmon do. That
 service runs always, also while the bot is down, and memmon there writes data/health.json every few seconds with the
@@ -19,27 +19,35 @@ Every TICK_S (120 s):
    lines and the leaf cgroups of an aggregate line); for memory or swap reasons, the leaf cgroups with the most anon
    memory + swap (memory.stat anon, memory.swap.current). A culprit must show in at least SEEN_MIN ticks of the
    episode.
-4. Owner of a culprit (owner_of): its agent scope or the agent that started it (owners.owner text), else the agent
-   that linked the unit to a work item (`wl link N --unit U`, the parent agent of a subagent), else a name rule
-   (DEFAULT_RULES; more rules in data/heavy/selfheal_owners.json: {"rules": [{"match": regex, "worker": w}]}; the
-   regex is matched to the unit or container name and to the command). A culprit with no owner is only listed.
+4. Owner of a culprit (owner_of), the first that is known: its agent scope or the agent that started it (owners.owner
+   text); the agent that linked the unit to a work item (`wl link N --unit U`, the parent agent of a subagent); a rule
+   of data/heavy/selfheal_owners.json ({"rules": [{"match": regex, "worker": w}]}; the regex is matched to the unit or
+   container name and to the command); the owner of the work item whose number is in the name (sub2830-pcseries,
+   om360-proof-2914, pf-reredact-2145-w0: item_numbers, ItemOwners; only a claimed item, or a blocked item of an agent
+   that still exists); a general name rule (DEFAULT_RULES). A culprit with no owner is only listed.
 5. When the episode is over the profile for HOLD_S (15 min) and heavy pauses do not help: ONE `wl send` per owner with
    all its culprits, the numbers and the ask (cut memory or IO, move it under heavy, or pause it). At most one message
    per owner per cause (io, mem) per RATE_S (6 h).
-6. Escalation: ESCALATE_S (2 h) after the first owner message, if the episode is still over the profile, one
-   `wl block` of the work item ITEM (2690) with one concrete action: the bundled root script when the safe tuning is
-   not applied yet (scripts/disk-tuning/apply-recommended.sh), else the stop of the top culprit. Never a Discord post.
-   At most one escalation per RATE_S.
+6. Escalation: ESCALATE_S (2 h) after the first owner message, if the episode is still over the profile, one action.
+   Never a Discord post. At most one escalation per RATE_S.
+   - The safe tuning is not applied yet: the bundled root script (scripts/disk-tuning/apply-recommended.sh) needs sudo,
+     so the user gets one `wl block` (sudo_request): of ITEM (2690) while that item is not done, else of a separate
+     item with the title sudo_title(). While that separate item waits for the user, no second request is made.
+   - Else: one `wl send` to the coordinator, me(), about the top culprit: unit, owner, measured use, pressure and the
+     possible stop command. The coordinator decides. A stop of a unit is never a request to the user.
+   The worklog does not deliver a message of an agent to itself. So a message to me() is sent as harness@<machine>
+   (sender()).
 
 7. Containers (work item 2798, heavy_gov.check_containers): it continues the containers that heavy stopped (SIGSTOP)
    and did not continue: the heavy process ended hard, or the SIGCONT failed. A running container with cgroup.freeze
    = 1 that docker does not see as paused hangs, and only root can thaw it: one `wl send` to its owner (the owner of
-   the heavy job, else owner_of), or one `wl block` of ITEM when it has no owner.
+   the heavy job, else owner_of), or to the coordinator when it has no owner.
 
 The loop never stops, pauses or freezes a unit itself. Except for the SIGCONT of 7, it only measures, logs and sends
 worklog messages.
 
-State: data/heavy/selfheal.json. Log: data/heavy/selfheal.jsonl (detect, send, block = the escalation, calm). `heavy status`
+State: data/heavy/selfheal.json. Log: data/heavy/selfheal.jsonl (detect, send, escalate = to the coordinator,
+block = the sudo request to the user, calm). `heavy status`
 shows status_lines(). SELFHEAL_MODE (environment or data/heavy/overrides.json): on (default) | dry (log, no message)
 | off.
 
@@ -87,6 +95,12 @@ DEFAULT_RULES: list[tuple[str, str]] = [
 _AGENT_TEXT = re.compile(r"(?:^|started by )agent (.+?)(?:,|$)")
 _CONTAINER_TEXT = re.compile(r"^container (\S+)")
 _SUB = re.compile(r"/sub-[^/]+$")
+# A work item number in a unit name is one whole part of the name: "2914", "2914b", "sub2830", "wi-3012". Not the digits
+# in a hash (418bad1c), a date, a uuid, or the pid at the end of a scope name (pf-frames-light-10348.scope).
+_NOT_ITEM = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|(?<!\d)20\d\d[-_]?[01]\d[-_]?[0-3]\d(?!\d)", re.I)
+_ITEM_PART = re.compile(r"(sub|wi|wt|pf|item|task|issue)(\d{3,5})[a-z]?|(\d{4,5})[a-z]?", re.I)
+_NUMBER_OF = {"rtx", "gtx", "port", "pid"}  # the number after one of these parts is not a work item
+_ITEM_LINE = re.compile(r"^#(\d+)\s+p\d+\s+(\w+)\s+([\w.-]+@[\w-]+(?:/\S+)?)\s", re.M)  # an agent, not a person's mail
 
 
 def host() -> str:
@@ -252,8 +266,52 @@ def parent_worker(w: str) -> str:
     return _SUB.sub("", w)
 
 
-def owner_of(c: dict, links: dict[str, dict], rules: list[tuple[str, str]], machine: str) -> tuple[str | None, str]:
-    """(worker, how) of a culprit: the agent (owners text), the unit's live worklog link, or a name rule."""
+def item_numbers(key: str) -> list[int]:
+    """The possible work item numbers in a unit or container name, the surest first ("sub2830" before "2145")."""
+    name = re.sub(r"[-_]\d+\.scope$", "", key)  # a scope name ends with a pid
+    parts = re.split(r"[^A-Za-z0-9]+", _NOT_ITEM.sub(" ", re.sub(r"\.(service|scope)$", "", name)))
+    marked, bare = [], []
+    for before, part in zip([""] + parts, parts):
+        m = _ITEM_PART.fullmatch(part)
+        if m and before.lower() not in _NUMBER_OF:
+            (marked if m.group(1) else bare).append(int(m.group(2) or m.group(3)))
+    return list(dict.fromkeys(marked + bare))
+
+
+class ItemOwners:
+    """num -> the worker that holds work item num, or None. It reads the worklog only when a name has a number: one
+    `wl list` (the items that are not done or dropped), and one `wl workers` for a blocked item. Make one per tick."""
+
+    def __init__(self, machine: str, wl=None):
+        self.machine, self.wl = machine, wl
+        self.items: dict[int, tuple[str, str]] | None = None
+        self.workers: set[str] | None = None
+
+    def _read(self, cmd: str) -> str:
+        from . import agentmail_bridge
+        try:
+            ok, text = (self.wl or agentmail_bridge.http_wl)([cmd, "--as", me(self.machine)], 60.0)
+            return text if ok else ""
+        except Exception:  # noqa: BLE001  the worklog may be down: no owner from a number
+            return ""
+
+    def __call__(self, num: int) -> str | None:
+        if self.items is None:
+            self.items = {int(n): (status, owner) for n, status, owner in _ITEM_LINE.findall(self._read("list"))}
+        status, owner = self.items.get(num, ("", ""))
+        if status == "claimed":
+            return owner
+        if status != "blocked":
+            return None
+        if self.workers is None:  # `wl workers` leaves out the agents that are gone
+            self.workers = set(re.findall(r"^\s+(\S+@\S+)\s+(?:active|stale)\s", self._read("workers"), re.M))
+        return owner if parent_worker(owner) in self.workers else None
+
+
+def owner_of(c: dict, links: dict[str, dict], rules: list[tuple[str, str]], machine: str,
+             items=None) -> tuple[str | None, str]:
+    """(worker, how) of a culprit: the agent (owners text), the unit's live worklog link, a rule of the rules file, the
+    work item number in the name (items: an ItemOwners), or a general name rule (DEFAULT_RULES)."""
     m = _AGENT_TEXT.search(c.get("owner_text") or "")
     if m:
         return f"{slug(m.group(1))}@{machine}", "agent scope"
@@ -262,13 +320,24 @@ def owner_of(c: dict, links: dict[str, dict], rules: list[tuple[str, str]], mach
         lk = links.get(name)
         if lk:
             return parent_worker(lk["by"]), f"wl link #{lk['task']}"
-    for rx, w in rules:
-        try:
-            if re.search(rx, unit) or (c.get("cmd") and re.search(rx, c["cmd"])):
-                return w.replace("{host}", machine), f"rule {rx}"
-        except re.error:
-            continue
-    return None, "no owner found"
+
+    def by_rule(some):
+        for rx, w in some:
+            try:
+                if re.search(rx, unit) or (c.get("cmd") and re.search(rx, c["cmd"])):
+                    return w.replace("{host}", machine), f"rule {rx}"
+            except re.error:
+                continue
+        return None
+
+    found = by_rule(r for r in rules if r not in DEFAULT_RULES)
+    if found:
+        return found
+    for num in item_numbers(c["key"]) if items else ():
+        w = items(num)
+        if w:
+            return parent_worker(w), f"work item #{num} in the name"
+    return by_rule(r for r in rules if r in DEFAULT_RULES) or (None, "no owner found")
 
 
 def unit_links(machine: str, wl=None) -> dict[str, dict]:
@@ -299,6 +368,13 @@ def me(machine: str) -> str:
     return f"harness@{machine}"
 
 
+def sender(to: str, machine: str) -> str:
+    """The name to send as. The worklog service does not deliver a message of an agent to itself or to its subagent, so
+    a message to me() goes out as harness@<machine>, as in rogue.py."""
+    mine = me(machine)
+    return f"harness@{machine}" if to.split("/")[0] == mine else mine
+
+
 # ------------------------------------------------------------- the decision (pure)
 def cause_of(reasons: list[dict]) -> set[str]:
     """{"io", "mem"}: disk reasons (IO PSI, a saturated disk) and memory reasons (memory PSI, swap)."""
@@ -319,7 +395,8 @@ def tuned(root: Path = Path("/")) -> bool:
 def step(st: dict, now: float, reasons: list[dict], busy: list[dict], heavy_left: bool, culprits: list[dict],
          summary: str, is_tuned: bool, machine: str) -> tuple[dict, list[dict]]:
     """One tick. Returns (the new state, the actions: {"do": "send", "to", "cause", "text", "culprits"} |
-    {"do": "block", "text"} | {"do": "log", "event", ...})."""
+    {"do": "escalate", "to", "text"} (to the coordinator) | {"do": "block", "text"} (sudo, to the user) |
+    {"do": "log", "event", ...})."""
     st = json.loads(json.dumps(st or {}))
     acts: list[dict] = []
     ep = st.get("episode")
@@ -373,11 +450,20 @@ def step(st: dict, now: float, reasons: list[dict], busy: list[dict], heavy_left
             and (last_esc is None or now - float(last_esc) >= RATE_S):
         top = next((c for cause in sorted(causes) for c in culprits
                     if c["kind"] == cause and ep["seen"].get(c["key"], 0) >= SEEN_MIN), None)
-        text = escalation(top, is_tuned, summary, now - ep["since"], sorted({k.split("|")[0] for k in ep["asked"]}),
-                          machine)
-        if text:
+        owners_asked = sorted({k.split("|")[0] for k in ep["asked"]})
+        if not is_tuned:
+            act = {"do": "block", "text": sudo_text(summary, now - ep["since"], owners_asked, machine)}
+        elif top:
+            asked = ep["asked"].get(f"{top.get('owner')}|{top['kind']}")
+            act = {"do": "escalate", "to": me(machine), "culprits": [top["key"]],
+                   "text": escalation(top, None if asked is None else now - float(asked), summary, now - ep["since"],
+                                      owners_asked, machine)}
+        else:
+            act = None
+        if act:
             ep["escalated"] = st["escalated"] = now
-            acts.append({"do": "block", "text": text})
+            ep["escalated_to"] = act.get("to") or "the user"
+            acts.append(act)
     return st, acts
 
 
@@ -398,27 +484,35 @@ def message(owner: str, cause: str, cs: list[dict], reasons: list[dict], summary
         ask = ("Please cut the memory of these units now: set a lower MemoryMax (or `docker update --memory`), stop idle "
                "daemons, or run them under `heavy` with --mem so they start only when they fit in RAM.")
     lines.append(ask + f" Reply to {me(machine)} with what you did. The loop asks you about this cause at most "
-                 f"once in {RATE_S / 3600:.0f} h; if the pressure stays {ESCALATE_S / 3600:.0f} h, it asks the user.")
+                 f"once in {RATE_S / 3600:.0f} h; if the pressure stays {ESCALATE_S / 3600:.0f} h, it asks the "
+                 f"coordinator to decide about a stop.")
     return "\n".join(lines)
 
 
-def escalation(top: dict | None, is_tuned: bool, summary: str, over_s: float, asked: list[str],
-               machine: str) -> str | None:
-    """The one-line ask to the user, or None when no concrete action is known."""
-    tail = (f" Pressure {over_s / 3600:.1f} h over the compute-bound profile ({summary}); owners asked: "
+def _tail(summary: str, over_s: float, asked: list[str]) -> str:
+    return (f" Pressure {over_s / 3600:.1f} h over the compute-bound profile ({summary}); owners asked: "
             f"{', '.join(asked) or 'none'}.")
-    if not is_tuned:
-        return (f"Needs user OK: on {machine} run: `sudo bash {APPLY_SCRIPT}` (zswap on, dirty limits 256M/1G, "
-                f"swappiness 10, journald 1G, old snap revisions removed; undo: same command with `undo`)." + tail)
-    if top is None:
-        return None
+
+
+def sudo_text(summary: str, over_s: float, asked: list[str], machine: str) -> str:
+    """The one-line sudo request to the user: the bundled root script."""
+    return (f"Needs user OK: on {machine} run: `sudo bash {APPLY_SCRIPT}` (zswap on, dirty limits 256M/1G, "
+            f"swappiness 10, journald 1G, old snap revisions removed; undo: same command with `undo`)."
+            + _tail(summary, over_s, asked))
+
+
+def escalation(top: dict, asked_s: float | None, summary: str, over_s: float, asked: list[str], machine: str) -> str:
+    """The message to the coordinator about the top culprit. asked_s: seconds since its owner was asked, or None."""
     if _CONTAINER_TEXT.match(top.get("owner_text") or ""):
         cmd = f"docker stop {top['key']}"
     else:
         cmd = f"systemctl --user stop {top['key']}"
-    who = top.get("owner") or "no known owner"
-    return (f"Needs user OK: on {machine} stop {top['key']} ({who}; {top['text']}; no fix 2 h after the ask), "
-            f"run: `{cmd}`." + tail)
+    who = f"owner {top['owner']}" if top.get("owner") else "no known owner"
+    when = "not asked about this" if asked_s is None else f"asked {asked_s / 3600:.1f} h ago"
+    return (f"Self-heal loop (#{ITEM}) on {machine}: the pressure stays. Top user now: {top['key']} ({who}, {when}): "
+            f"{top['text']}." + _tail(summary, over_s, asked)
+            + f" You decide; do not send this to the user. Compare the use of the unit with the pressure first, and "
+              f"ask the owner for its state. Possible command: `{cmd}`.")
 
 
 # ------------------------------------------------------------- the loop
@@ -462,15 +556,46 @@ def gather(prev: dict, cur: dict, now: float, machine: str, wl=None) -> dict:
                 text = None
             culprits += mem_culprits(mem_leaves(), text)[:TOP_N * 2]
         links = unit_links(machine, wl) if culprits else {}
-        rules = load_rules()
+        rules, items = load_rules(), ItemOwners(machine, wl)
         for c in culprits:
-            c["owner"], c["how"] = owner_of(c, links, rules, machine)
+            c["owner"], c["how"] = owner_of(c, links, rules, machine, items)
     return {"numbers": n, "reasons": reasons, "busy": busy, "culprits": culprits,
             "heavy_left": heavy_can_pause() if reasons else False, "summary": pressure.summary(n)}
 
 
+def sudo_title(machine: str) -> str:
+    return f"Self-heal on {machine}: one sudo command waits for the user"
+
+
+def sudo_request(text: str, machine: str, wl) -> tuple[bool, str]:
+    """Ask the user for the sudo command of `text` with one `wl block`. `wl block` of a done item works, but it opens
+    the finished item again and replaces its result. So when ITEM is done, the request goes to a separate item: the one with
+    sudo_title() that is not done, else a new one. If that item is blocked already, the request waits there."""
+    as_ = ["--as", me(machine)]
+    ok, res = wl(["list", *as_], 60.0)
+    if not ok:
+        return False, f"wl list: {res}"  # without the list, a new item could be a duplicate
+    live = {int(m.group(1)): m for m in re.finditer(r"^#(\d+)\s+p\d+\s+(\w+)\s.*$", res, re.M)}
+    num = next((n for n, m in live.items() if sudo_title(machine) in m.group(0)), None)
+    if num is not None and live[num].group(2) == "blocked":
+        return True, f"#{num} waits for the user already"
+    if num is None and ITEM in live:
+        num = ITEM
+    if num is None:
+        # --owner: the new item is claimed at once, so the worklog coordinator does not give it out as open work.
+        ok, res = wl(["add", sudo_title(machine), "--desc", f"The self-heal loop (#{ITEM}, harness/selfheal.py) needs "
+                      "one root command. The block text has it.", "--topic", "harness", "--owner", me(machine), *as_],
+                     60.0)
+        m = re.search(r"added #(\d+)", res)
+        if not ok or not m:
+            return False, f"wl add: {res}"
+        num = int(m.group(1))
+    ok, res = wl(["block", str(num), text, *as_], 60.0)
+    return ok, res
+
+
 def execute(acts: list[dict], machine: str, dry: bool, now: float, wl=None) -> list[str]:
-    """Send the messages and the block (not when dry); log each action. Returns one line per action."""
+    """Send the messages and the sudo request (not when dry); log each action. Returns one line per action."""
     from . import agentmail_bridge
     wl = wl or agentmail_bridge.http_wl
     out = []
@@ -479,14 +604,15 @@ def execute(acts: list[dict], machine: str, dry: bool, now: float, wl=None) -> l
             write_log(a["event"], now, **{k: v for k, v in a.items() if k not in ("do", "event")})
             out.append(f"{a['event']}: {a.get('summary') or a}")
             continue
-        if a["do"] == "send":
-            argv = ["send", a["to"], a["text"], "--task", str(ITEM), "--as", me(machine)]
+        if dry:
+            ok, res = True, "dry run"
+        elif a["do"] == "block":
+            ok, res = sudo_request(a["text"], machine, wl)
         else:
-            argv = ["block", str(ITEM), a["text"], "--as", me(machine)]
-        ok, res = (True, "dry run") if dry else wl(argv, 60.0)
+            ok, res = wl(["send", a["to"], a["text"], "--task", str(ITEM), "--as", sender(a["to"], machine)], 60.0)
         write_log(a["do"], now, dry=dry, ok=ok, result=str(res)[:200],
                   **{k: v for k, v in a.items() if k != "do"})
-        out.append(f"{a['do']} {a.get('to', '#' + str(ITEM))}{' (dry run)' if dry else ''}: "
+        out.append(f"{a['do']} {a.get('to', 'the user')}{' (dry run)' if dry else ''}: "
                    f"{'ok' if ok else 'FAILED ' + str(res)[:100]}")
     return out
 
@@ -506,11 +632,14 @@ def containers_tick(seen: dict, machine: str, dry: bool, now: float, wl=None) ->
     if not problems:
         return out
     links, rules, held = unit_links(machine, wl), load_rules(), heavy.holders()
+    items = ItemOwners(machine, wl)
     for x in problems:
         who = next((str(h.get("who") or "") for h in held if x["unit"] and h.get("unit") == x["unit"]), "")
-        owner = parent_worker(who) if "@" in who else owner_of({"key": x["name"]}, links, rules, machine)[0]
-        act = {"do": "send", "to": owner} if owner else {"do": "block"}
-        lines = execute([{**act, "text": x["text"], "container": x["name"]}], machine, dry, now, wl)
+        owner = parent_worker(who) if "@" in who else owner_of({"key": x["name"]}, links, rules, machine, items)[0]
+        act = {"do": "send", "to": owner, "text": x["text"]} if owner else \
+            {"do": "escalate", "to": me(machine),
+             "text": f"No known owner; you decide, do not send this to the user. On {machine}: {x['text']}"}
+        lines = execute([{**act, "container": x["name"]}], machine, dry, now, wl)
         if any("FAILED" in line for line in lines):
             seen[x["cid"]]["told"] = False  # the next tick sends it again
         out += lines
@@ -574,7 +703,7 @@ def status_lines(st: dict | None = None, now: float | None = None) -> list[str]:
     for key, t in sorted((ep.get("asked") or {}).items()):
         out.append(f"  asked {key.replace('|', ' about ')} at {_hm(t)}; next ask after {_hm(float(t) + RATE_S)}")
     if ep.get("escalated") is not None:
-        out.append(f"  escalated to the user (wl block #{ITEM}) at {_hm(ep['escalated'])}")
+        out.append(f"  escalated to {ep.get('escalated_to') or 'the user'} at {_hm(ep['escalated'])}")
     elif ep.get("first_msg") is not None:
         out.append(f"  escalates at {_hm(ep['first_msg'] + ESCALATE_S)} if still over")
     return out
@@ -603,10 +732,10 @@ def main(argv: list[str]) -> int:
         _, acts = step(st, now, r["reasons"], r["busy"], r["heavy_left"], r["culprits"], r["summary"], tuned(),
                        machine)
         for a in acts:
-            if a["do"] == "send":
-                print(f"--- would send to {a['to']} ({a['cause']}):\n{a['text']}")
+            if a["do"] in ("send", "escalate"):
+                print(f"--- would {a['do']} to {a['to']} ({a.get('cause', 'decision')}):\n{a['text']}")
             elif a["do"] == "block":
-                print(f"--- would block #{ITEM}: {a['text']}")
+                print(f"--- would ask the user (wl block): {a['text']}")
         if not any(a["do"] != "log" for a in acts):
             print("--- no action" + (" (the governor can still pause a heavy job)" if r["heavy_left"] else ""))
         return 0
