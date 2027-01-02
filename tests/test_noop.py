@@ -1,4 +1,4 @@
-"""No-op replies of automated turns are not posted to Discord (#2429, user 12-28).
+"""No-op replies are not posted to Discord (#2429, user 12-28); `[noop]` never shows (#3032, user 01-02).
 
     .venv/bin/python -m unittest tests.test_noop
 """
@@ -40,6 +40,52 @@ class WhyNoopTests(unittest.TestCase):
                      "Nothing to report on #12, but #13 needs your OK.",
                      "The sentinel is [noop]."):
             self.assertIsNone(noop.why_noop(text), text)
+
+
+class VisibleTests(unittest.TestCase):
+    def check(self, text, person, automated=None):
+        self.assertEqual(noop.visible(text, True), person, text)
+        self.assertEqual(noop.visible(text, False), person if automated is None else automated, text)
+
+    def test_only_the_sentinel(self):
+        for text in ("[noop]", " [NOOP]\n", "[noop].", "`[noop]`", "**[noop]**", "[noop]\n\n[noop]", "", None):
+            self.check(text, "")
+
+    def test_sentinel_then_real_text(self):
+        # Automated: not posted, as before. A person's segment: the rest is the answer.
+        self.check("[noop] The build is green.", "The build is green.", "")
+        self.check("[noop]\n\nThe build is green.", "The build is green.", "")
+        self.check("[noop]: The build is green.", "The build is green.", "")
+        self.check("[noop] - The build is green.", "The build is green.", "")
+        self.check("[noop]\n- one\n- two", "- one\n- two", "")
+
+    def test_sentinel_line_is_removed(self):
+        self.check("Done: abc123.\n\n[noop]", "Done: abc123.")
+        self.check("Done: abc123.\r\n[noop]  ", "Done: abc123.")
+        self.check("One.\n\n[noop]\n\nTwo.", "One.\n\nTwo.")
+
+    def test_mentions_stay(self):
+        for text in ("The sentinel is [noop].", "End with `[noop]` only.", "It ends with [noop]",
+                     "Write this:\n```\n[noop]\n```\nand stop.", "~~~\n[noop]\n~~~", "```\n[noop]\n```", "- [noop]\n- [x]",
+                     "So:\n\n    [noop]\n\nis code.", "Use:\n`[noop]`", "`[noop]` is the sentinel."):
+            self.check(text, text)
+        self.assertEqual(noop.visible("[noop](https://x.example/) is a link", True),
+                         "[noop](https://x.example/) is a link")
+
+    def test_partial_text_hides_a_growing_sentinel(self):
+        for n in range(1, len("[noop]") + 1):
+            self.assertEqual(noop.visible("[noop]"[:n], True, partial=True), "")
+            self.assertEqual(noop.visible("Done.\n\n" + "[noop]"[:n], True, partial=True), "Done.")
+        self.assertEqual(noop.visible("See [no", True, partial=True), "See [no")
+        self.assertEqual(noop.visible("Done.\n[link](u)", True, partial=True), "Done.\n[link](u)")
+
+    def test_why_hidden(self):
+        for text, person, automated in (
+                ("[noop]", "sentinel", "sentinel"), ("[noop] real", None, "sentinel"),
+                ("No change.", None, "phrase"), ("No change.\n[noop]", None, "phrase"),
+                ("", None, "empty"), ("Real.\n[noop]", None, None)):
+            self.assertEqual(noop.why_hidden(text, True), person, text)
+            self.assertEqual(noop.why_hidden(text, False), automated, text)
 
 
 class FromPersonTests(unittest.TestCase):
@@ -93,9 +139,109 @@ class NoopTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.first.deleted)
         self.assertEqual(texts(self.first)[-1], "No action needed.")
 
-    async def test_user_turn_with_sentinel_posts(self):
-        await self.run_auto([StreamEvent("done", text="[noop]", session_id="s")], automated=False)
-        self.assertFalse(self.first.deleted)
+    def assert_never_shown(self):
+        """No message of the channel had the sentinel at any time, also not in a live edit."""
+        shown = [t for m in [self.first, *self.channel.statuses] for t in texts(m)]
+        shown += [str(content) for content, _ in self.channel.sent]
+        self.assertFalse([t for t in shown if "[no" in t.lower()], shown)
+
+    async def test_user_turn_with_sentinel_is_not_posted(self):
+        with self.assertLogs(bot.log, "WARNING") as logs:
+            await self.run_auto([StreamEvent("text", text="[noop]"),
+                                 StreamEvent("done", text="[noop]", session_id="s")], automated=False)
+        self.assertTrue(self.first.deleted)
+        self.assert_never_shown()
+        self.assertIn("a person's message gets no answer", "\n".join(logs.output))
+        self.assertNotIn(self.inst.channel_id, bot._active_turns)
+
+    async def test_sentinel_is_never_in_a_live_edit(self):
+        for automated in (True, False):
+            with mock.patch.object(bot, "EDIT_INTERVAL", 0):
+                await self.run_auto([*(StreamEvent("text", text=c) for c in "[noop]"),
+                                     StreamEvent("done", text="[noop]", session_id="s")], automated=automated)
+            self.assert_never_shown()
+            self.assertEqual(texts(self.first), [])
+
+    async def test_sentinel_with_background_work(self):
+        # The message stays in the channel until the background work ends: it must not show the sentinel.
+        await self.run_auto([
+            StreamEvent("text", text="[noop]"),
+            StreamEvent("background", text="2"),
+            StreamEvent("background", text="1"),
+            StreamEvent("background", text="0"),
+            StreamEvent("done", text="[noop]", session_id="s"),
+        ], automated=False)
+        self.assertEqual(texts(self.first), ["⏳ Background work runs."])
+        self.assertTrue(self.first.deleted)
+
+    async def test_real_text_with_a_sentinel_line_posts_without_it(self):
+        for automated in (True, False):
+            self.first.edits.clear()
+            await self.run_auto([StreamEvent("text", text="The build failed."),
+                                 StreamEvent("text", text="\n\n[noop]"),
+                                 StreamEvent("done", text="The build failed.\n\n[noop]", session_id="s")],
+                                automated=automated)
+            self.assertFalse(self.first.deleted)
+            self.assertEqual(texts(self.first)[-1], "The build failed.")
+            self.assert_never_shown()
+
+    async def test_user_turn_keeps_the_answer_after_a_sentinel(self):
+        await self.run_auto([StreamEvent("done", text="[noop] It is green.", session_id="s")], automated=False)
+        self.assertEqual(texts(self.first)[-1], "It is green.")
+
+    async def test_steered_user_message_with_sentinel_is_not_posted(self):
+        # The answer to the person's message is a middle segment of the turn.
+        user_msg = RecoveryMessage(self.channel, 505, "thanks")
+        with self.assertLogs(bot.log, "WARNING"):
+            await self.run_auto([
+                StreamEvent("text", text="Started."),
+                StreamEvent("background", text="1"),
+                ("steer", "u1", user_msg),
+                StreamEvent("delivered", text="u1"),
+                StreamEvent("text", text="[noop]"),
+                StreamEvent("background", text="0"),
+                StreamEvent("text", text="The job is done."),
+                StreamEvent("done", text="x", session_id="s"),
+            ], automated=False)
+        second, third = self.channel.statuses
+        self.assertTrue(second.deleted)
+        self.assertEqual(texts(third)[-1], "The job is done.")
+        self.assertEqual(user_msg.reactions, ["✅"])
+        self.assert_never_shown()
+
+    async def test_interrupted_turn_does_not_show_the_sentinel(self):
+        provider = SteeringProvider(self.inst.channel_id, [
+            StreamEvent("text", text="[noop]"), StreamEvent("interrupted", text="[noop]", session_id="s")])
+        with mock.patch.object(bot, "get_provider", return_value=provider):
+            self.assertEqual(await asyncio.wait_for(bot._run_turn(self.inst, "hi", self.first), 3), "interrupted")
+        self.assertTrue(texts(self.first)[-1].startswith("⏹️ Interrupted"))
+        self.assert_never_shown()
+
+    async def test_limit_notice_does_not_show_the_sentinel(self):
+        provider = SteeringProvider(self.inst.channel_id, [
+            StreamEvent("text", text="[noop]"), StreamEvent("limit", text="usage limit reached")])
+        with mock.patch.object(bot, "get_provider", return_value=provider), \
+                mock.patch.object(bot, "_start_limit_resumer"):
+            result = await asyncio.wait_for(bot._run_turn(self.inst, "hi", self.first), 3)
+        self.assertIn(result, ("limited", "model_limited"))
+        self.assertIn("limit", texts(self.first)[-1])
+        self.assert_never_shown()
+
+    async def test_whatsapp_gets_no_sentinel_and_typing_stops(self):
+        wa = mock.Mock(typing=mock.AsyncMock(), send_text=mock.AsyncMock())
+        with mock.patch.object(bot, "wa", wa):
+            await self.run_auto([StreamEvent("done", text="[noop]", session_id="s")], automated=False)
+            await asyncio.sleep(0)
+            self.assertEqual(wa.typing.await_args.args, (self.inst, False))
+            wa.send_text.assert_not_awaited()
+            await self.run_auto([StreamEvent("done", text="Green.\n[noop]", session_id="s")], automated=False)
+            await asyncio.sleep(0.01)
+            wa.send_text.assert_awaited_once_with(self.inst, "Green.")
+
+    async def test_failed_delete_ends_the_message(self):
+        with mock.patch.object(self.first, "delete", side_effect=RuntimeError("down")):
+            await self.run_auto([StreamEvent("done", text="[noop]", session_id="s")], automated=False)
+        self.assertEqual(self.first.edits[-1], {"content": "(no text reply)", "view": None})
 
     async def test_user_turn_empty_reply_still_says_no_reply(self):
         await self.run_auto([StreamEvent("done", text="", session_id="s")], automated=False)
@@ -103,9 +249,12 @@ class NoopTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(texts(self.first)[-1], "(no reply)")
 
     async def test_automated_turn_with_live_server_posts(self):
-        with mock.patch.object(bot, "_new_server_urls", return_value=["https://x.example/"]):
-            await self.run_auto([StreamEvent("done", text="[noop]", session_id="s")])
-        self.assertFalse(self.first.deleted)
+        for automated in (True, False):
+            with mock.patch.object(bot, "_new_server_urls", return_value=["https://x.example/"]):
+                await self.run_auto([StreamEvent("done", text="[noop]", session_id="s")], automated=automated)
+            self.assertFalse(self.first.deleted)
+            self.assertEqual(texts(self.first)[-1], "🌐 live:\n<https://x.example/>")
+            self.assert_never_shown()
 
     async def test_user_message_steered_into_automated_turn_gets_its_reply(self):
         # The first segment answers the automated prompt (a no-op); the next answers the person.

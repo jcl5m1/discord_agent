@@ -1056,14 +1056,21 @@ provides it, so sessions don't each build their own.
   it goes at once, as before. Always delivered at once: mail from a person, dispatches, offers,
   reminders, "#N blocked" notes, and any message with a question mark or an ask ("please",
   "urgent", "stop", ...). `DIGEST_MIN=0` turns this off.
-- **No-op replies are not posted (#2429).** A turn that an automated input started (a worklog
+- **No-op replies are not posted (#2429, #3032).** `[noop]` never shows in Discord or WhatsApp,
+  in any turn, also not in the live text of a running turn (`harness/noop.py`). A reply that is
+  only `[noop]` does not post. From a reply with real text, the harness removes a line that is
+  only `[noop]`. A mention in a sentence or in code stays. When the turn started new web
+  servers, only their links post. When a person's message gets only `[noop]`, the harness
+  deletes the turn's message, writes a warning to its log, and marks the person's message with ✅
+  as usual. While background work of such a turn runs, its message says "⏳ Background work runs."
+  The other rules are for automated turns. A turn that an automated input started (a worklog
   message from an agent or the harness, a reminder, a dispatch or offer, the coordinator, a
   health notice, a digest) does not post a no-op final reply. A no-op reply is empty, starts
   with `[noop]`, or is one short line that is only a phrase such as "No action needed." or
   "Nothing to report." (`harness/noop.py`). The harness deletes the turn's "🤔 …" message and
   writes the reply text to its log ("no-op reply not posted"). The same rule applies to a
   later reply segment that no person started, e.g. a background task's result. A reply to a
-  person always posts: a Discord message, a WhatsApp message, a person's worklog message, a
+  person posts, also a short phrase; when it starts with `[noop]`, the rest posts: a Discord message, a WhatsApp message, a person's worklog message, a
   slash command, a resumed turn. The onboarding tells agents to end such turns with only
   `[noop]`.
 - **Blocked on the user.** When a work item of an agent (or of its subagent) is blocked and

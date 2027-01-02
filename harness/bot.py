@@ -1175,6 +1175,7 @@ async def _run_turn(
 
     automated: an automated input (worklog, reminder, coordinator, health) started the turn.
     A reply segment that no person started does not post a no-op reply (harness/noop.py, #2429).
+    The sentinel `[noop]` never posts, in any segment (#3032).
     """
     provider_name, model, session_id = _turn_settings(inst, use_fallback)
     provider = get_provider(provider_name)
@@ -1212,8 +1213,9 @@ async def _run_turn(
     segmented = False
     reply_done = False  # the agent ended a reply; text after this answers something new
     seg_anchors: list = []  # the steered messages the current segment answers
-    seg_user = not automated  # a person started the current segment: its reply always posts (#2429)
+    seg_user = not automated  # a person started the current segment: its reply posts, except the sentinel (#2429, #3032)
     seg_started = time.time()
+    waiting_shown = False  # the message of a segment with only the sentinel says that background work runs
     last_edit = 0.0
     error: str | None = None
     turn = {
@@ -1384,9 +1386,16 @@ async def _run_turn(
             )
 
     async def suppress_reply(text: str) -> None:
-        """Do not post a no-op reply of a segment that no person started: delete its message, log the text."""
-        log.info("[%s] no-op reply not posted (%s): %r", inst.name, noop.why_noop(text), text.strip()[:500])
-        await _discord_cosmetic(status_msg.delete(), f"no-op reply removal for {inst.name}")
+        """Do not post a no-op reply: delete the message of its segment, log the text."""
+        log.log(logging.WARNING if seg_user else logging.INFO, "[%s] no-op reply not posted (%s)%s: %r",
+                inst.name, noop.why_hidden(text, seg_user),
+                "; a person's message gets no answer" if seg_user else "", text.strip()[:500])
+        if wa:
+            _wa_task(wa.typing(inst, False))  # as _mirror_reply does for a reply that posts
+        if not await _discord_cosmetic(status_msg.delete(), f"no-op reply removal for {inst.name}"):
+            # Else the message shows "🤔 …" and a Stop button for good.
+            await _discord_cosmetic(status_msg.edit(content="(no text reply)", view=None),
+                                    f"no-op reply end for {inst.name}")
 
     def record_person_reply(text: str) -> None:
         """A reply to a person's worklog message also goes on the dashboard, as a worklog message
@@ -1410,7 +1419,7 @@ async def _run_turn(
         gets its own message at the end of the channel: a reply to the Discord message it
         answers, else a plain message. The current segment is posted complete first."""
         nonlocal buf, prior, status_msg, segmented, reply_done, seg_anchors, seg_started, last_edit, seg_prefix
-        nonlocal seg_user
+        nonlocal seg_user, waiting_shown
         was_done, reply_done = reply_done, False
         text = buf.strip()
         if not text and not was_done:
@@ -1420,17 +1429,19 @@ async def _run_turn(
             if anchor is not None and not seg_prefix:
                 seg_prefix = _reply_context.pop(getattr(anchor, "content", None), "")
             return
-        record_person_reply(text)
-        if not seg_user and noop.is_noop(text):
+        shown = noop.visible(text, seg_user)
+        record_person_reply(shown)
+        if noop.why_hidden(text, seg_user):
             await suppress_reply(text)
-        elif text:
-            await post_reply(text, status_msg)
+        elif shown:
+            await post_reply(shown, status_msg)
         else:
             await _discord_cosmetic(status_msg.edit(content="(no text reply)", view=None),
                                     f"segment end for {inst.name}")
         prior += buf
         buf = ""
         segmented = True
+        waiting_shown = False
         seg_user = _from_person(anchor)
         seg_prefix = _reply_context.pop(getattr(anchor, "content", None), "") if anchor is not None else ""
         seg_anchors, seg_started, last_edit = [anchor] if anchor is not None else [], time.time(), 0.0
@@ -1539,6 +1550,12 @@ async def _run_turn(
                         _global_semaphore.release()
                         log.info("[%s] reply done; waiting for %d background task(s); turn slot freed",
                                  inst.name, turn["background"])
+                    if (turn["background"] and not waiting_shown and buf.strip()
+                            and not noop.visible(buf, seg_user)):
+                        # Only the sentinel, and the turn stays open: do not look like an agent that thinks (#3032).
+                        waiting_shown = True
+                        await _discord_cosmetic(status_msg.edit(content="⏳ Background work runs."),
+                                                f"background note for {inst.name}")
                 elif event.kind == "delivered":
                     if turn["waiting_background"]:
                         # A message sent after the reply: the agent works on it now, so the turn needs its slot.
@@ -1567,11 +1584,13 @@ async def _run_turn(
                     capture_session(event.session_id)
 
                 now = loop.time()
-                if buf and now - last_edit >= EDIT_INTERVAL:
+                # The live text never shows the sentinel, not even for a moment (#3032).
+                if (now - last_edit >= EDIT_INTERVAL
+                        and (live := noop.visible(buf, seg_user, partial=True))):
                     last_edit = now
                     if not turn.get("discord_failed"):
                         ok = await _discord_cosmetic(
-                            status_msg.edit(content=display(buf) or "…"), f"streaming edit for {inst.name}"
+                            status_msg.edit(content=display(live) or "…"), f"streaming edit for {inst.name}"
                         )
                         turn["discord_failed"] = not ok
         except Exception:
@@ -1621,7 +1640,7 @@ async def _run_turn(
                             "and do not repeat finished work. The request was:\n" + continuation)
                     note = (f"🔀 {coordinator.model_label(used)} limit reached: using "
                             f"{coordinator.model_label(nxt)} until <t:{int(model_at)}:t>. Same session.")
-                    body = display(buf) if buf.strip() else ""
+                    body = display(shown) if (shown := noop.visible(buf, seg_user)) else ""
                     await _discord_cosmetic(
                         status_msg.edit(content=(f"{body}\n\n{note}" if body else note)[:DISCORD_MSG_LIMIT],
                                         view=None),
@@ -1664,7 +1683,7 @@ async def _run_turn(
             else:
                 note = (f"⏸️ {what}; this agent waits until {when} (or switch it with `/model`). "
                         "Messages sent meanwhile wait until then. The session is kept.")
-            body = display(buf) if buf.strip() else ""
+            body = display(shown) if (shown := noop.visible(buf, seg_user)) else ""
             await _discord_cosmetic(
                 status_msg.edit(content=(f"{body}\n\n{note}" if body else note)[:DISCORD_MSG_LIMIT], view=None),
                 f"limit notice for {inst.name}",
@@ -1679,7 +1698,7 @@ async def _run_turn(
             log.info("[%s] turn interrupted by %s after %.0fs", inst.name, who, loop.time() - started)
             record_fallback("interrupted")
             note = f"⏹️ Interrupted by {who}. The session is kept, so the agent remembers this work."
-            body = display(buf) if buf.strip() else ""
+            body = display(shown) if (shown := noop.visible(buf, seg_user)) else ""
             text = f"{body}\n\n{note}" if body else note
             if len(text) > DISCORD_MSG_LIMIT:
                 text = discord_markdown.split_message(body, DISCORD_MSG_LIMIT - len(note) - 30)[0] + f"\n…\n\n{note}"
@@ -1749,15 +1768,24 @@ async def _run_turn(
             "[%s] turn done in %.0fs, %d chars of reply",
             inst.name, loop.time() - started, len(buf.strip()),
         )
-        record_person_reply(buf)
+        shown = noop.visible(buf, seg_user)
+        record_person_reply(shown)
         # Live web servers: if the turn started listening on new ports, post links.
         urls = _new_server_urls(inst, ports_before, _listening_ports())
-        if not seg_user and not urls and noop.is_noop(buf):
+        why = noop.why_hidden(buf, seg_user)
+        if why and not urls:
             await suppress_reply(buf)
             return "done"
-        final_text = buf.strip() or ("(no further reply)" if segmented else "(no reply)")
+        final_text = shown or ("(no further reply)" if segmented else "(no reply)")
         if urls:
-            final_text += "\n\n🌐 live:" + "".join(f"\n<{u}>" for u in urls)
+            live_note = "🌐 live:" + "".join(f"\n<{u}>" for u in urls)
+            if why == "sentinel":  # the links post, the sentinel does not
+                log.log(logging.WARNING if seg_user else logging.INFO,
+                        "[%s] no-op reply not posted (sentinel), only the live links: %r",
+                        inst.name, buf.strip()[:500])
+                final_text = live_note
+            else:
+                final_text += "\n\n" + live_note
 
         await post_reply(final_text, status_msg)
         return "done"
@@ -3830,7 +3858,7 @@ async def on_message_simple(
     skip_if runs after the channel lock and a global slot are held — the moment
     the turn would really start — and returns why the turn is no longer needed.
     automated: an automated input (not a person) gave the prompt. Its no-op reply is not
-    posted (harness/noop.py, #2429). Keep it False for any prompt that a person gave.
+    posted (harness/noop.py, #2429; `[noop]` never posts, #3032). Keep it False for any prompt that a person gave.
     anchor: the message (or _QuietAnchor) of the prompt. With it, the prompt goes into a turn that
     takes input, if one runs or starts first; without it, the prompt always gets its own turn.
     """
